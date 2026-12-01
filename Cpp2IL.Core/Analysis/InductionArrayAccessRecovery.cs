@@ -228,26 +228,52 @@ public static class InductionArrayAccessRecovery
             if (!ok || array == null || step == 0 || defs.TryGetValue(array, out var arrayDefs) && arrayDefs.Count != 1) continue;
             var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
             var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
-            if (scalar == null || element.IsValueType && !TypeSizes.IsScalarValueType(scalar)) continue;
-            var size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
-            if (step != size || (start - 0x20) % size != 0) continue;
+            // (BDSP fork) struct elements too: P as the element's address (receiver / ref / in argument) or [P + A] on one field
+            var isStruct = scalar != null && element.IsValueType && !element.IsEnumType && !TypeSizes.IsScalarValueType(scalar)
+                && !element.HasAnyGenericParameters() && element is not GenericInstanceTypeAnalysisContext;
+            if (scalar == null || element.IsValueType && !TypeSizes.IsScalarValueType(scalar) && !isStruct) continue;
+            var size = isStruct ? TypeSizes.UnboxedSize(element, 8) : element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
+            if (size <= 0 || step != size || (start - 0x20) % size != 0) continue;
             // every other use: a full-width access through it
             var accesses = new List<(Instruction Instruction, int Slot, long Addend)>();
+            var structUses = new List<(Instruction Instruction, int Slot, FieldAnalysisContext? Field, long Addend)>();
             foreach (var instruction in graph.Instructions)
             {
                 if (list.Contains(instruction) || steppers.Contains(instruction)) continue;
                 for (var slot = 0; slot < instruction.Operands.Count; slot++)
                 {
                     var operand = instruction.Operands[slot];
-                    if (operand is MemoryOperand { Base: LocalVariable b, Index: null } m && ReferenceEquals(b, pointer)
+                    if (!isStruct && operand is MemoryOperand { Base: LocalVariable b, Index: null } m && ReferenceEquals(b, pointer)
                         && instruction.OpCode == OpCode.Move && slot < 2
                         && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0 && m.Addend >= 0)
                     { accesses.Add((instruction, slot, m.Addend)); continue; }
+                    if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null, Addend: >= 0 } sm && ReferenceEquals(sb, pointer)
+                        && instruction.OpCode == OpCode.Move && slot < 2
+                        && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) is var width and > 0)
+                    {
+                        var inner = sm.Addend % size;
+                        var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
+                        if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
+                            && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
+                        { structUses.Add((instruction, slot, only, sm.Addend - inner)); continue; }
+                        ok = false; break;
+                    }
+                    if (isStruct && ReferenceEquals(operand, pointer) && instruction.OpCode is OpCode.Call or OpCode.CallVoid
+                        && instruction.Operands[0] is MethodAnalysisContext callee)
+                    {
+                        var first = instruction.OpCode == OpCode.Call ? 2 : 1;
+                        var ordinal = slot - first - (callee.IsStatic ? 0 : 1);
+                        if (!callee.IsStatic && slot == first && TrivialConstructorRecovery.SameType(callee.DeclaringType, element)
+                            || ordinal >= 0 && ordinal < callee.Parameters.Count
+                                && callee.Parameters[ordinal].ParameterType is ByRefTypeAnalysisContext { ElementType: { } pt }
+                                && TrivialConstructorRecovery.SameType(pt, element))
+                        { structUses.Add((instruction, slot, null, 0)); continue; }
+                    }
                     if (Mentions(operand, pointer)) { ok = false; break; }
                 }
                 if (!ok) break;
             }
-            if (!ok || accesses.Count == 0) continue;
+            if (!ok || accesses.Count == 0 && structUses.Count == 0) continue;
             var nameC = "pointer_counter_" + nextIndex;
             var counter = new LocalVariable(nameC, new Register(null, nameC), system.SystemInt32Type);
             method.Locals.Add(counter);
@@ -277,6 +303,34 @@ public static class InductionArrayAccessRecovery
                 }
                 instruction.SetOperand(slot, new ArrayAccess(array, index));
                 if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+            }
+            foreach (var (instruction, slot, field, addend) in structUses)
+            {
+                var home = graph.Blocks.First(b => b.Instructions.Contains(instruction));
+                IOperand index = counter;
+                var prefix = new List<Instruction>();
+                if (addend != 0)
+                {
+                    var nameT = "pointer_index_" + nextIndex;
+                    var t = new LocalVariable(nameT, new Register(null, nameT), system.SystemInt32Type);
+                    method.Locals.Add(t);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, t, counter, new Immediate(addend / size)));
+                    index = t;
+                }
+                var nameE = "pointer_element_" + nextIndex;
+                var elementRef = new LocalVariable(nameE, new Register(null, nameE), new ByRefTypeAnalysisContext(element));
+                method.Locals.Add(elementRef);
+                prefix.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, index))));
+                home.Instructions.InsertRange(home.Instructions.IndexOf(instruction), prefix);
+                foreach (var branch in graph.Instructions)
+                for (var s2 = 0; s2 < branch.Operands.Count; s2++)
+                    if (ReferenceEquals(branch.Operands[s2], instruction)) branch.SetOperand(s2, prefix[0]);
+                if (field == null) instruction.SetOperand(slot, elementRef);
+                else
+                {
+                    instruction.SetOperand(slot, new FieldReference(field, elementRef, field.Offset));
+                    if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+                }
             }
             count++;
         }

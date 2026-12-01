@@ -84,7 +84,24 @@ public static class CounterTypeRecovery
         foreach (var set in candidates.GroupBy(Find))
         {
             var steps = set.SelectMany(l => defs[l]).Where(d => d.OpCode is OpCode.Add or OpCode.Subtract).ToList();
-            if (steps.Count == 0) continue;
+            if (steps.Count == 0)
+            {
+                // (BDSP fork) no step: a flag/value set only from integer constants (and copies) - `bool started = 0 / 1`. With at
+                // least one non-zero constant it cannot be a null reference: Int32 (Int64 when a constant needs it)
+                var constants = set.SelectMany(l => defs[l]).Where(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate] })
+                    .Select(d => ((Immediate)d.Operands[1]).Value).ToList();
+                if (constants.Count == 0 || constants.All(v => v == 0)
+                    || set.SelectMany(l => defs[l]).Any(d => d.OpCode == OpCode.NumericConvert)) continue;
+                // a 64-bit native use (arithmetic or compare at 8 bytes) makes it Int64: `x = c ? 8 : 40; x - (ulong)n`
+                var members = set.ToHashSet();
+                var wideUse = graph.Instructions.Any(i => (i.NativeArithmeticSize == 8 || i.NativeComparisonSize == 8)
+                    && i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => o is LocalVariable l && members.Contains(l)));
+                var flagType = !wideUse && constants.All(v => v is >= int.MinValue and <= int.MaxValue)
+                    ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
+                foreach (var l in set) l.Type = flagType;
+                count++;
+                continue;
+            }
             var type = steps.Any(s => s.NativeArithmeticSize == 4) ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
             // a converted start fixes the type (all such starts must agree)
             var seeds = set.SelectMany(l => defs[l]).Where(d => d.OpCode == OpCode.NumericConvert).Select(d => (TypeAnalysisContext)d.Operands[1]).ToList();
