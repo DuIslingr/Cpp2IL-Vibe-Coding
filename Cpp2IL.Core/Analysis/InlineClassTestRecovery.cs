@@ -36,7 +36,10 @@ public static class InlineClassTestRecovery
             // (BDSP fork) `this` of an instance method needs no null bypass: callers reach it through callvirt (null-checked),
             // and the native kernel loads [this] unconditionally anyway. Departure only for a null `this` (never in C#).
             var thisSource=!method.IsStatic && source.IsThis && !cfg.Instructions.Any(i=>ReferenceEquals(i.Destination,source));
-            if(!thisSource && !InlineClassCastRecovery.HasNullBypass(match,defs)){Trace(method,depth,"no null bypass");continue;}
+            // (BDSP fork) or proven non-null where the test runs (a dominating guard): native dropped its null check, isinst
+            // of a non-null object is the same test
+            if(!thisSource && !InlineClassCastRecovery.HasNullBypass(match,defs)
+                && !DominatingReferenceGuardProof.NonNullAt(method,source,depth)){Trace(method,depth,"no null bypass");continue;}
             var insertion=CheckInsertionBlock(method,match,source);
             if(insertion==null){Trace(method,depth,"insertion");continue;}
             var kernel=new HashSet<Block>{depth,match.Ancestor};

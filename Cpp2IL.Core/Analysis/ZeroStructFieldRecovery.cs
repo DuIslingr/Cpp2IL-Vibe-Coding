@@ -21,6 +21,9 @@ public static class ZeroStructFieldRecovery
         {
             var run = new List<(Instruction Store, LocalVariable Root, long Start, long Width)>();
             var others = new List<(Instruction Store, LocalVariable Root, long Start, long Width)>();
+            // (BDSP fork) reads of the same object inside the run (`_objectStatus &= ~2` between the zeroing): no field whose
+            // bytes they read may be folded (they would see the partly zeroed state)
+            var reads = new List<(LocalVariable Root, long Start, long Width)>();
             void Flush()
             {
                 foreach (var group in run.GroupBy(r => r.Root))
@@ -29,9 +32,10 @@ public static class ZeroStructFieldRecovery
                     var safe = group.Where(z => !others.Any(o => ReferenceEquals(o.Root, z.Root)
                         && block.Instructions.IndexOf(o.Store) < block.Instructions.IndexOf(z.Store)
                         && o.Start < z.Start + z.Width && z.Start < o.Start + o.Width)).ToList();
-                    count += Collapse(method, block, safe);
+                    count += Collapse(method, block, safe, others.Where(o => ReferenceEquals(o.Root, group.Key)).ToList(),
+                        reads.Where(r => ReferenceEquals(r.Root, group.Key)).ToList());
                 }
-                run.Clear(); others.Clear();
+                run.Clear(); others.Clear(); reads.Clear();
             }
             foreach (var instruction in block.Instructions.ToList())
             {
@@ -47,6 +51,24 @@ public static class ZeroStructFieldRecovery
                     long width = instruction.NativeWriteSize > 0 ? instruction.NativeWriteSize : !type.IsValueType ? 8 : TypeSizes.UnboxedSize(type, 8);
                     if (width > 0) { others.Add((instruction, stored.Local, start, width)); continue; }
                 }
+                // (BDSP fork) a non-zero constant stored raw on a run root (an 8-byte store of two packed int fields)
+                if (run.Count > 0 && instruction is { OpCode: OpCode.Move, NativeWriteSize: 1 or 2 or 4 or 8 or 16,
+                        Operands: [MemoryOperand { Base: LocalVariable rawRoot, Index: null, Scale: 0, Addend: > 0 } raw, Immediate] }
+                    && run.Any(r => ReferenceEquals(r.Root, rawRoot)))
+                { others.Add((instruction, rawRoot, raw.Addend, instruction.NativeWriteSize)); continue; }
+                // a field read of a run root, and register-only arithmetic
+                if (run.Count > 0 && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, FieldReference { RequiresReceiver: true } read] }
+                    && run.Any(r => ReferenceEquals(r.Root, read.Local)))
+                {
+                    long start = 0;
+                    for (var level = read; level != null; level = level.Parent) start += level.Offset;
+                    var type = read.Field.FieldType;
+                    long width = instruction.NativeReadSize > 0 ? instruction.NativeReadSize : !type.IsValueType ? 8 : TypeSizes.UnboxedSize(type, 8);
+                    if (width > 0) { reads.Add((read.Local, start, width)); continue; }
+                }
+                if (run.Count > 0 && instruction is { OpCode: OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Add or OpCode.Subtract
+                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.Not, Destination: LocalVariable }
+                    && instruction.Operands.All(o => o is LocalVariable or Immediate)) continue;
                 if (instruction.OpCode == OpCode.Nop
                     || instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, Immediate or LocalVariable or FloatLiteral or DoubleLiteral] }) continue;
                 Flush();
@@ -80,7 +102,8 @@ public static class ZeroStructFieldRecovery
         }
     }
 
-    private static int Collapse(MethodAnalysisContext method, Block block, List<(Instruction Store, LocalVariable Root, long Start, long Width)> stores)
+    private static int Collapse(MethodAnalysisContext method, Block block, List<(Instruction Store, LocalVariable Root, long Start, long Width)> stores,
+        List<(Instruction Store, LocalVariable Root, long Start, long Width)> values, List<(LocalVariable Root, long Start, long Width)> reads)
     {
         if (stores.Count < 2) return 0;
         var root = stores[0].Root;
@@ -98,11 +121,23 @@ public static class ZeroStructFieldRecovery
             if (size <= 0) continue;
             var inside = stores.Where(s => s.Start < start + size && s.Start + s.Width > start).ToList();
             if (inside.Count < 2 || inside.Any(s => s.Start < start || s.Start + s.Width > start + size)) continue;
+            if (reads.Any(r => r.Start < start + size && start < r.Start + r.Width)) continue;
+            // (BDSP fork) value stores inside the field cover their bytes too: the default goes before the earliest of all of
+            // them, and they re-apply their values after it (a value store sticking out of the field blocks the fold)
+            var valuesInside = values.Where(v => v.Start < start + size && v.Start + v.Width > start).ToList();
+            if (valuesInside.Any(v => v.Start < start || v.Start + v.Width > start + size)) continue;
             var covered = new bool[size];
-            foreach (var s in inside)
+            foreach (var s in inside.Concat(valuesInside))
                 for (var b = s.Start; b < s.Start + s.Width; b++) covered[b - start] = true;
             if (covered.Any(c => !c)) continue;
+            var earliest = inside.Concat(valuesInside).OrderBy(s => block.Instructions.IndexOf(s.Store)).First().Store;
             var first = inside.OrderBy(s => block.Instructions.IndexOf(s.Store)).First().Store;
+            if (!ReferenceEquals(earliest, first))
+            {
+                // the default must come before the first value store: move the first zero store's slot there
+                block.Instructions.Remove(first);
+                block.Instructions.Insert(block.Instructions.IndexOf(earliest), first);
+            }
             first.SetOperands(new FieldReference(field, root, (int)start), new DefaultStructValue(fieldType));
             first.NativeWriteSize = 0;
             foreach (var s in inside.Where(s => !ReferenceEquals(s.Store, first)))
