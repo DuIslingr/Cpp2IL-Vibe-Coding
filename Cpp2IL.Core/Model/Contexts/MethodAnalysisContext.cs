@@ -665,6 +665,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         PointerAccessRecovery.Run(this);
         // (BDSP fork) zero-extending loads of signed small storage keep the unsigned value
         UnsignedSmallLoadRecovery.Run(this);
+        // (BDSP fork) a one-scalar-field struct as an integer operand is its field
+        SingleFieldStructOperandRecovery.Run(this);
         NativeStructCopyRecovery.Run(this);
         PackedFieldConstantSplit.Run(this);
         NativeValuePropertyRecovery.Run(this);
