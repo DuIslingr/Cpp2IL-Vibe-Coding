@@ -12,7 +12,7 @@ public static class NativeNullableAccessorRecovery
     {
         var app = method.AppContext;
         if (app.InstructionSet is not NewArmV8InstructionSet || app.Binary.PointerSizeBytes != 8
-            || app.UnityVersion.Major != 2018 || app.UnityVersion.Minor != 4) return 0;
+            || !RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)) return 0;
         var count = 0;
         foreach (var block in method.ControlFlowGraph!.Blocks)
         foreach (var call in block.Instructions.ToArray())
@@ -72,7 +72,7 @@ public static class NativeNullableAccessorRecovery
         {
             var app = caller.AppContext;
             if (app.InstructionSet is not NewArmV8InstructionSet || app.Binary.PointerSizeBytes != 8
-                || app.UnityVersion.Major != 2018 || app.UnityVersion.Minor != 4) return false;
+                || !RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)) return false;
             try
             {
                 if (!app.Binary.TryMapVirtualAddressToRaw(target.UnsignedValue, out var offset)

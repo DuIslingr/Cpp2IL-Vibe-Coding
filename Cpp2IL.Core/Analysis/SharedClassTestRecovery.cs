@@ -17,7 +17,7 @@ public static class SharedClassTestRecovery
 {
     public static int Run(MethodAnalysisContext method)
         => method.AppContext.InstructionSet is InstructionSets.NewArmV8InstructionSet
-            && method.AppContext.UnityVersion.Major == 2018 && method.AppContext.UnityVersion.Minor == 4
+            && RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             && method.AppContext.Binary.PointerSizeBytes == 8 ? Recover(method) : 0;
 
     public static int Recover(MethodAnalysisContext method)
@@ -277,7 +277,7 @@ public static class SharedClassTestRecovery
             Expr Record(Expr value) { AutomaticLoads.Add(use); return value; }
             if (memory.Addend == 0 && use.NativeReadSize == 8 && root is { Kind: "reference", Object: { } obj })
                 return Record(new("object-class", Object: obj));
-            if (memory.Addend == 0x120 && use.NativeReadSize == 1 && root is { Kind: "object-class" or "type" })
+            if (memory.Addend == RuntimeMetadataLayout.HierarchyDepth && use.NativeReadSize == 1 && root is { Kind: "object-class" or "type" })
                 return Record(new("depth", A: root));
             if (memory.Addend == 0xC8 && use.NativeReadSize == 8 && root is { Kind: "object-class" })
                 return Record(new("table", A: root));

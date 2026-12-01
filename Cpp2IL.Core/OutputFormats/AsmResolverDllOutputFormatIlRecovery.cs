@@ -109,6 +109,12 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         {
             Interlocked.Increment(ref TotalMethodCount);
 
+            // (BDSP fork) try/catch/finally live in native landing pads the recovered flow never reaches: refuse, do not
+            // emit a body that silently drops them (CPP2IL_RECOVER_NATIVE_EH=1 recovers them anyway, handlers lost)
+            // (2026-11-30) unless NativeTryRegions recovers them (CPP2IL_EH_HELPERS set): it refuses every shape it does not prove
+            if (!NativeExceptionHandlers.Disabled && !NativeTryRegions.Enabled && NativeExceptionHandlers.HasLandingPads(methodContext))
+                throw new DecompilerException("Native exception handlers (try/catch/finally landing pads) are not recovered");
+
             methodContext.Analyze();
             UnusedInstanceReceiverRecovery.Run(methodContext);
 

@@ -8,8 +8,10 @@ namespace Cpp2IL.Core.Analysis;
 // Points branches whose condition folded to a constant at the block they actually reach.
 public static class ConstantBranchFolder
 {
-    public static void Run(MethodAnalysisContext method)
+    // prune: also drop the edge not taken and blocks nothing reaches any more (passes that count predecessors run next)
+    public static void Run(MethodAnalysisContext method, bool prune = false)
     {
+        var pruned = false;
         var graph = method.ControlFlowGraph!;
 
         foreach (var block in graph.Blocks)
@@ -34,7 +36,15 @@ public static class ConstantBranchFolder
 
             branch.OpCode = OpCode.Jump;
             branch.SetOperands(destination);
+            if (prune)
+            {
+                foreach (var other in block.Successors.Where(s => !ReferenceEquals(s, destination)).ToList())
+                    graph.RemoveEdge(block, other);
+                block.CalculateBlockType();
+                pruned = true;
+            }
         }
+        if (pruned) graph.RemoveUnreachableBlocks();
     }
 
     private static Block? ResolveTarget(Instruction branch, ISILControlFlowGraph graph) => branch.Operands[0] switch

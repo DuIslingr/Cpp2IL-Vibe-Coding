@@ -18,6 +18,11 @@ public static class ThrowHelperRecovery
 
     public static TypeAnalysisContext? GetThrownException(ApplicationAnalysisContext appContext, ulong address)
     {
+        if (appContext.GetOrCreateKeyFunctionAddresses().ExceptionHelperOverrides.TryGetValue(address, out var overridden)
+            && appContext.LibCpp2IlContext.ReflectionCache.GetType(overridden[(overridden.LastIndexOf('.') + 1)..],
+                overridden.Contains('.') ? overridden[..overridden.LastIndexOf('.')] : null) is { } overriddenType)
+            return appContext.ResolveContextForType(overriddenType);
+
         // Publish only a completed ROOT query. Provisional nulls, cycle guards
         // and depth-limited subqueries must never become other workers' answers.
         var name = appContext.ThrowHelperNamesByAddress.GetOrAdd(address, root => ResolveNameGraph(root, candidate =>
@@ -50,6 +55,11 @@ public static class ThrowHelperRecovery
             return cached;
 
         var keys = appContext.GetOrCreateKeyFunctionAddresses();
+        if (keys.KnownRaisers.Contains(address))
+        {
+            appContext.ExceptionRaisersByAddress[address] = true;
+            return true;
+        }
         var raises = new HashSet<ulong> { keys.il2cpp_raise_exception,
             keys.il2cpp_vm_exception_raise, keys.il2cpp_codegen_raise_exception };
         raises.Remove(0);

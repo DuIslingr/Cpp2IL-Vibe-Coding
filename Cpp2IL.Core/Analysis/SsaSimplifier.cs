@@ -30,7 +30,7 @@ public static class SsaSimplifier
 
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
-                if (instruction.OpCode == OpCode.Move
+                if (instruction.OpCode == OpCode.Move && instruction.NativeBitCast == 0   // (BDSP) fmov s, w copies BITS, not a value
                     && instruction.Operands[0] is LocalVariable dest
                     && !parameterLocals.Contains(dest)
                     && definitionCounts.TryGetValue(dest,out var count) && count==1

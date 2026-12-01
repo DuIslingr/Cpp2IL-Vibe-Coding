@@ -18,7 +18,7 @@ public static class NativeArrayBoundsRecovery
     private const ulong Factory=0xAAE400;
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext,Lazy<bool>> Profiles=new();
     private static bool Supports(ApplicationAnalysisContext app)
-        =>app.Binary.PointerSizeBytes==8 && app.UnityVersion.Major==2018 && app.UnityVersion.Minor==4
+        =>app.Binary.PointerSizeBytes==8 && RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)
             && Profiles.GetValue(app,owner=>new Lazy<bool>(()=>
             {
                 if(!CheckedUnboxRecovery.Supports(owner) || owner.Metadata.BaseStream is not MemoryStream stream

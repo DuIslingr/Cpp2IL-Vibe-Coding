@@ -283,6 +283,22 @@ public sealed class NsoFile : ElfStyleRelocationsBinary
         return new(unCompressedStream);
     }
 
+    /// (BDSP fork) Immutable image bytes for proofs (jump tables): text and rodata only, never
+    /// data/bss (writable at run time) and never a compressed image. Null when out of range.
+    public byte[]? ReadOnlyMappedData(ulong address, int count)
+    {
+        if (IsCompressed || count is <= 0 or > 16384 || address > ulong.MaxValue - (ulong)count) return null;
+        var end = address + (ulong)count;
+        foreach (var segment in new[] { _header.TextSegment, _header.RoDataSegment })
+        {
+            ulong start = segment.MemoryOffset, size = segment.DecompressedSize;
+            if (address < start || end > start + size) continue;
+            var raw = segment.FileOffset + (address - start);
+            return raw + (ulong)count <= (ulong)_raw.Length ? _raw.AsSpan((int)raw, count).ToArray() : null;
+        }
+        return null;
+    }
+
     public override long RawLength => _raw.Length;
     public override byte GetByteAtRawAddress(ulong addr) => _raw[addr];
 

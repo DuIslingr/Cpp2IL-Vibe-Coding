@@ -77,8 +77,19 @@ public static class MetadataResolver
             .ToDictionary(group=>group.Key,group=>group.Value[0]);
         DominatorInfo? gotDominance=null;
 
-        ulong? ReadGot(ulong slot) => method.AppContext.Binary is ElfFile elf && elf.IsGlobalOffsetTableEntry(slot)
-            ? elf.ReadPointerAtVirtualAddress(slot) : null;
+        // An NSO (Switch) has no section table to name its GOT: there a slot counts when the pointer stored in it is exactly a
+        // metadata usage (or string literal) address - the usage match below is still required, so this proves nothing more
+        ulong? ReadGot(ulong slot)
+        {
+            var binary = method.AppContext.Binary;
+            if (binary is ElfFile elf)
+                return elf.IsGlobalOffsetTableEntry(slot) ? elf.ReadPointerAtVirtualAddress(slot) : null;
+            if (binary is not LibCpp2IL.NintendoSwitch.NsoFile || !binary.TryMapVirtualAddressToRaw(slot, out _))
+                return null;
+            var pointer = binary.ReadPointerAtVirtualAddress(slot);
+            return pointer != 0 && (libContext.GetAnyGlobalByAddress(pointer) != null || libContext.GetLiteralByAddress(pointer) != null)
+                ? pointer : null;
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -271,7 +282,10 @@ public static class MetadataResolver
 
                 // check if static field access
                 var staticOwner = (local.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
-                var owner = staticOwner ?? (local.Type is ByRefTypeAnalysisContext byref ? byref.ElementType : local.Type);
+                // (BDSP) a pointer to a struct (unsafe CoreDataBlockA* p; p->exp) resolves like a byref: ldfld takes T*
+                var owner = staticOwner ?? (local.Type is ByRefTypeAnalysisContext byref ? byref.ElementType
+                    : local.Type is PointerTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } pointee }
+                        && !TypeSizes.IsScalarValueType(pointee) ? pointee : local.Type);
                 // A checked-unbox scalar root dereferences the boxed value,
                 // not its private runtime backing field. Ordinary ref/out
                 // parameters retain their existing field/type inference path.
@@ -291,6 +305,13 @@ public static class MetadataResolver
                     && NestedFieldAccess.Find(owner,local,memory.Addend,nativeWidth,method) is { } nested)
                 {
                     instruction.SetOperand(i,nested);changed=true;continue;
+                }
+                // (BDSP 2026-12-01) a narrower access INSIDE a static struct field (tempPoketore_count.count = 0 is a 4-byte
+                // store at static_fields+4): the inner field under a static parent (ldsflda), not the whole struct
+                if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner!=null && staticOwner.GenericParameters.Count==0
+                    && StaticStructInterior(staticOwner,local,memory.Addend,nativeWidth,method) is { } interior)
+                {
+                    instruction.SetOperand(i,interior);changed=true;continue;
                 }
                 var genericOwner = owner as GenericInstanceTypeAnalysisContext;
 
@@ -345,6 +366,21 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    private static FieldReference? StaticStructInterior(TypeAnalysisContext owner, LocalVariable storage, long offset, int width, MethodAnalysisContext method)
+    {
+        var containing = owner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.BackingData != null
+            && f.FieldType.IsValueType && !f.FieldType.IsEnumType && !TypeSizes.IsScalarValueType(f.FieldType)
+            && !f.FieldType.HasAnyGenericParameters() && f.FieldType is not GenericInstanceTypeAnalysisContext
+            && f.BackingData.FieldOffset <= offset && offset + width <= f.BackingData.FieldOffset + TypeSizes.UnboxedSize(f.FieldType, 8)).ToArray();
+        if (containing is not [var outer] || TypeSizes.UnboxedSize(outer.FieldType, 8) == width) return null;
+        var start = (long)outer.BackingData!.FieldOffset;
+        if (NestedFieldAccess.Find(outer.FieldType, storage, offset - start, width, method) is not { } inner) return null;
+        var top = inner;
+        while (top.Parent != null) top = top.Parent;
+        top.Parent = new FieldReference(outer, storage, (int)start);
+        return inner;
     }
 
     internal static void RewriteNamedExceptionCall(MethodAnalysisContext method, Instruction call,
@@ -428,7 +464,7 @@ public static class MetadataResolver
                 continue;
 
             callInstruction.SetOperand(0, singleTargetMethod);
-            singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod);
+            singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
         }
 
         method.ControlFlowGraph.MergeCallBlocks();
@@ -466,7 +502,7 @@ public static class MetadataResolver
             {
                 var preferred = PreferredOf(candidates);
                 instruction.SetOperand(0, preferred);
-                preferred.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, preferred);
+                preferred.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, preferred, method);
                 changed = true;
                 continue;
             }
@@ -497,7 +533,7 @@ public static class MetadataResolver
                 continue;
 
             instruction.SetOperand(0, match);
-            match.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, match);
+            match.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, match, method);
             changed = true;
         }
 
@@ -599,7 +635,7 @@ public static class MetadataResolver
                 continue;
 
             instruction.SetOperand(0, constructor);
-            constructor.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, constructor);
+            constructor.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, constructor, method);
             changed = true;
         }
 
@@ -720,7 +756,7 @@ public static class MetadataResolver
                     continue;
 
                 instruction.SetOperand(0, representedMethod);
-                representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod);
+                representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod, method);
                 changed = true;
                 continue;
             }
@@ -734,7 +770,7 @@ public static class MetadataResolver
                 continue;
 
             instruction.SetOperand(0, representedMethod);
-            representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod);
+            representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod, method);
             changed = true;
         }
 
@@ -868,7 +904,7 @@ public static class MetadataResolver
 
             var slot = (int)(offset / invokeDataSize);
             var implementation = receiverType is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext
-                ? pointerSize == 8 && layout.VTable == 0x128
+                ? pointerSize == 8 && layout.IsVerified64
                     ? ResolveArrayObjectSlot(method.AppContext, receiverType, slot) : null
                 : ResolveVTableSlot(method.AppContext, receiverType, slot);
             if (implementation is not { } resolved)
@@ -907,7 +943,7 @@ public static class MetadataResolver
                 instruction.SetOperand(0, resolved);
             }
 
-            resolver?.RemapRawArguments(instruction, resolved);
+            resolver?.RemapRawArguments(instruction, resolved, method);
             instruction.NativeVirtualDispatch = true;
 
             // the MethodInfo field is also the same method, name it, for cleanliness and so it can
@@ -951,7 +987,7 @@ public static class MetadataResolver
         Instruction call, RuntimeMetadataLayout layout)
     {
         if (method.ControlFlowGraph is not { } cfg || method.AppContext.Binary.PointerSizeBytes != 8
-            || layout.VTable != 0x128 || call.OpCode != OpCode.IndirectCall
+            || !layout.IsVerified64 || call.OpCode != OpCode.IndirectCall
             || call.Operands is not [LocalVariable pointer, LocalVariable result, LocalVariable receiver, ..]) return null;
         var writes = cfg.Blocks.SelectMany(b => b.Instructions).Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
@@ -1028,8 +1064,7 @@ public static class MetadataResolver
 
     public static int ResolveLateFieldVirtualCalls(MethodAnalysisContext method)
     {
-        if (method.ControlFlowGraph == null || method.AppContext.UnityVersion.Major != 2018
-            || method.AppContext.UnityVersion.Minor != 4
+        if (method.ControlFlowGraph == null || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet) return 0;
         var layout = RuntimeMetadataLayout.For(method);
         var calls = new Dictionary<Instruction, LateFieldVirtualWitness>();

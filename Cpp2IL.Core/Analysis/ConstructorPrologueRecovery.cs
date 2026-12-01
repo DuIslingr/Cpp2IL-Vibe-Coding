@@ -14,7 +14,7 @@ namespace Cpp2IL.Core.Analysis;
 public static class ConstructorPrologueRecovery
 {
     public static int Run(MethodAnalysisContext method)
-        => method.AppContext.UnityVersion.Major == 2018 && method.AppContext.UnityVersion.Minor == 4
+        => RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
            && method.AppContext.Binary.PointerSizeBytes == 8
            && method.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet ? Recover(method) : 0;
 

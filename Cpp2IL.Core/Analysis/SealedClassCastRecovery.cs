@@ -15,7 +15,7 @@ public static class SealedClassCastRecovery
     // A closed metadata-backed generic sealed class is just as exact a native
     // class identity as a non-generic sealed class. Open/partial/malformed
     // instantiations are not proof, even when their definition is sealed.
-    private static bool ClosedTarget(TypeAnalysisContext target)
+    internal static bool ClosedTarget(TypeAnalysisContext target)
     {
         if (target is not GenericInstanceTypeAnalysisContext generic)
             return target.GenericParameters.Count == 0 && !target.IsGenericInstance;
@@ -30,7 +30,7 @@ public static class SealedClassCastRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
-            || method.AppContext.UnityVersion.Major != 2018 || method.AppContext.UnityVersion.Minor != 4
+            || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.Binary.PointerSizeBytes != 8 || method.ControlFlowGraph is not { } cfg) return 0;
         var count = 0;
         foreach (var guard in cfg.Blocks.ToArray())
@@ -83,19 +83,35 @@ public static class SealedClassCastRecovery
             || new[] { klass, flag, nullFlag }.Any(local => cfg.Instructions.Count(i => ReferenceEquals(i.Destination, local)) != 1)
             || failure.Predecessors.Count != 1 || !ReferenceEquals(failure.Predecessors[0], guard)) return false;
         var body = failure.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        // (BDSP fork) Unity 2019.4's failure path is one call, RaiseInvalidCastException(obj, klass), which raises by itself - lifted
+        // (key-function exception override) as Throw InvalidCastException after its argument moves. Same proof otherwise.
+        Block? transport = null;
+        LocalVariable? name = null, message = null, exception = null;
+        if (body.Length >= 1 && body[^1] is { OpCode: OpCode.Throw, Operands: [TypeAnalysisContext { FullName: "System.InvalidCastException" }] }
+            && body.SkipLast(1).All(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, _] })
+            && failure.Successors.Count == 1 && ReferenceEquals(failure.Successors[0], cfg.ExitBlock))
+        {
+            var moved = body.SkipLast(1).Select(i => (LocalVariable)i.Destination!).ToArray();
+            if (cfg.Blocks.Where(b => !ReferenceEquals(b, failure)).SelectMany(b => b.Instructions).SelectMany(i => i.Operands)
+                .Any(o => moved.Any(local => ForwardNullCheckRecovery.Uses(o, local)))) return false;
+        }
+        else
+        {
         if (body is not [Instruction { OpCode: OpCode.Move, NativeReadSize: 8,
-                Operands: [LocalVariable name, MemoryOperand { Base: var classBase, Addend: 0x40, Index: null, Scale: 0 }] },
-            Instruction { OpCode: OpCode.Call, Operands: [Immediate { Value: >= 0 } address, LocalVariable message, var from, var to, ..] },
-            Instruction { OpCode: OpCode.Newobj, Operands: [LocalVariable exception, TypeAnalysisContext { FullName: "System.InvalidCastException" }] }]
-            || !ReferenceEquals(classBase, klass) || !ReferenceEquals(from, name) || !ReferenceEquals(to, target)
+                Operands: [LocalVariable nameLocal, MemoryOperand { Base: var classBase, Addend: 0x40, Index: null, Scale: 0 }] },
+            Instruction { OpCode: OpCode.Call, Operands: [Immediate { Value: >= 0 } address, LocalVariable messageLocal, var from, var to, ..] },
+            Instruction { OpCode: OpCode.Newobj, Operands: [LocalVariable exceptionLocal, TypeAnalysisContext { FullName: "System.InvalidCastException" }] }]
+            || !ReferenceEquals(classBase, klass) || !ReferenceEquals(from, nameLocal) || !ReferenceEquals(to, target)
             || !helper((ulong)address.Value) || failure.Successors.Count != 1) return false;
-        var transport = failure.Successors[0];
+        name = nameLocal; message = messageLocal; exception = exceptionLocal;
+        transport = failure.Successors[0];
         if (transport.Predecessors.Count != 1 || !ReferenceEquals(transport.Predecessors[0], failure)
             || transport.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray() is not
                 [Instruction { OpCode: OpCode.Throw, Operands: [var thrown] }]
             || !ReferenceEquals(thrown, exception) || transport.Successors.Count != 1
             || !ReferenceEquals(transport.Successors[0], cfg.ExitBlock)) return false;
-        var removed = new[] { klass, flag, name, message, exception };
+        }
+        var removed = new[] { klass, flag, name, message, exception }.Where(l => l != null).Cast<LocalVariable>().ToArray();
         if (cfg.Blocks.Where(b => !ReferenceEquals(b, guard) && !ReferenceEquals(b, failure) && !ReferenceEquals(b, transport))
             .SelectMany(b => b.Instructions).SelectMany(i => i.Operands)
             .Any(o => removed.Any(local => ForwardNullCheckRecovery.Uses(o, local)))) return false;

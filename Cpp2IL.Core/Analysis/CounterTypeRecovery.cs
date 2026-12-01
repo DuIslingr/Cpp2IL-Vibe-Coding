@@ -1,0 +1,76 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (BDSP fork) A loop counter clang keeps beside the induction (i = 0; ...; i += 1) has no typed source: it is defined only
+// by integer constants, by itself +/- a constant, and by copies within that set - so type inference leaves it untyped and
+// the IL makes it `object` (stloc of I4 into an O local). Such a set is an integer: Int32 when a step is a native 32-bit
+// add, Int64 otherwise. Sets with any other definition stay untyped.
+public static class CounterTypeRecovery
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var candidates = defs.Where(p => p.Key.Type == null && !method.ParameterLocals.Contains(p.Key)).Select(p => p.Key).ToHashSet();
+        // drop any whose definitions are not constants / self-steps / copies of candidates, until stable
+        bool Ok(Instruction d, LocalVariable l) => d switch
+        {
+            { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, Immediate { Value: >= int.MinValue and <= int.MaxValue }] } => true,
+            { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable src] } => candidates.Contains(src),
+            { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable src, Immediate { Value: >= -4096 and <= 4096 }] } => candidates.Contains(src),
+            _ => false,
+        };
+        for (var removed = true; removed;)
+        {
+            removed = false;
+            foreach (var l in candidates.ToList())
+                if (!defs[l].All(d => Ok(d, l))) { candidates.Remove(l); removed = true; }
+        }
+        // a set must actually step (a pure constant/copy local is left to the normal typing)
+        var count = 0;
+        var parent = candidates.ToDictionary(c => c, c => c);
+        LocalVariable Find(LocalVariable x) { while (!ReferenceEquals(parent[x], x)) x = parent[x] = parent[parent[x]]; return x; }
+        foreach (var l in candidates)
+            foreach (var d in defs[l])
+                if (d.Operands.Count > 1 && d.Operands[1] is LocalVariable src && candidates.Contains(src)) parent[Find(l)] = Find(src);
+        foreach (var set in candidates.GroupBy(Find))
+        {
+            var steps = set.SelectMany(l => defs[l]).Where(d => d.OpCode is OpCode.Add or OpCode.Subtract).ToList();
+            if (steps.Count == 0) continue;
+            var type = steps.Any(s => s.NativeArithmeticSize == 4) ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
+            foreach (var l in set) l.Type = type;
+            count++;
+        }
+        // (also when another pass typed the counter: InductionArrayAccessRecovery types its offset)
+        // values computed from the newly typed counters (obj = i - 4) were untyped too: forward integer typing
+        var integral = new HashSet<string> { "System.Int32", "System.Int64", "System.UInt32", "System.UInt64" };
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var d in graph.Instructions)
+            {
+                if (d.Destination is not LocalVariable { Type: null } dest || defs.GetValueOrDefault(dest)?.Count != 1) continue;
+                TypeAnalysisContext? t = null; var ok = true;
+                if (d.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor
+                    or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable] })
+                {
+                    foreach (var o in d.Operands.Skip(1))
+                    {
+                        if (o is Immediate) continue;
+                        if (o is LocalVariable { Type: { } ot } && integral.Contains(ot.FullName) && (t == null || t.FullName == ot.FullName)) { t = ot; continue; }
+                        ok = false; break;
+                    }
+                }
+                else ok = false;
+                if (!ok || t == null) continue;
+                dest.Type = t; grew = true;
+            }
+        }
+        return count;
+    }
+}

@@ -25,7 +25,7 @@ public static class NativeStoreLeafExpansion
 
     public static int Run(MethodAnalysisContext method)
     {
-        if(method.ControlFlowGraph is not {} graph || !CheckedUnboxRecovery.Supports(method.AppContext))return 0;
+        if(method.ControlFlowGraph is not {} graph || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext))return 0;
         // Reuse ONLY the independently hash-verified original ARM64 image
         // profile above; this pass does not use or infer unbox semantics.
         var catalog=Catalogs.GetValue(method.AppContext,_=>new());var changed=0;

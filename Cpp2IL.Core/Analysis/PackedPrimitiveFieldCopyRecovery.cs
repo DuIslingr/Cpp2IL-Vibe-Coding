@@ -14,7 +14,7 @@ namespace Cpp2IL.Core.Analysis;
 public static class PackedPrimitiveFieldCopyRecovery
 {
     public static int Run(MethodAnalysisContext method)
-        =>CheckedUnboxRecovery.Supports(method.AppContext)?Recover(method):0;
+        =>CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext)?Recover(method):0;
 
     private static bool References(IOperand? operand,LocalVariable local,HashSet<FieldReference>? seen=null)
     {

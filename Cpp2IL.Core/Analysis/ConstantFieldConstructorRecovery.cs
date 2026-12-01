@@ -40,17 +40,38 @@ public static class ConstantFieldConstructorRecovery
             {returned=true;continue;}
             if(instruction is {OpCode:OpCode.CallVoid,NativeVirtualDispatch:false,
                     Operands:[MethodAnalysisContext target,LocalVariable {IsThis:true}]}
-                && ProvenDirectBase(owner,target) && !baseSeen)
+                && (ProvenDirectBase(owner,target) || ProvenInlinedAncestor(owner,target)) && !baseSeen)
             {baseSeen=true;baseStoreIndex=stores.Count;baseConstructor=target;continue;}
             if(instruction is not {OpCode:OpCode.Move,
                     Operands:[FieldReference {Parent:null,Local.IsThis:true} field,var value]}
-                || !ReferenceEquals(field.Field.DeclaringType,owner) || field.Field.IsStatic
+                || !DeclaredOnSelfOrAncestor(owner,field.Field.DeclaringType) || field.Field.IsStatic
                 || field.Offset!=field.Field.Offset || field.Offset<16
                 || stores.Any(s=>ReferenceEquals(s.Field,field.Field))
                 || Constant(field.Field.FieldType,value,instruction.NativeWriteSize) is not { } constant)return null;
             stores.Add(new(field.Field,constant.Value,instruction.NativeWriteSize,constant.Kind));
         }
         return baseSeen && returned && stores.Count>0 ? new(constructor,stores.ToArray(),baseConstructor,baseStoreIndex) : null;
+    }
+
+    // (BDSP fork) il2cpp inlines a whole parameterless constructor chain: Kitten() : Cat() : Animal() compiles to
+    // "this.legs = 4; Object::.ctor(this)" in Kitten's own native constructor, writing a field Animal declares and calling
+    // its grandparent. That native body is still Kitten's complete constructor, so an allocation site with the same inlined
+    // sequence is exactly "new Kitten()". RecoverBaseInitializer keeps requiring a direct base, so it ignores these.
+    private static bool DeclaredOnSelfOrAncestor(TypeAnalysisContext owner,TypeAnalysisContext? declaring)
+    {
+        for(var t=owner;t!=null;t=t.BaseType)
+            if(ReferenceEquals(t,declaring))return true;
+        return false;
+    }
+
+    private static bool ProvenInlinedAncestor(TypeAnalysisContext owner,MethodAnalysisContext target)
+    {
+        if(target.Name!=".ctor" || target.IsStatic || target.IsVirtual || !target.IsVoid || target.Parameters.Count!=0)return false;
+        for(var t=owner.BaseType?.BaseType;t!=null;t=t.BaseType)
+            if(TrivialConstructorRecovery.SameType(t,target.DeclaringType))
+                return t.FullName=="System.Object" ? IsObjectNoOp(target)
+                    : t is {GenericParameters.Count:0,IsGenericInstance:false};
+        return false;
     }
 
     private static (long Value,ConstantKind Kind)? Constant(TypeAnalysisContext type,IOperand value,int width)

@@ -56,7 +56,10 @@ public abstract class BaseCallingConventionResolver
     }
 
     // TODO Fix handling of params on the stack here
-    public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved)
+    // (BDSP 2026-12-01) caller: the method holding `call`. An HFA parameter (Vector3, Color: V lanes) or a 9..16-byte struct
+    // (two X registers) is assembled into a typed temp inserted before the call; without a caller such calls are left raw
+    // (they used to be mapped to ONE integer register each, shifting every later argument: Graphic.set_color got X1).
+    public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext? caller = null)
     {
         var app = resolved.AppContext;
 
@@ -66,6 +69,10 @@ public abstract class BaseCallingConventionResolver
         var (integerRegisters, floatRegisters) = RawRegisters(app);
         var argBase = ArgBase(call);
 
+        var aggregates = resolved.Parameters.Select(p => Aggregate(p.ParameterType)).ToArray();
+        if (aggregates.Any(a => a != AggregateKind.None) && (UsesShadowedArgumentSlots(app) || caller?.ControlFlowGraph == null
+            || caller.ControlFlowGraph.Blocks.FirstOrDefault(b => b.Instructions.Contains(call)) == null))
+            return;
         var slots = new List<(bool IsFloat, bool Emit)>();
         if (ReturnsViaHiddenBuffer(resolved) && HiddenBufferConsumesArgumentSlot)
             slots.Add((false, false));
@@ -74,6 +81,11 @@ public abstract class BaseCallingConventionResolver
         foreach (var parameter in resolved.Parameters)
             slots.Add((IsFloatingPoint(parameter), true));
         slots.Add((false, true)); // the MethodInfo argument
+        if (aggregates.Any(a => a != AggregateKind.None))
+        {
+            RemapWithAggregates(call, resolved, caller!, integerRegisters.Length, argBase);
+            return;
+        }
 
         var operands = new List<IOperand>(argBase + slots.Count);
         for (var i = 0; i < argBase; i++)
@@ -112,4 +124,106 @@ public abstract class BaseCallingConventionResolver
         LocalVariable { Register.Name: var name } => name,
         _ => null
     };
+
+    private enum AggregateKind { None, Hfa, Pair }
+
+    private static AggregateKind Aggregate(TypeAnalysisContext type)
+    {
+        if (!type.IsValueType || type.IsEnumType || IsFloatingPoint(type) || TypeSizes.IsScalarValueType(type)) return AggregateKind.None;
+        if (Arm64HfaLayout.Fields(type) != null) return AggregateKind.Hfa;
+        if (type is GenericInstanceTypeAnalysisContext || type.HasAnyGenericParameters()) return AggregateKind.None;
+        return TypeSizes.UnboxedSize(type, 8) is >= 9 and <= 16 ? AggregateKind.Pair : AggregateKind.None;
+    }
+
+    // AAPCS64 with independent counters: an HFA of k lanes takes V[f..f+k) when they fit, a 9..16-byte struct X[n], X[n+1]
+    // when both fit (else it is on the stack, and so is everything after it: not remapped). Each aggregate becomes a typed
+    // temp assembled before the call from those raw operands.
+    private void RemapWithAggregates(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext caller, int integerCount, int argBase)
+    {
+        var app = resolved.AppContext;
+        var system = app.SystemTypes;
+        var graph = caller.ControlFlowGraph!;
+        var block = graph.Blocks.First(b => b.Instructions.Contains(call));
+        var prefix = new List<Instruction>();
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        LocalVariable Temp(string stem, TypeAnalysisContext type)
+        {
+            var name = stem + nextIndex;
+            var local = new LocalVariable(name, new Register(null, name), type);
+            caller.Locals.Add(local);
+            return local;
+        }
+        IOperand Raw(bool isFloat, int index) => call.Operands[argBase + (isFloat ? integerCount + index : index)];
+        var operands = new List<IOperand>();
+        for (var i = 0; i < argBase; i++) operands.Add(call.Operands[i]);
+        var (integer, floating) = (0, 0);
+        if (ReturnsViaHiddenBuffer(resolved) && HiddenBufferConsumesArgumentSlot) integer++;
+        if (!resolved.IsStatic) operands.Add(Raw(false, integer++));
+        foreach (var parameter in resolved.Parameters)
+        {
+            var type = parameter.ParameterType;
+            switch (Aggregate(type))
+            {
+                case AggregateKind.Hfa:
+                {
+                    var lanes = Arm64HfaLayout.Fields(type)!;
+                    if (floating + lanes.Length > 8) return;
+                    var value = Temp("hfa_argument_", type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Move, value, new DefaultStructValue(type)));
+                    foreach (var lane in lanes)
+                    {
+                        var width = lane.FieldType == system.SystemSingleType ? 4 : 8;
+                        if (Cpp2IL.Core.Analysis.NestedFieldAccess.Find(type, value, lane.Offset, width, caller) is not { } field) return;
+                        prefix.Add(new Instruction(nextIndex++, OpCode.Move, field, Raw(true, floating++)));
+                    }
+                    operands.Add(value);
+                    break;
+                }
+                case AggregateKind.Pair:
+                {
+                    if (integer + 2 > 8) return;
+                    var low = Raw(false, integer++); var high = Raw(false, integer++);
+                    var value = Temp("pair_argument_", type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Move, value, new DefaultStructValue(type)));
+                    foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0))
+                    {
+                        var fieldType = field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType! : field.FieldType;
+                        var size = !fieldType.IsValueType ? 8 : TypeSizes.UnboxedSize(fieldType, 8);
+                        var offset = field.Offset;
+                        // a field must sit inside one register; floats inside an integer register are not modelled
+                        if (size is not (1 or 2 or 4 or 8) || offset / 8 != (offset + size - 1) / 8 || IsFloatingPoint(fieldType)
+                            || fieldType.IsValueType && !TypeSizes.IsScalarValueType(fieldType)) return;
+                        var source = offset < 8 ? low : high;
+                        var reference = new FieldReference(field, value, offset);
+                        if (size == 8) { prefix.Add(new Instruction(nextIndex++, OpCode.Move, reference, source)); continue; }
+                        var bits = Temp("pair_bits_", system.SystemUInt64Type);
+                        prefix.Add(new Instruction(nextIndex++, OpCode.Move, bits, source));
+                        IOperand shifted = bits;
+                        if (offset % 8 != 0)
+                        {
+                            var moved = Temp("pair_shifted_", system.SystemUInt64Type);
+                            prefix.Add(new Instruction(nextIndex++, OpCode.ShiftRightUnsigned, moved, bits, new Immediate(offset % 8 * 8)));
+                            shifted = moved;
+                        }
+                        var narrow = Temp("pair_lane_", fieldType);
+                        prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, narrow, fieldType, system.SystemUInt64Type, shifted));
+                        prefix.Add(new Instruction(nextIndex++, OpCode.Move, reference, narrow));
+                    }
+                    operands.Add(value);
+                    break;
+                }
+                default:
+                    if (IsFloatingPoint(type)) { if (floating >= 8) return; operands.Add(Raw(true, floating++)); }
+                    else { if (integer >= 8) return; operands.Add(Raw(false, integer++)); }
+                    break;
+            }
+        }
+        if (integer >= 8) return;
+        operands.Add(Raw(false, integer)); // the MethodInfo argument
+        block.Instructions.InsertRange(block.Instructions.IndexOf(call), prefix);
+        foreach (var branch in graph.Instructions)
+        for (var slot = 0; slot < branch.Operands.Count; slot++)
+            if (ReferenceEquals(branch.Operands[slot], call)) branch.SetOperand(slot, prefix[0]);
+        call.SetOperands(operands);
+    }
 }

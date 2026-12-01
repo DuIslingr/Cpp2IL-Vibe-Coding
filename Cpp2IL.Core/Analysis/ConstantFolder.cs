@@ -86,6 +86,12 @@ public static class ConstantFolder
             && Constant(against) == 0)
             return ToConstant(instruction, instruction.OpCode == OpCode.CheckEqual ? 0 : 1);
 
+        // (BDSP fork) an interned string literal (ldstr) is never null either: IL2CPP's inlined
+        // covariant array store tests `value != null` before the element-class check
+        if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, NativeFloatingPointSize: 0, Operands: [_, var left, var right] }
+            && (left is StringLiteral && Constant(right) == 0 || right is StringLiteral && Constant(left) == 0))
+            return ToConstant(instruction, instruction.OpCode == OpCode.CheckEqual ? 0 : 1);
+
         // Binary constant folds.
         if (BinaryConstants(instruction, out var a, out var b))
         {

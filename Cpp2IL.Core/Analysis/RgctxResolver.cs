@@ -63,8 +63,11 @@ public static class RgctxResolver
             if (!DescribesSameThing(destination.Type, resolved))
                 destination.Type = resolved;
 
-            // The address read is meaningless in managed, so replace it
-            instruction.SetOperand(1, resolved);
+            // The address read is meaningless in managed, so replace it. (BDSP 2026-11-30) A class the same way a metadata usage
+            // gives one: the local is the Il2CppClass<T> handle, the value plain T. The wrapper as the value made later typing wrap
+            // it again (Il2CppClass<Il2CppClass<T>>), so the class-init / static-field recognizers never saw a class: inlined
+            // Array.Empty<T>() and other generic statics stayed raw [klass+0x12E] loads.
+            instruction.SetOperand(1, resolved is RuntimeClassTypeAnalysisContext runtimeClass ? runtimeClass.RepresentedType : resolved);
             changed = true;
         }
 

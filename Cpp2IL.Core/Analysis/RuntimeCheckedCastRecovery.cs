@@ -14,7 +14,7 @@ public static class RuntimeCheckedCastRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
-            || method.AppContext.UnityVersion.Major != 2018 || method.AppContext.UnityVersion.Minor != 4
+            || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.Binary.PointerSizeBytes != 8 || method.ControlFlowGraph is not { } cfg) return 0;
         var count = 0;
         foreach (var block in cfg.Blocks.ToArray())

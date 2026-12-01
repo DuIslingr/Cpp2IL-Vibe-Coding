@@ -12,7 +12,7 @@ public static class EmptyObjectBaseConstructorRecovery
 {
     public static int Run(MethodAnalysisContext method)
     {
-        if (method.AppContext.UnityVersion.Major != 2018 || method.AppContext.UnityVersion.Minor != 4
+        if (!RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.Binary.PointerSizeBytes != 8
             || method.AppContext.InstructionSet is not NewArmV8InstructionSet) return 0;
         return Recover(method);

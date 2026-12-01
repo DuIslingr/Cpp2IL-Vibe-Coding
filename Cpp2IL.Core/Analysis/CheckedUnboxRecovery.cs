@@ -24,6 +24,17 @@ public static class CheckedUnboxRecovery
     private const string ImageHash = "1a5b36ef24266d5911158725cf70b03ca88961505da606ff0455e0ef83c524d1";
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Images = new();
 
+    // (BDSP fork) Passes whose proofs read only the binary itself (FDE bytes, metadata layout) - no helper address,
+    // no evidence file of the author's image - also run on BDSP 1.3.0 (identified by its global-metadata SHA-256).
+    // Address-pinned passes keep Supports() (the author's image only): on BDSP those addresses are other functions.
+    private const string BdspMetadataHash = "84cae9bc2393ecd1f916663d79e1ed81fe394ee451d183a5db0627143b5fa5e2";
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Bdsp = new();
+    internal static bool IsBdsp(ApplicationAnalysisContext app)
+        => Bdsp.GetValue(app, owner => new Lazy<bool>(() => owner.Metadata.BaseStream is System.IO.MemoryStream metadata
+            && Convert.ToHexString(SHA256.HashData(metadata.ToArray())).Equals(BdspMetadataHash, StringComparison.OrdinalIgnoreCase))).Value;
+    internal static bool SupportsBinaryAgnostic(ApplicationAnalysisContext app)
+        => app.InstructionSet is NewArmV8InstructionSet && app.Binary.PointerSizeBytes == 8 && (Supports(app) || IsBdsp(app));
+
     internal static bool Supports(ApplicationAnalysisContext app)
         => app.InstructionSet is NewArmV8InstructionSet && app.Binary.PointerSizeBytes == 8
             && Images.GetValue(app, owner => new Lazy<bool>(() =>

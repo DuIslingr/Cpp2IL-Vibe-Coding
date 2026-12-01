@@ -79,7 +79,7 @@ public static class NativeNullableConstructorRecovery
     {
         var app = caller.AppContext;
         if (app.InstructionSet is not NewArmV8InstructionSet || app.Binary.PointerSizeBytes != 8
-            || app.UnityVersion.Major != 2018 || app.UnityVersion.Minor != 4) return false;
+            || !RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)) return false;
         try
         {
             if (!app.Binary.TryMapVirtualAddressToRaw(entry, out var offset)

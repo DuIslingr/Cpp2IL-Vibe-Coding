@@ -96,6 +96,19 @@ public static class ArrayRecovery
                 return AccumulateAddress(shifted,checked(factor*(1L<<(int)shift.Value)),terms,ref offset,definitions,depth+1);
             if(definition is {OpCode:OpCode.Multiply,Operands:[_,var multiplied,Immediate multiplier]})
                 return AccumulateAddress(multiplied,checked(factor*multiplier.Value),terms,ref offset,definitions,depth+1);
+            // (BDSP) (int)((long)i * 28) / (long)i: an integer widen/narrow between Int32 and Int64 of a scaled index - the bounds
+            // check before the access keeps it far from the 32-bit wrap, so it is the same number
+            if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int32" or "System.Int64"},
+                    TypeAnalysisContext {FullName:"System.Int32" or "System.Int64"},LocalVariable converted]}
+                && definitions.TryGetValue(converted,out var convertedDefinition) && convertedDefinition is {OpCode:OpCode.Multiply or OpCode.ShiftLeft})
+                return AccumulateAddress(converted,factor,terms,ref offset,definitions,depth+1);
+            if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64"},
+                    TypeAnalysisContext {FullName:"System.Int32"},LocalVariable {Type.FullName:"System.Int32"} widened]}
+                && factor!=1)
+            {
+                terms[widened]=checked(terms.GetValueOrDefault(widened)+factor);
+                return true;
+            }
         }
         // Do not follow memory loads, calls, phi values or multiply-defined locals
         // as though their pointer/numeric contents were an address expression.
@@ -273,6 +286,9 @@ public static class ArrayRecovery
             return local.Type!=null;
         }
         TypeAnalysisContext? MaterializedType(IOperand value)=>value switch {
+            // (BDSP) an untyped register copy of a typed struct local (ldr x8, [x29,#-0x18] of a tuple slot)
+            LocalVariable {Type:null} copy when definitions.TryGetValue(copy,out var copyDef) && copyDef is {OpCode:OpCode.Move,
+                Operands:[_,LocalVariable {Type:{IsValueType:true}} copied]}=>copied.Type,
             LocalVariable local=>local.Type,
             FloatLiteral=>method.AppContext.SystemTypes.SystemSingleType,
             DoubleLiteral=>method.AppContext.SystemTypes.SystemDoubleType,
@@ -298,6 +314,24 @@ public static class ArrayRecovery
                     if (arrays.Length != 1 || arrays[0].Value != 1) continue;
                     var array = arrays[0].Key;
                     var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+                    // (BDSP) a scalar element through a derived base (P = arr + 0x20; [P + i*4]): the whole element, as arr[i]
+                    if (element.IsValueType && !element.HasAnyGenericParameters()
+                        && ElementSize(element.IsEnumType ? element.EnumUnderlyingType ?? element : element, pointerSize) is var scalarSize and > 0)
+                    {
+                        if (width != scalarSize || offset - ElementsOffset(pointerSize) is var scalarDelta && scalarDelta < 0) continue;
+                        var scalarIndices = terms.Where(t => t.Value != 0 && !ReferenceEquals(t.Key, array)).ToArray();
+                        IOperand scalarIndex;
+                        if (scalarIndices.Length == 0 && scalarDelta % scalarSize == 0) scalarIndex = new Immediate(scalarDelta / scalarSize);
+                        else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta == 0
+                            && StableFullWidthTerm(scalarIndices[0].Key, instruction)) scalarIndex = scalarIndices[0].Key;
+                        else continue;
+                        // (the index term itself was proven by StableFullWidthTerm above)
+                        if (!FullWidthAddressStable(memory.Base, instruction)) continue;
+                        instruction.SetOperand(slot, new ArrayAccess(array, scalarIndex));
+                        if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: null } loadedScalar) loadedScalar.Type = element;
+                        changed = true;
+                        continue;
+                    }
                     if (!element.IsValueType || element.HasAnyGenericParameters() || ElementSize(element, pointerSize) != 0) continue;
                     var stride = MetadataElementSize(element, pointerSize);
                     var delta = checked(offset - ElementsOffset(pointerSize));
@@ -334,6 +368,44 @@ public static class ArrayRecovery
                         {
                             instruction.SetOperand(slot,new ArrayAccess(array,index));changed=true;continue;
                         }
+                        if(slot==1 && component==0 && value is LocalVariable packed
+                            && PackedLanes(method,element,width,fullValueType) is {} lanes)
+                        {
+                            // One native load of a whole small struct element into an
+                            // integer register (ldr x, [arr,#0x20+i*8]); consumers take
+                            // lanes by width / LSR. Rebuild the register value exactly:
+                            // tmp = arr[i]; v = (ulong)tmp.f0 | (ulong)tmp.f1 << 32 ...
+                            var elementName="arrayElementValue"+nextIndex;
+                            var elementValue=new LocalVariable(elementName,new Register(null,elementName),element);
+                            method.Locals.Add(elementValue);
+                            prefixes.Add(new Instruction(nextIndex++,OpCode.Move,elementValue,new ArrayAccess(array,index)));
+                            var wide=fullValueType;
+                            IOperand? accumulated=null;
+                            foreach(var (laneField,laneOffset,laneUnsigned) in lanes)
+                            {
+                                LocalVariable Temp(TypeAnalysisContext t){var n="packedLane"+nextIndex;var l=new LocalVariable(n,new Register(null,n),t);method.Locals.Add(l);return l;}
+                                var raw=Temp(laneField.FieldType.IsEnumType?laneField.FieldType.EnumUnderlyingType!:laneField.FieldType);
+                                prefixes.Add(new Instruction(nextIndex++,OpCode.Move,raw,new FieldReference(laneField,elementValue,laneOffset)));
+                                var narrow=Temp(laneUnsigned);
+                                prefixes.Add(new Instruction(nextIndex++,OpCode.NumericConvert,narrow,laneUnsigned,raw.Type!,raw));
+                                var extended=Temp(wide);
+                                prefixes.Add(new Instruction(nextIndex++,OpCode.NumericConvert,extended,wide,laneUnsigned,narrow));
+                                IOperand lane=extended;
+                                if(laneOffset!=0)
+                                {
+                                    var shifted=Temp(wide);
+                                    prefixes.Add(new Instruction(nextIndex++,OpCode.ShiftLeft,shifted,extended,new Immediate(laneOffset*8)));
+                                    lane=shifted;
+                                }
+                                if(accumulated==null){accumulated=lane;continue;}
+                                var combined=Temp(wide);
+                                prefixes.Add(new Instruction(nextIndex++,OpCode.Or,combined,accumulated,lane));
+                                accumulated=combined;
+                            }
+                            instruction.SetOperands(packed,accumulated!);
+                            instruction.NativeReadSize=0;
+                            changed=true;continue;
+                        }
                         var fields=element.Fields.Where(f=>!f.IsStatic
                             && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray();
                         if(fields.Length!=1 || fields[0].Offset!=0 || component!=0
@@ -344,10 +416,12 @@ public static class ArrayRecovery
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
                     var field = NestedFieldAccess.Find(element, address, component, width);
                     if (field == null) continue;
+                    // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
+                    static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
                     if (slot == 1 && instruction.Operands[0] is FieldReference targetField
-                        && targetField.Field.FieldType.FullName != field.Field.FieldType.FullName) continue;
+                        && Storage(targetField.Field.FieldType) != Storage(field.Field.FieldType)) continue;
                     if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: { } known }
-                        && known.FullName != field.Field.FieldType.FullName) continue;
+                        && Storage(known) != Storage(field.Field.FieldType)) continue;
                     var prefix = new Instruction(nextIndex++, OpCode.Move, address, new AddressOf(new ArrayAccess(array, index)));
                     prefixes.Add(prefix);
                     method.Locals.Add(address);
@@ -367,6 +441,38 @@ public static class ArrayRecovery
                 if (ReferenceEquals(branch.Operands[slot], instruction)) branch.SetOperand(slot, prefixes[0]);
         }
         return changed;
+    }
+
+    // The integer lanes of a small non-generic struct, packed little-endian in a
+    // 4/8-byte register: every instance field integral/enum/bool/char, disjoint,
+    // inside the width. Floats (HFA / bit casts) and references are not lanes.
+    private static List<(FieldAnalysisContext Field,int Offset,TypeAnalysisContext Unsigned)>? PackedLanes(
+        MethodAnalysisContext method,TypeAnalysisContext element,int width,TypeAnalysisContext registerType)
+    {
+        if(registerType.FullName is not ("System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32")
+            || TypeSizes.UnboxedSize(registerType,8)!=width || element.IsGenericInstance || element.HasAnyGenericParameters()
+            || element.IsEnumType || TypeSizes.UnboxedSize(element,8)!=width)return null;
+        var fields=element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0)
+            .OrderBy(f=>f.Offset).ToArray();
+        if(fields.Length==0)return null;
+        var system=method.AppContext.SystemTypes;
+        var lanes=new List<(FieldAnalysisContext,int,TypeAnalysisContext)>();
+        var end=0;
+        foreach(var field in fields)
+        {
+            var type=field.FieldType.IsEnumType?field.FieldType.EnumUnderlyingType:field.FieldType;
+            TypeAnalysisContext? unsigned=type?.FullName switch {
+                "System.Boolean" or "System.Byte" or "System.SByte"=>system.SystemByteType,
+                "System.Char" or "System.Int16" or "System.UInt16"=>system.SystemUInt16Type,
+                "System.Int32" or "System.UInt32"=>system.SystemUInt32Type,
+                "System.Int64" or "System.UInt64"=>system.SystemUInt64Type,
+                _=>null};
+            if(unsigned==null || field.Offset<end)return null;
+            var size=(int)TypeSizes.UnboxedSize(unsigned,8);
+            if(field.Offset+size>width)return null;
+            lanes.Add((field,field.Offset,unsigned));end=field.Offset+size;
+        }
+        return lanes;
     }
 
     private static void RecoverAccesses(MethodAnalysisContext method)
@@ -599,8 +705,11 @@ public static class ArrayRecovery
     private static bool IsMemoryBase(IOperand operand, LocalVariable local)
         => operand is MemoryOperand { Base: LocalVariable baseLocal } && ReferenceEquals(baseLocal, local);
 
+    // (BDSP) a closed generic struct (ValueTuple<HidenWazaType,int>): its laid-out size; metadata has none for the instance
     private static long MetadataElementSize(TypeAnalysisContext elementType, int pointerSize)
-        => TypeSizes.UnboxedSize(elementType, pointerSize);
+        => elementType is GenericInstanceTypeAnalysisContext { IsValueType: true }
+            ? ClosedGenericValueLayout.TryGet(elementType, pointerSize)?.Size ?? 0
+            : TypeSizes.UnboxedSize(elementType, pointerSize);
 
     private static IOperand? StructElementIndex(MemoryOperand memory, LocalVariable array, long elementSize, int pointerSize,
         Dictionary<LocalVariable, Instruction?> definitions)

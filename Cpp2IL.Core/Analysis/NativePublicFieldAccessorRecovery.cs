@@ -23,15 +23,15 @@ public static class NativePublicFieldAccessorRecovery
 
     public static int Run(MethodAnalysisContext method)
     {
-        if(method.ControlFlowGraph==null || !CheckedUnboxRecovery.Supports(method.AppContext))return 0;
+        if(method.ControlFlowGraph==null || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext))return 0;
         var catalog=Catalogs.GetValue(method.AppContext,a=>new Lazy<Dictionary<FieldAnalysisContext,Contract>>(()=>Build(a))).Value;
         return Recover(method,catalog);
     }
 
     private static Dictionary<FieldAnalysisContext,Contract> Build(ApplicationAnalysisContext app)
     {
-        if(app.Metadata.BaseStream is not MemoryStream metadata || !Convert.ToHexString(SHA256.HashData(metadata.ToArray()))
-            .Equals("78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e",StringComparison.OrdinalIgnoreCase))return new();
+        if(app.Metadata.BaseStream is not MemoryStream metadata || !((Convert.ToHexString(SHA256.HashData(metadata.ToArray()))
+            .Equals("78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e",StringComparison.OrdinalIgnoreCase) || CheckedUnboxRecovery.IsBdsp(app))))return new();
         var candidates=new Dictionary<FieldAnalysisContext,List<Contract>>();
         var properties=new Dictionary<FieldAnalysisContext,List<Contract>>();var binary=app.Binary;
         foreach(var target in app.MethodsByAddress.Values.SelectMany(v=>v).Distinct())

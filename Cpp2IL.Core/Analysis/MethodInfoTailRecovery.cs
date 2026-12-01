@@ -14,7 +14,7 @@ public static class MethodInfoTailRecovery
     public static bool Run(MethodAnalysisContext method)
     {
         var app = method.AppContext;
-        if (app.UnityVersion.Major != 2018 || app.UnityVersion.Minor != 4
+        if (!RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)
             || app.Binary.PointerSizeBytes != 8 || app.InstructionSet is not NewArmV8InstructionSet)
             return false;
         return Recover(method);

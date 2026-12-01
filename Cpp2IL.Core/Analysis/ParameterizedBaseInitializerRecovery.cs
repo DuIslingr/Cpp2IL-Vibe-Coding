@@ -123,8 +123,7 @@ public static class ParameterizedBaseInitializerRecovery
             ?new(constructor,ancestor,position,stores.ToArray()):null;
     }
 
-    public static int Run(MethodAnalysisContext method)=>method.AppContext.UnityVersion.Major==2018
-        && method.AppContext.UnityVersion.Minor==4 && method.AppContext.Binary.PointerSizeBytes==8
+    public static int Run(MethodAnalysisContext method)=>RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion) && method.AppContext.Binary.PointerSizeBytes==8
         && method.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet?Recover(method):0;
 
     internal static int Recover(MethodAnalysisContext method)

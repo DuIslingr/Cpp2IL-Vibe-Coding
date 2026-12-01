@@ -224,7 +224,7 @@ public static class InlineClassCastRecovery
 
     public static int Run(MethodAnalysisContext method)
     {
-        if (method.AppContext.UnityVersion.Major != 2018 || method.AppContext.UnityVersion.Minor != 4
+        if (!RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.Binary.PointerSizeBytes != 8 || method.ControlFlowGraph == null) return 0;
         var cfg = method.ControlFlowGraph;
         DeadCodeEliminator.Run(cfg);
@@ -350,8 +350,9 @@ public static class InlineClassCastRecovery
         if (comparison is not { OpCode:OpCode.CheckLess or OpCode.CheckGreaterOrEqual, Operands: [_, var first, var second] }) return null;
         var failure=(comparison.OpCode==OpCode.CheckLess)!=inverted ?depthTarget
             :depth.Successors.Single(b=>!ReferenceEquals(b,depthTarget));
-        if (Resolve(first) is not MemoryOperand { Addend: 0x120, Index: null, Scale: 0, Base: { } sourceClass }
-            || Resolve(second) is not MemoryOperand { Addend: 0x120, Index: null, Scale: 0, Base: { } targetClass }) return null;
+        if (Resolve(first) is not MemoryOperand { Addend: var firstDepth, Index: null, Scale: 0, Base: { } sourceClass }
+            || Resolve(second) is not MemoryOperand { Addend: var secondDepth, Index: null, Scale: 0, Base: { } targetClass }
+            || firstDepth != RuntimeMetadataLayout.HierarchyDepth || secondDepth != RuntimeMetadataLayout.HierarchyDepth) return null;
         var target=Class(targetClass) ?? Class(Resolve(targetClass));
         if (target==null || target.IsValueType || target.IsInterface || Class(sourceClass)==null) return null;
         if (Resolve(sourceClass) is not MemoryOperand { Addend: 0, Index: null, Scale: 0, Base: { } sourceObject }) return null;
@@ -374,7 +375,8 @@ public static class InlineClassCastRecovery
             || !ReferenceEquals(Resolve(tableClass),Resolve(sourceClass))) return null;
         if (!defs.TryGetValue(index,out var shift)
             || shift is not { OpCode: OpCode.ShiftLeft, Operands: [_, var targetDepth, Immediate { Value: 3 }] }
-            || Resolve(targetDepth) is not MemoryOperand { Addend: 0x120, Index: null, Scale: 0, Base: { } shiftedClass }
+            || Resolve(targetDepth) is not MemoryOperand { Addend: var shiftedDepth, Index: null, Scale: 0, Base: { } shiftedClass }
+            || shiftedDepth != RuntimeMetadataLayout.HierarchyDepth
             || !ReferenceEquals(Class(shiftedClass) ?? Class(Resolve(shiftedClass)),target)) return null;
         // Never classify a lookup with calls/stores/custom effects as an inline type test.
         if (ancestor.Instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.Subtract

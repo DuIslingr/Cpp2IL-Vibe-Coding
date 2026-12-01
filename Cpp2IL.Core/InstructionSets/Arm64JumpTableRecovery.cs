@@ -41,7 +41,8 @@ public static class Arm64JumpTableRecovery
     // The callback must read only immutable, file-backed native image bytes.
     public static Table? Recognize(IReadOnlyList<Arm64Instruction> body, int start,
         Func<ulong, int, byte[]?> readOnlyData)
-        => RecognizeContiguous(body,start,readOnlyData) ?? RecognizeScheduled(body,start,readOnlyData);
+        => RecognizeContiguous(body,start,readOnlyData) ?? RecognizeScheduled(body,start,readOnlyData)
+            ?? RecognizeCompressed(body,start,readOnlyData);
 
     // Multiple computed jumps are safe only as a CLOSED set: every BR must be
     // a fully range/data/target-proven table, and none may enter another
@@ -52,7 +53,8 @@ public static class Arm64JumpTableRecovery
         var tables=new List<Table>();
         for(var start=0;start<body.Count;start++)
             if((RecognizeContiguous(body,start,readOnlyData,false)
-                ?? RecognizeScheduled(body,start,readOnlyData,false)) is { } table)tables.Add(table);
+                ?? RecognizeScheduled(body,start,readOnlyData,false)
+                ?? RecognizeCompressed(body,start,readOnlyData,false)) is { } table)tables.Add(table);
         if(tables.Count==0)return tables;
         var branches=body.Select((i,n)=>(i,n)).Where(p=>p.i.Mnemonic==Arm64Mnemonic.BR).Select(p=>p.n).ToHashSet();
         if(!branches.SetEquals(tables.Select(t=>t.BranchIndex))
@@ -219,6 +221,174 @@ public static class Arm64JumpTableRecovery
             targets[n]=target;
         }
         return new(loadIndex,branchIndex,copied,load.Op0Reg,targets,addIndex,start);
+    }
+
+    // (BDSP fork) clang's compressed tables: byte/halfword entries counted in
+    // instructions from an ADR base (cases within 1 KiB / 256 KiB of it):
+    //   cmp wS,#N; b.hi default; adrp xT,page; add xT,xT,#lo; adr xB,base
+    //   ldrb wE,[xT,xS] | ldrh wE,[xT,xS,lsl #1]; add xB,xB,xE,lsl #2; br xB
+    // Same proofs as the word tables: bounded selector with zero high bits,
+    // immutable file-backed entries, every target a real instruction outside
+    // the dispatch, no branch into it, and (when asked) no other computed jump.
+    private static Table? RecognizeCompressed(IReadOnlyList<Arm64Instruction> body,int start,
+        Func<ulong,int,byte[]?> readOnlyData,bool rejectOtherComputedJumps=true)
+    {
+        if(start<1 || start+7>=body.Count)return null;
+        var cmp=body[start];var guard=body[start+1];
+        if(cmp.Mnemonic!=Arm64Mnemonic.CMP || cmp.Op0Reg is < Arm64Register.W0 or > Arm64Register.W30
+            || cmp.Op1Kind!=Arm64OperandKind.Immediate || cmp.Op1Imm is <1 or >4095
+            || guard.Address!=cmp.Address+4
+            || guard.Mnemonic!=Arm64Mnemonic.B || guard.MnemonicConditionCode!=Arm64ConditionCode.HI)return null;
+        static Arm64Register X(Arm64Register w)=>w is >= Arm64Register.W0 and <= Arm64Register.W30
+            ? Arm64Register.X0+(w-Arm64Register.W0) : w;
+        var selector=X(cmp.Op0Reg);
+        Arm64Instruction? page=null,address=null,baseAdr=null;var copied=Arm64Register.INVALID;
+        int loadIndex=-1,addIndex=-1,branchIndex=-1;
+        var scheduledMoves=new List<Arm64Instruction>();
+        for(var at=start+2;at<body.Count && at<=start+12;at++)
+        {
+            var i=body[at];
+            if(i.Address!=cmp.Address+(ulong)(4*(at-start)))return null;
+            if(IndependentConstant(i))continue;
+            if(loadIndex<0)
+            {
+                if(page==null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){page=i;continue;}
+                if(address==null && page!=null && i.Mnemonic==Arm64Mnemonic.ADD
+                    && i.Op0Reg==page.Value.Op0Reg && i.Op1Reg==page.Value.Op0Reg
+                    && i.Op2Kind==Arm64OperandKind.Immediate && i.Op2Imm is >=0 and <=4095
+                    && !(i.Op3Kind==Arm64OperandKind.Immediate && i.Op3Imm!=0)){address=i;continue;}
+                if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.MOV
+                    && i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
+                    && i.Op1Kind==Arm64OperandKind.Register && i.Op1Reg==cmp.Op0Reg){copied=X(i.Op0Reg);continue;}
+            }
+            if(baseAdr==null && i.Mnemonic==Arm64Mnemonic.ADR && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){baseAdr=i;continue;}
+            // (BDSP) a table base hoisted out of a loop: the base register's only writes in the function are ADRP + ADD #imm
+            if(loadIndex<0 && page==null && i.Mnemonic is Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
+                && HoistedBase(body,i.MemBase) is var (hoistedPage,hoistedAdd)){page=hoistedPage;address=hoistedAdd;}
+            if(loadIndex<0 && page!=null && address!=null && i.Mnemonic is Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
+                && i.MemBase==page.Value.Op0Reg && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemOffset==0
+                && i.MemExtendOrShiftAmount==(i.Mnemonic==Arm64Mnemonic.LDRB?0:1)
+                && i.MemAddendReg==(copied!=Arm64Register.INVALID?copied:selector)
+                && i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30){loadIndex=at;continue;}
+            if(loadIndex>=0 && baseAdr!=null && addIndex<0 && i.Mnemonic==Arm64Mnemonic.ADD
+                && i.Op0Reg==baseAdr.Value.Op0Reg && i.Op1Reg==baseAdr.Value.Op0Reg
+                && i.Op2Kind==Arm64OperandKind.Register && i.Op2Reg==X(body[loadIndex].Op0Reg)
+                && i.FinalOpExtendType==Arm64ExtendType.NONE && i.FinalOpShiftType==Arm64ShiftType.LSL
+                && i.Op3Kind==Arm64OperandKind.Immediate && i.Op3Imm==2){addIndex=at;continue;}
+            if(addIndex>=0 && i.Mnemonic==Arm64Mnemonic.BR && i.Op0Reg==baseAdr!.Value.Op0Reg){branchIndex=at;break;}
+            // (BDSP) clang schedules unrelated register copies into the dispatch (mov x19,x0 before br). They are
+            // emitted in order (before the load: normally; after it: as scheduled instructions); proved below
+            // not to write a register the dispatch reads.
+            if(i.Mnemonic==Arm64Mnemonic.MOV && i.Op1Kind==Arm64OperandKind.Register
+                && (i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X30
+                    || i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30 && i.Op1Reg is >= Arm64Register.W0 and <= Arm64Register.W30))
+            {scheduledMoves.Add(i);continue;}
+            if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")
+                Console.Error.WriteLine($"compressed-scan @{cmp.Address:X}: stop at {i} (page={page!=null} addr={address!=null} adr={baseAdr!=null} load={loadIndex} add={addIndex}) mem {i.MemBase}+{i.MemAddendReg} amt {i.MemExtendOrShiftAmount} sel {selector} copied {copied}");
+            return null;
+        }
+        var trace=Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1";
+        if(trace)Console.Error.WriteLine($"compressed @{cmp.Address:X}: page={page!=null} addr={address!=null} adr={baseAdr!=null} load={loadIndex} add={addIndex} br={branchIndex}");
+        if(branchIndex<0 || page==null || address==null || baseAdr==null)return null;
+        var load=body[loadIndex];var entryReg=X(load.Op0Reg);var target=baseAdr.Value.Op0Reg;
+        var index=copied!=Arm64Register.INVALID?copied:selector;
+        var registers=new[]{page.Value.Op0Reg,target,entryReg,index};
+        if(registers.Distinct().Count()!=registers.Length || selector==page.Value.Op0Reg || selector==target){if(trace)Console.Error.WriteLine(" regs");return null;}
+        if(scheduledMoves.Any(m=>registers.Contains(X(m.Op0Reg)) || X(m.Op0Reg)==selector)){if(trace)Console.Error.WriteLine(" scheduled move");return null;}
+        if(copied==Arm64Register.INVALID && !ZeroExtendedSeed(body,start,cmp.Op0Reg)){if(trace)Console.Error.WriteLine(" seed");return null;}
+        var branch=body[branchIndex];var nativeAddresses=body.Select(i=>i.Address).ToHashSet();
+        // (the default may be laid out before the dispatch; it must only not land inside it)
+        // (a default that branches back to the CMP itself - `b.hi <cmp>` - re-runs the whole guarded dispatch: allowed)
+        if(!nativeAddresses.Contains(guard.BranchTarget)
+            || guard.BranchTarget>cmp.Address && guard.BranchTarget<=branch.Address){if(trace)Console.Error.WriteLine(" guard");return null;}
+        foreach(var i in body)
+        {
+            if(rejectOtherComputedJumps && i.Mnemonic==Arm64Mnemonic.BR && i.Address!=branch.Address)return null;
+            ulong? into=i.Mnemonic switch
+            {
+                Arm64Mnemonic.B or Arm64Mnemonic.BL=>i.BranchTarget,
+                Arm64Mnemonic.BC=>i.Op0PcRelImm,
+                Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ=>unchecked((ulong)((long)i.Address+i.Op1Imm)),
+                Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)i.Address+i.Op2Imm)),
+                _=>null
+            };
+            // Re-entering at the CMP (a switch inside a loop) re-runs the whole guarded dispatch.
+            if(into>cmp.Address && into<=branch.Address){if(trace)Console.Error.WriteLine(" into from "+i);return null;}
+        }
+        var tableAddress=unchecked((ulong)((long)(page.Value.Address&~0xfffUL)+page.Value.Op1Imm+address.Value.Op2Imm));
+        if(trace)Console.Error.WriteLine($" table {tableAddress:X}");
+        var baseAddress=unchecked((ulong)((long)baseAdr.Value.Address+baseAdr.Value.Op1Imm));
+        var width=load.Mnemonic==Arm64Mnemonic.LDRB?1:2;
+        var count=checked((int)cmp.Op1Imm+1);var bytes=readOnlyData(tableAddress,count*width);
+        if(bytes==null || bytes.Length!=count*width){if(trace)Console.Error.WriteLine(" bytes");return null;}
+        var targets=new ulong[count];
+        for(var n=0;n<count;n++)
+        {
+            ulong entry=width==1?bytes[n]:BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(n*2,2));
+            var to=baseAddress+entry*4;
+            if(!nativeAddresses.Contains(to) || to>cmp.Address && to<=branch.Address){if(trace)Console.Error.WriteLine($" target {to:X}");return null;}
+            targets[n]=to;
+        }
+        return new(loadIndex,branchIndex,index,target,targets,addIndex,start);
+    }
+
+    // The selector's high bits are zero when its latest definition before the CMP,
+    // in straight-line code nothing branches into, writes the W register (any
+    // 32-bit write zero-extends). Up to 6 instructions back; X writes reject.
+    private static bool ZeroExtendedSeed(IReadOnlyList<Arm64Instruction> body,int start,Arm64Register w)
+    {
+        var x=Arm64Register.X0+(w-Arm64Register.W0);
+        var targets=new HashSet<ulong>();
+        foreach(var i in body)
+        {
+            ulong? t=i.Mnemonic switch
+            {
+                Arm64Mnemonic.B or Arm64Mnemonic.BL=>i.BranchTarget,
+                Arm64Mnemonic.BC=>i.Op0PcRelImm,
+                Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ=>unchecked((ulong)((long)i.Address+i.Op1Imm)),
+                Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)i.Address+i.Op2Imm)),
+                _=>null
+            };
+            if(t is {} v)targets.Add(v);
+        }
+        for(var k=start-1;k>=0 && k>=start-6;k--)
+        {
+            var i=body[k];
+            if(i.Address+4!=body[k+1].Address || targets.Contains(body[k+1].Address))return false;
+            if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)return false;
+            if(i.Op0Reg==x)return false;
+            if(i.Op0Reg==w)
+                return i.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR or Arm64Mnemonic.MOV
+                    or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
+                    or Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH or Arm64Mnemonic.LDURSB or Arm64Mnemonic.LDURSH
+                    or Arm64Mnemonic.MOVZ or Arm64Mnemonic.ADD or Arm64Mnemonic.SUB
+                    or Arm64Mnemonic.AND or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR
+                    or Arm64Mnemonic.UBFX or Arm64Mnemonic.SBFX or Arm64Mnemonic.UXTB or Arm64Mnemonic.UXTH
+                    or Arm64Mnemonic.SXTB or Arm64Mnemonic.SXTH or Arm64Mnemonic.LSR or Arm64Mnemonic.LSL or Arm64Mnemonic.ASR
+                    or Arm64Mnemonic.CSEL or Arm64Mnemonic.CSINC or Arm64Mnemonic.MUL or Arm64Mnemonic.MADD;
+            // a second destination (LDP) or a store/compare never writes Op0 of interest here
+            if(i.Mnemonic is Arm64Mnemonic.LDP or Arm64Mnemonic.LDPSW && (i.Op1Reg==w || i.Op1Reg==x))return false;
+        }
+        return false;
+    }
+
+    private static (Arm64Instruction Page,Arm64Instruction Add)? HoistedBase(IReadOnlyList<Arm64Instruction> body,Arm64Register register)
+    {
+        if(register is < Arm64Register.X0 or > Arm64Register.X30)return null;
+        var w=Arm64Register.W0+(register-Arm64Register.X0);
+        // (callee-saved restores from SP on the way out - ldp x22, x21, [sp, #0x20] before ret - are not writers that reach a dispatch)
+        static bool Restore(Arm64Instruction x)=>x.Mnemonic is Arm64Mnemonic.LDP or Arm64Mnemonic.LDR && x.MemBase==Arm64Register.X31;
+        var writers=body.Where(x=>!Restore(x) && x.Op0Kind==Arm64OperandKind.Register && (x.Op0Reg==register || x.Op0Reg==w)
+            && x.Mnemonic is not (Arm64Mnemonic.STR or Arm64Mnemonic.STRB or Arm64Mnemonic.STRH or Arm64Mnemonic.STP or Arm64Mnemonic.STUR
+                or Arm64Mnemonic.CMP or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ or Arm64Mnemonic.BR or Arm64Mnemonic.BLR)).ToList();
+        // (a load pair's second register counts too)
+        if(body.Any(x=>x.Mnemonic==Arm64Mnemonic.LDP && !Restore(x) && x.Op1Kind==Arm64OperandKind.Register && x.Op1Reg==register))return null;
+        if(writers.Count!=2 || writers[0].Mnemonic!=Arm64Mnemonic.ADRP || writers[1].Mnemonic!=Arm64Mnemonic.ADD
+            || writers[1].Address!=writers[0].Address+4 || writers[1].Op1Reg!=register
+            || writers[1].Op2Kind!=Arm64OperandKind.Immediate || writers[1].Op2Imm is <0 or >4095
+            || writers[1].Op3Kind==Arm64OperandKind.Immediate && writers[1].Op3Imm!=0)return null;
+        return (writers[0],writers[1]);
     }
 
     private static bool IndependentConstant(Arm64Instruction i)

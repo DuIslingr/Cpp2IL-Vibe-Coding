@@ -43,9 +43,13 @@ public static class LateScalarTypeRecovery
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
         var instructions = graph.Instructions.ToArray();
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LATE_SCALAR") == method.UnderlyingPointer.ToString("X"))
+            foreach (var probe in instructions.Where(i => i.Destination is LocalVariable { Type: null }))
+                System.Console.Error.WriteLine($"late-scalar untyped: {probe} read={probe.NativeReadSize} write={probe.NativeWriteSize} arith={probe.NativeArithmeticSize}");
         if (!instructions.Any(i => i.Destination is LocalVariable {Type: null}
             && i.Operands.Any(o => o is LocalVariable local && Integral(local.Type)
-                || o is FieldReference field && Integral(field.Field.FieldType)))) return 0;
+                || o is FieldReference field && Integral(field.Field.FieldType)
+                || o is ArrayLength))) return 0;
         var definitions = instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToArray());
         var homes = graph.Blocks.SelectMany(b => b.Instructions.Select((i, n) => (i, b, n)))
@@ -94,6 +98,9 @@ public static class LateScalarTypeRecovery
                 if (instruction.Destination is not LocalVariable {Type: null} result) continue;
                 TypeAnalysisContext? type = null;
                 if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                        // (BDSP fork) the bitwise/shift forms too: `len & 0xFFFFFFFF` (UXTW) of a late Length
+                        or OpCode.And or OpCode.Or or OpCode.Xor
+                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
                     && instruction.NativeArithmeticSize is 4 or 8 && instruction.NativeFloatingPointSize == 0
                     && instruction.Operands is [_, var left, var right])
                 {
@@ -113,6 +120,11 @@ public static class LateScalarTypeRecovery
                         || instruction.Index == -1 && instruction.NativeRegisterCopySize == 0)
                     && instruction.NativeReadSize == 0 && instruction.NativeWriteSize == 0)
                     type = source.Type;
+                // (BDSP fork) ArrayRecovery turns [arr+0x18] into Length after the type fixpoint
+                else if (instruction is {OpCode: OpCode.Move, Operands: [_, ArrayLength], NativeWriteSize: 0}
+                    // (il2cpp_array_size_t max_length is pointer-sized: ldr x9,[arr,#0x18]; always 0..int.MaxValue)
+                    && instruction.NativeReadSize is 0 or 4 or 8)
+                    type = method.AppContext.SystemTypes.SystemInt32Type;
                 else if (instruction is {OpCode: OpCode.Move, Operands: [_, FieldReference field]}
                     && Integral(field.Field.FieldType) && instruction.NativeWriteSize == 0
                     && instruction.NativeReadSize == TypeSizes.UnboxedSize(field.Field.FieldType, method.AppContext.Binary.PointerSizeBytes))
@@ -120,6 +132,8 @@ public static class LateScalarTypeRecovery
                 if (type == null) continue;
                 if (!safeResults.TryGetValue(result, out var safe))
                     safeResults[result] = safe = SafeResult(result, instruction);
+                if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LATE_SCALAR") == method.UnderlyingPointer.ToString("X"))
+                    System.Console.Error.WriteLine($"late-scalar {instruction} -> {type.FullName} safe={safe} clobbered={Clobbered(result)} defs={(definitions.TryGetValue(result, out var d) ? d.Length : 0)}");
                 if (!safe) continue;
                 result.Type = type;
                 changed = true;

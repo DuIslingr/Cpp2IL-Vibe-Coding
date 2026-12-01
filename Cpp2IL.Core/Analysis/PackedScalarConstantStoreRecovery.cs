@@ -13,7 +13,7 @@ namespace Cpp2IL.Core.Analysis;
 public static class PackedScalarConstantStoreRecovery
 {
     public static int Run(MethodAnalysisContext method)
-        =>CheckedUnboxRecovery.Supports(method.AppContext)?Recover(method):0;
+        =>CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext)?Recover(method):0;
 
     internal static int Recover(MethodAnalysisContext method)
     {

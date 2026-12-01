@@ -5,6 +5,7 @@ using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -57,8 +58,12 @@ public static class StackFieldRecovery
         foreach (var instruction in block.Instructions)
         for (var i=0;i<instruction.Operands.Count;i++)
         {
-            if (instruction.Operands[i] is not LocalVariable local || definitions.Contains(local)
+            if (instruction.Operands[i] is not LocalVariable local
                 || ReferenceEquals(instruction.Destination,local) || !TryOffset(local,out var offset)) continue;
+            // A defined slot (typically the zeroing of the whole struct before a
+            // by-address call) is still the writer's field when every path back
+            // from this read reaches a writer before any definition of the slot.
+            var defined = definitions.Contains(local);
             var matches = new List<FieldReference>();
             foreach (var writer in writers)
             {
@@ -66,22 +71,93 @@ public static class StackFieldRecovery
                 // the same address. Do not project it without width evidence.
                 var delta = offset - writer.Offset;
                 if (delta <= 0) continue;
-                var fields = writer.Storage.Type!.Fields.Where(f=>!f.IsStatic && f.Offset == delta).ToArray();
-                if (fields.Length != 1 || fields[0].FieldType.IsValueType && !fields[0].FieldType.IsEnumType
-                    && !Scalars.Contains(fields[0].FieldType.FullName)) continue;
-                var field = fields[0];
-                if (local.Type != null && local.Type != field.FieldType) continue;
+                FieldAnalysisContext field;
+                FieldReference? access = null;
+                if (writer.Storage.Type is GenericInstanceTypeAnalysisContext closed)
+                {
+                    // Closed generic values carry all-zero metadata offsets; use the
+                    // validated per-instantiation layout and an exact-width leaf.
+                    var reference = local.Type is { IsValueType: false } && local.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext);
+                    if (local.Type == null || !reference && !Scalars.Contains(local.Type.FullName) && !local.Type.IsEnumType
+                        || NestedFieldAccess.Find(closed,writer.Storage,delta,reference ? 8 : (int)TypeSizes.UnboxedSize(local.Type,8),method)
+                            is not { } nested || ChainOffset(nested) != delta) continue;
+                    // (a nested leaf - enumerator.current.value - keeps its parent chain)
+                    field = nested.Field; access = nested;
+                    if (field.FieldType.FullName != local.Type.FullName
+                        && !(reference && !field.FieldType.IsValueType && DerivesFrom(field.FieldType,local.Type))) continue;
+                }
+                else
+                {
+                    var fields = writer.Storage.Type!.Fields.Where(f=>!f.IsStatic && f.Offset == delta).ToArray();
+                    if (fields.Length != 1 || fields[0].FieldType.IsValueType && !fields[0].FieldType.IsEnumType
+                        && !Scalars.Contains(fields[0].FieldType.FullName)) continue;
+                    field = fields[0];
+                    if (local.Type != null && local.Type != field.FieldType) continue;
+                }
                 var preceding = writer.Block == block
                     ? block.Instructions.IndexOf(writer.Call) < block.Instructions.IndexOf(instruction)
                     : (dominance ??= new DominatorInfo(graph)).Dominates(writer.Block,block);
                 if (!preceding) continue;
+                if (defined && !KilledOnEveryPath(graph,local,block,instruction,writers.Where(w=>ReferenceEquals(w.Storage,writer.Storage)).Select(w=>w.Call))) continue;
                 if (!matches.Any(m=>m.Field == field && ReferenceEquals(m.Local,writer.Storage)))
-                    matches.Add(new(field,writer.Storage,delta));
+                    matches.Add(access ?? new(field,writer.Storage,delta));
             }
             if (matches.Count != 1) continue;
             instruction.SetOperand(i,matches[0]); changed = true;
         }
         return changed;
+    }
+
+    private static long ChainOffset(FieldReference access)
+    {
+        long total = 0;
+        for (var link = access; link != null; link = link.Parent) total += link.Offset;
+        return total;
+    }
+
+    // Backward walk from the read: every path must meet a by-address writer of the
+    // enclosing struct before it meets a definition of the slot (or the entry).
+    private static bool KilledOnEveryPath(ISILControlFlowGraph graph,LocalVariable local,Block start,Instruction read,IEnumerable<Instruction> writerCalls)
+    {
+        var writes = new HashSet<Instruction>(writerCalls,ReferenceEqualityComparer.Instance);
+        bool Scan(Block block,int from,out bool stopped)
+        {
+            stopped = false;
+            for (var k = from; k >= 0; k--)
+            {
+                var candidate = block.Instructions[k];
+                if (writes.Contains(candidate)) { stopped = true; return true; }
+                if (ReferenceEquals(candidate.Destination,local)) return false;
+            }
+            return true;
+        }
+        var at = -1;
+        for (var k = 0; k < start.Instructions.Count; k++) if (ReferenceEquals(start.Instructions[k],read)) { at = k; break; }
+        if (at < 0 || !Scan(start,at - 1,out var done)) return false;
+        if (done) return true;
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>(start.Predecessors);
+        while (work.Count > 0)
+        {
+            var block = work.Pop();
+            if (!seen.Add(block)) continue;
+            if (!Scan(block,block.Instructions.Count - 1,out var stopped)) return false;
+            if (stopped) continue;
+            if (block.Predecessors.Count == 0) return false;   // reached the entry without a writer
+            foreach (var predecessor in block.Predecessors) work.Push(predecessor);
+        }
+        return true;
+    }
+
+    // The slot's type came from a use (op_Equality(Object, Object)); the stored
+    // reference is the field's type, an implicit upcast for that use.
+    private static bool DerivesFrom(TypeAnalysisContext type,TypeAnalysisContext target)
+    {
+        if (target.FullName == "System.Object") return true;
+        var seen = new HashSet<TypeAnalysisContext>();
+        for (var current = type; current != null && seen.Add(current) && seen.Count <= 64; current = current.BaseType)
+            if (TrivialConstructorRecovery.SameType(current,target) || current.FullName == target.FullName) return true;
+        return false;
     }
 
     private static bool TryOffset(LocalVariable local,out int offset)

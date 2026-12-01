@@ -20,7 +20,7 @@ public static class NativeMemoryBarrierRecovery
         =>bytes.SequenceEqual(new byte[]{0xbf,0x3b,0x03,0xd5,0xc0,0x03,0x5f,0xd6});
 
     private static bool Supports(ApplicationAnalysisContext app)
-        =>app.Binary.PointerSizeBytes==8 && app.UnityVersion.Major==2018 && app.UnityVersion.Minor==4
+        =>app.Binary.PointerSizeBytes==8 && RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)
             && Profiles.GetValue(app,owner=>new Lazy<bool>(()=>
             {
                 if(!CheckedUnboxRecovery.Supports(owner) || owner.Metadata.BaseStream is not MemoryStream stream

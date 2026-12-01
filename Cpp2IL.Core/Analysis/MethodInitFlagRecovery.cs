@@ -1,0 +1,130 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (BDSP 2026-11-30) IL2CPP's per-method metadata guard, `if (!s_Il2CppMethodInitialized) { initialize_method(..); flag = true; }`,
+// inlined into a caller's body mid-method, with clang duplicating the following business code into both arms (so the guard is no
+// "init region rejoining the main path" the guard remover can excise). Both arms compute the same managed result - the native
+// takes the initialized arm on every call after the first - so take it always: the branch on the flag byte becomes a jump to
+// the initialized arm, and the init arm (metadata init, flag store, class-init checks, the duplicated code) goes unreachable.
+// Fingerprint, not an address range: the flag is a byte at a fixed address, tested for bit 0, and the other arm stores 1 to that
+// same byte in a block only it reaches.
+public static class MethodInitFlagRecovery
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not InstructionSets.NewArmV8InstructionSet
+            || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
+            || method.ControlFlowGraph is not { } cfg) return 0;
+        // The flag store's address is a constant, or (BDSP) a register holding the flag's page plus an offset
+        // (adrp x21, page; ...; strb w8, [x21, #off]) - the register defined once, by that constant.
+        var constants = cfg.Instructions.Where(i => i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
+            .Select(g => g.Single()).Where(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 }] })
+            .ToDictionary(i => (LocalVariable)i.Destination!, i => ((Immediate)i.Operands[1]).Value);
+        // (BDSP) ...or the flag's address loaded from a GOT slot (ldr x20, [got]; ldrb w8, [x20]; ...; strb w8, [x20]):
+        // keyed as the negated slot address - every load of that slot yields the same flag.
+        // (several definitions are fine when every one loads the SAME slot: clang's two copies of the guard merged)
+        var slots = cfg.Instructions.Where(i => i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.All(i => i is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: null, Index: null, Addend: > 0 }] })
+                && g.Select(i => ((MemoryOperand)i.Operands[1]).Addend).Distinct().Count() == 1)
+            .ToDictionary(g => g.Key, g => ((MemoryOperand)g.First().Operands[1]).Addend);
+        // ...and locals that only ever copy such a slot pointer (phi copies after SSA, possibly in a cycle: v105 = [slot] or
+        // v115; v115 = v105). Optimistic: every local defined only by slot loads / copies, then drop any whose copy sources
+        // are not all the same slot, until stable.
+        var candidates = cfg.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.All(d => d is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: null, Index: null, Addend: > 0 }] }
+                or { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable] }))
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var value = new Dictionary<LocalVariable, long>(slots);
+        for (var changed2 = true; changed2;)
+        {
+            changed2 = false;
+            foreach (var (local, list) in candidates)
+            {
+                if (value.ContainsKey(local)) continue;
+                foreach (var d in list)
+                    if (d.Operands[1] is MemoryOperand m) { value[local] = m.Addend; changed2 = true; break; }
+                    else if (d.Operands[1] is LocalVariable src && value.TryGetValue(src, out var v)) { value[local] = v; changed2 = true; break; }
+            }
+        }
+        for (var removed = true; removed;)
+        {
+            removed = false;
+            foreach (var (local, list) in candidates)
+            {
+                if (!value.TryGetValue(local, out var mine)) continue;
+                if (list.All(d => d.Operands[1] is MemoryOperand m ? m.Addend == mine
+                        : d.Operands[1] is LocalVariable src && value.TryGetValue(src, out var v) && v == mine)) continue;
+                value.Remove(local); removed = true;
+            }
+        }
+        foreach (var (local, v) in value) slots[local] = v;
+        long Key(MemoryOperand memory) => memory switch
+        {
+            { Base: null, Index: null, Addend: var a } => a,
+            { Base: LocalVariable page, Index: null, Addend: var a } when constants.TryGetValue(page, out var p) => p + a,
+            { Base: LocalVariable pointer, Index: null, Addend: 0 } when slots.TryGetValue(pointer, out var slot) => -slot,
+            _ => 0,
+        };
+        long StoreAddress(Instruction store) => store.Operands[0] is MemoryOperand memory ? Key(memory) : 0;
+        // the stored 1 may be a register set once to 1 (mov w8, #1; strb w8, [x20])
+        var ones = cfg.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1 && g.Single() is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 1 }] })
+            .Select(g => g.Key).ToHashSet();
+        var stores = cfg.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [MemoryOperand, var one] }
+            && (one is Immediate { Value: 1 } || one is LocalVariable oneLocal && ones.Contains(oneLocal))
+            && StoreAddress(i) != 0).ToArray();
+        if (stores.Length == 0) return 0;
+        var changes = 0;
+        foreach (var guard in cfg.Blocks.ToArray())
+        {
+            if (!cfg.Blocks.Contains(guard) || guard.Successors.Count != 2 || guard.Successors.Distinct().Count() != 2
+                || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable condition] } jump)
+                continue;
+            var defs = cfg.Instructions.Where(i => i.Destination is LocalVariable)
+                .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+            // condition -> (flag & 1) ==/!= 0, through Nots and copies
+            var whenTrue = true; IOperand c = condition; Instruction? compare = null; var seen = new HashSet<LocalVariable>();
+            while (c is LocalVariable l && seen.Add(l) && defs.TryGetValue(l, out var d))
+            {
+                if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }) { c = copied; continue; }
+                if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) { whenTrue = !whenTrue; c = inner; continue; }
+                compare = d; break;
+            }
+            if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable masked, Immediate { Value: 0 }] }
+                || !defs.TryGetValue(masked, out var and)) continue;
+            // (flag & 1) == 0 (tbz), or the whole byte == 0 (cbz w8 after ldrb: the flag is only ever 0 or 1)
+            IOperand flagValue;
+            if (and is { OpCode: OpCode.And, Operands: [_, var masked1, Immediate { Value: 1 }] }) flagValue = masked1;
+            else if (and is { OpCode: OpCode.Move, NativeReadSize: 1, Operands: [_, MemoryOperand] }) flagValue = masked;
+            else continue;
+            MemoryOperand? flag = flagValue is MemoryOperand direct ? direct : null;
+            if (flag == null && flagValue is LocalVariable loaded && defs.TryGetValue(loaded, out var load)
+                && load is { OpCode: OpCode.Move, NativeReadSize: 1, Operands: [_, MemoryOperand m] }) flag = m;
+            if (flag is not { } flagMemory || Key(flagMemory) is var address && address == 0) continue;
+            // the arm the jump takes when the flag is clear is the init arm
+            var notSetWhenTrue = compare.OpCode == OpCode.CheckEqual;
+            var init = notSetWhenTrue == whenTrue ? taken : guard.Successors.First(b => !ReferenceEquals(b, taken));
+            var initialized = guard.Successors.First(b => !ReferenceEquals(b, init));
+            // the fingerprint: the init arm sets this very flag, in a block only it reaches
+            var dominance = new DominatorInfo(cfg);
+            if (init.Predecessors.Count != 1 || !stores.Any(s => StoreAddress(s) == address
+                    && cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(s)) is { } home && dominance.Dominates(init, home)))
+                continue;
+            jump.OpCode = OpCode.Jump;
+            jump.SetOperands(initialized);
+            cfg.RemoveEdge(guard, init);
+            guard.CalculateBlockType();
+            cfg.RemoveUnreachableBlocks();
+            changes++;
+        }
+        if (changes > 0) DeadCodeEliminator.Run(cfg);
+        return changes;
+    }
+}

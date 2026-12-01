@@ -17,7 +17,7 @@ public static class NativeIndirectValueArgumentRecovery
         if (method.ControlFlowGraph is not { } graph
             || !graph.Instructions.Any(i => i.IsCall && i.Operands[0] is MethodAnalysisContext
                 && i.Operands.Any(o => o is AddressOf { Target: LocalVariable { Type: not null } }))
-            || !CheckedUnboxRecovery.Supports(method.AppContext)) return 0;
+            || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext)) return 0;
         return graph.Instructions.Sum(call => Rewrite(method, call, true));
     }
 

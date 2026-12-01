@@ -27,8 +27,7 @@ public static class InjectedCheckRemover
     public static void RunNullOnly(MethodAnalysisContext method)
     {
         if(method.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
-            && method.AppContext.Binary.PointerSizeBytes==8 && method.AppContext.UnityVersion.Major==2018
-            && method.AppContext.UnityVersion.Minor==4 && method.ControlFlowGraph is {} cfg)Run(cfg,true);
+            && method.AppContext.Binary.PointerSizeBytes==8 && RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion) && method.ControlFlowGraph is {} cfg)Run(cfg,true);
     }
 
     internal static void RunNullOnly(ISILControlFlowGraph cfg)=>Run(cfg,true);

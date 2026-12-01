@@ -32,7 +32,16 @@ public static class NestedFieldAccess
             if(type is GenericInstanceTypeAnalysisContext && !type.IsValueType)
             {
                 var layout=GenericInstanceFieldLayout.InheritedFields(owner);
-                if(layout==null)return null;
+                if(layout==null)
+                {
+                    // (BDSP fork) The non-generic derived classes already collected carry exact
+                    // metadata offsets (PlayerWork : PlayerPrefsProvider<PlayerWork>): keep them
+                    // and leave only the generic base's storage unresolved - it lies below them.
+                    if(fields.Count==0)return null;
+                    var floor=fields.Min(f=>f.Offset);
+                    fields.RemoveAll(f=>f.Offset<floor);
+                    break;
+                }
                 fields.Clear();fields.AddRange(layout.Select(f=>(f.Field,f.Offset,f.Size)));
                 break;
             }

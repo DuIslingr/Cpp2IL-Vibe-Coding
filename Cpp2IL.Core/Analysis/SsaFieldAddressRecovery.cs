@@ -37,11 +37,13 @@ public static class SsaFieldAddressRecovery
                         + " source_type=" + (probeAddress.Operands[1] as LocalVariable)?.Type?.Type
                         + " source_writes=" + cfg.Instructions.Count(i => ReferenceEquals(i.Destination, probeAddress.Operands[1])));
                 if (width <= 0 || instruction.Operands[n] is not MemoryOperand
-                    { Base: LocalVariable pointer, Index: null, Scale: 0, Addend: >= 0 } memory
+                    { Base: LocalVariable pointer, Index: null, Scale: 0 } memory
                     || !definitions.TryGetValue(pointer, out var address)
                     || address is not { OpCode: OpCode.Add, NativeArithmeticSize: 8,
                         Operands: [_, LocalVariable { Type: { } type } root, Immediate { Value: >= 0 } offset] }
-                    || offset.Value > int.MaxValue - memory.Addend) continue;
+                    // (an interior base this+0x80 reaches earlier fields at negative
+                    // displacements, [x20,#-0x1c]: only the combined offset must be a field)
+                    || offset.Value + memory.Addend < 0 || offset.Value + memory.Addend > int.MaxValue) continue;
                 var byrefOwner = type is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } element }
                     && !element.HasAnyGenericParameters() ? element : null;
                 if (byrefOwner == null && (type.IsValueType || type.Type is not

@@ -43,9 +43,9 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 || instruction.Op1Kind==Arm64OperandKind.Register && Width(instruction.Op1Reg)==width ? width : 0;
         var arity=(instruction.Mnemonic,opcode) switch
         {
-            (Arm64Mnemonic.FADD,OpCode.Add) or (Arm64Mnemonic.FSUB,OpCode.Subtract)
+            (Arm64Mnemonic.FADD,OpCode.Add) or (Arm64Mnemonic.FSUB,OpCode.Subtract) or (Arm64Mnemonic.FABD,OpCode.Subtract)
                 or (Arm64Mnemonic.FMUL,OpCode.Multiply) or (Arm64Mnemonic.FDIV,OpCode.Divide) => 3,
-            (Arm64Mnemonic.FNEG,OpCode.Negate) or (Arm64Mnemonic.FABS,OpCode.Absolute) => 2,
+            (Arm64Mnemonic.FNEG,OpCode.Negate) or (Arm64Mnemonic.FABS,OpCode.Absolute) or (Arm64Mnemonic.FABD,OpCode.Absolute) => 2,
             _ => 0,
         };
         if(arity==0 || instruction.Op1Kind!=Arm64OperandKind.Register || Width(instruction.Op1Reg)!=width)return 0;
@@ -62,6 +62,9 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
 
     private static Immediate Imm(long value) => new(value);
     private static Immediate Imm(ulong value) => new(unchecked((long)value));
+
+    // (BDSP fork) System.Math methods the rounding lifts call, per application
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ApplicationAnalysisContext, string), MethodAnalysisContext?> MathMethods = new();
 
     private static string NormalizeRegister(Arm64Register reg) => reg switch
     {
@@ -177,23 +180,29 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
 
             if (startOfNextFunction > 0)
             {
-                var startRaw = (int)binary.MapVirtualAddressToRaw(pointer);
-                if (startRaw > 0 && startRaw + count <= binary.RawLength)
-                    return new BinarySlice(binary, startRaw, count);
+                // (BDSP harness: a method pointer outside every segment - one near the end of .text - must not throw)
+                if (binary.TryMapVirtualAddressToRaw(pointer, out var startRaw64))
+                {
+                    var startRaw = (int)startRaw64;
+                    if (startRaw > 0 && startRaw + count <= binary.RawLength)
+                        return new BinarySlice(binary, startRaw, count);
+                }
             }
         }
 
         var result = NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(context.AppContext, pointer);
         var lastInsn = result.LastValid();
 
-        var start = (int)binary.MapVirtualAddressToRaw(pointer);
+        if (!binary.TryMapVirtualAddressToRaw(pointer, out var start64) || !binary.TryMapVirtualAddressToRaw(lastInsn.Address, out var lastInsnRaw64))
+            return new BinarySlice(binary, 0, 0);
+        var start = (int)start64;
         // Map the last instruction (always within segment) and add 4 (ARM64 instruction size).
         // This avoids mapping endVa which may land exactly at a segment boundary gap.
-        var end = (int)binary.MapVirtualAddressToRaw(lastInsn.Address) + 4;
+        var end = (int)lastInsnRaw64 + 4;
 
         //Sanity check
-        if (start < 0 || end < 0 || start >= binary.RawLength || end >= binary.RawLength)
-            throw new Exception($"Failed to map virtual address 0x{context.UnderlyingPointer:X} to raw address for method {context!.DeclaringType?.FullName}/{context.Name} - start: 0x{start:X}, end: 0x{end:X} are out of bounds for length {binary.RawLength}.");
+        if (start < 0 || end < 0 || start >= binary.RawLength || end >= binary.RawLength || end < start)
+            return new BinarySlice(binary, 0, 0);
 
         return new BinarySlice(binary, start, end - start);
     }
@@ -335,12 +344,40 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         var addresses = new List<ulong>();
         var internalAddresses = insns.Select(instruction => instruction.Address).ToHashSet();
 
+        // (BDSP 2026-11-30) native try/catch: pads rewritten, span entries marked - NativeTryRegions
+        var tryPlan = Cpp2IL.Core.Analysis.NativeTryRegions.Enabled
+            ? Cpp2IL.Core.Analysis.NativeTryRegions.Build(context, insns, NormalizeRegister) : null;
+        context.NativeTryRegions = tryPlan?.Regions;
+        var markers = new HashSet<Instruction>();
+        void EmitPlanned(List<Instruction> planned, ulong address)
+        {
+            foreach (var p in planned)
+            {
+                p.Index = instructions.Count;
+                instructions.Add(p);
+                addresses.Add(address);
+                if (p.OpCode != OpCode.Nop) markers.Add(p);
+            }
+        }
+
         var tables = new Dictionary<int, Arm64JumpTableRecovery.Table>();
-        if (context.AppContext.Binary is LibCpp2IL.Elf.ElfFile elf)
-            foreach(var table in Arm64JumpTableRecovery.RecognizeAll(insns,elf.ReadOnlyMappedData))
+        Func<ulong,int,byte[]?>? readOnlyData = context.AppContext.Binary switch
+        {
+            LibCpp2IL.Elf.ElfFile elf => elf.ReadOnlyMappedData,
+            // (BDSP fork) the Switch NSO had no table recovery at all: every switch stayed an indirect jump
+            LibCpp2IL.NintendoSwitch.NsoFile nso => nso.ReadOnlyMappedData,
+            _ => null,
+        };
+        if (readOnlyData != null)
+            foreach(var table in Arm64JumpTableRecovery.RecognizeAll(insns,readOnlyData))
                 tables[table.LoadIndex]=table;
         for (var i = 0; i < insns.Count; i++)
         {
+            if (tryPlan != null)
+            {
+                if (tryPlan.Prefix.TryGetValue(insns[i].Address, out var prefix)) EmitPlanned(prefix, insns[i].Address);
+                if (tryPlan.Replace.TryGetValue(insns[i].Address, out var replacement)) { EmitPlanned(replacement, insns[i].Address); continue; }
+            }
             if (!tables.TryGetValue(i, out var table))
             {
                 if (Cpp2IL.Core.Analysis.Arm64InternalContinuationRecovery.For(context, insns[i], internalAddresses) is { } continuation)
@@ -403,6 +440,9 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             instruction.SetOperand(0, targetInstruction);
         }
 
+        for (var i = 0; i < instructions.Count && i < addresses.Count; i++)
+            instructions[i].NativeAddress = markers.Contains(instructions[i]) ? 0 : addresses[i];
+
         adrpOffsets.Clear();
         return instructions;
     }
@@ -410,6 +450,36 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
     private void ConvertInstructionStatement(Arm64Instruction instruction, List<Instruction> instructions, List<ulong> addresses, MethodAnalysisContext context)
     {
         var address = instruction.Address;
+
+        // An extended register operand: the low byte/halfword/word, zero- or sign-extended to the operation's width, then shifted
+        // left by the immediate (0..4). UXTX/SXTX (and LSL written as an extend) leave the value as it is.
+        IOperand ExtendRegister(ulong address, Arm64ExtendType extend, IOperand value, bool wide, long amount)
+        {
+            var t = context.AppContext.SystemTypes;
+            var (narrowType, signed) = extend switch
+            {
+                Arm64ExtendType.UXTB => (t.SystemByteType, false), Arm64ExtendType.UXTH => (t.SystemUInt16Type, false),
+                Arm64ExtendType.UXTW => (t.SystemUInt32Type, false), Arm64ExtendType.SXTB => (t.SystemSByteType, true),
+                Arm64ExtendType.SXTH => (t.SystemInt16Type, true), Arm64ExtendType.SXTW => (t.SystemInt32Type, true),
+                _ => ((TypeAnalysisContext?)null, false),
+            };
+            if (narrowType != null)
+            {
+                var wideType = wide ? (signed ? t.SystemInt64Type : t.SystemUInt64Type) : (signed ? t.SystemInt32Type : t.SystemUInt32Type);
+                var narrow = new Register(null, "ARITH_NARROW");
+                var extended = new Register(null, "ARITH_EXTEND");
+                Add(address, OpCode.NumericConvert, narrow, narrowType, narrowType, value);
+                Add(address, OpCode.NumericConvert, extended, wideType, narrowType, narrow);
+                value = extended;
+            }
+            if (amount != 0)
+            {
+                var shifted = new Register(null, "ARITH_SHIFT");
+                Add(address, OpCode.ShiftLeft, shifted, value, Imm(amount));
+                value = shifted;
+            }
+            return value;
+        }
 
         Instruction Add(ulong address, OpCode opCode, params List<IOperand> operands)
         {
@@ -479,6 +549,40 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 call.NativeDirectCallTarget = target;
                 call.AddOperands(CallingConventions.ResolveForManaged(ctx));
             }
+            else if (Cpp2IL.Core.Analysis.NativeImportRecovery.For(context.AppContext, target) is { } import)
+            {
+                // (BDSP fork) a C library import (CPP2IL_NATIVE_IMPORTS): the managed call its source made, with that method's own
+                // return / argument registers (a double comes back in V0, not X0); fmod / fmodf as a float Modulo. No
+                // NativeDirectCallTarget: the managed method is not at that address.
+                if (import.Managed is { } managed)
+                {
+                    var types = context.AppContext.SystemTypes;
+                    var arguments = CallingConventions.ResolveForManaged(managed).ToList();
+                    var returned = CallingConventions.ReturnRegister(managed);
+                    if (import.Single)
+                    {
+                        // sinf(S0) = (float)Math.Sin((double)S0): widen each float argument, narrow the result back into S0
+                        for (var n = 0; n < managed.Parameters.Count; n++)
+                        {
+                            var widened = new Register(null, "IMPORT_ARG" + n);
+                            Add(address, OpCode.NumericConvert, widened, types.SystemDoubleType, types.SystemSingleType, arguments[n]);
+                            arguments[n] = widened;
+                        }
+                        var result = new Register(null, "IMPORT_RESULT");
+                        Add(address, OpCode.Call, managed, result).AddOperands(arguments);
+                        Add(address, OpCode.NumericConvert, returned, types.SystemSingleType, types.SystemDoubleType, result);
+                    }
+                    else
+                        Add(address, OpCode.Call, managed, returned).AddOperands(arguments);
+                }
+                else
+                {
+                    var proxy = import.ModuloProxy!;
+                    var registers = CallingConventions.ResolveForManaged(proxy).ToList();
+                    Add(address, OpCode.Modulo, CallingConventions.ReturnRegister(proxy), registers[0], registers[1])
+                        .NativeFloatingPointSize = import.Single ? 4 : 8;
+                }
+            }
             else
             {
                 // Not a managed method, so we don't know its signature, preserve all argument registers
@@ -497,11 +601,22 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 Add(address, OpCode.Return, CallingConventions.ReturnRegister(context));
         }
 
+        // (BDSP fork) a pre-indexed access through an ordinary base - `str x19, [x0, #0x18]!` before a write barrier - is lifted
+        // as the access at [base + offset] FIRST, then base += offset: the same address and the same final base, but the access
+        // keeps its field-shaped [typed base + offset] operand, which field resolution recognises (the split Add + [base] form
+        // left every barriered reference store - statics and instance fields - an unresolved raw memory store). Not for the stack
+        // pointer (ShiftStack bookkeeping) nor when a transfer register is the base itself (architecturally unpredictable).
+        bool PreIndexAfterAccess() => instruction.MemIndexMode == Arm64MemoryIndexMode.PreIndex
+            && instruction.MemBase != Arm64Register.INVALID && !IsReg31(instruction.MemBase)
+            && NormalizeRegister(instruction.Op0Reg) != NormalizeRegister(instruction.MemBase)
+            && (instruction.Op1Kind != Arm64OperandKind.Register || NormalizeRegister(instruction.Op1Reg) != NormalizeRegister(instruction.MemBase));
+
         // for pre/post indexed accesses, apply the base register update on the correct side of the access
         void EmitWriteback(bool beforeAccess)
         {
-            var isPre = instruction.MemIndexMode == Arm64MemoryIndexMode.PreIndex;
-            var isPost = instruction.MemIndexMode == Arm64MemoryIndexMode.PostIndex;
+            var isPre = instruction.MemIndexMode == Arm64MemoryIndexMode.PreIndex && !PreIndexAfterAccess();
+            var isPost = instruction.MemIndexMode == Arm64MemoryIndexMode.PostIndex
+                         || instruction.MemIndexMode == Arm64MemoryIndexMode.PreIndex && PreIndexAfterAccess();
 
             if (!(beforeAccess ? isPre : isPost))
                 return;
@@ -520,7 +635,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         {
             var baseReg = instruction.MemBase;
             // writeback modes apply the offset to the base register itself, the access is at [base]
-            var offset = (instruction.MemIndexMode == Arm64MemoryIndexMode.Offset ? instruction.MemOffset : 0) + extraOffset;
+            var offset = (instruction.MemIndexMode == Arm64MemoryIndexMode.Offset || PreIndexAfterAccess() ? instruction.MemOffset : 0) + extraOffset;
 
             if (baseReg == Arm64Register.INVALID)
                 return new MemoryOperand(addend: offset);
@@ -574,6 +689,40 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             Add(address, OpCode.Xor, temp3, op0, temp1);
             Add(address, OpCode.And, temp4, temp2, temp3);
             Add(address, OpCode.CheckLess, flagV, temp4, Imm(0)).NativeComparisonSize=flagDifference.NativeArithmeticSize;
+        }
+
+        TypeAnalysisContext? ScalarFloat(Arm64Register register) => register switch
+        {
+            >= Arm64Register.S0 and <= Arm64Register.S31 => context.AppContext.SystemTypes.SystemSingleType,
+            >= Arm64Register.D0 and <= Arm64Register.D31 => context.AppContext.SystemTypes.SystemDoubleType,
+            _ => null
+        };
+
+        // System.Math.<name>(double) exactly - no overload needing an implicit conversion
+        MethodAnalysisContext? MathMethod(string name)
+        {
+            var types = context.AppContext.SystemTypes;
+            return MathMethods.GetOrAdd((context.AppContext, name), key =>
+                types.SystemDoubleType.DeclaringAssembly.GetTypeByFullName("System.Math")?.Methods.FirstOrDefault(m =>
+                    m.IsStatic && m.Name == key.Item2 && m.Parameters.Count == 1
+                    && ReferenceEquals(m.Parameters[0].ParameterType, types.SystemDoubleType)
+                    && ReferenceEquals(m.ReturnType, types.SystemDoubleType)));
+        }
+
+        (TypeAnalysisContext Target, TypeAnalysisContext Source, MethodAnalysisContext Math)? RoundedConversion(Arm64Instruction i)
+        {
+            var types = context.AppContext.SystemTypes;
+            var unsigned = i.Mnemonic is Arm64Mnemonic.FCVTMU or Arm64Mnemonic.FCVTPU or Arm64Mnemonic.FCVTNU;
+            TypeAnalysisContext? target = i.Op0Reg switch
+            {
+                >= Arm64Register.W0 and <= Arm64Register.W30 => unsigned ? types.SystemUInt32Type : types.SystemInt32Type,
+                >= Arm64Register.X0 and <= Arm64Register.X30 => unsigned ? types.SystemUInt64Type : types.SystemInt64Type,
+                _ => null
+            };
+            var source = ScalarFloat(i.Op1Reg);
+            var math = MathMethod(i.Mnemonic is Arm64Mnemonic.FCVTMS or Arm64Mnemonic.FCVTMU ? "Floor"
+                : i.Mnemonic is Arm64Mnemonic.FCVTPS or Arm64Mnemonic.FCVTPU ? "Ceiling" : "Round");
+            return target == null || source == null || math == null ? null : (target, source, math);
         }
 
         void EmitResultFlags(IOperand result)
@@ -665,6 +814,13 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     break;
                 }
                 var copied = Add(address, OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                if (instruction.Mnemonic == Arm64Mnemonic.FMOV && instruction.Op1Kind == Arm64OperandKind.Register)
+                {
+                    if (instruction.Op0Reg is >= Arm64Register.S0 and <= Arm64Register.S31 && instruction.Op1Reg is >= Arm64Register.W0 and <= Arm64Register.W31)
+                        copied.NativeBitCast = 4;
+                    else if (instruction.Op0Reg is >= Arm64Register.D0 and <= Arm64Register.D31 && instruction.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X31)
+                        copied.NativeBitCast = 8;
+                }
                 if (instruction.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ
                     && copied.Operands[1] is Immediate { Value: 0 }
                     && (instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30
@@ -688,6 +844,58 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         Add(address,lowered.OpCode,lowered.Operands.ToList()).NativeIntegerSourceView=lowered.NativeIntegerSourceView;
                 else Add(address,OpCode.Invalid,new StringLiteral("Unsupported integer extension: "+instruction));
                 break;
+            // (BDSP fork) conversions and roundings with a rounding mode CIL has no opcode for: through System.Math over doubles.
+            // float -> double is exact, Floor/Ceiling/Truncate/Round(ties-to-even)/Sqrt of the double then give the same value
+            // the native single-precision instruction does (an integral float is exact in double; sqrt is correctly rounded
+            // and double carries more than twice float's precision). FCVTA*/FRINTA (ties away) and others stay gaps.
+            case Arm64Mnemonic.FCVTMS or Arm64Mnemonic.FCVTMU or Arm64Mnemonic.FCVTPS or Arm64Mnemonic.FCVTPU
+                or Arm64Mnemonic.FCVTNS or Arm64Mnemonic.FCVTNU
+                when instruction.Op0Kind == Arm64OperandKind.Register && instruction.Op1Kind == Arm64OperandKind.Register
+                     && instruction.Op2Kind == default && !IsReg31(instruction.Op0Reg)
+                     && RoundedConversion(instruction) is { } rounded:
+                {
+                    var input = ConvertOperand(instruction, 1);
+                    if (ReferenceEquals(rounded.Source, context.AppContext.SystemTypes.SystemSingleType))
+                    {
+                        var widened = new Register(null, "ROUND_IN");
+                        Add(address, OpCode.NumericConvert, widened, context.AppContext.SystemTypes.SystemDoubleType, rounded.Source, input);
+                        input = widened;
+                    }
+                    var result = new Register(null, "ROUND_OUT");
+                    Add(address, OpCode.Call, rounded.Math, result, input);
+                    Add(address, OpCode.NumericConvert, ConvertOperand(instruction, 0), rounded.Target,
+                        context.AppContext.SystemTypes.SystemDoubleType, result);
+                    break;
+                }
+            case Arm64Mnemonic.FRINTM or Arm64Mnemonic.FRINTP or Arm64Mnemonic.FRINTN or Arm64Mnemonic.FRINTZ or Arm64Mnemonic.FSQRT
+                when instruction.Op0Kind == Arm64OperandKind.Register && instruction.Op1Kind == Arm64OperandKind.Register
+                     && instruction.Op2Kind == default && ScalarFloat(instruction.Op0Reg) is { } floatType
+                     && ReferenceEquals(ScalarFloat(instruction.Op1Reg), floatType)
+                     && MathMethod(instruction.Mnemonic switch
+                     {
+                         Arm64Mnemonic.FRINTM => "Floor", Arm64Mnemonic.FRINTP => "Ceiling", Arm64Mnemonic.FRINTN => "Round",
+                         Arm64Mnemonic.FRINTZ => "Truncate", _ => "Sqrt",
+                     }) is { } math:
+                {
+                    var types = context.AppContext.SystemTypes;
+                    var input = ConvertOperand(instruction, 1);
+                    var single = ReferenceEquals(floatType, types.SystemSingleType);
+                    if (single)
+                    {
+                        var widened = new Register(null, "ROUND_IN");
+                        Add(address, OpCode.NumericConvert, widened, types.SystemDoubleType, types.SystemSingleType, input);
+                        input = widened;
+                    }
+                    if (single)
+                    {
+                        var result = new Register(null, "ROUND_OUT");
+                        Add(address, OpCode.Call, math, result, input);
+                        Add(address, OpCode.NumericConvert, ConvertOperand(instruction, 0), types.SystemSingleType, types.SystemDoubleType, result);
+                    }
+                    else
+                        Add(address, OpCode.Call, math, ConvertOperand(instruction, 0), input);
+                    break;
+                }
             // A numeric conversion is not a copy and must survive propagation.
             case Arm64Mnemonic.FCVT:
             case Arm64Mnemonic.FCVTZS:
@@ -904,6 +1112,15 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                             src2 = shifted;
                         }
                     }
+                    // (BDSP 2026-11-30) byte / halfword extended registers (add w8, w9, w10, uxth #1)
+                    else if (instruction.Op2Kind == Arm64OperandKind.Register
+                        && instruction.FinalOpExtendType is Arm64ExtendType.UXTB or Arm64ExtendType.UXTH
+                            or Arm64ExtendType.SXTB or Arm64ExtendType.SXTH)
+                    {
+                        src2 = ExtendRegister(address, instruction.FinalOpExtendType, src2,
+                            instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31,
+                            instruction.Op3Kind == Arm64OperandKind.Immediate ? instruction.Op3Imm : 0);
+                    }
                     // The decoder stores a shifted register's modifier separately from Op2.
                     // ADD x8,x8,x9,LSL #4 must not become ADD x8,x8,x9.
                     else if (instruction.Op2Kind == Arm64OperandKind.Register
@@ -919,12 +1136,25 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     // a discarded result means this is only about the flags
                     var dest = IsReg31(instruction.Op0Reg) ? new Register(null, "TEMP") : ConvertOperand(instruction, 0);
 
+                    // (BDSP fork) SUBS's flags are those of its INPUTS (op1 - op2). When the destination is also a source -
+                    // `subs w8, w8, #1; b.lt` - computing them after the subtraction read the overwritten register, so the
+                    // test became (count - 1) < 1 instead of count < 1 (EnvironmentController.IsActiveController, dual run).
+                    // Compute them first then; the flags never depend on the destination.
+                    var overwritesSource = !IsReg31(instruction.Op0Reg)
+                        && (NormalizeRegister(instruction.Op0Reg) == NormalizeRegister(instruction.Op1Reg)
+                            || instruction.Op2Kind == Arm64OperandKind.Register && NormalizeRegister(instruction.Op0Reg) == NormalizeRegister(instruction.Op2Reg));
+                    if (setsFlags && isSubtract && overwritesSource)
+                        EmitCompareFlags(src1, src2);
+
                     Add(address, isSubtract ? OpCode.Subtract : OpCode.Add, dest, src1, src2);
 
                     if (setsFlags)
                     {
                         if (isSubtract)
-                            EmitCompareFlags(src1, src2);
+                        {
+                            if (!overwritesSource)
+                                EmitCompareFlags(src1, src2);
+                        }
                         else
                             EmitResultFlags(dest);
                     }
@@ -943,6 +1173,31 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                             lifted.NativeIntegerSourceView = operation.NativeIntegerSourceView;
                         }
                         right = shiftedComparison.Operand;
+                    }
+                    else if (instruction.Op1Kind == Arm64OperandKind.Register && instruction.FinalOpExtendType == Arm64ExtendType.NONE
+                        && instruction.FinalOpShiftType == Arm64ShiftType.LSL)
+                    {
+                        // (BDSP 2026-11-30) `cmp x1, x2, lsl #5`: the shifted-compare lowering covers LSR/ASR only, and this fell through
+                        // to a plain `cmp x1, x2`, dropping the shift (found probing our Disarm with the encodings of the IIIImmmyyy/Disarm
+                        // decoder audit). Disarm keeps the amount on Op3 with Op2 None for the CMP alias.
+                        var retained = instruction.Op2Kind == default && instruction.Op3Kind == Arm64OperandKind.Immediate;
+                        var amount = retained ? instruction.Op3Imm : instruction.Op2Kind == Arm64OperandKind.Immediate ? instruction.Op2Imm : 0;
+                        if (amount != 0)
+                        {
+                            var shifted = new Register(null, "ARITH_SHIFT");
+                            Add(address, OpCode.ShiftLeft, shifted, right, Imm(amount));
+                            right = shifted;
+                        }
+                    }
+                    else if (instruction.Op1Kind == Arm64OperandKind.Register && instruction.FinalOpExtendType != Arm64ExtendType.NONE)
+                    {
+                        // (BDSP 2026-11-30) an extended-register compare: `cmp w11, w19, uxth` tests the table entry against
+                        // (ushort)w19, `cmp x21, w9, sxtw` against (long)(int)w9. Ignoring the extension made tables.IsMatchEncoreFail
+                        // (65536) miss entry 0 and GetMentalSickID(0xFFFFFFFF) index -1 (native oracle, player check).
+                        var retained = instruction.Op2Kind == default && instruction.Op3Kind == Arm64OperandKind.Immediate;
+                        var amount = retained ? instruction.Op3Imm : instruction.Op2Kind == Arm64OperandKind.Immediate ? instruction.Op2Imm : 0;
+                        right = ExtendRegister(address, instruction.FinalOpExtendType, right,
+                            instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31, amount);
                     }
                     EmitCompareFlags(ConvertOperand(instruction, 0), right);
                     break;
@@ -1182,7 +1437,9 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     var regSize = instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31 ? 64 : 32;
                     var temp = new Register(null, "TEMP");
                     var temp2 = new Register(null, "TEMP2");
-                    Add(address, OpCode.ShiftRight, temp, ConvertOperand(instruction, 2), Imm(lsb));
+                    // (BDSP fork) the bits of rm shifted down are zero-filled: a logical shift (ROR #n is EXTR rn, rn, #n; an
+                    // arithmetic shift smeared the sign bit, so RotL(int.MinValue) gave -16 instead of 16 - corpus fuzz)
+                    Add(address, OpCode.ShiftRightUnsigned, temp, ConvertOperand(instruction, 2), Imm(lsb));
                     Add(address, OpCode.ShiftLeft, temp2, ConvertOperand(instruction, 1), Imm(regSize - lsb));
                     Add(address, OpCode.Or, dest, temp, temp2);
                     break;
@@ -1190,13 +1447,27 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             case Arm64Mnemonic.SDIV:
             case Arm64Mnemonic.UDIV:
             case Arm64Mnemonic.FDIV:
-                Add(address, OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
-                break;
+                {
+                    var divide = Add(address, OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
+                    // (BDSP fork) the native division's own semantics travel with it: UDIV is unsigned (div.un), and an integer
+                    // division never traps - x / 0 = 0, MIN / -1 = MIN (IlGenerator emits that; IL2CPP adds no checks by default)
+                    divide.UnsignedComparison = instruction.Mnemonic == Arm64Mnemonic.UDIV;
+                    divide.NativeArithmeticSize = instruction.Mnemonic == Arm64Mnemonic.FDIV ? 0
+                        : instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 ? 8 : 4;
+                    break;
+                }
             case Arm64Mnemonic.FADD:
                 Add(address, OpCode.Add, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
                 break;
             case Arm64Mnemonic.FSUB:
                 Add(address, OpCode.Subtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
+                break;
+            // (BDSP fork) FABD d, n, m = |n - m| (scalar only)
+            case Arm64Mnemonic.FABD:
+                if(ScalarFloatingPointWidth(instruction,OpCode.Subtract)==0)
+                {Add(address,OpCode.NotImplemented,new StringLiteral("Unsupported non-scalar FABD"));break;}
+                Add(address, OpCode.Subtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
+                Add(address, OpCode.Absolute, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
                 break;
             case Arm64Mnemonic.BL:
                 AddCallAt(instruction.BranchTarget);

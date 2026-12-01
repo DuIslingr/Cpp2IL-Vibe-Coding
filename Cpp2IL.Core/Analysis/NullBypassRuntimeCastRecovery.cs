@@ -16,8 +16,7 @@ public static class NullBypassRuntimeCastRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if(method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
-            || method.AppContext.Binary.PointerSizeBytes!=8 || method.AppContext.UnityVersion.Major!=2018
-            || method.AppContext.UnityVersion.Minor!=4 || method.ControlFlowGraph is not { } graph)return 0;
+            || method.AppContext.Binary.PointerSizeBytes!=8 || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion) || method.ControlFlowGraph is not { } graph)return 0;
         var count=0;
         foreach(var block in graph.Blocks.ToArray())
             if(TryRecover(method,block,address=>InlineClassCastRecovery.IsMessageBuilder(method,address)))count++;

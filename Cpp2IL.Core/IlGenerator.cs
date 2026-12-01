@@ -183,8 +183,42 @@ public static class IlGenerator
                 throw new DecompilerException("ambiguous constructor allocation binding");
         }
 
-        foreach (var block in context.ControlFlowGraph!.Blocks)
+        // (BDSP 2026-11-30) native try regions: each try's blocks contiguous (span entry first), handlers after everything
+        var tryLayout = TryRegionLayout.Prepare(context);
+        var emissionOrder = new List<Block>();
+        var tryFirst = new Dictionary<Block, TryRegionLayout.Item>();
+        var tryLast = new Dictionary<Block, TryRegionLayout.Item>();
+        foreach (var candidate in context.ControlFlowGraph!.Blocks)
         {
+            if (tryLayout.IsHandler(candidate)) continue;
+            if (tryLayout.RegionOf(candidate) is not { } owner) { emissionOrder.Add(candidate); continue; }
+            if (tryFirst.ContainsValue(owner)) continue;
+            tryFirst[owner.Blocks[0]] = owner; tryLast[owner.Blocks[^1]] = owner;
+            emissionOrder.AddRange(owner.Blocks);
+        }
+        foreach (var item in tryLayout.Items) emissionOrder.Add(item.Handler);
+        var tryStartIndex = new Dictionary<TryRegionLayout.Item, int>();
+        var handlerStartIndex = new Dictionary<TryRegionLayout.Item, int>();
+        TryRegionLayout.Item? closing = null;
+
+        // (BDSP 2026-12-01) The entry block emits nothing; IL starts at the first emitted block. When that is not the entry's
+        // successor (a loop header laid out after the return: PlayerWork.GenerateUniqueId's do { Random.Range } while (r == 0)
+        // became "return default"), jump to it. Dropped below when it targets the very next instruction.
+        CilInstruction? entryBridge = null;
+        if (context.ControlFlowGraph.EntryBlock.Successors.Where(s => s != context.ControlFlowGraph.ExitBlock).ToList() is [var entrySuccessor])
+        {
+            entryBridge = definition.CilMethodBody!.Instructions.Add(CilOpCodes.Br, new CilInstructionLabel());
+            pendingBlockBranchFixups.Add((entryBridge, entrySuccessor));
+        }
+
+        foreach (var block in emissionOrder)
+        {
+            if (closing != null) { closing.TryEndMarker = definition.CilMethodBody!.Instructions.Add(CilOpCodes.Nop); closing = null; }
+            if (tryFirst.TryGetValue(block, out var opening)) tryStartIndex[opening] = definition.CilMethodBody!.Instructions.Count;
+            if (tryLast.TryGetValue(block, out var ending)) closing = ending;
+            if (tryLayout.Items.FirstOrDefault(i => ReferenceEquals(i.Handler, block)) is { } handled)
+                handlerStartIndex[handled] = definition.CilMethodBody!.Instructions.Count;
+
             if (block == context.ControlFlowGraph.EntryBlock || block == context.ControlFlowGraph.ExitBlock)
                 continue;
 
@@ -193,8 +227,9 @@ public static class IlGenerator
 
             foreach (var instruction in block.Instructions)
             {
-                var generated = absorbedConstructors.Contains(instruction)
+                var generated = absorbedConstructors.Contains(instruction) || tryLayout.IsMarker(instruction)
                     ? new List<CilInstruction> { definition.CilMethodBody!.Instructions.Add(CilOpCodes.Nop) }
+                    : tryLayout.CaughtBy(instruction) != null ? StoreCaughtException(instruction, definition, locals, writeLine)
                     : GenerateInstructions(instruction, context, definition, locals, writeLine);
                 instructionMap.Add(instruction, generated);
 
@@ -223,11 +258,16 @@ public static class IlGenerator
                 pendingBlockBranchFixups.Add((bridge, successor));
             }
         }
+        if (closing != null) closing.TryEndMarker = definition.CilMethodBody!.Instructions.Add(CilOpCodes.Nop);
+        foreach (var (item, index) in tryStartIndex) item.TryStart = definition.CilMethodBody!.Instructions[index];
+        foreach (var (item, index) in handlerStartIndex) item.HandlerStart = definition.CilMethodBody!.Instructions[index];
+
         // Set IL branch targets
         foreach (var kvp in instructionMap)
         {
             var instruction = kvp.Key;
             var il = kvp.Value;
+            if (tryLayout.IsMarker(instruction)) continue;
 
             if (instruction.OpCode == OpCode.Jump || instruction.OpCode == OpCode.ConditionalJump)
             {
@@ -268,6 +308,12 @@ public static class IlGenerator
 
             branchInstruction.Operand = new CilInstructionLabel(target);
         }
+        if (entryBridge != null && definition.CilMethodBody!.Instructions is var emitted && emitted.Count > 1
+            && ReferenceEquals(emitted[0], entryBridge)
+            && (entryBridge.Operand is not CilInstructionLabel { Instruction: { } first } || ReferenceEquals(first, emitted[1])))
+            emitted.RemoveAt(0);
+
+        tryLayout.Finish(context, definition, module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Exception"));
 
         // Add analysis warnings
         var instructions = body.Instructions;
@@ -338,6 +384,16 @@ public static class IlGenerator
                 return resolved;
         }
         return null;
+    }
+
+    // the native catch's `xN = wrapper->ex`: the handler starts with the exception on the stack
+    private static List<CilInstruction> StoreCaughtException(Instruction caught, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var all = method.CilMethodBody!.Instructions;
+        var before = all.Count;
+        StoreToOperand(caught.Operands[1], method, locals, writeLine);
+        return all.Skip(before).ToList();
     }
 
     private static List<CilInstruction> GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
@@ -414,6 +470,20 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Initobj, defaultValue.Type.ToTypeSignature().ToTypeDefOrRef());
                     break;
                 }
+                // (BDSP 2026-11-30) a zero store into a struct local (IL2CPP's memset of a foreach enumerator before its try, lifted
+                // as a scalar zero): the whole value, as initobj - an integer stloc into a struct local is invalid CIL
+                if (instruction.Operands is [LocalVariable zeroedLocal, Immediate { Value: 0 }]
+                    && zeroedLocal.Type is { IsValueType: true, IsEnumType: false } zeroedType
+                    && zeroedType.FullName is not ("System.Boolean" or "System.Char" or "System.SByte" or "System.Byte" or "System.Int16"
+                        or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Single"
+                        or "System.Double" or "System.IntPtr" or "System.UIntPtr")
+                    && !zeroedLocal.IsThis && ParameterFor(zeroedLocal, method) == null
+                    && locals.TryGetValue(zeroedLocal, out var zeroedStorage))
+                {
+                    instructions.Add(CilOpCodes.Ldloca, zeroedStorage);
+                    instructions.Add(CilOpCodes.Initobj, zeroedType.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
                 if (instruction.Operands[1] is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } }, Index: null, Scale: 0, Addend: 0 }
                     && instruction.NativeReadSize > 0
                     && instruction.NativeReadSize != (referent.IsValueType ? TypeSizes.UnboxedSize(referent, context.AppContext.Binary.PointerSizeBytes) : context.AppContext.Binary.PointerSizeBytes))
@@ -475,7 +545,29 @@ public static class IlGenerator
             case OpCode.Newobj:
                 // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
                 // If we can't, just fall back to an Ldnull.
-                if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
+                if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext inlinedBase, _, ..] }
+                    && instruction.Operands is [_, TypeAnalysisContext inlinedType]
+                    && Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(inlinedBase, inlinedType) == null
+                    && StrictAncestor(inlinedBase.DeclaringType, inlinedType))
+                {
+                    // (BDSP 2026-11-30) the allocated class's own constructor was INLINED: what follows the allocation is its body
+                    // (field initialisers, `new List<>()` into a field ...) and then only the BASE constructor's call (new
+                    // RequestItemPacket() -> stores + Object..ctor). Natively that is a zeroed allocation, the inlined body, the base
+                    // call - exactly GetUninitializedObject(typeof(T)), the same stores, and a plain `call Base::.ctor` (left as it is).
+                    var corLib = method.DeclaringModule!.CorLibTypeFactory.CorLibScope;
+                    var typeType = corLib.CreateTypeReference("System", "Type");
+                    var typeFromHandle = typeType.CreateMemberReference("GetTypeFromHandle", MethodSignature.CreateStatic(
+                        typeType.ToTypeSignature(false), [corLib.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+                    var uninitialized = corLib.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                        .CreateMemberReference("GetUninitializedObject", MethodSignature.CreateStatic(
+                            method.DeclaringModule!.CorLibTypeFactory.Object, [typeType.ToTypeSignature(false)]));
+                    instructions.Add(CilOpCodes.Ldtoken, inlinedType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Call, typeFromHandle);
+                    instructions.Add(CilOpCodes.Call, uninitialized);
+                    instructions.Add(CilOpCodes.Castclass, inlinedType.ToTypeSignature().ToTypeDefOrRef());
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                }
+                else if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
                 {
                     if (instruction.Operands is not [_, TypeAnalysisContext allocationType]
                         || Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(constructor, allocationType) is not { } boundConstructor)
@@ -745,12 +837,68 @@ public static class IlGenerator
                         && !TypeSizes.IsScalarValueType(t) && !t.HasAnyGenericParameters()))
                     throw new DecompilerException("Unresolved native aggregate comparison; scalar payload/getter proof required");
 
+                // (BDSP fork) a native integer division (SDIV/UDIV, marked by the lift): ARM never traps - x / 0 is 0 and, signed,
+                // MIN / -1 is MIN - and IL2CPP adds no divide-by-zero checks by default, so the game never throws here; CIL div does.
+                // Emit exactly the native result: b == 0 -> 0; signed b == -1 -> 0 - a (wraps for MIN); else div / div.un, all at
+                // the native width (W: 32-bit, X: 64-bit) and signedness. (a % b is MSUB over this quotient: a for b == 0, as native)
+                if (instruction is { OpCode: OpCode.Divide, NativeArithmeticSize: 4 or 8, Operands.Count: 3 }
+                    && IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) != 0)
+                {
+                    var types = context.AppContext.SystemTypes;
+                    var wide = instruction.NativeArithmeticSize == 8;
+                    var unsigned = instruction.UnsignedComparison;
+                    var nativeType = wide ? unsigned ? types.SystemUInt64Type : types.SystemInt64Type
+                        : unsigned ? types.SystemUInt32Type : types.SystemInt32Type;
+                    var divisor = instruction.Operands[2];
+                    var constant = divisor is Immediate immediateDivisor ? (long?)immediateDivisor.Value : null;
+                    void Zero() { if (wide) instructions.Add(CilOpCodes.Ldc_I8, 0L); else instructions.Add(CilOpCodes.Ldc_I4_0); }
+                    void Finish()
+                    {
+                        if (IntegralLoadConversion(new LocalVariable("nativeResult", new Register(null, "NATIVE_RESULT"), nativeType),
+                                DestinationType(instruction.Operands[0])) is { } divisionConversion)
+                            instructions.Add(divisionConversion);
+                        StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    }
+                    var end = new CilInstructionLabel();
+                    var divide = new CilInstructionLabel();
+                    if (constant is null or 0)
+                    {
+                        var nonzero = new CilInstructionLabel();
+                        LoadOperandCore(divisor, method, locals, writeLine, nativeType, coerceIntegral: true);
+                        instructions.Add(CilOpCodes.Brtrue, nonzero);
+                        Zero(); Finish();
+                        instructions.Add(CilOpCodes.Br, end);
+                        nonzero.Instruction = instructions.Add(CilOpCodes.Nop);
+                    }
+                    if (!unsigned && constant is null or -1)
+                    {
+                        LoadOperandCore(divisor, method, locals, writeLine, nativeType, coerceIntegral: true);
+                        if (wide) instructions.Add(CilOpCodes.Ldc_I8, -1L); else instructions.Add(CilOpCodes.Ldc_I4_M1);
+                        instructions.Add(CilOpCodes.Bne_Un, divide);
+                        Zero();
+                        LoadOperandCore(instruction.Operands[1], method, locals, writeLine, nativeType, coerceIntegral: true);
+                        instructions.Add(CilOpCodes.Sub);
+                        Finish();
+                        instructions.Add(CilOpCodes.Br, end);
+                    }
+                    divide.Instruction = instructions.Add(CilOpCodes.Nop);
+                    LoadOperandCore(instruction.Operands[1], method, locals, writeLine, nativeType, coerceIntegral: true);
+                    LoadOperandCore(divisor, method, locals, writeLine, nativeType, coerceIntegral: true);
+                    instructions.Add(unsigned ? CilOpCodes.Div_Un : CilOpCodes.Div);
+                    Finish();
+                    end.Instruction = instructions.Add(CilOpCodes.Nop);
+                    break;
+                }
+
                 // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
                 // operands are coerced to the (float) result type. A no-op when they already match.
                 var floatConversion = FloatArithmeticConversion(instruction);
                 var bitwiseType = instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor
-                    && DestinationType(instruction.Operands[0]) is { FullName: "System.Int32" or "System.UInt32" } resultType
+                    && DestinationType(instruction.Operands[0]) is { FullName: "System.Int32" or "System.UInt32"
+                        // (BDSP fork) a 64-bit result (UXTW as `x & 0xFFFFFFFF`) widens an I4 operand too
+                        or "System.Int64" or "System.UInt64" } resultType
                     ? resultType : null;
+                var wideBitwise = bitwiseType?.FullName is "System.Int64" or "System.UInt64";
                 var integralArithmeticType = instruction.OpCode is OpCode.Add or OpCode.Subtract
                     or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                     && DestinationType(instruction.Operands[0]) is { FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" } integralResult
@@ -766,7 +914,7 @@ public static class IlGenerator
                     LoadNativeArithmeticOperand(instruction,instruction.Operands[1],context,method,locals,writeLine);
                 else LoadOperandCore(instruction.Operands[1], method, locals, writeLine,
                     comparison ? comparisonType ?? DestinationType(instruction.Operands[2]) : nativeArithmeticType ?? integralArithmeticType ?? bitwiseType,
-                    coerceIntegral:comparison || nativeArithmeticType!=null);
+                    coerceIntegral:comparison || nativeArithmeticType!=null || wideBitwise);
                 if (EnumArithmeticConversion(instruction.Operands[1], integralArithmeticType ?? bitwiseType) is { } enumConv1)
                     instructions.Add(enumConv1);
                 if (floatConversion is { } conv1)
@@ -775,7 +923,7 @@ public static class IlGenerator
                     LoadNativeArithmeticOperand(instruction,instruction.Operands[2],context,method,locals,writeLine);
                 else LoadOperandCore(instruction.Operands[2], method, locals, writeLine,
                     comparison ? comparisonType ?? DestinationType(instruction.Operands[1]) : nativeArithmeticType ?? integralArithmeticType ?? bitwiseType,
-                    coerceIntegral:comparison || nativeArithmeticType!=null);
+                    coerceIntegral:comparison || nativeArithmeticType!=null || wideBitwise);
                 if (EnumArithmeticConversion(instruction.Operands[2], integralArithmeticType ?? bitwiseType) is { } enumConv2)
                     instructions.Add(enumConv2);
                 if (floatConversion is { } conv2)
@@ -997,6 +1145,12 @@ public static class IlGenerator
     {
         var a=DestinationType(instruction.Operands[1]);var b=DestinationType(instruction.Operands[2]);
         if(a?.IsEnumType==true)a=a.EnumUnderlyingType;if(b?.IsEnumType==true)b=b.EnumUnderlyingType;
+        // (BDSP fork) A native W comparison (cmp w, ...) reads only the low four bytes even
+        // when an operand was typed as a 64-bit register value (a packed struct lane, a
+        // zero-extended load): compare at 32 bits with the native signedness, not at 64.
+        if(instruction.NativeComparisonSize==4 && (IntegralStackWidth(a?.FullName)==8 || IntegralStackWidth(b?.FullName)==8)
+            && (a ?? b)?.AppContext.SystemTypes is {} system)
+            return instruction.UnsignedComparison ? system.SystemUInt32Type : system.SystemInt32Type;
         // Widen the I4 side; never independently swap/narrow the two stack
         // widths or truncate an I8 index just to compare against an I4 length.
         return (IntegralStackWidth(a?.FullName),IntegralStackWidth(b?.FullName)) switch
@@ -1048,6 +1202,13 @@ public static class IlGenerator
 
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
+        // (BDSP) an unmanaged pointer's null is the native integer 0, not an object reference
+        if (expectedType is PointerTypeAnalysisContext && IsZeroConstant(operand))
+        {
+            instructions.Add(CilOpCodes.Ldc_I4_0);
+            instructions.Add(CilOpCodes.Conv_U);
+            return;
+        }
         if (expectedType is { IsValueType: false } && IsZeroConstant(operand))
         {
             instructions.Add(CilOpCodes.Ldnull);
@@ -1079,6 +1240,53 @@ public static class IlGenerator
             case FloatLiteral f:
                 instructions.Add(CilOpCodes.Ldc_R4, f.Value);
                 break;
+            case ConstantTable table:
+            {
+                var system = method.DeclaringModule!.CorLibTypeFactory;
+                LoadOperand(table.Index, method, locals, writeLine, null);
+                // the index on the stack as an int32 for `switch` (a 64-bit index: conv.i4 - the native bound check keeps it small)
+                if (table.Index is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr" }
+                    or Immediate) instructions.Add(CilOpCodes.Conv_I4);
+                var end = new CilInstructionLabel();
+                var cases = table.Values.Select(_ => (ICilLabel)new CilInstructionLabel()).ToList();
+                instructions.Add(CilOpCodes.Switch, cases);
+                if (table.Float) instructions.Add(CilOpCodes.Ldc_R4, 0f); else instructions.Add(CilOpCodes.Ldc_I4_0);
+                instructions.Add(CilOpCodes.Br, end);
+                for (var k = 0; k < table.Values.Length; k++)
+                {
+                    var first = table.Float
+                        ? instructions.Add(CilOpCodes.Ldc_R4, System.BitConverter.Int32BitsToSingle(unchecked((int)table.Values[k])))
+                        : instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)table.Values[k]));
+                    ((CilInstructionLabel)cases[k]).Instruction = first;
+                    instructions.Add(CilOpCodes.Br, end);
+                }
+                end.Instruction = instructions.Add(CilOpCodes.Nop);
+                break;
+            }
+            case PinnedArrayAddress pinned:
+            {
+                var element = pinned.ElementType.ToTypeSignature();
+                var pin = new CilLocalVariable(new PinnedTypeSignature(new ByReferenceTypeSignature(element)));
+                method.CilMethodBody!.LocalVariables.Add(pin);
+                // native computes array+0x20 even for a null/empty array (the caller's ternary drops it): ldelema would throw
+                var toNull = new CilInstructionLabel(); var done = new CilInstructionLabel();
+                LoadLocal(pinned.Array, method, locals);
+                instructions.Add(CilOpCodes.Brfalse, toNull);
+                LoadLocal(pinned.Array, method, locals);
+                instructions.Add(CilOpCodes.Ldlen);
+                instructions.Add(CilOpCodes.Brfalse, toNull);
+                LoadLocal(pinned.Array, method, locals);
+                instructions.Add(CilOpCodes.Ldc_I4_0);
+                instructions.Add(CilOpCodes.Ldelema, element.ToTypeDefOrRef());
+                instructions.Add(CilOpCodes.Stloc, pin);
+                instructions.Add(CilOpCodes.Ldloc, pin);
+                instructions.Add(CilOpCodes.Conv_U);
+                instructions.Add(CilOpCodes.Br, done);
+                toNull.Instruction = instructions.Add(CilOpCodes.Ldc_I4_0);
+                instructions.Add(CilOpCodes.Conv_U);
+                done.Instruction = instructions.Add(CilOpCodes.Nop);
+                break;
+            }
             case DefaultStructValue value:
                 var initialized=new CilLocalVariable(value.Type.ToTypeSignature());
                 method.CilMethodBody!.LocalVariables.Add(initialized);
@@ -1136,7 +1344,7 @@ public static class IlGenerator
                 break;
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2)
+                    && memory.Base is LocalVariable local2 && !NativePointer(local2))
                 {
                     LoadLocal(local2, method, locals);
 
@@ -1453,7 +1661,7 @@ public static class IlGenerator
 
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2)
+                    && memory.Base is LocalVariable local2 && !NativePointer(local2))
                 {
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
                     {
@@ -1483,5 +1691,23 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Pop);
                 break;
         }
+    }
+
+    // (BDSP 2026-11-30) [p+0] through a native pointer is a read/write of the memory it points at, never of the local: emitting
+    // the local itself (the stack-slot convention below) silently dropped the dereference - Pml.PokePara.Encoder.Encode copied and
+    // overwrote the pointer instead of XORing the data. Until loads/stores through pointers are emitted (ldind/stind by width),
+    // they stay unmanaged markers: the method is refused, not spliced wrong.
+    private static bool NativePointer(LocalVariable local)
+        => local.Type is PointerTypeAnalysisContext
+           || local.Type?.FullName is "System.Void*" or "System.IntPtr" or "System.UIntPtr";
+
+    // a class strictly above `type` in its base chain (not the type itself, never a value type or interface)
+    private static bool StrictAncestor(TypeAnalysisContext? ancestor, TypeAnalysisContext type)
+    {
+        if (ancestor == null || type.IsValueType || type.IsInterface || ancestor.IsInterface) return false;
+        var current = type.BaseType;
+        for (var depth = 0; current != null && depth < 32; depth++, current = current.BaseType)
+            if (Cpp2IL.Core.Analysis.TrivialConstructorRecovery.SameType(current, ancestor) || ReferenceEquals(current, ancestor)) return true;
+        return false;
     }
 }

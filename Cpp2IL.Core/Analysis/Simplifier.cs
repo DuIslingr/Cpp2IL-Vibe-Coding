@@ -206,7 +206,7 @@ public static class Simplifier
                     var instruction = block.Instructions[i];
 
                     // If it's move and it moves local to local, replace and remove it
-                    if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable local, LocalVariable source] })
+                    if (instruction is { OpCode: OpCode.Move, NativeBitCast: 0, Operands: [LocalVariable local, LocalVariable source] })
                     {
                         if (SsaSimplifier.PreserveStructCopy(local, source, _mutableStructs))
                             continue;
@@ -379,6 +379,7 @@ public static class Simplifier
 
             visited.Add(startBlock);
             remaining.Push((startBlock, startIndex));
+            var rescannedStart = false;
 
             usedByMemory = false;
 
@@ -433,6 +434,15 @@ public static class Simplifier
                             usedByMemory = true;
                             return true;
                         }
+
+                        // (BDSP 2026-12-01) Nested reads: &arr[i] (AddressOf ArrayAccess), a field chain's parent. Missing
+                        // these dropped a phi copy whose only later read was &v[1] (EvMacro_IF_FLAGOFF_JUMP: the string-label
+                        // path reached the join with the array null -> NRE -> the T01 event script stalled).
+                        if (operand is not LocalVariable && ReadsLocal(operand, local))
+                        {
+                            usedByMemory = true;
+                            return true;
+                        }
                     }
 
                     // Used in memory operand
@@ -455,10 +465,18 @@ public static class Simplifier
                     }
                 }
 
-                // Process successors
+                // Process successors. (BDSP 2026-11-30) A loop back into the start block reads it again from the top: the
+                // instructions BEFORE the copy run on the next iteration. Marking the start visited up front skipped them, so a
+                // single-block loop's loop-carried copy (x = x' at the end, x read at the top) was deleted as dead - an endless
+                // loop (Pml.PokePara.Encoder.Encode, the save encryption: `subs x8,x8,#1; b.ne` compared the old counter).
                 foreach (var successor in currentBlock.Successors)
                 {
-                    if (visited.Add(successor))
+                    if (ReferenceEquals(successor, startBlock) && !rescannedStart)
+                    {
+                        rescannedStart = true;
+                        remaining.Push((successor, 0));
+                    }
+                    else if (visited.Add(successor))
                         remaining.Push((successor, 0));
                 }
             }

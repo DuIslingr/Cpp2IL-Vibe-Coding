@@ -82,7 +82,7 @@ internal static class NativeReceiverCounterpartRecovery
 
     internal static bool Matches(MethodAnalysisContext target,ulong entry,MethodAnalysisContext? caller=null)
     {
-        if(entry==0 || entry%4!=0 || !CheckedUnboxRecovery.Supports(target.AppContext))return false;
+        if(entry==0 || entry%4!=0 || !CheckedUnboxRecovery.SupportsBinaryAgnostic(target.AppContext))return false;
         var app=target.AppContext;
         var ranges=Ranges.GetValue(app,a=>new Lazy<Dictionary<ulong,int>?>(()=>NativeReceiverUnwindRanges.ForImage(a))).Value;
         if(ranges==null || !ranges.TryGetValue(entry,out var length) || length is <8 or >4096)return false;
@@ -119,7 +119,7 @@ internal static class NativeReceiverCounterpartRecovery
             if(call.Operands.Where((_,i)=>i!=infoAt).Any(o=>o is RuntimeMethodInfoAnalysisContext
                 or LocalVariable {Type:RuntimeMethodInfoAnalysisContext}))return false;
             call.SetOperand(0,target);
-            target.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(call,target);
+            target.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(call,target,caller);
             return true;
         }
         return false;

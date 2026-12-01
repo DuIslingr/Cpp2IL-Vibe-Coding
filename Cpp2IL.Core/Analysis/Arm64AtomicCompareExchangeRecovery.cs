@@ -20,6 +20,24 @@ public static class Arm64AtomicCompareExchangeRecovery
         "e80300aa00fd5fc81f0002eb8100005401fd09c889ffff35c0035fd65f3f03d5c0035fd6");
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Profiles = new();
 
+    // (BDSP fork) BDSP's IL2CPP emits the same 64-bit helper at 0x2423F0 and a reference variant at 0x2423B4: the
+    // identical acquire/release loop followed by the GC write barrier on the location (bl 0x2AB52C -> b 0x2926E0).
+    // Both are proved byte-for-byte at their fixed addresses (the bl is PC-relative, so the exact bytes pin its target).
+    private static readonly byte[] BdspReferenceBody = Convert.FromHexString(
+        "f30f1ef8fd7b01a9fd43009113fc5fc87f0202eb8100005401fc08c888ffff35020000145f3f03d554a40194fd7b41a9e00313aaf30742f8c0035fd6");
+
+    private static readonly Dictionary<ulong, (byte[] Body, bool ReferenceOnly)> Original = new()
+    {
+        [0xACC538] = (Body, false), [0xACC55C] = (Body, false),
+    };
+    private static readonly Dictionary<ulong, (byte[] Body, bool ReferenceOnly)> Bdsp = new()
+    {
+        [0x2423F0] = (Body, false), [0x2423B4] = (BdspReferenceBody, true),
+    };
+
+    private static Dictionary<ulong, (byte[] Body, bool ReferenceOnly)>? Helpers(ApplicationAnalysisContext app) =>
+        Supports(app) ? Original : CheckedUnboxRecovery.SupportsBinaryAgnostic(app) && CheckedUnboxRecovery.IsBdsp(app) ? Bdsp : null;
+
     private static bool Supports(ApplicationAnalysisContext app) =>
         Profiles.GetValue(app, owner => new Lazy<bool>(() => CheckedUnboxRecovery.Supports(owner)
             && owner.Metadata.BaseStream is MemoryStream metadata
@@ -30,31 +48,49 @@ public static class Arm64AtomicCompareExchangeRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
-        var calls = graph.Instructions.Where(i => i is { OpCode: OpCode.Call,
-            Operands: [Immediate { UnsignedValue: 0xACC538 or 0xACC55C }, ..] }).ToArray();
-        if (calls.Length == 0 || !Supports(method.AppContext)) return 0;
+        if (Helpers(method.AppContext) is not { } helpers) return 0;
+        var calls = graph.Instructions.Where(i => i is { OpCode: OpCode.Call, Operands: [Immediate target, ..] }
+            && helpers.ContainsKey(target.UnsignedValue)).ToArray();
+        if (calls.Length == 0) return 0;
         var count = 0;
         foreach (var call in calls)
         {
             var address = ((Immediate)call.Operands[0]).UnsignedValue;
-            var binary = method.AppContext.Binary;
-            if (!binary.TryMapVirtualAddressToRaw(address, out var offset)
-                || offset < 0 || offset > binary.RawLength - Body.Length
-                || !binary.GetRawBinaryContent().Slice((int)offset, Body.Length).SequenceEqual(Body)) continue;
-            if (TryRewrite(method, call, true)) count++;
+            var (body, referenceOnly) = helpers[address];
+            if (!HelperBytes(method.AppContext, address, body))
+            {
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_CAS") == "1")
+                    Console.Error.WriteLine($"CAS {method.FullName}: helper bytes differ at {address:X}");
+                continue;
+            }
+            if (TryRewrite(method, call, true, helpers, referenceOnly)) count++;
         }
         return count;
     }
 
-    internal static bool TryRewrite(MethodAnalysisContext method, Instruction call, bool originalHelperProven)
+    private static bool HelperBytes(ApplicationAnalysisContext app, ulong address, byte[] body)
     {
+        var binary = app.Binary;
+        // The Switch NSO's raw image is compressed: read the mapped text segment there.
+        if (binary is LibCpp2IL.NintendoSwitch.NsoFile nso)
+            return nso.ReadOnlyMappedData(address, body.Length) is { } mapped && mapped.AsSpan().SequenceEqual(body);
+        return binary.TryMapVirtualAddressToRaw(address, out var offset)
+            && offset >= 0 && offset <= binary.RawLength - body.Length
+            && binary.GetRawBinaryContent().Slice((int)offset, body.Length).SequenceEqual(body);
+    }
+
+    internal static bool TryRewrite(MethodAnalysisContext method, Instruction call, bool originalHelperProven,
+        Dictionary<ulong, (byte[] Body, bool ReferenceOnly)> helpers, bool referenceOnly)
+    {
+        var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_CAS") == "1";
+        bool Fail(int line) { if (trace) Console.Error.WriteLine($"CAS {method.FullName}: refused at {line}"); return false; }
         if (!originalHelperProven || !call.HasArm64DirectArgumentSnapshot || call.NativeVirtualDispatch
-            || call.NativeDirectCallTarget is not (0xACC538 or 0xACC55C)
+            || !helpers.ContainsKey(call.NativeDirectCallTarget)
             || call.Operands[1] is not LocalVariable result
             || method.ControlFlowGraph is not {} graph
-            || graph.Instructions.Count(i => ReferenceEquals(i.Destination, result)) != 1) return false;
+            || graph.Instructions.Count(i => ReferenceEquals(i.Destination, result)) != 1) return Fail(1);
         var location = ResolveManagedLocation(method, call);
-        if (location == null) return false;
+        if (location == null) return Fail(2);
         var element = location switch
         {
             LocalVariable { Type: ByRefTypeAnalysisContext byref } => byref.ElementType,
@@ -62,16 +98,18 @@ public static class Arm64AtomicCompareExchangeRecovery
             AddressOf { Target: FieldReference field } when field.Field.BackingData != null => field.Field.FieldType,
             _ => null,
         };
-        if (element == null || element.HasAnyGenericParameters()
+        if (element == null) return Fail(30);
+        if (referenceOnly && !NullBypassRuntimeCastRecovery.ReferenceType(element)
+            || element.HasAnyGenericParameters()
             || element is PointerTypeAnalysisContext or ByRefTypeAnalysisContext
             || element.FullName is not ("System.Int64" or "System.IntPtr")
-                && !NullBypassRuntimeCastRecovery.ReferenceType(element)
-            || !Compatible(call.Operands[3], element)
-                && !Arm64AtomicReferenceProof.Prove(method, call, call.Operands[3], element)
-            || !Compatible(call.Operands[4], element)
-                && !Arm64AtomicReferenceProof.Prove(method, call, call.Operands[4], element)
-            || result.Type != null && !TrivialConstructorRecovery.SameType(result.Type, element)
-                && !NullBypassRuntimeCastRecovery.ReferenceType(result.Type)) return false;
+                && !NullBypassRuntimeCastRecovery.ReferenceType(element)) return Fail(31);
+        if (!Compatible(call.Operands[3], element)
+                && !Arm64AtomicReferenceProof.Prove(method, call, call.Operands[3], element)) return Fail(32);
+        if (!Compatible(call.Operands[4], element)
+                && !Arm64AtomicReferenceProof.Prove(method, call, call.Operands[4], element)) return Fail(33);
+        if (result.Type != null && !TrivialConstructorRecovery.SameType(result.Type, element)
+                && !NullBypassRuntimeCastRecovery.ReferenceType(result.Type)) return Fail(34);
         var matches = new List<MethodAnalysisContext>();
         // Bind the actual corlib declaration, never an injected namesake or a
         // guessed native-address alias. Close generic T from managed storage.
@@ -97,7 +135,7 @@ public static class Arm64AtomicCompareExchangeRecovery
                 && TrivialConstructorRecovery.SameType(target.Parameters[1].ParameterType, element)
                 && TrivialConstructorRecovery.SameType(target.Parameters[2].ParameterType, element)) matches.Add(target);
         }
-        if (matches.Count != 1) return false;
+        if (matches.Count != 1) return Fail(4);
         var blocks = graph.Blocks.Where(b => b.Instructions.Contains(call)).ToArray();
         if (blocks.Length != 1) return false;
         var arguments = new[] { call.Operands[3], call.Operands[4] };

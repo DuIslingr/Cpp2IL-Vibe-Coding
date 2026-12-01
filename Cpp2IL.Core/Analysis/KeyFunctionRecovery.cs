@@ -38,6 +38,7 @@ public static class KeyFunctionRecovery
 
     public static void Run(MethodAnalysisContext method)
     {
+        var unboxes = new List<Instruction>();
         foreach (var instruction in method.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
         {
             if (instruction.Operands is not [StringLiteral { Value: var keyFunction }, ..])
@@ -53,11 +54,35 @@ public static class KeyFunctionRecovery
                 RewriteBox(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_is_inst))
                 RewriteIsInst(instruction);
+            else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_unbox))
+                unboxes.Add(instruction);   // after every box of this method is rewritten (blocks are not in flow order)
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object))
                 RewriteTypeObject(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
                 RewriteInternalCallResolve(instruction, method);
         }
+        foreach (var unbox in unboxes) RewriteUnbox(unbox, method);
+    }
+
+    // (BDSP fork) Object::Unbox(obj) = obj + 0x10 (BDSP 0x2AFC30): the value inside a box this method made - IL2CPP's
+    // constrained call on a value type boxes it, calls through the box, then copies the (possibly mutated) value back.
+    // Only for a box whose type is proven (the single definition of the argument is a Box of T): unbox T, typed ref T.
+    private static void RewriteUnbox(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction is not { OpCode: OpCode.Call, Operands: [_, var result, LocalVariable boxed, ..] }) return;
+        // the box, through register copies
+        IOperand source = boxed; Instruction[] defs;
+        for (var depth = 0; ; depth++)
+        {
+            var current = source;
+            defs = method.ControlFlowGraph!.Instructions.Where(i => ReferenceEquals(i.Destination, current)).ToArray();
+            if (depth < 6 && defs is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }]) { source = copied; continue; }
+            break;
+        }
+        if (defs is not [{ OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext { IsValueType: true } type, _] }]) return;
+        instruction.OpCode = OpCode.Unbox;
+        instruction.SetOperands(result, type, boxed);
+        if (result is LocalVariable local) local.Type = new ByRefTypeAnalysisContext(type);
     }
 
     private static void RemoveWriteBarrier(Instruction instruction)

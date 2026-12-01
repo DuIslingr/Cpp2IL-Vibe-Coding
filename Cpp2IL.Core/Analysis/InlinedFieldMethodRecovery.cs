@@ -167,7 +167,7 @@ public static class InlinedFieldMethodRecovery
     }
 
     public static int Run(MethodAnalysisContext caller)
-        => Recover(caller,caller.AppContext.UnityVersion.Major==2018 && caller.AppContext.UnityVersion.Minor==4
+        => Recover(caller,RuntimeMetadataLayout.IsVerifiedProfile(caller.AppContext.UnityVersion)
             && caller.AppContext.Binary.PointerSizeBytes==8
             && caller.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet);
 

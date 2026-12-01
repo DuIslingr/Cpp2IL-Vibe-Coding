@@ -39,14 +39,27 @@ public class StackAnalyzer
 
         // The exit block has no outgoing state if it was never reached (e.g. every path loops or
         // throws). That's fine - just skip the end-of-method stack balance check in that case.
-        if (analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta) && outDelta.Size != 0)
+        // (BDSP fork) only a path that RETURNS must leave the frame balanced: a call into a no-return helper (an injected
+        // bounds / null / cast check's raise) leaves from the middle of the function with its frame still allocated, and reached
+        // the exit with e.g. -0x30 - the warning then made the whole method a marker (~250 the game runs, Unity 2019.4 ARM64)
+        // A raise is lifted as a call followed by a Return too, so the rule is: warn only when NO returning path is balanced - a
+        // real stack-tracking error unbalances the normal return as well; a no-return raise leaves early beside a balanced one.
+        var returning = graph.ExitBlock.Predecessors
+            .Where(p => p.Instructions.LastOrDefault(i => i.OpCode != OpCode.Nop) is { OpCode: OpCode.Return or OpCode.IndirectJump }
+                        && analyzer._outGoingState.ContainsKey(p))   // (an indirect tail call - BR x3 after the epilogue - returns too)
+            .Select(p => analyzer._outGoingState[p].Size).ToList();
+        var exitState = analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta) ? outDelta.Size : 0;
+        if (returning.Count > 0 ? returning.All(size => size != 0) : exitState != 0)
         {
-            var outText = outDelta.Size < 0 ? "-" + (-outDelta.Size).ToString("X") : outDelta.Size.ToString("X");
+            var size = returning.Count > 0 ? returning[0] : exitState;
+            var outText = size < 0 ? "-" + (-size).ToString("X") : size.ToString("X");
             method.AddWarning($"Method ends with non empty stack ({outText}), the output could be wrong!");
         }
 
         if (method.AppContext.InstructionSet is NewArmV8InstructionSet
-            && graph.Blocks.All(block => block.Predecessors.All(predecessor =>
+            // (BDSP) the synthetic exit block holds no instructions: no-return raise paths reach it with the frame still
+            // allocated, which must not veto the frame aliases of every real block
+            && graph.Blocks.Where(block => block != graph.ExitBlock).All(block => block.Predecessors.All(predecessor =>
                 analyzer._outGoingState[predecessor].Size == analyzer._inComingState[block].Size)))
             Arm64FrameAliasRecovery.Recover(graph, analyzer._instructionState.ToDictionary(
                 pair => pair.Key, pair => pair.Value.Size));
@@ -195,6 +208,8 @@ public class StackAnalyzer
                 // Already visited
                 if (_inComingState.TryGetValue(successor, out var existingState))
                 {
+                    // (upstream PR #628's monotone rule was tried 2026-11-30 and reverted: this fork keeps depth as a NEGATIVE
+                    // offset and legitimately joins in-frame and post-epilogue paths - 1,709 methods were refused)
                     if (existingState.Size != currentState.Size)
                     {
                         _inComingState[successor] = currentState.Copy();

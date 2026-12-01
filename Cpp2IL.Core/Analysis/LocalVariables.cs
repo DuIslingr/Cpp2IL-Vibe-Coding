@@ -90,15 +90,13 @@ public static class LocalVariables
             var thisOperand = (Register)method.ParameterOperands[0];
             var thisLocal = method.Locals.FirstOrDefault(l => l.Register.Number == thisOperand.Number && l.Register.Version == -1);
 
+            // (BDSP) no entry-version local means the method never reads `this`: nothing to warn about, and the warning marked
+            // ~1,000 otherwise sound bodies as failed
             if (thisLocal != null)
             {
                 thisLocal.Name = "this";
                 thisLocal.IsThis = true;
                 paramLocals.Add(thisLocal);
-            }
-            else
-            {
-                method.AddWarning($"'this' local not found (operand: {thisOperand})");
             }
         }
 
@@ -493,7 +491,7 @@ public static class LocalVariables
                     changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes);
                     break;
                 case OpCode.Phi:
-                    changed |= PropagatePhi(instruction);
+                    changed |= PropagatePhi(instruction) || PropagateHandlePhiWeb(instruction, method);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateScalarIntegerArithmetic(instruction,method);
@@ -619,6 +617,9 @@ public static class LocalVariables
             "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
                 or "System.Int32" or "System.UInt32" or "System.Char" => method.AppContext.SystemTypes.SystemInt32Type,
             "System.Int64" or "System.UInt64" => method.AppContext.SystemTypes.SystemInt64Type,
+            // (BDSP 2026-11-30) a bool in arithmetic is the 0/1 int32 it is on the stack and in the register: inlined
+            // `(flag ? 1 : 0) + (flag2 ? 1 : 0)` (FlagWork.BadgeCount) left its sums untyped -> object locals (graft verify)
+            "System.Boolean" => method.AppContext.SystemTypes.SystemInt32Type,
             _ => null,
         };
     }
@@ -710,6 +711,41 @@ public static class LocalVariables
 
     // A phi is a copy from each predecessor's value, so types flow both ways across it - mirroring
     // the bidirectional Move copies it decays into once SSA is destroyed.
+    // (BDSP 2026-12-01) A runtime handle (typeof(T) / static fields) hoisted before a loop reaches its uses through a phi
+    // CYCLE (v144 = phi(klass, v112); v112 = phi(v144, v144)): no phi ever has all inputs typed. Type the whole web when
+    // every input from outside it is the same handle; an unknown or different outside input still blocks it.
+    private static bool PropagateHandlePhiWeb(Instruction phi, MethodAnalysisContext method)
+    {
+        if (phi.Operands[0] is not LocalVariable { Type: null } start
+            || !phi.Operands.Skip(1).Any(o => o is LocalVariable { Type: RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext })) return false;
+        var phis = method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Operands[0] is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var web = new HashSet<LocalVariable> { start }; var work = new Stack<LocalVariable>(); work.Push(start);
+        var outside = new List<IOperand>();
+        while (work.Count > 0)
+        {
+            if (!phis.TryGetValue(work.Pop(), out var definition)) return false;
+            foreach (var input in definition.Operands.Skip(1))
+            {
+                if (input is LocalVariable local && phis.ContainsKey(local) && local.Type == null)
+                { if (web.Add(local)) work.Push(local); }
+                else outside.Add(input);
+                if (web.Count > 32) return false;
+            }
+        }
+        if (outside.Count == 0 || outside.Any(o => o is not LocalVariable { Type: RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext })) return false;
+        var known = ((LocalVariable)outside[0]).Type!;
+        bool Same(TypeAnalysisContext? other) => (known, other) switch
+        {
+            (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.RepresentedType, b.RepresentedType),
+            (StaticFieldStorageTypeAnalysisContext a, StaticFieldStorageTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.OwnerType, b.OwnerType),
+            _ => false
+        };
+        if (!outside.All(o => Same(((LocalVariable)o).Type))) return false;
+        foreach (var member in web) member.Type = known;
+        return true;
+    }
+
     internal static bool PropagatePhi(Instruction phi)
     {
         if (phi.Operands[0] is not LocalVariable destination)
@@ -728,8 +764,9 @@ public static class LocalVariables
             var known = inputs[0].Type;
             bool Same(TypeAnalysisContext? other) => (known, other) switch
             {
-                (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) => ReferenceEquals(a.RepresentedType, b.RepresentedType),
-                (StaticFieldStorageTypeAnalysisContext a, StaticFieldStorageTypeAnalysisContext b) => ReferenceEquals(a.OwnerType, b.OwnerType),
+                // (BDSP 2026-11-30) structurally: each RGCTX resolution instantiates its own Foo<T> context for the same type
+                (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.RepresentedType, b.RepresentedType),
+                (StaticFieldStorageTypeAnalysisContext a, StaticFieldStorageTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.OwnerType, b.OwnerType),
                 (RuntimeMethodInfoAnalysisContext a, RuntimeMethodInfoAnalysisContext b) => ReferenceEquals(a.RepresentedMethod, b.RepresentedMethod),
                 (RuntimeFieldInfoAnalysisContext a, RuntimeFieldInfoAnalysisContext b) => ReferenceEquals(a.RepresentedField, b.RepresentedField),
                 _ => false

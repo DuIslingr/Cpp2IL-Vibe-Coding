@@ -14,7 +14,7 @@ public static class VirtualDelegateRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.AppContext.InstructionSet is not NewArmV8InstructionSet
-            || method.AppContext.UnityVersion.Major != 2018 || method.AppContext.UnityVersion.Minor != 4)
+            || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion))
             return 0;
         return Run(method, RuntimeMetadataLayout.For(method));
     }
@@ -22,7 +22,7 @@ public static class VirtualDelegateRecovery
     internal static int Run(MethodAnalysisContext method, RuntimeMetadataLayout layout)
     {
         if (method.ControlFlowGraph is not { } graph || method.IsStatic
-            || method.AppContext.Binary.PointerSizeBytes != 8 || layout.VTable != 0x128) return 0;
+            || method.AppContext.Binary.PointerSizeBytes != 8 || !layout.IsVerified64) return 0;
         var instructions = graph.Instructions.ToArray();
         var writes = instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToArray());

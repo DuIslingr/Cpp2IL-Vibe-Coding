@@ -79,6 +79,8 @@ public abstract class BaseKeyFunctionAddresses
 
     public virtual void Find(ApplicationAnalysisContext applicationAnalysisContext)
     {
+        // (BDSP fork) the type-test passes read Il2CppClass::typeHierarchyDepth from the verified profile's layout
+        Analysis.RuntimeMetadataLayout.HierarchyDepth = applicationAnalysisContext.UnityVersion.Major == 2019 ? 0x128 : 0x120;
         _appContext = applicationAnalysisContext;
         Init(applicationAnalysisContext);
 
@@ -124,7 +126,61 @@ public abstract class BaseKeyFunctionAddresses
         AttemptInstructionAnalysisToFillGaps();
 
         FindThunks();
+        ApplyOverrides();
         InitializeResolvedAddresses();
+    }
+
+    // CPP2IL_KEY_FUNCTIONS=<file>: "fieldName=0xADDRESS" lines (# comments) for binaries whose il2cpp API is not exported - e.g.
+    // Nintendo Switch NSOs, where every lookup above that starts from an export finds nothing and every codegen helper call
+    // stays unresolved. Applied after the search, so they win over (and survive) it.
+    public readonly System.Collections.Generic.Dictionary<ulong, string> ExceptionHelperOverrides = new();
+    // (BDSP fork) "raiser:0xADDRESS=1": a helper verified by hand never to return (it raises) - e.g. bl Raise; udf
+    public readonly HashSet<ulong> KnownRaisers = new();
+
+    // (BDSP fork) key functions the user's CPP2IL_KEY_FUNCTIONS file named: identified by hand for this binary, so a pass that
+    // otherwise proves a helper by hashing its body (bodies differ per toolchain) may take the override as that proof
+    public readonly HashSet<string> Overridden = new();
+
+    private void ApplyOverrides()
+    {
+        var path = System.Environment.GetEnvironmentVariable("CPP2IL_KEY_FUNCTIONS");
+        if (string.IsNullOrEmpty(path))
+            return;
+        foreach (var raw in System.IO.File.ReadAllLines(path))
+        {
+            var line = raw.Split('#')[0].Trim();
+            var eq = line.IndexOf('=');
+            if (eq <= 0)
+                continue;
+            var name = line[..eq].Trim();
+            var value = line[(eq + 1)..].Trim();
+            // "exception:0xADDRESS=Namespace.Type": a runtime helper that builds that exception for the caller to raise (an injected
+            // bounds or null check) whose native shape ThrowHelperRecovery does not recognise in this binary
+            if (name.StartsWith("raiser:", System.StringComparison.Ordinal))
+            {
+                var raiserAt = name["raiser:".Length..].Trim();
+                KnownRaisers.Add(raiserAt.StartsWith("0x", System.StringComparison.OrdinalIgnoreCase) ? System.Convert.ToUInt64(raiserAt[2..], 16) : System.Convert.ToUInt64(raiserAt));
+                continue;
+            }
+            if (name.StartsWith("exception:", System.StringComparison.Ordinal))
+            {
+                var at = name["exception:".Length..].Trim();
+                ExceptionHelperOverrides[at.StartsWith("0x", System.StringComparison.OrdinalIgnoreCase) ? System.Convert.ToUInt64(at[2..], 16) : System.Convert.ToUInt64(at)] = value;
+                Logger.InfoNewline($"Exception helper override: {at} -> {value}", "KFA");
+                continue;
+            }
+            var field = GetType().GetField(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            if (field == null || field.FieldType != typeof(ulong))
+            {
+                Logger.WarnNewline($"Key function override: no field {name}", "KFA");
+                continue;
+            }
+            var address = value.StartsWith("0x", System.StringComparison.OrdinalIgnoreCase)
+                ? System.Convert.ToUInt64(value[2..], 16) : System.Convert.ToUInt64(value);
+            field.SetValue(this, address);
+            Overridden.Add(name);
+            Logger.InfoNewline($"Key function override: {name} = 0x{address:X}", "KFA");
+        }
     }
 
     protected void TryGetInitMetadataFromException()

@@ -20,7 +20,7 @@ public static class Arm64AggregateReturnLowWordRecovery
     {
         if (method.AppContext.InstructionSet is not NewArmV8InstructionSet
             || method.AppContext.Binary.PointerSizeBytes != 8
-            || !CheckedUnboxRecovery.Supports(method.AppContext)
+            || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext)
             || method.ControlFlowGraph is not {} graph) return 0;
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!)

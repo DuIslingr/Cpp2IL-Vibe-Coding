@@ -45,7 +45,7 @@ public static class SharedEnumDefaultReturnRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.AppContext.InstructionSet is not NewArmV8InstructionSet || method.AppContext.Binary.PointerSizeBytes != 8
-            || method.AppContext.UnityVersion.Major != 2018 || method.AppContext.UnityVersion.Minor != 4
+            || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.UnderlyingPointer == 0
             || !method.AppContext.MethodsByAddress.TryGetValue(method.UnderlyingPointer, out var aliases)) return 0;
         return Rewrite(method, aliases);

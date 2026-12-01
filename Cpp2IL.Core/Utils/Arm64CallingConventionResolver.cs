@@ -71,6 +71,23 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
                 }
                 return;
             }
+            // (BDSP 2026-12-01) AAPCS64: a 9..16-byte non-HFA struct takes two consecutive X registers (NGRN+2 <= 8), else
+            // the stack (and NGRN = 8). One synthetic operand stands for the pair; Arm64HfaRecovery projects its halves.
+            if (par != null && PairSize(par.ParameterType) > 0)
+            {
+                if (integer + 2 <= IntegerRegisters.Length)
+                {
+                    args.Add(new Register(null, "pair_arg_" + par.ParameterIndex));
+                    integer += 2;
+                }
+                else
+                {
+                    integer = IntegerRegisters.Length;
+                    args.Add(new StackOffset(stack));
+                    stack += 16;
+                }
+                return;
+            }
             if (par != null && IsFloatingPoint(par))
             {
                 if (floating < FloatRegisters.Length)
@@ -98,5 +115,14 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
         AddParameter(null); // The MethodInfo argument
 
         return args.ToArray();
+    }
+
+    // A struct passed in two X registers: not an HFA, a known non-generic size of 9..16 bytes; 0 otherwise.
+    public static long PairSize(TypeAnalysisContext type)
+    {
+        if (!type.IsValueType || type.IsEnumType || IsFloatingPoint(type) || TypeSizes.IsScalarValueType(type)
+            || type is GenericInstanceTypeAnalysisContext || type.HasAnyGenericParameters() || Arm64HfaLayout.Fields(type) != null) return 0;
+        var size = TypeSizes.UnboxedSize(type, PtrSize);
+        return size is >= 9 and <= 16 ? size : 0;
     }
 }

@@ -31,6 +31,8 @@ public static class Arm64HfaRecovery
         foreach(var item in Parameters(method,incoming))
             for(var lane=0;lane<item.Fields.Length;lane++)
                 entry.Add(LaneMove(new Register(null,"V"+(item.FirstLane+lane)),new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),item.Fields[lane]));
+        foreach(var pair in Pairs(method,incoming))
+            entry.AddRange(PackPair(method,pair,ref serial));
         if(entry.Count>0)
         {
             // Synthetic Entry is omitted by CIL emission. Project arguments
@@ -59,6 +61,11 @@ public static class Arm64HfaRecovery
                     for(var lane=0;lane<item.Fields.Length;lane++)
                         prefix.Add(LaneMove(new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),new Register(null,"V"+(item.FirstLane+lane)),item.Fields[lane]));
                 }
+                foreach(var pair in Pairs(target,arguments))
+                {
+                    prefix.Add(Move(pair.Storage,new DefaultStructValue(pair.Type)));
+                    prefix.AddRange(UnpackPair(method,pair,ref serial));
+                }
                 if(prefix.Count>0)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
@@ -74,6 +81,20 @@ public static class Arm64HfaRecovery
                     // Call-block consumers require the actual call to remain
                     // last. Project lanes on a dedicated successor edge, not
                     // after the call inside its block.
+                    var projection=new Block {ID=graph.Blocks.Max(b=>b.ID)+1,BlockType=BlockType.Fall,Instructions=suffix};
+                    projection.Predecessors.Add(block);
+                    projection.Successors=block.Successors;
+                    foreach(var successor in projection.Successors)
+                        for(var p=0;p<successor.Predecessors.Count;p++)
+                            if(successor.Predecessors[p]==block) successor.Predecessors[p]=projection;
+                    block.Successors=[projection];graph.Blocks.Add(projection);changed=true;
+                }
+                // (BDSP) a 9..16-byte struct comes back in X0:X1; X0 stays the struct value (existing convention), X1 is
+                // its upper 8 bytes packed - not the stale pre-call X1 (Macro.GetValue(..) passed on to Macro.ParseX(Value)).
+                else if(instruction.OpCode==OpCode.Call && Arm64CallingConventionResolver.PairSize(target.ReturnType)>0
+                    && PairFields(target.ReturnType) is { } pairFields && instruction.Destination is Register { Name: "X0" } x0)
+                {
+                    var suffix=PackPair(method,new Pair(x0,target.ReturnType,0,pairFields),ref serial,onlyHalf:1).ToList();
                     var projection=new Block {ID=graph.Blocks.Max(b=>b.ID)+1,BlockType=BlockType.Fall,Instructions=suffix};
                     projection.Predecessors.Add(block);
                     projection.Successors=block.Successors;
@@ -176,5 +197,131 @@ public static class Arm64HfaRecovery
             }
             else if(BaseCallingConventionResolver.IsFloatingPoint(type)) floating++;
         }
+    }
+
+    // (BDSP 2026-12-01) A 9..16-byte struct passed in X[n], X[n+1] (Arm64CallingConventionResolver.PairSize): every field
+    // an integer, enum, bool, char or reference of 1/2/4/8 bytes inside one 8-byte half. Others are not projected (their
+    // register uses stay unbound, so the unassigned/marker gates refuse the body).
+    internal sealed record Pair(Register Storage, TypeAnalysisContext Type, int FirstRegister, (FieldAnalysisContext Field, long Offset, int Size, TypeAnalysisContext Storage)[] Fields);
+
+    private static IEnumerable<Pair> Pairs(MethodAnalysisContext method, IOperand[] operands)
+    {
+        var integer = method.IsStatic ? 0 : 1;
+        for (var p = 0; p < method.Parameters.Count && integer < 8; p++)
+        {
+            var type = method.Parameters[p].ParameterType;
+            var ordinal = p + (method.IsStatic ? 0 : 1);
+            if (Arm64CallingConventionResolver.PairSize(type) > 0)
+            {
+                if (operands.Length > ordinal && operands[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_")
+                    && PairFields(type) is { } fields)
+                    yield return new Pair(storage, type, integer, fields);
+                if (operands.Length > ordinal && operands[ordinal] is Register) integer += 2; else integer = 8;
+            }
+            else if (Arm64HfaLayout.Fields(type) == null && !BaseCallingConventionResolver.IsFloatingPoint(type)) integer++;
+        }
+    }
+
+    private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? PairFields(TypeAnalysisContext type)
+    {
+        var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
+        foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
+        {
+            var fieldType = field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType! : field.FieldType;
+            int size;
+            if (!fieldType.IsValueType) size = 8;
+            else if (fieldType.FullName is "System.Boolean" or "System.Byte" or "System.SByte") size = 1;
+            else if (fieldType.FullName is "System.Char" or "System.Int16" or "System.UInt16") size = 2;
+            else if (fieldType.FullName is "System.Int32" or "System.UInt32") size = 4;
+            else if (fieldType.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr") size = 8;
+            else return null;
+            if (field.Offset / 8 != (field.Offset + size - 1) / 8 || field.Offset + size > 16) return null;
+            list.Add((field, field.Offset, size, fieldType));
+        }
+        return list.Count > 0 ? list.ToArray() : null;
+    }
+
+    private static TypeAnalysisContext Unsigned(MethodAnalysisContext method, int size)
+    {
+        var system = method.AppContext.SystemTypes;
+        return size switch { 1 => system.SystemByteType, 2 => system.SystemUInt16Type, 4 => system.SystemUInt32Type, _ => system.SystemUInt64Type };
+    }
+
+    // entry: X[n+h] = OR of the zero-extended fields of half h, each shifted to its byte offset
+    private static IEnumerable<Instruction> PackPair(MethodAnalysisContext method, Pair pair, ref int serial, int onlyHalf = -1)
+    {
+        var list = new List<Instruction>();
+        var u64 = method.AppContext.SystemTypes.SystemUInt64Type;
+        for (var half = 0; half < 2; half++)
+        {
+            if (onlyHalf >= 0 && half != onlyHalf) continue;
+            var target = new Register(null, "X" + (pair.FirstRegister + half));
+            var fields = pair.Fields.Where(f => f.Offset / 8 == half).ToArray();
+            if (fields.Length == 0) { list.Add(new Instruction(serial++, OpCode.Move, target, new Immediate(0))); continue; }
+            if (fields is [{ Size: 8 } whole])
+            {
+                list.Add(new Instruction(serial++, OpCode.Move, target, new MemoryOperand(pair.Storage, addend: whole.Offset)) { NativeReadSize = 8 });
+                continue;
+            }
+            IOperand? accumulated = null;
+            foreach (var (_, offset, size, storage) in fields)
+            {
+                var lane = new Register(null, "pair_lane_" + serial);
+                list.Add(new Instruction(serial++, OpCode.Move, lane, new MemoryOperand(pair.Storage, addend: offset)) { NativeReadSize = size });
+                var narrow = new Register(null, "pair_narrow_" + serial);
+                list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, size), storage.FullName == "System.Boolean" ? Unsigned(method, 1) : storage, lane));
+                var wide = new Register(null, "pair_wide_" + serial);
+                list.Add(new Instruction(serial++, OpCode.NumericConvert, wide, u64, Unsigned(method, size), narrow));
+                IOperand part = wide;
+                if (offset % 8 != 0)
+                {
+                    var shifted = new Register(null, "pair_shift_" + serial);
+                    list.Add(new Instruction(serial++, OpCode.ShiftLeft, shifted, wide, new Immediate(offset % 8 * 8)));
+                    part = shifted;
+                }
+                if (accumulated == null) { accumulated = part; continue; }
+                var combined = new Register(null, "pair_or_" + serial);
+                list.Add(new Instruction(serial++, OpCode.Or, combined, accumulated, part));
+                accumulated = combined;
+            }
+            list.Add(new Instruction(serial++, OpCode.Move, target, accumulated!));
+        }
+        return list;
+    }
+
+    // call: field = (field type)(X[n+h] >> 8*(offset % 8)), narrowed through the unsigned type of its size
+    private static IEnumerable<Instruction> UnpackPair(MethodAnalysisContext method, Pair pair, ref int serial)
+    {
+        var list = new List<Instruction>();
+        var u64 = method.AppContext.SystemTypes.SystemUInt64Type;
+        foreach (var (_, offset, size, storage) in pair.Fields)
+        {
+            var source = new Register(null, "X" + (pair.FirstRegister + offset / 8));
+            if (size == 8)
+            {
+                list.Add(new Instruction(serial++, OpCode.Move, new MemoryOperand(pair.Storage, addend: offset), source) { NativeWriteSize = 8 });
+                continue;
+            }
+            var bits = new Register(null, "pair_bits_" + serial);
+            list.Add(new Instruction(serial++, OpCode.NumericConvert, bits, u64, u64, source));
+            IOperand shifted = bits;
+            if (offset % 8 != 0)
+            {
+                var moved = new Register(null, "pair_shr_" + serial);
+                list.Add(new Instruction(serial++, OpCode.ShiftRightUnsigned, moved, bits, new Immediate(offset % 8 * 8)));
+                shifted = moved;
+            }
+            var narrow = new Register(null, "pair_part_" + serial);
+            list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, size), u64, shifted));
+            IOperand value = narrow;
+            if (storage.FullName is not ("System.Boolean" or "System.Char") && storage.FullName != Unsigned(method, size).FullName)
+            {
+                var typed = new Register(null, "pair_value_" + serial);
+                list.Add(new Instruction(serial++, OpCode.NumericConvert, typed, storage, Unsigned(method, size), narrow));
+                value = typed;
+            }
+            list.Add(new Instruction(serial++, OpCode.Move, new MemoryOperand(pair.Storage, addend: offset), value) { NativeWriteSize = size });
+        }
+        return list;
     }
 }

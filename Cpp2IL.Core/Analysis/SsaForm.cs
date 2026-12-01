@@ -302,19 +302,25 @@ public class SsaForm
             }
 
             // Resolve the phi operands of successors that correspond to this block's outgoing edge.
-            foreach (var successor in block.Successors)
+            // (BDSP fork) a block can reach the same successor over two edges (a conditional jump whose both targets
+            // coincide), so it appears in the successor's predecessor list more than once: fill EVERY slot it owns. Only the
+            // first (IndexOf) used to be, leaving the other with the unversioned register - an undefined value - which phi
+            // removal then copied in last (CalcTool.CalcMezamerupawaaType's loop started from 0: dual run)
+            foreach (var successor in block.Successors.Distinct())
             {
-                var predIndex = successor.Predecessors.IndexOf(block);
-                if (predIndex < 0)
-                    continue;
-
-                foreach (var phi in successor.Instructions)
+                for (var predIndex = 0; predIndex < successor.Predecessors.Count; predIndex++)
                 {
-                    if (phi.OpCode != OpCode.Phi)
+                    if (!ReferenceEquals(successor.Predecessors[predIndex], block))
                         continue;
 
-                    var regNumber = ((Register)phi.Operands[0]).Number;
-                    phi.SetOperand(1 + predIndex, CurrentVersion(regNumber));
+                    foreach (var phi in successor.Instructions)
+                    {
+                        if (phi.OpCode != OpCode.Phi)
+                            continue;
+
+                        var regNumber = ((Register)phi.Operands[0]).Number;
+                        phi.SetOperand(1 + predIndex, CurrentVersion(regNumber));
+                    }
                 }
             }
 
@@ -404,6 +410,10 @@ public class SsaForm
             for (var predIndex = 0; predIndex < block.Predecessors.Count; predIndex++)
             {
                 var predecessor = block.Predecessors[predIndex];
+                // (BDSP fork) a predecessor listed twice (two edges from one block) gets its copies once: both slots carry
+                // the same version, and a second set appended after the first adds nothing but risk
+                if (block.Predecessors.IndexOf(predecessor) != predIndex)
+                    continue;
                 var moves = new List<Instruction>();
 
                 foreach (var phi in phiInstructions)

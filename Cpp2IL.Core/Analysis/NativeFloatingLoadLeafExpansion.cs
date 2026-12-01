@@ -17,7 +17,7 @@ public static class NativeFloatingLoadLeafExpansion
 
     public static int Run(MethodAnalysisContext method)
     {
-        if(method.ControlFlowGraph is not {} graph || !CheckedUnboxRecovery.Supports(method.AppContext))return 0;
+        if(method.ControlFlowGraph is not {} graph || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext))return 0;
         var catalog=Catalogs.GetValue(method.AppContext,_=>new());var changed=0;
         var serial=graph.Instructions.Select(i=>i.Index).DefaultIfEmpty(0).Max()+1;
         foreach(var block in graph.Blocks)

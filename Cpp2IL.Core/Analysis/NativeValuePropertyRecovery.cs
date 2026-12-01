@@ -19,7 +19,7 @@ public static class NativeValuePropertyRecovery
 
     public static int Run(MethodAnalysisContext method)
     {
-        if(method.ControlFlowGraph==null || !CheckedUnboxRecovery.Supports(method.AppContext))return 0;
+        if(method.ControlFlowGraph==null || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext))return 0;
         return Recover(method,Catalogs.GetValue(method.AppContext,a=>new(()=>Build(a))).Value);
     }
 

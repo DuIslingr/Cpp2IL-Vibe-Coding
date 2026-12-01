@@ -35,7 +35,11 @@ public static class Arm64FrameAliasRecovery
     private static int? Address(Instruction instruction, int size, Dictionary<string, int> aliases)
     {
         long? value = null;
-        if (instruction is { OpCode: OpCode.Move, NativeRegisterCopySize: 8 })
+        // (BDSP) the frame setup `add x29, sp, #n` is lifted as `Move X29, &stack[n]` without a register-copy width: an
+        // address of a frame slot is a full pointer whatever the move's recorded width
+        if (instruction is { OpCode: OpCode.Move, Operands: [Register, AddressOf { Target: StackOffset frameSlot }] })
+            value = (long)size + frameSlot.Offset;
+        else if (instruction is { OpCode: OpCode.Move, NativeRegisterCopySize: 8 })
         {
             if (instruction.Operands[1] is AddressOf { Target: StackOffset slot })
                 value = (long)size + slot.Offset;

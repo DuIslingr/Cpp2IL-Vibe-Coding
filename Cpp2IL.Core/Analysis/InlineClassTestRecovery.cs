@@ -13,14 +13,14 @@ public static class InlineClassTestRecovery
 {
     public static int Run(MethodAnalysisContext method)
         => method.AppContext.InstructionSet is NewArmV8InstructionSet
-            && method.AppContext.UnityVersion.Major==2018 && method.AppContext.UnityVersion.Minor==4
+            && RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             && method.AppContext.Binary.PointerSizeBytes==8 ? Recover(method):0;
 
     public static int Recover(MethodAnalysisContext method)
     {
         if(method.ControlFlowGraph is not { } cfg)return 0;
         if(!cfg.Instructions.Any(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,
-            Operands:[_,MemoryOperand {Addend:0x120}]}))return 0;
+            Operands:[_,MemoryOperand {Addend:var depthAddend}]} && depthAddend==RuntimeMetadataLayout.HierarchyDepth))return 0;
         var count=0;
         foreach(var depth in cfg.Blocks.ToArray())
         {
@@ -117,7 +117,7 @@ public static class InlineClassTestRecovery
         var loads=instructions.Where(i=>i.OpCode==OpCode.Move && i.Operands.Count==2 && i.Operands[1] is MemoryOperand).ToArray();
         return loads.Length==5 && loads.All(i=>i.Operands[1] is MemoryOperand {Index:null,Scale:0})
             && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0 && i.NativeReadSize==8)==1
-            && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0x120 && i.NativeReadSize==1)==2
+            && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==RuntimeMetadataLayout.HierarchyDepth && i.NativeReadSize==1)==2
             && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0xC8 && i.NativeReadSize==8)==1
             && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==-8 && i.NativeReadSize==8)==1;
     }

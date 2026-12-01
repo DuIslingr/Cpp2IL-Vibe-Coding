@@ -49,6 +49,19 @@ public static class TrivialConstructorRecovery
         if (allocation is GenericInstanceTypeAnalysisContext generic
             && ReferenceEquals(constructor.DeclaringType, generic.GenericType) && constructor.GenericParameters.Count == 0)
             return new ConcreteGenericMethodAnalysisContext(constructor, generic.GenericArguments, []);
+        // (BDSP fork) il2cpp inlined the allocated type's own constructor and left only its base call: allocate X, call
+        // Base::.ctor(). Bind to X's constructor only when X has exactly one native-proven trivial parameterless constructor and
+        // it forwards to that same base constructor (or to Object's), so running it instead adds nothing the native code skipped
+        if (constructor.Parameters.Count == 0 && allocation is not GenericInstanceTypeAnalysisContext
+            && allocation.GetExtraData<Template[]>(CacheKey) is { Length: 1 } templates
+            && templates[0].Constructor.Parameters.Count == 0
+            && (templates[0].ForwardedBase is { } forwarded ? SameType(forwarded.DeclaringType, constructor.DeclaringType)
+                : constructor.DeclaringType?.FullName == "System.Object"))
+        {
+            for (var b = allocation.BaseType; b != null; b = b.BaseType)
+                if (SameType(b, constructor.DeclaringType))
+                    return templates[0].Constructor;
+        }
         return null;
     }
 

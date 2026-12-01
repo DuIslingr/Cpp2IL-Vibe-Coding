@@ -75,6 +75,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     public List<ParameterAnalysisContext> Parameters = [];
 
     public List<LocalVariable> ParameterLocals = [];
+    // (BDSP 2026-11-30) native try regions recovered from the LSDA (null: none, or the method has no landing pads)
+    public List<Cpp2IL.Core.Analysis.NativeTryRegions.Region>? NativeTryRegions;
 
     /// <summary>
     /// Does this method return void?
@@ -381,6 +383,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             return; //Nothing to do, empty function
 
         ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
+        TraceAnalysis("raw");
+        Cpp2IL.Core.Analysis.NativeTryRegions.CheckEntryState(this);
 
         // Indirect jumps/calls should probably be resolved here before stack analysis
 
@@ -408,6 +412,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Create locals
         SsaForm.Build(this);
         LocalVariables.CreateAll(this);
+        Cpp2IL.Core.Analysis.NativeTryRegions.TypeCaughtLocals(this);
         TraceAnalysis("ssa-locals");
         NativeWord32IdentityRecovery.Run(this);
 
@@ -498,6 +503,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         TypedStructZeroRecovery.Run(this);
         SsaSimplifier.Run(this);
 
+        BitCastConstantRecovery.Run(this);
+        if (ClassInitFlagConstants.Run(this) > 0) SsaSimplifier.Run(this);
         // Folding a constant exposes more to propagate
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
             SsaSimplifier.Run(this);
@@ -512,6 +519,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             LocalVariables.ResolveTypesAndFields(this);
         InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);
+        if (BoxedVirtualCallRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
 
         // Type/copy resolution can expose pure loop-carried cycles which have
         // no path to any observable use. Eliminate them while still in SSA.
@@ -522,6 +530,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // fingerprint and next-callvirt proof before destroying SSA identities.
         ForwardNullCheckRecovery.Run(this);
 
+        if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
+        if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
         SsaForm.Remove(this);
         TraceAnalysis("ssa-removed");
 
@@ -533,7 +543,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // several definitions merging at a join here, so this pass propagates conservatively), then
         // drop dead locals.
         Simplifier.Simplify(this);
+
+        // (BDSP) Unity 2019.4 class-init guards (has_cctor +0x12F bit 1, cctor_finished +0xE0, initialized +0x12E bit 0) whose two
+        // sides each got a copy of the code after them - from the BDSP Cpp2IL fork, ClassInitGuardFolder
+        ConstantBranchFolder.Run(this, prune: true);   // (BDSP) ClassInitFlagConstants leaves constant branches the guard folders must not see
+        ClassInitGuardFolder.Run(this);
         TraceAnalysis("post-ssa-simplified");
+        MethodInitFlagRecovery.Run(this);
         LateMetadataAllocationRecovery.Run(this);
 
         // Fix float literals
@@ -578,6 +594,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // locals and before inlined constructor matching consumes those reads.
         StackFieldRecovery.Run(this);
         StackFieldZeroRecovery.Run(this);
+        PartialStructSlotRecovery.Run(this);
         NativeIndirectValueArgumentRecovery.Run(this);
         DeadCodeEliminator.Run(this);
 
@@ -590,19 +607,32 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NullBypassRuntimeCastRecovery.Run(this);
           DominatedRuntimeCastRecovery.Run(this);
         SealedClassCastRecovery.Run(this);
+        SelectClassTestRecovery.Run(this);
         InlineClassTestRecovery.Run(this);
         SharedClassTestRecovery.Run(this);
+        TraceAnalysis("class-tests");
         NullEdgeValueRecovery.Run(this);
         MetadataResolver.ResolveLateFieldVirtualCalls(this);
         CovariantArrayStoreRecovery.Run(this);
         AllocatedArrayElementClassRecovery.Run(this);
         EmptyRuntimeGuardRecovery.Run(this);
         ArrayRecovery.RecoverLateSplitLoads(this);
+        InductionArrayAccessRecovery.Run(this);
+        AggregateMemoryReturnRecovery.Run(this);
+        SubFieldLoadRecovery.Run(this);
         if (SsaFieldAddressRecovery.Run(this) > 0)
         {
             MetadataResolver.ResolveFieldOffsets(this);
             DeadCodeEliminator.Run(this);
         }
+        FieldAddressValueRecovery.Run(this);
+        ZeroStructFieldRecovery.Run(this);
+        FixedArrayPointerRecovery.Run(this);
+        RodataTableRecovery.Run(this);
+        StructElementReceiverRecovery.Run(this);
+        CounterTypeRecovery.Run(this);
+        WholeStructStoreRecovery.Run(this);
+        BitCastConstantRecovery.Run(this);
         NativeScalarStorageRecovery.Run(this);
         SharedEnumDefaultReturnRecovery.Run(this);
 
@@ -625,6 +655,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         PackedPrimitiveFieldCopyRecovery.Run(this);
         PackedScalarConstantStoreRecovery.Run(this);
         NativePublicFieldAccessorRecovery.Run(this);
+        ValueGetterFieldRecovery.Run(this);
+        NativeStructCopyRecovery.Run(this);
+        PackedFieldConstantSplit.Run(this);
         NativeValuePropertyRecovery.Run(this);
         NativeAggregateFieldAccessorRecovery.Run(this);
         NativeSelectorCloneRecovery.Run(this);
@@ -638,7 +671,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (FloatingConditionRecovery.RunValues(this) > 0 || lateFloatingBranches > 0)
             DeadCodeEliminator.Run(this);
         SignedConstantDivisionRecovery.Run(this);
+        FrameworkInternalStaticRecovery.Run(this);
+        StaleCallArgumentTrim.Run(this);
         LocalVariables.RemoveUnused(this);
+        TraceAnalysis("final");
     }
 
     public void AddWarning(string warning) => AnalysisWarnings.Add(warning);

@@ -1,0 +1,267 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (BDSP fork) A loop whose array index clang strength-reduced into a byte offset: `for (i..) arr[i] = 150` became
+// `off = 0x20; loop: strb w, [arr, off]; off += 1`. Out of SSA, off is a local whose definitions are one constant start
+// I0 and `off = off + S` steps (one S). An access [arr + off*k + A] of exactly the element's width, with S*k equal to the
+// element size, is arr[(off - I0)/S + (I0*k + A - 0x20)/size] - computed into a fresh Int32 index before the access.
+public static class InductionArrayAccessRecovery
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var system = method.AppContext.SystemTypes;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        // induction variables: (start, step)
+        var inductions = new Dictionary<LocalVariable, (long Start, long Step)>();
+        foreach (var (local, list) in defs)
+        {
+            long? start = null, step = null; var ok = list.Count >= 2;
+            foreach (var d in list)
+            {
+                if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and < 1 << 20 } init] })
+                { if (start != null && start != init.Value) { ok = false; break; } start = init.Value; }
+                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 64 } by] } && ReferenceEquals(self, local))
+                { if (step != null && step != by.Value) { ok = false; break; } step = by.Value; }
+                else { ok = false; break; }
+            }
+            if (ok && start != null && step != null) inductions[local] = (start.Value, step.Value);
+        }
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var count = Pointers(method, defs, ref nextIndex);
+        if (inductions.Count == 0) return count;
+        foreach (var block in graph.Blocks)
+        foreach (var access in block.Instructions.ToArray())
+        {
+            if (access.OpCode != OpCode.Move || access.Operands.Count != 2) continue;
+            for (var slot = 0; slot < 2; slot++)
+            {
+                var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
+                if (width <= 0 || access.Operands[slot] is not MemoryOperand memory0) continue;
+                // [arr + off + A], or [P + A] with P = arr + off (one definition)
+                LocalVariable? array = null, offset = null;
+                if (memory0 is { Base: LocalVariable { Type: SzArrayTypeAnalysisContext } b1, Index: LocalVariable i1 }) { array = b1; offset = i1; }
+                else if (memory0 is { Base: LocalVariable p, Index: null, Scale: 0 } && defs.TryGetValue(p, out var pDefs)
+                    && pDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] }])
+                {
+                    if (x.Type is SzArrayTypeAnalysisContext && inductions.ContainsKey(y)) { array = x; offset = y; }
+                    else if (y.Type is SzArrayTypeAnalysisContext && inductions.ContainsKey(x)) { array = y; offset = x; }
+                }
+                if (array == null || offset == null || !inductions.TryGetValue(offset, out var induction)) continue;
+                var arrayType = (SzArrayTypeAnalysisContext)array.Type!;
+                var memory = memory0.Index == null ? new MemoryOperand(array, offset, memory0.Addend, 1) : memory0;
+                var element = arrayType.ElementType;
+                var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
+                if (scalar == null || !(TypeSizes.IsScalarValueType(scalar) || !element.IsValueType)) continue;
+                var size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
+                var k = memory.Scale == 0 ? 1 : memory.Scale;
+                if (width != size || induction.Step * k != size) continue;
+                var bias = induction.Start * k + memory.Addend - 0x20;
+                if (bias < 0 || bias % size != 0) continue;
+                var prefix = new List<Instruction>();
+                LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + nextIndex; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+                if (offset.Type == null) offset.Type = system.SystemInt64Type;
+                IOperand value = offset;
+                if (induction.Start != 0)
+                {
+                    var t = Temp(system.SystemInt64Type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Subtract, t, value, new Immediate(induction.Start)));
+                    value = t;
+                }
+                if (induction.Step != 1)
+                {
+                    var t = Temp(system.SystemInt64Type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Divide, t, value, new Immediate(induction.Step)));
+                    value = t;
+                }
+                var index = Temp(system.SystemInt32Type);
+                prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, index, system.SystemInt32Type, system.SystemInt64Type, value));
+                IOperand final = index;
+                if (bias != 0)
+                {
+                    var t = Temp(system.SystemInt32Type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, t, index, new Immediate(bias / size)));
+                    final = t;
+                }
+                block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
+                access.SetOperand(slot, new ArrayAccess(array, final));
+                if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
+                foreach (var branch in graph.Instructions)
+                for (var s = 0; s < branch.Operands.Count; s++)
+                    if (ReferenceEquals(branch.Operands[s], access)) branch.SetOperand(s, prefix[0]);
+                count++;
+                break;
+            }
+        }
+        count += ElementAddresses(method, defs, inductions, ref nextIndex);
+        if (count > 0) DeadCodeEliminator.Run(method);
+        return count;
+    }
+
+    // A = arr + off (off an induction over a struct-element array) used only as `ref` to the element: the receiver of the
+    // element type's instance methods or a ref/in argument of that type -> A = &arr[(off - I0)/S + bias].
+    private static int ElementAddresses(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs,
+        Dictionary<LocalVariable, (long Start, long Step)> inductions, ref int nextIndex)
+    {
+        var graph = method.ControlFlowGraph!;
+        var system = method.AppContext.SystemTypes;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var add in block.Instructions.ToArray())
+        {
+            if (add is not { OpCode: OpCode.Add, Operands: [LocalVariable address, LocalVariable x, LocalVariable y] }
+                || defs.GetValueOrDefault(address)?.Count != 1) continue;
+            var (array, offset) = x.Type is SzArrayTypeAnalysisContext ? (x, y) : y.Type is SzArrayTypeAnalysisContext ? (y, x) : (null, null);
+            if (array == null || offset == null || !inductions.TryGetValue(offset, out var induction)) continue;
+            var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+            if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()) continue;
+            var size = TypeSizes.UnboxedSize(element, 8);
+            var bias = induction.Start - 0x20;
+            if (size <= 0 || induction.Step != size || bias < 0 || bias % size != 0) continue;
+            var ok = true;
+            foreach (var use in graph.Instructions)
+            {
+                if (ReferenceEquals(use, add)) continue;
+                for (var slot = 0; slot < use.Operands.Count && ok; slot++)
+                {
+                    if (!Mentions(use.Operands[slot], address)) continue;
+                    if (use.OpCode is OpCode.Call or OpCode.CallVoid && use.Operands[0] is MethodAnalysisContext callee && use.Operands[slot] is LocalVariable)
+                    {
+                        var first = use.OpCode == OpCode.Call ? 2 : 1;
+                        if (!callee.IsStatic && slot == first && TrivialConstructorRecovery.SameType(callee.DeclaringType, element)) continue;
+                        var ordinal = slot - first - (callee.IsStatic ? 0 : 1);
+                        if (ordinal >= 0 && ordinal < callee.Parameters.Count
+                            && callee.Parameters[ordinal].ParameterType is ByRefTypeAnalysisContext { ElementType: { } p }
+                            && TrivialConstructorRecovery.SameType(p, element)) continue;
+                    }
+                    ok = false;
+                }
+                if (!ok) break;
+            }
+            if (!ok) continue;
+            var prefix = new List<Instruction>();
+            var serial = nextIndex;
+            LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + serial++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+            if (offset.Type == null) offset.Type = system.SystemInt64Type;
+            IOperand value = offset;
+            if (induction.Start != 0) { var t = Temp(system.SystemInt64Type); prefix.Add(new Instruction(nextIndex++, OpCode.Subtract, t, value, new Immediate(induction.Start))); value = t; }
+            if (induction.Step != 1) { var t = Temp(system.SystemInt64Type); prefix.Add(new Instruction(nextIndex++, OpCode.Divide, t, value, new Immediate(induction.Step))); value = t; }
+            var index = Temp(system.SystemInt32Type);
+            prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, index, system.SystemInt32Type, system.SystemInt64Type, value));
+            IOperand final = index;
+            if (bias != 0) { var t = Temp(system.SystemInt32Type); prefix.Add(new Instruction(nextIndex++, OpCode.Add, t, index, new Immediate(bias / size))); final = t; }
+            nextIndex = serial + prefix.Count + 1;
+            block.Instructions.InsertRange(block.Instructions.IndexOf(add), prefix);
+            add.OpCode = OpCode.Move;
+            add.SetOperands(address, new AddressOf(new ArrayAccess(array, final)));
+            add.NativeArithmeticSize = 0;
+            address.Type = new ByRefTypeAnalysisContext(element);
+            foreach (var branch in graph.Instructions)
+            for (var s = 0; s < branch.Operands.Count; s++)
+                if (ReferenceEquals(branch.Operands[s], add)) branch.SetOperand(s, prefix[0]);
+            count++;
+        }
+        return count;
+    }
+
+    // A POINTER induction: P = arr + 0x20 + j*S; P = P + S; uses only [P + A] of the element width. A counter c runs beside
+    // it (c = j at the start, c += 1 at each step) and [P + A] is arr[c + A/S]; P is then dead.
+    private static int Pointers(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs, ref int nextIndex)
+    {
+        var graph = method.ControlFlowGraph!;
+        var system = method.AppContext.SystemTypes;
+        var count = 0;
+        foreach (var (pointer, list) in defs)
+        {
+            if (list.Count < 2) continue;
+            LocalVariable? array = null; long start = -1, step = 0; var ok = true;
+            var steppers = new List<Instruction>();   // the t = P + S of copy-form steps: they read P, which is fine
+            foreach (var d in list)
+            {
+                if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } a, Immediate { Value: >= 0x20 and < 1 << 24 } init] })
+                { if (array != null && !ReferenceEquals(array, a) || start >= 0 && start != init.Value) { ok = false; break; } array = a; start = init.Value; }
+                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 64 } by] } && ReferenceEquals(self, pointer))
+                { if (step != 0 && step != by.Value) { ok = false; break; } step = by.Value; }
+                // out of SSA: t = P + S; P = t (t used only by that copy)
+                else if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable temp] } && defs.TryGetValue(temp, out var tempDefs)
+                    && tempDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable from, Immediate { Value: > 0 and <= 64 } by2] }]
+                    && ReferenceEquals(from, pointer)
+                    && graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, temp))) == 2)
+                { if (step != 0 && step != by2.Value) { ok = false; break; } step = by2.Value; steppers.Add(tempDefs[0]); }
+                else { ok = false; break; }
+            }
+            if (!ok || array == null || step == 0 || defs.TryGetValue(array, out var arrayDefs) && arrayDefs.Count != 1) continue;
+            var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+            var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
+            if (scalar == null || element.IsValueType && !TypeSizes.IsScalarValueType(scalar)) continue;
+            var size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
+            if (step != size || (start - 0x20) % size != 0) continue;
+            // every other use: a full-width access through it
+            var accesses = new List<(Instruction Instruction, int Slot, long Addend)>();
+            foreach (var instruction in graph.Instructions)
+            {
+                if (list.Contains(instruction) || steppers.Contains(instruction)) continue;
+                for (var slot = 0; slot < instruction.Operands.Count; slot++)
+                {
+                    var operand = instruction.Operands[slot];
+                    if (operand is MemoryOperand { Base: LocalVariable b, Index: null } m && ReferenceEquals(b, pointer)
+                        && instruction.OpCode == OpCode.Move && slot < 2
+                        && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0 && m.Addend >= 0)
+                    { accesses.Add((instruction, slot, m.Addend)); continue; }
+                    if (Mentions(operand, pointer)) { ok = false; break; }
+                }
+                if (!ok) break;
+            }
+            if (!ok || accesses.Count == 0) continue;
+            var nameC = "pointer_counter_" + nextIndex;
+            var counter = new LocalVariable(nameC, new Register(null, nameC), system.SystemInt32Type);
+            method.Locals.Add(counter);
+            foreach (var d in list)
+            {
+                var home = graph.Blocks.First(b => b.Instructions.Contains(d));
+                var update = d.Operands[1] is LocalVariable { Type: SzArrayTypeAnalysisContext }
+                    ? new Instruction(nextIndex++, OpCode.Move, counter, new Immediate((start - 0x20) / size))
+                    : new Instruction(nextIndex++, OpCode.Add, counter, counter, new Immediate(1));
+                home.Instructions.Insert(home.Instructions.IndexOf(d) + 1, update);
+            }
+            foreach (var (instruction, slot, addend) in accesses)
+            {
+                IOperand index = counter;
+                if (addend != 0)
+                {
+                    var home = graph.Blocks.First(b => b.Instructions.Contains(instruction));
+                    var nameT = "pointer_index_" + nextIndex;
+                    var t = new LocalVariable(nameT, new Register(null, nameT), system.SystemInt32Type);
+                    method.Locals.Add(t);
+                    var add = new Instruction(nextIndex++, OpCode.Add, t, counter, new Immediate(addend / size));
+                    home.Instructions.Insert(home.Instructions.IndexOf(instruction), add);
+                    foreach (var branch in graph.Instructions)
+                    for (var s = 0; s < branch.Operands.Count; s++)
+                        if (ReferenceEquals(branch.Operands[s], instruction)) branch.SetOperand(s, add);
+                    index = t;
+                }
+                instruction.SetOperand(slot, new ArrayAccess(array, index));
+                if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+            }
+            count++;
+        }
+        if (count > 0) DeadCodeEliminator.Run(method);
+        return count;
+    }
+
+    private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base != null && Mentions(m.Base, local) || m.Index != null && Mentions(m.Index, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+        AddressOf a => Mentions(a.Target, local),
+        ArrayAccess aa => Mentions(aa.Array, local) || Mentions(aa.Index, local),
+        _ => false,
+    };
+}

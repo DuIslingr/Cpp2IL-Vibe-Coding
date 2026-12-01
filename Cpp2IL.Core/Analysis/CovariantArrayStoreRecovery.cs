@@ -17,16 +17,24 @@ public static class CovariantArrayStoreRecovery
 
     public static int Run(MethodAnalysisContext method)
     {
+        _traceMethod = method.FullName;
         var app = method.AppContext;
-        if (app.Binary.PointerSizeBytes != 8 || app.UnityVersion.Major != 2018 || app.UnityVersion.Minor != 4) return 0;
+        // (BDSP fork) 2019.4 too: element_class stays at Il2CppClass+0x40 there; an IsInst helper the key-function file names
+        // stands in for the 2018.4 body hash
+        if (app.Binary.PointerSizeBytes != 8 || !RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)) return 0;
         try
         {
-            var address = app.GetOrCreateKeyFunctionAddresses().il2cpp_vm_object_is_inst;
+            var keys = app.GetOrCreateKeyFunctionAddresses();
+            var address = keys.il2cpp_vm_object_is_inst;
+            var named = keys.Overridden.Contains(nameof(keys.il2cpp_vm_object_is_inst)) && address != 0;
+            if (!named)
+            {
             var offset = checked((int)app.Binary.MapVirtualAddressToRaw(address));
             var bytes = app.Binary.GetRawBinaryContent();
             if (offset < 0 || offset > bytes.Length - 0xf0) return 0;
             using var sha = SHA256.Create();
             if (string.Concat(sha.ComputeHash(bytes.Slice(offset, 0xf0).ToArray()).Select(b => b.ToString("x2"))) != HelperHash) return 0;
+            }
         }
         catch (Exception) { return 0; }
         var changes = 0;
@@ -62,22 +70,22 @@ public static class CovariantArrayStoreRecovery
             || klassDef is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable array, Addend: 0, Index: null }] }
             || array.Type is not SzArrayTypeAnalysisContext represented || represented.ElementType.IsValueType
             || klass.Type != null && (klass.Type is not RuntimeClassTypeAnalysisContext knownClass
-                || !ReferenceEquals(knownClass.RepresentedType, represented))) return false;
+                || !TrivialConstructorRecovery.SameType(knownClass.RepresentedType, represented))) return Fail(72);
         // ArrayRecovery can establish the allocation's SZArray type only after
         // the type fixpoint. Its exact unique [array+0] definition still proves
         // the runtime class load; do not guess a static element type or mutate
         // an unknown handle into a CIL isinst token. Contradictory known types
         // and multiply defined handles continue to fail closed.
         if (cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
-            !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && Contains(o, result)))) return false;
+            !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && Contains(o, result)))) return Fail(79);
         // Even a local copy can make the tested result escape via a second
         // variable. Only the exact null predicate may consume the result.
         if (guard.Instructions.Where(i => !ReferenceEquals(i, call)).Any(i => i.Operands.Any(o => Contains(o, result))
             && !(i.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual && i.Operands is [_, var left, var right]
                 && ((ReferenceEquals(left, result) && right is Immediate { Value: 0 })
-                    || (ReferenceEquals(right, result) && left is Immediate { Value: 0 }))))) return false;
+                    || (ReferenceEquals(right, result) && left is Immediate { Value: 0 }))))) return Fail(85);
         if (guard.Instructions.Any(i => !ReferenceEquals(i, call) && i.OpCode != OpCode.Nop
-            && !PureFlag(i) && !(i.OpCode == OpCode.Move && i.Destination is LocalVariable))) return false;
+            && !PureFlag(i) && !(i.OpCode == OpCode.Move && i.Destination is LocalVariable))) return Fail(87);
         var dependent = new HashSet<LocalVariable> { result };
         bool grew;
         do
@@ -88,15 +96,20 @@ public static class CovariantArrayStoreRecovery
                     && i.Sources.Any(o => dependent.Any(local => Contains(o, local)))) grew |= dependent.Add(destination);
         } while (grew);
         if (cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
-            !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && dependent.Any(local => Contains(o, local))))) return false;
+            !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && dependent.Any(local => Contains(o, local))))) return Fail(98);
         if (!Branch(cfg, guard, defs, result, out var success, out var failure)
-            || !PlainThrow(cfg, failure, "System.ArrayTypeMismatchException") || failure.Predecessors.Count != 1) return false;
+            // (BDSP fork) clang shares ONE ArrayTypeMismatch throw block between all the
+            // element stores of an array initializer; only this guard's edge to it is removed.
+            || !PlainThrow(cfg, failure, "System.ArrayTypeMismatchException")) return Fail(102);
 
         var visited = new HashSet<Block>();
         IOperand? boundsIndex = null;
         Instruction? boundsComparison = null;
         var current = success;
         var found = false;
+        // (BDSP fork) phi copies of the tested value on the success path (`v = "literal"` before
+        // the merge into the store block) name the same reference on this path
+        var aliases = new HashSet<LocalVariable>();
         while (visited.Add(current) && visited.Count <= 6)
         {
             foreach (var instruction in current.Instructions)
@@ -104,19 +117,31 @@ public static class CovariantArrayStoreRecovery
                 if (instruction.OpCode == OpCode.Nop) continue;
                 if (instruction is { OpCode: OpCode.Move, Operands: [ArrayAccess access, var stored] })
                 {
-                    if (!ReferenceEquals(access.Array, array) || !SameReferenceValue(stored, value)
-                        || (boundsIndex != null && !SameIndex(access.Index, boundsIndex)
-                            && !Word32ArrayIndexProof.SameIndex(method,boundsComparison,boundsIndex,access.Index,instruction))) return false;
+                    if (!ReferenceEquals(access.Array, array)
+                        || !SameReferenceValue(stored, value) && !(stored is LocalVariable copy && aliases.Contains(copy))
+                        || (boundsIndex != null && !SameIndex(access.Index, boundsIndex) && !Widened(access.Index, boundsIndex, defs)
+                            && !Word32ArrayIndexProof.SameIndex(method,boundsComparison,boundsIndex,access.Index,instruction)))
+                    {
+                        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_COVARIANT") is { } f && f != "1" && _traceMethod?.Contains(f) == true)
+                            System.Console.Error.WriteLine($"  L122 array {access.Array}=={array}:{ReferenceEquals(access.Array, array)} stored {stored} value {value} same {SameReferenceValue(stored, value)} index {access.Index} bounds {boundsIndex}");
+                        return Fail(122);
+                    }
                     found = true; break;
                 }
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable alias, var copied] }
+                    && !ReferenceEquals(alias, array) && (SameReferenceValue(copied, value)
+                        || copied is LocalVariable chained && aliases.Contains(chained)))
+                { aliases.Add(alias); continue; }
+                if (instruction.Destination is LocalVariable overwritten && aliases.Contains(overwritten)) return Fail(129);
                 if (!PureFlag(instruction) && instruction.OpCode != OpCode.Jump
                     && !PureBoundsCalculation(instruction,array,cfg,current,defs)
-                    && !Word32ArrayIndexProof.PureConversion(method,instruction)) return false;
+                    && !Word32ArrayIndexProof.PureConversion(method,instruction))
+                { if(System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_COVARIANT")=="1") System.Console.Error.WriteLine("covariant L132 "+instruction.OpCode+" | "+instruction); return Fail(132); }
             }
             if (found) break;
             if (current.Successors.Count == 1) { current = current.Successors[0]; continue; }
             if (boundsIndex != null || current.Successors.Count != 2
-                || current.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, var condition] }) return false;
+                || current.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, var condition] }) return Fail(137);
             var invert = false;
             var comparison = ResolveFlag(condition, defs, ref invert);
             IOperand index;
@@ -135,20 +160,30 @@ public static class CovariantArrayStoreRecovery
                 index=new Immediate(0);
                 passOnTarget=(comparison.OpCode==OpCode.CheckNotEqual)!=invert;
             }
-            else if (TryCompoundBounds(comparison,defs,array,cfg,current,out var constantIndex))
-            { index=new Immediate(constantIndex); passOnTarget=!invert; }
-            else return false;
+            else if (TryCompoundBounds(comparison,defs,array,cfg,current,out var constantIndex,out var negated))
+            { index=new Immediate(constantIndex); passOnTarget=!invert!=negated; }
+            else return Fail(158);
             var pass = passOnTarget ? target : current.Successors.Single(b => !ReferenceEquals(b, target));
             var fail = current.Successors.Single(b => !ReferenceEquals(b, pass));
-            if (!PlainThrow(cfg, fail, "System.IndexOutOfRangeException")) return false;
+            if (!PlainThrow(cfg, fail, "System.IndexOutOfRangeException")) return Fail(161);
             boundsIndex = index; boundsComparison = comparison; current = pass;
         }
-        if (!found) return false;
+        if (!found) return Fail(164);
         call.OpCode = OpCode.Nop; call.SetOperands();
         guard.Instructions.Last().OpCode = OpCode.Jump;
         guard.Instructions.Last().SetOperands(success);
         cfg.RemoveEdge(guard, failure); guard.CalculateBlockType();
         return true;
+    }
+
+    [System.ThreadStatic] private static string? _traceMethod;
+    // CPP2IL_TRACE_COVARIANT=1 (all) or a substring of the method's full name
+    private static bool Fail(int line)
+    {
+        var filter = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_COVARIANT");
+        if (filter == "1" || filter != null && _traceMethod != null && _traceMethod.Contains(filter))
+            System.Console.Error.WriteLine("covariant fail L" + line + " " + _traceMethod);
+        return false;
     }
 
     private static bool PureFlag(Instruction i) => i.OpCode is OpCode.Not or OpCode.ConditionalJump
@@ -192,7 +227,7 @@ public static class CovariantArrayStoreRecovery
             var lengthOperand,Immediate { Value: >=0 and <=int.MaxValue }] }
             => ResolveSnapshot(cfg,block,instruction,lengthOperand,4) is ArrayLength length
                 && ReferenceEquals(length.Array,array),
-        { OpCode: OpCode.And, Operands: [LocalVariable { Type.FullName: "System.Boolean" },
+        { OpCode: OpCode.And or OpCode.Or, Operands: [LocalVariable { Type.FullName: "System.Boolean" },
             LocalVariable { Type.FullName: "System.Boolean" },LocalVariable { Type.FullName: "System.Boolean" }] } => true,
         _ => false
     };
@@ -201,15 +236,18 @@ public static class CovariantArrayStoreRecovery
     // Require BOTH predicates and the identical array/constant: length>=k
     // and (length-k)!=0 imply length>k. Never accept a mere length!=k test.
     private static bool TryCompoundBounds(Instruction? comparison,Dictionary<LocalVariable,Instruction> defs,
-        LocalVariable array,ISILControlFlowGraph cfg,Block block,out long index)
+        LocalVariable array,ISILControlFlowGraph cfg,Block block,out long index,out bool negated)
     {
         index=0;
-        if(comparison is not { OpCode: OpCode.And, Operands: [_,var left,var right] })return false;
+        // (BDSP fork) B.LS to the failure gives the complement: (!C || Z) == !(C && !Z)
+        negated=comparison is { OpCode: OpCode.Or };
+        if(comparison is not { OpCode: OpCode.And or OpCode.Or, Operands: [_,var left,var right] })return false;
+        var flip=negated;
         return Match(left,right,out index) || Match(right,left,out index);
         bool Match(IOperand lowerOperand,IOperand unequalOperand,out long constant)
         {
             constant=0;
-            var lowerInvert=false;var unequalInvert=false;
+            var lowerInvert=flip;var unequalInvert=flip;
             var lower=ResolveFlag(lowerOperand,defs,ref lowerInvert);
             var unequal=ResolveFlag(unequalOperand,defs,ref unequalInvert);
             if(lower is not { OpCode: OpCode.CheckLess,Operands: [_,var lowerLengthOperand,
@@ -226,6 +264,25 @@ public static class CovariantArrayStoreRecovery
                 || !ReferenceEquals(differenceLength.Array,array) || differenceBound.Value!=bound.Value)return false;
             constant=bound.Value;return true;
         }
+    }
+
+    // (BDSP) the store's 64-bit index is the sign-extension (through copies) of the bounds-checked Int32: after the unsigned
+    // bounds check it is non-negative, so both name the same element
+    private static bool Widened(IOperand index, IOperand bounds, Dictionary<LocalVariable, Instruction> defs)
+    {
+        var current = index;
+        for (var depth = 0; depth < 6 && current is LocalVariable local && defs.TryGetValue(local, out var d); depth++)
+        {
+            if (ReferenceEquals(current, bounds)) return true;
+            if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }) { current = copied; continue; }
+            if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" }, TypeAnalysisContext { FullName: "System.Int32" }, var narrow] })
+            { current = narrow; continue; }
+            // INTEGER_EXTEND_NARROW: (int)(ulong)x of an Int32 x is x itself
+            if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int32" }, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, LocalVariable { Type.FullName: "System.Int32" } same] })
+            { current = same; continue; }
+            break;
+        }
+        return ReferenceEquals(current, bounds);
     }
 
     private static bool SameIndex(IOperand a,IOperand b) => ReferenceEquals(a,b)
@@ -285,6 +342,10 @@ public static class CovariantArrayStoreRecovery
 
     private static bool PlainThrow(ISILControlFlowGraph cfg, Block block, string type)
     {
+        // (BDSP fork) clang's shared throw block is often reached through a jump-only block
+        for (var hops = 0; hops < 4 && block.Successors.Count == 1 && !ReferenceEquals(block.Successors[0], cfg.ExitBlock)
+            && block.Instructions.All(i => i.OpCode is OpCode.Nop or OpCode.Jump); hops++)
+            block = block.Successors[0];
         var instructions = block.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
         return block.Successors.Count == 1 && ReferenceEquals(block.Successors[0], cfg.ExitBlock)
             && instructions is [{ OpCode: OpCode.Newobj, Operands: [LocalVariable exception, TypeAnalysisContext owner] },

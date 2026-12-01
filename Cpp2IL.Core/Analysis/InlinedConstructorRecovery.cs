@@ -331,8 +331,7 @@ public static class InlinedConstructorRecovery
     }
 
     public static bool Recover(MethodAnalysisContext method, Instruction allocation, IReadOnlyList<Template> templates)
-        => RecoverCore(method,allocation,templates,method.AppContext.UnityVersion.Major==2018
-            && method.AppContext.UnityVersion.Minor==4 && method.AppContext.Binary.PointerSizeBytes==8
+        => RecoverCore(method,allocation,templates,RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion) && method.AppContext.Binary.PointerSizeBytes==8
             && method.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet);
 
     internal static bool RecoverScalarSetup(MethodAnalysisContext method, Instruction allocation, IReadOnlyList<Template> templates)

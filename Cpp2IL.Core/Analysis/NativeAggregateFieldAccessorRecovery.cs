@@ -19,7 +19,7 @@ public static class NativeAggregateFieldAccessorRecovery
 
     public static int Run(MethodAnalysisContext method)
     {
-        if(method.ControlFlowGraph==null || !CheckedUnboxRecovery.Supports(method.AppContext))return 0;
+        if(method.ControlFlowGraph==null || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext))return 0;
         var catalog=Catalogs.GetValue(method.AppContext,a=>new Lazy<Dictionary<FieldAnalysisContext,Contract>>(()=>Build(a))).Value;
         return Recover(method,catalog);
     }

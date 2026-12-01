@@ -15,16 +15,23 @@ public static class AllocatedArrayElementClassRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if(method.ControlFlowGraph is not {} graph || graph.Blocks.Count>512
-            || graph.Instructions.Count()>16384 || !CheckedUnboxRecovery.Supports(method.AppContext))return 0;
+            || graph.Instructions.Count()>16384 || Helper(method.AppContext) is not {} helper)return 0;
         var changed=0;
         foreach(var instruction in graph.Instructions.ToArray())
-            if(instruction.NativeDirectCallTarget==0xABB8FC && TryRewrite(method,instruction))changed++;
+            if(instruction.NativeDirectCallTarget==helper && TryRewrite(method,instruction))changed++;
+        if(changed>0)DeadCodeEliminator.Run(method);
         return changed;
     }
 
+    // (BDSP fork) is_inst: the author's binary at 0xABB8FC; BDSP's il2cpp_vm_object_is_inst thunk (key-function file) 0x2AFC10
+    private static ulong? Helper(ApplicationAnalysisContext app)
+        => CheckedUnboxRecovery.Supports(app) ? 0xABB8FC
+            : CheckedUnboxRecovery.SupportsBinaryAgnostic(app) && CheckedUnboxRecovery.IsBdsp(app) ? 0x2AFC10 : null;
+
     internal static bool TryRewrite(MethodAnalysisContext method,Instruction call)
     {
-        if(method.ControlFlowGraph is not {} graph || call.NativeDirectCallTarget!=0xABB8FC || call is not {OpCode:OpCode.Call,
+        if(method.ControlFlowGraph is not {} graph || Helper(method.AppContext) is not {} helper
+            || call.NativeDirectCallTarget!=helper || call is not {OpCode:OpCode.Call,
             Operands:[StringLiteral {Value:"il2cpp_vm_object_is_inst"},LocalVariable result,var value,LocalVariable handle,..]}
             || result.Type is {IsValueType:true} or ByRefTypeAnalysisContext || !ReferenceValue(value))return false;
         var all=graph.Instructions.ToArray();
@@ -53,6 +60,9 @@ public static class AllocatedArrayElementClassRecovery
 
         // Only after every identity, definition, width and dominance proof.
         // Preserve the nullable result and every existing branch/exception.
+        // (BDSP) a string literal always is a string (or object): the test is the literal itself
+        if(value is StringLiteral && element.FullName is "System.String" or "System.Object")
+        {call.OpCode=OpCode.Move;call.SetOperands(result,value);result.Type??=method.AppContext.SystemTypes.SystemStringType;return true;}
         call.OpCode=OpCode.IsInst;call.SetOperands(result,element,value);
         result.Type??=element;
         return true;

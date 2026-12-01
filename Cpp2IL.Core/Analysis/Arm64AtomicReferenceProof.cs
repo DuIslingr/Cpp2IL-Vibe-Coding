@@ -120,6 +120,19 @@ internal static class Arm64AtomicReferenceProof
             }
             finally { path.Remove(local); }
         }
-        return Value(operand, atomic, []);
+        if (Value(operand, atomic, [])) return true;
+        // (BDSP fork) clang keeps one SSA value for "castclass sealed T": every edge INTO the
+        // atomic's block is the equality edge of a null test or an exact klass test of that same
+        // value (Delegate.Combine -> null? / klass == T? -> CAS), so no phi carries the proof.
+        var homes = graph.Blocks.Where(b => b.Instructions.Contains(atomic)).ToArray();
+        if (homes.Length != 1 || homes[0].Predecessors.Count == 0
+            || homes[0].Predecessors.Distinct().Count() != homes[0].Predecessors.Count) return false;
+        var root = Root(operand, atomic);
+        if (root is not LocalVariable rootLocal || !definitions.TryGetValue(rootLocal, out var rootDefinition)
+            || rootDefinition == null) return false;
+        foreach (var edge in homes[0].Predecessors)
+            if (!edge.Successors.Contains(homes[0]) || !Guard(rootLocal, edge, homes[0])
+                || !ForwardNullCheckRecovery.DefinitionDominates(graph, rootDefinition, edge.Instructions.Last())) return false;
+        return true;
     }
 }

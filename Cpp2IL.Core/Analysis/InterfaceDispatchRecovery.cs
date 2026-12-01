@@ -87,6 +87,13 @@ public static class InterfaceDispatchRecovery
             }
         }
 
+        // (BDSP fork) the split form: clang tail-duplicated the dispatch, so the fast (vtable) and slow (helper) paths each make
+        // their own indirect call and only the call RESULTS merge - no invoke-data phi for MatchDispatch. Both calls are the same
+        // interface call, so: the slow path's call becomes the interface callvirt (interface + slot from the helper's own
+        // arguments, as MatchDispatch reads them), the helper goes, and the lookup's count test (klass->interface_offsets_count)
+        // jumps straight to that path - the scan and the duplicated fast call become unreachable and are removed.
+        changed |= RecoverSplitDispatches(method, cfg, trace);
+
         // IL emission consumes explicit parameters only. For fully known,
         // non-generic managed calls, one trailing runtime MethodInfo is not a
         // C# argument and must not keep an unrelated lookup alive.
@@ -232,7 +239,12 @@ public static class InterfaceDispatchRecovery
             ? (addRight, addLeft)
             : (addLeft, addRight);
 
-        if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] })
+        // the receiver's klass load - or (BDSP 2026-11-30) the exact class itself: after an exact-class test (a sealed isinst)
+        // clang walks the constant class's interface table instead of obj->klass's; metadata resolution has made it typeof(T).
+        // The slow path still takes the object, so the call stays an interface call on it.
+        if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] }
+            and not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)] })
             return null;
 
         if (groupedShift == null)
@@ -462,7 +474,7 @@ public static class InterfaceDispatchRecovery
         Dictionary<LocalVariable,Instruction> definitions)
     {
         if(method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
-            || method.AppContext.UnityVersion.Major!=2018 || method.AppContext.UnityVersion.Minor!=4
+            || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.Binary.PointerSizeBytes!=8)return false;
         return IsKnownVTableMethodInfo(method,value,definitions,RuntimeMetadataLayout.For(method));
     }
@@ -470,7 +482,7 @@ public static class InterfaceDispatchRecovery
     internal static bool IsKnownVTableMethodInfo(MethodAnalysisContext method,LocalVariable value,
         Dictionary<LocalVariable,Instruction> definitions,RuntimeMetadataLayout layout)
     {
-        if(layout.VTable!=0x128 || method.AppContext.Binary.PointerSizeBytes!=8
+        if(!layout.IsVerified64 || method.AppContext.Binary.PointerSizeBytes!=8
             || method.ControlFlowGraph is not {} cfg
             || !definitions.TryGetValue(value,out var load)
             || load is not {OpCode:OpCode.Move,NativeReadSize:8,
@@ -523,6 +535,91 @@ public static class InterfaceDispatchRecovery
         }
 
         return declaringInterface.Methods.FirstOrDefault(m => m.Definition?.slot == slot);
+    }
+
+    private static bool RecoverSplitDispatches(MethodAnalysisContext method, ISILControlFlowGraph cfg, bool trace)
+    {
+        var layout = RuntimeMetadataLayout.For(method);
+        if (trace) System.Console.Error.WriteLine($"INTERFACE SPLIT START vtable=0x{layout.VTable:X} verified={layout.IsVerified64}");
+        if (!layout.IsVerified64 || layout.VTable != 0x130) return false;   // the 2019.4 shape (interface_offsets_count at +0x126)
+        var any = false;
+        for (var again = true; again;)
+        {
+            again = false;
+            var definitions = new Dictionary<LocalVariable, Instruction>();
+            var uses = new Dictionary<LocalVariable, int>();
+            var homeBlock = new Dictionary<Instruction, Block>();
+            foreach (var block in cfg.Blocks)
+                foreach (var instruction in block.Instructions)
+                {
+                    homeBlock[instruction] = block;
+                    if (instruction.Destination is LocalVariable destination) definitions[destination] = instruction;
+                    foreach (var operand in instruction.Operands)
+                        if (!ReferenceEquals(operand, instruction.Destination))
+                            CountUses(operand, uses);
+                }
+            foreach (var block in cfg.Blocks.ToList())
+                foreach (var dispatch in block.Instructions.ToList())
+                {
+                    if (dispatch.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump)) continue;
+                    var targetLoad = dispatch.Operands[0] switch
+                    {
+                        MemoryOperand folded => folded,
+                        LocalVariable target when Definition(definitions, target) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand loaded] } => loaded,
+                        _ => default(MemoryOperand?)
+                    };
+                    if (trace) System.Console.Error.WriteLine($"INTERFACE SPLIT CANDIDATE index={dispatch.Index} load={targetLoad} def={(targetLoad?.Base is LocalVariable dl ? Definition(definitions, dl)?.ToString() : "-")}");
+                    if (targetLoad is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable invokeData }
+                        || Definition(definitions, invokeData) is not { OpCode: OpCode.Call, Operands: [Immediate, LocalVariable, _, var interfaceArg, var slotArg, ..] } slowCall
+                        || !homeBlock.TryGetValue(slowCall, out var slowBlock) || !ReferenceEquals(slowBlock, block))
+                        continue;
+                    if (ResolveDispatchInterface(interfaceArg, definitions) is not { } declaringInterface
+                        || declaringInterface is RuntimeMethodInfoAnalysisContext
+                        || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } || declaringInterface.IsInterface)
+                        || ResolveDispatchOperand(slotArg, definitions) is not Immediate { Value: >= 0 and <= ushort.MaxValue } slotImmediate
+                        || ResolveInterfaceSlot(declaringInterface, (int)slotImmediate.Value) is not { } resolved)
+                    {
+                        if (trace) System.Console.Error.WriteLine("INTERFACE SPLIT REJECT index=" + dispatch.Index);
+                        continue;
+                    }
+                    // the helper's result may only feed this dispatch's [r] / [r+8] loads
+                    var helperResult = (LocalVariable)slowCall.Operands[1];
+                    var loads = block.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: var b, Index: null }] } && ReferenceEquals(b, helperResult)).ToList();
+                    if (uses.GetValueOrDefault(helperResult) != loads.Count || loads.Count is 0 or > 2)
+                    { if (trace) System.Console.Error.WriteLine($"INTERFACE SPLIT USES index={dispatch.Index} uses={uses.GetValueOrDefault(helperResult)} loads={loads.Count}"); continue; }
+                    // the lookup's count test: a predecessor of the slow block branching on [klass + 0x126]
+                    var head = block.Predecessors.FirstOrDefault(p => p.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Addend: 0x126, Index: null }] })
+                        && p.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } && p.Successors.Count == 2);
+                    if (head == null) { if (trace) System.Console.Error.WriteLine("INTERFACE SPLIT NO-HEAD index=" + dispatch.Index); continue; }
+
+                    RewriteDispatch(method, dispatch, block, new Match(resolved, slowCall, block, slowCall, helperResult), definitions);
+                    slowCall.OpCode = OpCode.Nop; slowCall.SetOperands();
+                    var other = head.Successors.First(x => !ReferenceEquals(x, block));
+                    cfg.RemoveEdge(head, other);
+                    var terminator = head.Instructions[^1];
+                    terminator.OpCode = OpCode.Jump; terminator.SetOperands(block);
+                    head.CalculateBlockType();
+                    cfg.RemoveUnreachableBlocks();
+                    method.DominatorInfo = null;
+                    if (trace) System.Console.Error.WriteLine($"INTERFACE SPLIT MATCHED index={dispatch.Index}: {resolved.FullName}");
+                    any = again = true;
+                    goto restart;
+                }
+            restart:;
+        }
+        return any;
+    }
+
+    private static void CountUses(IOperand operand, Dictionary<LocalVariable, int> uses)
+    {
+        switch (operand)
+        {
+            case LocalVariable local: uses[local] = uses.GetValueOrDefault(local) + 1; break;
+            case MemoryOperand memory:
+                if (memory.Base is { } b) CountUses(b, uses);
+                if (memory.Index is { } x) CountUses(x, uses);
+                break;
+        }
     }
 
     private static void RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
@@ -598,8 +695,21 @@ public static class InterfaceDispatchRecovery
         if (!TryFindLookupRegion(cfg, head, merge, match.SlowCall, out head, out var region))
         { trace?.Invoke("closed-pure-region"); return; }
 
-        if (!MergePhisAreDead(cfg, merge, out var removable, trace))
+        if (!MergePhisAreDead(cfg, merge, region, out var removable, trace))
         { trace?.Invoke("live-merge-phis"); return; }
+
+        var removedLoads = removable.Where(i => i is { OpCode: OpCode.Move, Destination: LocalVariable, Operands: [_, MemoryOperand] })
+            .ToDictionary(i => (LocalVariable)i.Destination!, i => ((MemoryOperand)i.Operands[1]).Addend);
+        if (removedLoads.Count > 0)
+        {
+            var assembly = match.Resolved.DeclaringType?.DeclaringAssembly;
+            foreach (var consumer in cfg.Blocks.Where(b => !region.Contains(b)).SelectMany(b => b.Instructions))
+                for (var i = 1; i < consumer.Operands.Count; i++)
+                    if (consumer.Operands[i] is LocalVariable value && removedLoads.TryGetValue(value, out var addend)
+                        && StaleArgument(consumer, value))
+                        consumer.SetOperand(i, addend == 8 && assembly != null
+                            ? new RuntimeMethodInfoAnalysisContext(match.Resolved, assembly) : new Immediate(0));
+        }
 
         foreach (var instruction in removable)
         {
@@ -769,13 +879,27 @@ public static class InterfaceDispatchRecovery
     }
 
     // They may only feed loads off the VirtualInvokeData pointer, which must themselves be dead
-    private static bool MergePhisAreDead(ISILControlFlowGraph cfg, Block merge, out List<Instruction> removable,
+    // (BDSP 2026-11-30) uses inside the lookup region do not count: they go with it. In a loop, a merge phi of a stale argument
+    // register flows back into the NEXT iteration's slow-path call (it passes x3.. through untouched) - dead once excised.
+    private static bool MergePhisAreDead(ISILControlFlowGraph cfg, Block merge, HashSet<Block> region, out List<Instruction> removable,
         System.Action<string>? trace=null)
-        => DeadPhiClosure(cfg.Blocks.SelectMany(b=>b.Instructions),
-                          merge.Instructions.Where(i=>i.OpCode==OpCode.Phi),out removable,trace);
+        => DeadPhiClosure(cfg.Blocks.Where(b=>!region.Contains(b)).SelectMany(b=>b.Instructions),
+                          merge.Instructions.Where(i=>i.OpCode==OpCode.Phi),out removable,trace,StaleArgument);
+
+    // a call that lists the value only as a raw argument register: the invoke data's MethodInfo* (or method pointer) left in
+    // x1..x7 by the dispatch and passed along by later calls' raw register lists. Never the call target or its result.
+    internal static bool StaleArgument(Instruction consumer, LocalVariable value)
+        => consumer.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall or OpCode.IndirectJump
+            && !ReferenceEquals(consumer.Destination, value) && consumer.Operands.Count > 1
+            && !ReferenceEquals(consumer.Operands[0], value)
+            && !(consumer.OpCode is OpCode.Call or OpCode.IndirectCall && ReferenceEquals(consumer.Operands[1], value))
+            && !consumer.Operands.Any(o => o is not LocalVariable && UsedLocalsOf(o).Contains(value));
+
+    private static IEnumerable<LocalVariable> UsedLocalsOf(IOperand operand) => OperandLocals(operand);
 
     internal static bool DeadPhiClosure(IEnumerable<Instruction> instructions, IEnumerable<Instruction> roots,
-        out List<Instruction> removable, System.Action<string>? trace=null)
+        out List<Instruction> removable, System.Action<string>? trace=null,
+        System.Func<Instruction, LocalVariable, bool>? argumentUse=null)
     {
         removable = [];
         var all=instructions.ToArray();
@@ -806,7 +930,8 @@ public static class InterfaceDispatchRecovery
                 if (use is not { OpCode: OpCode.Move, Operands: [LocalVariable loaded, MemoryOperand] }
                     || definitions.GetValueOrDefault(loaded)!=1
                     || (useSites.TryGetValue(loaded, out var loadUses)
-                        && loadUses.Any(consumer=>consumer.OpCode!=OpCode.Phi)))
+                        && loadUses.Any(consumer=>consumer.OpCode!=OpCode.Phi
+                            && !(argumentUse != null && argumentUse(consumer, loaded)))))
                 {
                     trace?.Invoke("phi-use:"+phiDest+":"+use);
                     if(use.Destination is LocalVariable result && useSites.TryGetValue(result,out var consumers))
@@ -818,7 +943,8 @@ public static class InterfaceDispatchRecovery
                 // not observable yet: prove their entire closure too. Never
                 // ignore a return, comparison, copy, call, store or second load.
                 if(useSites.TryGetValue(loaded,out var downstream))
-                    foreach(var consumer in downstream)queue.Enqueue(consumer);
+                    foreach(var consumer in downstream)
+                        if(consumer.OpCode==OpCode.Phi)queue.Enqueue(consumer);
                 proved.Add(use);
             }
         }

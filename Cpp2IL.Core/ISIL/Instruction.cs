@@ -124,9 +124,14 @@ public class Instruction : IOperand
     // A separately proven native null guard is carried by CIL callvirt on a
     // NONvirtual method. This does not claim vtable or interface dispatch.
     public bool NativeNullCheckedCall;
+    // (BDSP fork) FMOV Sd, Wn / Dd, Xn: the destination gets the source's BITS (not its numeric value)
+    public int NativeBitCast;   // 4 (S <- W) or 8 (D <- X); 0 = not a bit cast
     // Original direct native entry, captured before metadata replaces the raw
     // call operand. Not inferred from a generic definition's boxed wrapper.
     public ulong NativeDirectCallTarget;
+    // (BDSP 2026-11-30) the native instruction this was lifted from (0: synthetic). Native exception regions are native address
+    // spans; membership survives the passes that merge, split or rebuild blocks.
+    public ulong NativeAddress;
     // Exact pre-SSA result-storage extent, proved by unanimous native ABI or
     // the call's own reaching MethodInfo and registered native entry.
     public int NativeReturnStorageSize;
