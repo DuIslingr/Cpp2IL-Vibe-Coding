@@ -25,13 +25,17 @@ public static class CheckedUnboxRecovery
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Images = new();
 
     // (BDSP fork) Passes whose proofs read only the binary itself (FDE bytes, metadata layout) - no helper address,
-    // no evidence file of the author's image - also run on BDSP 1.3.0 (identified by its global-metadata SHA-256).
-    // Address-pinned passes keep Supports() (the author's image only): on BDSP those addresses are other functions.
-    private const string BdspMetadataHash = "84cae9bc2393ecd1f916663d79e1ed81fe394ee451d183a5db0627143b5fa5e2";
+    // no evidence file of the author's image - also run on BDSP 1.3.0 (identified by its global-metadata SHA-256: Brilliant
+    // Diamond or Shining Pearl, the same code base built twice). Address-pinned passes keep Supports() (the author's image only).
+    private static readonly string[] BdspMetadataHashes =
+    {
+        "84cae9bc2393ecd1f916663d79e1ed81fe394ee451d183a5db0627143b5fa5e2", // Brilliant Diamond 1.3.0
+        "118347e81e6ff3924f99383ff5bd08841e0300d74b1ebd9351b3fb05c546ff3c", // Shining Pearl 1.3.0
+    };
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Bdsp = new();
     internal static bool IsBdsp(ApplicationAnalysisContext app)
         => Bdsp.GetValue(app, owner => new Lazy<bool>(() => owner.Metadata.BaseStream is System.IO.MemoryStream metadata
-            && Convert.ToHexString(SHA256.HashData(metadata.ToArray())).Equals(BdspMetadataHash, StringComparison.OrdinalIgnoreCase))).Value;
+            && BdspMetadataHashes.Contains(Convert.ToHexString(SHA256.HashData(metadata.ToArray())), StringComparer.OrdinalIgnoreCase))).Value;
     internal static bool SupportsBinaryAgnostic(ApplicationAnalysisContext app)
         => app.InstructionSet is NewArmV8InstructionSet && app.Binary.PointerSizeBytes == 8 && (Supports(app) || IsBdsp(app));
 

@@ -299,6 +299,11 @@ public sealed class NsoFile : ElfStyleRelocationsBinary
         return null;
     }
 
+    /// (BDSP fork) the (decompressed) text segment and its memory offset, for code searches; empty for a compressed image
+    public (ulong Start, byte[] Bytes) TextSegmentBytes()
+        => IsCompressed ? (0, Array.Empty<byte>())
+            : (_header.TextSegment.MemoryOffset, _raw.AsSpan((int)_header.TextSegment.FileOffset, (int)_header.TextSegment.DecompressedSize).ToArray());
+
     public override long RawLength => _raw.Length;
     public override byte GetByteAtRawAddress(ulong addr) => _raw[addr];
 

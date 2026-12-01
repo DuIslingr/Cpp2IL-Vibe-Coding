@@ -23,10 +23,12 @@ public static class AllocatedArrayElementClassRecovery
         return changed;
     }
 
-    // (BDSP fork) is_inst: the author's binary at 0xABB8FC; BDSP's il2cpp_vm_object_is_inst thunk (key-function file) 0x2AFC10
+    // (BDSP fork) is_inst: the author's binary at 0xABB8FC; on BDSP the il2cpp_vm_object_is_inst thunk from the key-function
+    // file (Brilliant Diamond 0x2AFC10; Shining Pearl's differs, so never a fixed address)
     private static ulong? Helper(ApplicationAnalysisContext app)
         => CheckedUnboxRecovery.Supports(app) ? 0xABB8FC
-            : CheckedUnboxRecovery.SupportsBinaryAgnostic(app) && CheckedUnboxRecovery.IsBdsp(app) ? 0x2AFC10 : null;
+            : CheckedUnboxRecovery.SupportsBinaryAgnostic(app) && CheckedUnboxRecovery.IsBdsp(app)
+                && app.GetOrCreateKeyFunctionAddresses().il2cpp_vm_object_is_inst is var isInst and not 0 ? isInst : null;
 
     internal static bool TryRewrite(MethodAnalysisContext method,Instruction call)
     {

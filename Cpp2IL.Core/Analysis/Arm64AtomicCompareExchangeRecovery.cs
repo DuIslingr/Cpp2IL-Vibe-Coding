@@ -20,9 +20,8 @@ public static class Arm64AtomicCompareExchangeRecovery
         "e80300aa00fd5fc81f0002eb8100005401fd09c889ffff35c0035fd65f3f03d5c0035fd6");
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Profiles = new();
 
-    // (BDSP fork) BDSP's IL2CPP emits the same 64-bit helper at 0x2423F0 and a reference variant at 0x2423B4: the
-    // identical acquire/release loop followed by the GC write barrier on the location (bl 0x2AB52C -> b 0x2926E0).
-    // Both are proved byte-for-byte at their fixed addresses (the bl is PC-relative, so the exact bytes pin its target).
+    // (BDSP fork) BDSP's IL2CPP emits the same 64-bit helper and a reference variant: the identical acquire/release loop
+    // followed by the GC write barrier on the location (Diamond: 0x2423F0, 0x2423B4, bl 0x2AB52C -> b 0x2926E0).
     private static readonly byte[] BdspReferenceBody = Convert.FromHexString(
         "f30f1ef8fd7b01a9fd43009113fc5fc87f0202eb8100005401fc08c888ffff35020000145f3f03d554a40194fd7b41a9e00313aaf30742f8c0035fd6");
 
@@ -30,13 +29,54 @@ public static class Arm64AtomicCompareExchangeRecovery
     {
         [0xACC538] = (Body, false), [0xACC55C] = (Body, false),
     };
-    private static readonly Dictionary<ulong, (byte[] Body, bool ReferenceOnly)> Bdsp = new()
-    {
-        [0x2423F0] = (Body, false), [0x2423B4] = (BdspReferenceBody, true),
-    };
+    // (BDSP fork) found by their code in each binary (Diamond: 0x2423F0 / 0x2423B4; Shining Pearl links them elsewhere): the
+    // 64-bit helper byte-for-byte; the reference variant with its one bl masked, and that bl must reach the same function the
+    // il2cpp_codegen_write_barrier key function branches to first (the GC write barrier). The stored body is this binary's
+    // own bytes, so HelperBytes still proves each call target exactly.
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Dictionary<ulong, (byte[] Body, bool ReferenceOnly)>> BdspHelpers = new();
 
     private static Dictionary<ulong, (byte[] Body, bool ReferenceOnly)>? Helpers(ApplicationAnalysisContext app) =>
-        Supports(app) ? Original : CheckedUnboxRecovery.SupportsBinaryAgnostic(app) && CheckedUnboxRecovery.IsBdsp(app) ? Bdsp : null;
+        Supports(app) ? Original : CheckedUnboxRecovery.SupportsBinaryAgnostic(app) && CheckedUnboxRecovery.IsBdsp(app)
+            ? BdspHelpers.GetValue(app, FindBdspHelpers) : null;
+
+    private static Dictionary<ulong, (byte[] Body, bool ReferenceOnly)> FindBdspHelpers(ApplicationAnalysisContext app)
+    {
+        var found = new Dictionary<ulong, (byte[] Body, bool ReferenceOnly)>();
+        if (app.Binary is not LibCpp2IL.NintendoSwitch.NsoFile nso) return found;
+        var (start, text) = nso.TextSegmentBytes();
+        if (text.Length == 0) return found;
+        static long Branch(byte[] code, int at, ulong pc)
+        {
+            var w = BitConverter.ToUInt32(code, at);
+            if ((w & 0x7C000000) != 0x14000000) return -1;
+            var imm = (long)(w & 0x3FFFFFF); if ((imm & 0x2000000) != 0) imm -= 0x4000000;
+            return (long)pc + imm * 4;
+        }
+        // the write barrier: the first branch of the key function's thunk
+        long barrier = -1;
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        var thunk = keys.il2cpp_codegen_write_barrier;
+        if (thunk >= start && thunk < start + (ulong)text.Length)
+            for (var k = 0; k < 8 && barrier < 0; k++)
+                barrier = Branch(text, (int)(thunk - start) + 4 * k, thunk + (ulong)(4 * k));
+        var blAt = -1;
+        for (var k = 0; k < BdspReferenceBody.Length; k += 4)
+            if ((BitConverter.ToUInt32(BdspReferenceBody, k) & 0xFC000000) == 0x94000000) { blAt = k; break; }
+        for (var at = 0; at + BdspReferenceBody.Length <= text.Length; at += 4)
+        {
+            var pc = start + (ulong)at;
+            if (text.AsSpan(at, Body.Length).SequenceEqual(Body)) { found[pc] = (Body, false); continue; }
+            if (barrier < 0 || blAt < 0) continue;
+            var same = true;
+            for (var k = 0; k < BdspReferenceBody.Length && same; k++)
+                if (k / 4 != blAt / 4 && text[at + k] != BdspReferenceBody[k]) same = false;
+            if (!same || Branch(text, at + blAt, pc + (ulong)blAt) != barrier) continue;
+            found[pc] = (text.AsSpan(at, BdspReferenceBody.Length).ToArray(), true);
+        }
+        if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_CAS") == "1")
+            Console.Error.WriteLine("CAS helpers: " + string.Join(", ", found.Select(f => $"{f.Key:X}{(f.Value.ReferenceOnly ? " (reference)" : "")}")));
+        return found;
+    }
 
     private static bool Supports(ApplicationAnalysisContext app) =>
         Profiles.GetValue(app, owner => new Lazy<bool>(() => CheckedUnboxRecovery.Supports(owner)
