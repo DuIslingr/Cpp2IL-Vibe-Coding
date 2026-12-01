@@ -38,6 +38,12 @@ public static class FixedArrayPointerRecovery
             var pointerType = structType.MakePointerType();
             foreach (var l in set) l.Type = pointerType;
         }
+        // ... and an UNTYPED array + 0x20 over a scalar-element array is the element data: element* (single definition)
+        foreach (var add in graph.Instructions)
+            if (add is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: null } untyped, LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true } untypedElement } }, Immediate { Value: 0x20 }] }
+                && TypeSizes.IsScalarValueType(untypedElement.IsEnumType ? untypedElement.EnumUnderlyingType ?? untypedElement : untypedElement)
+                && graph.Instructions.Count(i => ReferenceEquals(i.Destination, untyped)) == 1)
+                untyped.Type = untypedElement.MakePointerType();
         foreach (var instruction in graph.Instructions)
         {
             if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable { Type: PointerTypeAnalysisContext pointer } target,

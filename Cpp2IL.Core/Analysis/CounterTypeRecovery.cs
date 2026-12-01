@@ -129,7 +129,11 @@ public static class CounterTypeRecovery
                     foreach (var o in d.Operands.Skip(1))
                     {
                         if (o is Immediate) continue;
-                        if (o is LocalVariable { Type: { } ot } && integral.Contains(ot.FullName) && (t == null || t.FullName == ot.FullName)) { t = ot; continue; }
+                        // (BDSP fork) small integers are Int32 on the IL stack (ushort * int)
+                        var ot = o is LocalVariable { Type: { } lt } ? (lt.IsEnumType ? lt.EnumUnderlyingType ?? lt : lt) : null;
+                        if (ot?.FullName is "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Char" or "System.Boolean")
+                            ot = method.AppContext.SystemTypes.SystemInt32Type;
+                        if (ot != null && integral.Contains(ot.FullName) && (t == null || t.FullName == ot.FullName)) { t = ot; continue; }
                         ok = false; break;
                     }
                 }
