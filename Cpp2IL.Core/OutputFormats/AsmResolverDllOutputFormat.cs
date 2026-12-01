@@ -45,6 +45,11 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
     internal static void DeterministicMvid(string path)
     {
         var bytes = File.ReadAllBytes(path);
+        // the COFF TimeDateStamp: AsmResolver's default image time is the Unix epoch on CoreCLR (0) but default(DateTime) on
+        // Mono (Android), which wraps to 0x886E0900 - always 0, as the PC output already has
+        if (bytes.Length > 0x40 && BitConverter.ToInt32(bytes, 0x3C) is var pe and > 0 && pe + 12 <= bytes.Length
+            && bytes[pe] == (byte)'P' && bytes[pe + 1] == (byte)'E')
+            Array.Clear(bytes, pe + 8, 4);
         var root = bytes.AsSpan().IndexOf("BSJB"u8);
         if (root < 0) return;
         var versionLength = BitConverter.ToInt32(bytes, root + 12);
@@ -241,6 +246,19 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         return ret;
     }
 
+    // (BDSP fork) AsmResolver computes a definition's public key token with System.Security.Cryptography.SHA1 (the platform's
+    // OpenSSL; absent for an Android shell process) and caches it in _publicKeyToken: fill that cache with the managed SHA-1
+    // result (the same bytes), for the SHA-1 / default algorithm the stub assemblies use.
+    private static readonly System.Reflection.FieldInfo? PublicKeyTokenCache =
+        typeof(AssemblyDefinition).GetField("_publicKeyToken", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+    private static void PrefillPublicKeyToken(AssemblyDefinition assembly)
+    {
+        if (assembly.PublicKey is not { Length: > 0 } key || !assembly.HasPublicKey || PublicKeyTokenCache == null) return;
+        if (assembly.HashAlgorithm is not (AssemblyHashAlgorithm.None or AssemblyHashAlgorithm.Sha1)) return;
+        PublicKeyTokenCache.SetValue(assembly, Cpp2IL.Core.Utils.ManagedSha1.PublicKeyToken(key));
+    }
+
     private static AssemblyDefinition BuildStubAssembly(AssemblyAnalysisContext assemblyContext, AssemblyDefinition? corLib, RuntimeContext? runtimeContext)
     {
         //Get the name of the assembly (= the name of the DLL without the file extension)
@@ -252,6 +270,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             Culture = assemblyContext.Culture,
             PublicKey = assemblyContext.PublicKey,
         };
+        PrefillPublicKeyToken(ourAssembly);
 
         //Setting the corlib module allows element types in references to that assembly to be set correctly without us having to manually set them.
         var moduleName = assemblyContext.CleanAssemblyName + ".dll";
