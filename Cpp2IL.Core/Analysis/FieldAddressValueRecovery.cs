@@ -98,6 +98,9 @@ public static class FieldAddressValueRecovery
                 add.NativeArithmeticSize = 0;
             }
             foreach (var local in setMembers) local.Type = byref;
+            foreach (var box in graph.Instructions)
+                if (box is { OpCode: OpCode.Box, Operands: [_, _, LocalVariable boxedFrom] } && setMembers.Contains(boxedFrom))
+                    box.SetOperand(2, new MemoryOperand(boxedFrom));
             count++;
         }
         return count;
@@ -134,6 +137,10 @@ public static class FieldAddressValueRecovery
             if (slot == 0 && instruction.Destination is LocalVariable d && set.Contains(d)) continue;
             if (instruction.OpCode == OpCode.Add && slot == 0) continue;
             if (instruction is { OpCode: OpCode.Move } && slot == 1 && operand is LocalVariable && instruction.Operands[0] is LocalVariable target && set.Contains(target)) continue;
+            // (BDSP fork) the value boxed from that address (il2cpp_codegen_box(klass, &obj.field): field.ToString()) - a box of
+            // exactly the field's type; rewritten to box the value read through the ref
+            if (instruction is { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext boxed, LocalVariable] } && slot == 2
+                && TrivialConstructorRecovery.SameType(boxed, fieldType)) continue;
             // [member] full-width load or store
             if (instruction.OpCode == OpCode.Move && operand is MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }
                 && (slot == 1 ? instruction.NativeReadSize : instruction.NativeWriteSize) is var width && (width == size || width == 0 && size == 8)) continue;
