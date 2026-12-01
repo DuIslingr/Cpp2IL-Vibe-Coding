@@ -457,6 +457,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // a previous virtual call's MethodInfo can survive into its merge phis.
         InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState);
         LocalVariables.ResolveTypesAndFields(this);
+        if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
         TraceAnalysis("typed");
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)

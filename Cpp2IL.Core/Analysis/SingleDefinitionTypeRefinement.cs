@@ -1,0 +1,55 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (BDSP fork) A local typed by a USE (passed where `object` is expected) before its load resolved to a field keeps the use's
+// type: `X20 = this.<>4__this` (EffectManager) typed System.Object, so [X20 + 0x58] never resolves to EffectManager's field.
+// In SSA a local with exactly one definition, a copy of a field / local of a strictly more derived reference type, holds only
+// that value: it takes the derived type (its object-typed uses accept it as an implicit upcast). Parameters stay as declared.
+public static class SingleDefinitionTypeRefinement
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var count = 0;
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var (local, d) in defs)
+            {
+                if (local.Type is not { IsValueType: false } current || method.ParameterLocals.Contains(local) || local.IsThis) continue;
+                if (current is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+                    or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+                    or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext) continue;
+                TypeAnalysisContext? source = d switch
+                {
+                    { OpCode: OpCode.Move, Operands: [_, FieldReference f] } => f.Field.FieldType,
+                    { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable { Type: { } t }] } => t,
+                    _ => null,
+                };
+                if (source is not { IsValueType: false } || source.IsInterface || source.HasAnyGenericParameters()
+                    || source is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+                        or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+                        or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or GenericParameterTypeAnalysisContext
+                    || TrivialConstructorRecovery.SameType(source, current) || !StrictlyDerives(source, current)) continue;
+                local.Type = source;
+                changed = true; count++;
+            }
+        }
+        return count;
+    }
+
+    private static bool StrictlyDerives(TypeAnalysisContext type, TypeAnalysisContext ancestor)
+    {
+        var seen = new HashSet<TypeAnalysisContext>();
+        for (var current = type.BaseType; current != null && seen.Add(current) && seen.Count <= 64; current = current.BaseType)
+            if (TrivialConstructorRecovery.SameType(current, ancestor) || current.FullName == ancestor.FullName) return true;
+        return false;
+    }
+}
