@@ -18,6 +18,17 @@ public static class SingleDefinitionTypeRefinement
         var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         var count = 0;
+        // (BDSP fork) a call result typed by a later USE as a reference (the value left in X0 became the receiver of a callee
+        // that ignores `this` - LTO dropped `mov x0, this`): it is what the call returns. StaleCallArgumentTrim then sees a
+        // non-object receiver and restores the caller's `this`.
+        foreach (var (local, d) in defs)
+            if (d is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { ReturnType: { IsValueType: true } returned }, ..] }
+                && local.Type is { IsValueType: false } wrong && wrong is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+                && !returned.HasAnyGenericParameters() && !method.ParameterLocals.Contains(local))
+            {
+                local.Type = returned;
+                count++;
+            }
         for (var changed = true; changed;)
         {
             changed = false;
