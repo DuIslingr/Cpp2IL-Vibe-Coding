@@ -58,11 +58,33 @@ public static class InductionArrayAccessRecovery
                 var memory = memory0.Index == null ? new MemoryOperand(array, offset, memory0.Addend, 1) : memory0;
                 var element = arrayType.ElementType;
                 var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
-                if (scalar == null || !(TypeSizes.IsScalarValueType(scalar) || !element.IsValueType)) continue;
-                var size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
                 var k = memory.Scale == 0 ? 1 : memory.Scale;
-                if (width != size || induction.Step * k != size) continue;
-                var bias = induction.Start * k + memory.Addend - 0x20;
+                // (BDSP fork) a field inside a struct element: [arr + off + A] with (I0*k + A - 0x20) = e*size + fieldOffset
+                // -> ref T elem = ref arr[i + e]; elem.field (exactly one instance field there, of exactly this width)
+                FieldAnalysisContext? structField = null; long fieldOffset = 0;
+                long size;
+                if (scalar != null && element.IsValueType && !element.IsEnumType && !TypeSizes.IsScalarValueType(scalar)
+                    && !element.HasAnyGenericParameters() && element is not GenericInstanceTypeAnalysisContext)
+                {
+                    size = TypeSizes.UnboxedSize(element, 8);
+                    var rel = induction.Start * k + memory.Addend - 0x20;
+                    if (size <= 0 || induction.Step * k != size || rel < 0) continue;
+                    fieldOffset = rel % size;
+                    var candidates = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
+                        && f.Offset == fieldOffset).ToList();
+                    if (candidates is not [var only]) continue;
+                    var ft = only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType : only.FieldType;
+                    if (ft == null || !(TypeSizes.IsScalarValueType(ft) || !only.FieldType.IsValueType)) continue;
+                    if ((only.FieldType.IsValueType ? TypeSizes.UnboxedSize(ft, 8) : 8) != width) continue;
+                    structField = only;
+                }
+                else
+                {
+                    if (scalar == null || !(TypeSizes.IsScalarValueType(scalar) || !element.IsValueType)) continue;
+                    size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
+                    if (width != size || induction.Step * k != size) continue;
+                }
+                var bias = induction.Start * k + memory.Addend - 0x20 - fieldOffset;
                 if (bias < 0 || bias % size != 0) continue;
                 var prefix = new List<Instruction>();
                 LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + nextIndex; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
@@ -89,8 +111,15 @@ public static class InductionArrayAccessRecovery
                     prefix.Add(new Instruction(nextIndex++, OpCode.Add, t, index, new Immediate(bias / size)));
                     final = t;
                 }
+                IOperand replacement = new ArrayAccess(array, final);
+                if (structField != null)
+                {
+                    var elementRef = Temp(new ByRefTypeAnalysisContext(element));
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, final))));
+                    replacement = new FieldReference(structField, elementRef, (int)fieldOffset);
+                }
                 block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
-                access.SetOperand(slot, new ArrayAccess(array, final));
+                access.SetOperand(slot, replacement);
                 if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
                 foreach (var branch in graph.Instructions)
                 for (var s = 0; s < branch.Operands.Count; s++)
