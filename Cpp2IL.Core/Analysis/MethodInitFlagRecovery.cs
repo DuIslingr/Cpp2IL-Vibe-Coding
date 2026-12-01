@@ -82,6 +82,9 @@ public static class MethodInitFlagRecovery
             && StoreAddress(i) != 0).ToArray();
         if (stores.Length == 0) return 0;
         var changes = 0;
+        // (BDSP fork) every guard first: several tests of one flag may share the init arm (a re-test later in the method
+        // jumping to the same init block) - the arm is then taken by none of them
+        var found = new List<(Block Guard, Instruction Jump, Block Init, Block Initialized, long Address)>();
         foreach (var guard in cfg.Blocks.ToArray())
         {
             if (!cfg.Blocks.Contains(guard) || guard.Successors.Count != 2 || guard.Successors.Distinct().Count() != 2
@@ -112,18 +115,25 @@ public static class MethodInitFlagRecovery
             var notSetWhenTrue = compare.OpCode == OpCode.CheckEqual;
             var init = notSetWhenTrue == whenTrue ? taken : guard.Successors.First(b => !ReferenceEquals(b, taken));
             var initialized = guard.Successors.First(b => !ReferenceEquals(b, init));
-            // the fingerprint: the init arm sets this very flag, in a block only it reaches
+            found.Add((guard, jump, init, initialized, address));
+        }
+        foreach (var (guard, jump, init, initialized, address) in found)
+        {
+            if (!cfg.Blocks.Contains(guard) || !cfg.Blocks.Contains(init) || !guard.Successors.Contains(init)) continue;
+            // the fingerprint: the init arm sets this very flag, in a block only it reaches; every way into the arm is a
+            // guard of this flag taking it as the clear side
             var dominance = new DominatorInfo(cfg);
-            if (init.Predecessors.Count != 1 || !stores.Any(s => StoreAddress(s) == address
+            if (!init.Predecessors.All(p => found.Any(f => ReferenceEquals(f.Guard, p) && ReferenceEquals(f.Init, init) && f.Address == address))
+                || !stores.Any(s => StoreAddress(s) == address
                     && cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(s)) is { } home && dominance.Dominates(init, home)))
                 continue;
             jump.OpCode = OpCode.Jump;
             jump.SetOperands(initialized);
             cfg.RemoveEdge(guard, init);
             guard.CalculateBlockType();
-            cfg.RemoveUnreachableBlocks();
             changes++;
         }
+        if (changes > 0) cfg.RemoveUnreachableBlocks();
         if (changes > 0) DeadCodeEliminator.Run(cfg);
         return changes;
     }

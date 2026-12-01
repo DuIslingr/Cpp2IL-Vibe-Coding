@@ -632,6 +632,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         FixedArrayPointerRecovery.Run(this);
         RodataTableRecovery.Run(this);
         StructElementReceiverRecovery.Run(this);
+        StructArrayFieldRecovery.Run(this);
         CounterTypeRecovery.Run(this);
         WholeStructStoreRecovery.Run(this);
         BitCastConstantRecovery.Run(this);
