@@ -41,6 +41,32 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             methodDefinition.ReplaceMethodBodyWithMinimalImplementation();
     }
 
+    // (BDSP fork) the #GUID heap's first entry is the module's Mvid (the Module table's only row points at index 1)
+    internal static void DeterministicMvid(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var root = bytes.AsSpan().IndexOf("BSJB"u8);
+        if (root < 0) return;
+        var versionLength = BitConverter.ToInt32(bytes, root + 12);
+        var o = root + 16 + versionLength + 2;
+        int streams = BitConverter.ToUInt16(bytes, o); o += 2;
+        for (var n = 0; n < streams; n++)
+        {
+            var offset = BitConverter.ToInt32(bytes, o); var size = BitConverter.ToInt32(bytes, o + 4); o += 8;
+            var end = Array.IndexOf(bytes, (byte)0, o);
+            var streamName = System.Text.Encoding.ASCII.GetString(bytes, o, end - o);
+            o = (end + 4) & ~3;
+            if (streamName != "#GUID" || size < 16) continue;
+            var at = root + offset;
+            Array.Clear(bytes, at, 16);
+            var hash = System.Security.Cryptography.SHA256.HashData(bytes);
+            hash[7] = (byte)((hash[7] & 0x0F) | 0x40); hash[8] = (byte)((hash[8] & 0x3F) | 0x80); // a valid version-4 layout
+            Array.Copy(hash, 0, bytes, at, 16);
+            File.WriteAllBytes(path, bytes);
+            return;
+        }
+    }
+
     public sealed override void DoOutput(ApplicationAnalysisContext context, string outputRoot)
     {
         var ret = BuildAssemblies(context);
@@ -68,6 +94,9 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         {
             var dllPath = Path.Combine(outputRoot, name);
             fileBuilder.CreateFile(image).Write(dllPath);
+            // (BDSP fork) deterministic output: the module version id is a hash of the file with that id zeroed (as Roslyn's
+            // /deterministic), so the same inputs always give byte-identical DLLs and one SHA-256 can verify a user's output
+            DeterministicMvid(dllPath);
         }
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
