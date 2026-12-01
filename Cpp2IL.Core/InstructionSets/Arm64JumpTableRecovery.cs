@@ -283,8 +283,9 @@ public static class Arm64JumpTableRecovery
                 && (i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X30
                     || i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30 && i.Op1Reg is >= Arm64Register.W0 and <= Arm64Register.W30))
             {scheduledMoves.Add(i);continue;}
-            // (BDSP) ... and constant materializations (mov w0, #7 - the shared return value of several arms)
-            if(i.Mnemonic==Arm64Mnemonic.MOV && i.Op1Kind==Arm64OperandKind.Immediate
+            // (BDSP) ... and constant materializations (mov w0, #7 - the shared return value of several arms) and plain
+            // register ALU work (and w20, w20, w9): lifted in order like any other statement
+            if((i.Mnemonic==Arm64Mnemonic.MOV && i.Op1Kind==Arm64OperandKind.Immediate || ScheduledAlu(i))
                 && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 or >= Arm64Register.W0 and <= Arm64Register.W30)
             {scheduledMoves.Add(i);continue;}
             if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")
@@ -342,9 +343,12 @@ public static class Arm64JumpTableRecovery
     private static bool ZeroExtendedSeed(IReadOnlyList<Arm64Instruction> body,int start,Arm64Register w)
     {
         var x=Arm64Register.X0+(w-Arm64Register.W0);
-        var targets=new HashSet<ulong>();
-        foreach(var i in body)
+        // (BDSP fork) every path into the CMP is followed: the fall-through and each branch to it (a merge point recurses,
+        // a few levels deep); on each, the latest write of the selector must be a 32-bit (zero-extending) write.
+        var sources=new Dictionary<ulong,List<int>>();
+        for(var n=0;n<body.Count;n++)
         {
+            var i=body[n];
             ulong? t=i.Mnemonic switch
             {
                 Arm64Mnemonic.B or Arm64Mnemonic.BL=>i.BranchTarget,
@@ -353,28 +357,45 @@ public static class Arm64JumpTableRecovery
                 Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)i.Address+i.Op2Imm)),
                 _=>null
             };
-            if(t is {} v)targets.Add(v);
+            if(t is {} v){if(!sources.TryGetValue(v,out var list))sources[v]=list=new();list.Add(n);}
         }
-        for(var k=start-1;k>=0 && k>=start-6;k--)
+        static bool Unconditional(Arm64Instruction i)=>i.Mnemonic is Arm64Mnemonic.BR or Arm64Mnemonic.RET
+            || i.Mnemonic==Arm64Mnemonic.B && i.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+        bool Into(int at,int depth)
         {
-            var i=body[k];
-            if(i.Address+4!=body[k+1].Address || targets.Contains(body[k+1].Address))return false;
-            if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET
-                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)return false;
-            if(i.Op0Reg==x)return false;
-            if(i.Op0Reg==w)
-                return i.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR or Arm64Mnemonic.MOV
-                    or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
-                    or Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH or Arm64Mnemonic.LDURSB or Arm64Mnemonic.LDURSH
-                    or Arm64Mnemonic.MOVZ or Arm64Mnemonic.ADD or Arm64Mnemonic.SUB
-                    or Arm64Mnemonic.AND or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR
-                    or Arm64Mnemonic.UBFX or Arm64Mnemonic.SBFX or Arm64Mnemonic.UXTB or Arm64Mnemonic.UXTH
-                    or Arm64Mnemonic.SXTB or Arm64Mnemonic.SXTH or Arm64Mnemonic.LSR or Arm64Mnemonic.LSL or Arm64Mnemonic.ASR
-                    or Arm64Mnemonic.CSEL or Arm64Mnemonic.CSINC or Arm64Mnemonic.MUL or Arm64Mnemonic.MADD;
-            // a second destination (LDP) or a store/compare never writes Op0 of interest here
-            if(i.Mnemonic is Arm64Mnemonic.LDP or Arm64Mnemonic.LDPSW && (i.Op1Reg==w || i.Op1Reg==x))return false;
+            if(depth>3)return false;
+            var any=false;
+            if(sources.TryGetValue(body[at].Address,out var from))
+                foreach(var j in from){any=true;if(j>=at || !Back(j,depth))return false;}   // (a backward branch: a loop - refuse)
+            if(at>0 && body[at-1].Address+4==body[at].Address && !Unconditional(body[at-1])){any=true;if(!Back(at,depth))return false;}
+            return any;
         }
-        return false;
+        // straight back from index s (exclusive) along one path
+        bool Back(int s,int depth)
+        {
+            for(var k=s-1;k>=0 && k>=s-8;k--)
+            {
+                var i=body[k];
+                if(i.Address+4!=body[k+1].Address)return false;
+                if(k+1<s && sources.ContainsKey(body[k+1].Address))return Into(k+1,depth+1);
+                if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR || Unconditional(i))return false;
+                if(i.Op0Reg==x)return false;
+                if(i.Op0Reg==w)
+                    return i.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR or Arm64Mnemonic.MOV
+                        or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
+                        or Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH or Arm64Mnemonic.LDURSB or Arm64Mnemonic.LDURSH
+                        or Arm64Mnemonic.MOVZ or Arm64Mnemonic.ADD or Arm64Mnemonic.SUB
+                        or Arm64Mnemonic.ADDS or Arm64Mnemonic.SUBS or Arm64Mnemonic.ANDS
+                        or Arm64Mnemonic.AND or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR
+                        or Arm64Mnemonic.UBFX or Arm64Mnemonic.SBFX or Arm64Mnemonic.UXTB or Arm64Mnemonic.UXTH
+                        or Arm64Mnemonic.SXTB or Arm64Mnemonic.SXTH or Arm64Mnemonic.LSR or Arm64Mnemonic.LSL or Arm64Mnemonic.ASR
+                        or Arm64Mnemonic.CSEL or Arm64Mnemonic.CSINC or Arm64Mnemonic.MUL or Arm64Mnemonic.MADD;
+                // a second destination (LDP) or a store/compare never writes Op0 of interest here
+                if(i.Mnemonic is Arm64Mnemonic.LDP or Arm64Mnemonic.LDPSW && (i.Op1Reg==w || i.Op1Reg==x))return false;
+            }
+            return false;
+        }
+        return Into(start,0);
     }
 
     private static (Arm64Instruction Page,Arm64Instruction Add)? HoistedBase(IReadOnlyList<Arm64Instruction> body,Arm64Register register)
@@ -394,6 +415,24 @@ public static class Arm64JumpTableRecovery
             || writers[1].Op3Kind==Arm64OperandKind.Immediate && writers[1].Op3Imm!=0)return null;
         return (writers[0],writers[1]);
     }
+
+    // a register-only data-processing instruction that sets no flags and touches no memory
+    private static bool ScheduledAlu(Arm64Instruction i)
+        => ScheduledLoad(i) || i.Mnemonic is Arm64Mnemonic.AND or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR or Arm64Mnemonic.ADD or Arm64Mnemonic.SUB
+               or Arm64Mnemonic.LSL or Arm64Mnemonic.LSR or Arm64Mnemonic.ASR or Arm64Mnemonic.MUL
+               or Arm64Mnemonic.CSET or Arm64Mnemonic.CSEL or Arm64Mnemonic.CSINC
+               or Arm64Mnemonic.SXTW or Arm64Mnemonic.SXTB or Arm64Mnemonic.SXTH or Arm64Mnemonic.UXTB or Arm64Mnemonic.UXTH
+           && i.MemBase==Arm64Register.INVALID
+           && i.Op1Kind is Arm64OperandKind.Register or Arm64OperandKind.Immediate or Arm64OperandKind.None
+           && i.Op2Kind is Arm64OperandKind.Register or Arm64OperandKind.Immediate or Arm64OperandKind.None;
+
+    // (BDSP) a plain load scheduled into the dispatch (ldr x20, [x19, #0x20] - the coroutine's next field): no writeback,
+    // immediate offset, one general destination; lifted in order (it faults exactly where the original would)
+    private static bool ScheduledLoad(Arm64Instruction i)
+        => i.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDRSW
+               or Arm64Mnemonic.LDUR or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
+           && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemAddendReg==Arm64Register.INVALID
+           && i.MemBase is >= Arm64Register.X0 and <= Arm64Register.X30 or Arm64Register.X31;
 
     private static bool IndependentConstant(Arm64Instruction i)
         => i.Mnemonic==Arm64Mnemonic.NOP || i.Mnemonic==Arm64Mnemonic.FMOV
