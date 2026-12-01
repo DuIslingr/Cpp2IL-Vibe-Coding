@@ -35,7 +35,7 @@ public static class CheckedUnboxRecovery
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Bdsp = new();
     internal static bool IsBdsp(ApplicationAnalysisContext app)
         => Bdsp.GetValue(app, owner => new Lazy<bool>(() => owner.Metadata.BaseStream is System.IO.MemoryStream metadata
-            && BdspMetadataHashes.Contains(Convert.ToHexString(SHA256.HashData(metadata.ToArray())), StringComparer.OrdinalIgnoreCase))).Value;
+            && BdspMetadataHashes.Contains(Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())), StringComparer.OrdinalIgnoreCase))).Value;
     internal static bool SupportsBinaryAgnostic(ApplicationAnalysisContext app)
         => app.InstructionSet is NewArmV8InstructionSet && app.Binary.PointerSizeBytes == 8 && (Supports(app) || IsBdsp(app));
 
@@ -43,7 +43,7 @@ public static class CheckedUnboxRecovery
         => app.InstructionSet is NewArmV8InstructionSet && app.Binary.PointerSizeBytes == 8
             && Images.GetValue(app, owner => new Lazy<bool>(() =>
             {
-                using var sha = SHA256.Create();
+                using var sha = Cpp2IL.Core.Utils.ManagedSha256.Create();
                 var hash = sha.ComputeHash(owner.Binary.GetRawBinaryContent().ToArray());
                 return string.Concat(hash.Select(b => b.ToString("x2"))) == ImageHash;
             })).Value;

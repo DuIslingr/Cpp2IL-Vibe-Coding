@@ -21,7 +21,7 @@ public static class ForwardNullCheckRecovery
     internal static bool MatchesHelperBytes(byte[] bytes)
     {
         if (bytes.Length != 16) return false;
-        using var sha = SHA256.Create();
+        using var sha = Cpp2IL.Core.Utils.ManagedSha256.Create();
         return string.Concat(sha.ComputeHash(bytes).Select(b => b.ToString("x2"))) == HelperHash;
     }
 

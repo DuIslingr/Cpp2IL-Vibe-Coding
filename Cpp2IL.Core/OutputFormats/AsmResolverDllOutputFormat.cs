@@ -59,7 +59,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             if (streamName != "#GUID" || size < 16) continue;
             var at = root + offset;
             Array.Clear(bytes, at, 16);
-            var hash = System.Security.Cryptography.SHA256.HashData(bytes);
+            var hash = Cpp2IL.Core.Utils.ManagedSha256.HashData(bytes);
             hash[7] = (byte)((hash[7] & 0x0F) | 0x40); hash[8] = (byte)((hash[8] & 0x3F) | 0x80); // a valid version-4 layout
             Array.Copy(hash, 0, bytes, at, 16);
             File.WriteAllBytes(path, bytes);

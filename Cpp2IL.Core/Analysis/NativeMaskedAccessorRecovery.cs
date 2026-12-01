@@ -29,7 +29,7 @@ public static class NativeMaskedAccessorRecovery
         var expected=Environment.GetEnvironmentVariable("CPP2IL_MASKED_FIELD_LOAD_PROOF_SHA256");
         if(!Path.IsPathFullyQualified(path) || expected?.Length!=64)throw new InvalidDataException("pinned masked field proof required");
         var raw=File.ReadAllBytes(path);
-        if(!Convert.ToHexString(SHA256.HashData(raw)).Equals(expected,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("masked proof changed");
+        if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(raw)).Equals(expected,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("masked proof changed");
         if(!CheckedUnboxRecovery.Supports(app))return new();
         using var doc=JsonDocument.Parse(raw);var root=doc.RootElement;
         if(root.GetProperty("schema").GetString()!="native-masked-field-load-leaves-v1"
@@ -38,13 +38,13 @@ public static class NativeMaskedAccessorRecovery
             || root.GetProperty("binary_sha256").GetString()!="6bda601c39e4aaede3e4b09d79a0fcc0491606eb01e45fe5a89a1c2e3cc1af26"
             || root.GetProperty("metadata_sha256").GetString()!="78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e"
             || app.Metadata.BaseStream is not MemoryStream metadata
-            || !Convert.ToHexString(SHA256.HashData(metadata.ToArray())).Equals(root.GetProperty("metadata_sha256").GetString(),StringComparison.OrdinalIgnoreCase))
+            || !Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())).Equals(root.GetProperty("metadata_sha256").GetString(),StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("masked original profile differs");
         foreach(var pin in root.GetProperty("original_input_pins").EnumerateObject())
         {
             if(!Path.IsPathFullyQualified(pin.Name))throw new InvalidDataException("absolute masked proof input required");
             using var input=File.OpenRead(pin.Name);
-            if(!Convert.ToHexString(SHA256.HashData(input)).Equals(pin.Value.GetString(),StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("masked original input changed");
+            if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(input)).Equals(pin.Value.GetString(),StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("masked original input changed");
         }
         var rows=root.GetProperty("functions");var result=new Dictionary<ulong,Leaf>();
         if(rows.GetArrayLength()!=root.GetProperty("count").GetInt32())throw new InvalidDataException("masked proof count differs");
@@ -56,7 +56,7 @@ public static class NativeMaskedAccessorRecovery
                 || NativeMaskedScalarGetterShape.Decode(bytes) is not {} read
                 || read.Width!=row.GetProperty("width").GetInt32() || read.Offset!=row.GetProperty("offset").GetInt32()
                 || read.Mask!=Convert.ToUInt64(row.GetProperty("mask").GetString()!.Replace("0x",""),16)
-                || !Convert.ToHexString(SHA256.HashData(bytes)).Equals(row.GetProperty("sha256").GetString(),StringComparison.OrdinalIgnoreCase)
+                || !Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(bytes)).Equals(row.GetProperty("sha256").GetString(),StringComparison.OrdinalIgnoreCase)
                 || !app.Binary.TryMapVirtualAddressToRaw(address,out var offset) || offset<0 || offset>app.Binary.RawLength-bytes.Length
                 || !app.Binary.GetRawBinaryContent().Slice((int)offset,bytes.Length).SequenceEqual(bytes)
                 || !result.TryAdd(address,new(bytes,read)))throw new InvalidDataException("masked complete native bytes differ");

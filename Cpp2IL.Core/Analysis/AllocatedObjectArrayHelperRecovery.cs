@@ -24,7 +24,7 @@ public static class AllocatedObjectArrayHelperRecovery
     internal static int ClassifyHelperBytes(byte[] bytes)
     {
         if (bytes.Length is not (64 or 80)) return 0;
-        using var sha = SHA256.Create();
+        using var sha = Cpp2IL.Core.Utils.ManagedSha256.Create();
         var hash = string.Concat(sha.ComputeHash(bytes).Select(b => b.ToString("x2")));
         return bytes.Length == 64 && hash == CheckHash ? 1 : bytes.Length == 80 && hash == StoreHash ? 2 : 0;
     }

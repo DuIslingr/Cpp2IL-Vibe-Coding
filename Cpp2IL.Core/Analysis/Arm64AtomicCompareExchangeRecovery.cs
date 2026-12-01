@@ -81,7 +81,7 @@ public static class Arm64AtomicCompareExchangeRecovery
     private static bool Supports(ApplicationAnalysisContext app) =>
         Profiles.GetValue(app, owner => new Lazy<bool>(() => CheckedUnboxRecovery.Supports(owner)
             && owner.Metadata.BaseStream is MemoryStream metadata
-            && Convert.ToHexString(SHA256.HashData(metadata.ToArray())).Equals(
+            && Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())).Equals(
                 "78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e",
                 StringComparison.OrdinalIgnoreCase))).Value;
 

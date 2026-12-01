@@ -24,7 +24,7 @@ internal static class NativeSelectorCloneRecovery
         app.Binary.PointerSizeBytes == 8 && RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)
         && Profiles.GetValue(app, owner => new Lazy<bool>(() => CheckedUnboxRecovery.SupportsBinaryAgnostic(owner)
             && owner.Metadata.BaseStream is MemoryStream stream
-            && (string.Equals(Convert.ToHexString(SHA256.HashData(stream.ToArray())),
+            && (string.Equals(Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(stream.ToArray())),
                 "78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e", StringComparison.OrdinalIgnoreCase)
                 || CheckedUnboxRecovery.IsBdsp(owner)))).Value;
 

@@ -61,7 +61,7 @@ public static class InlineBoxedHfaRecovery
         var path=Environment.GetEnvironmentVariable("CPP2IL_INLINE_ADJUSTOR_PROOFS");
         if(string.IsNullOrEmpty(path))return null;
         var bytes=File.ReadAllBytes(path);
-        if(bytes.Length>16*1024*1024 || !string.Equals(Convert.ToHexString(SHA256.HashData(bytes)),
+        if(bytes.Length>16*1024*1024 || !string.Equals(Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(bytes)),
                 Environment.GetEnvironmentVariable("CPP2IL_INLINE_ADJUSTOR_PROOF_SHA256"),StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("hash-pinned inline adjustor proof required");
         using var document=JsonDocument.Parse(bytes);var root=document.RootElement;
@@ -81,10 +81,10 @@ public static class InlineBoxedHfaRecovery
         => !(root.GetProperty("schema").GetString()!="inline-adjustor-native-counterparts-v1"
             || root.GetProperty("diagnostic_only").GetBoolean()!=true || root.GetProperty("adoption_allowed").GetBoolean()!=false
             || !string.Equals(root.GetProperty("loaded_image_sha256").GetString(),
-                Convert.ToHexString(SHA256.HashData(app.Binary.GetRawBinaryContent())),StringComparison.OrdinalIgnoreCase)
+                Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(app.Binary.GetRawBinaryContent())),StringComparison.OrdinalIgnoreCase)
             || app.Metadata.BaseStream is not MemoryStream metadata
             || !string.Equals(root.GetProperty("metadata_sha256").GetString(),
-                Convert.ToHexString(SHA256.HashData(metadata.ToArray())),StringComparison.OrdinalIgnoreCase));
+                Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())),StringComparison.OrdinalIgnoreCase));
 
     internal static int Recover(MethodAnalysisContext method,byte[] original,byte[] expected)
     {

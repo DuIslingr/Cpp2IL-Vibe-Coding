@@ -662,7 +662,9 @@ internal static class Program
             }
         }
 
-        GCSettings.LatencyMode = runtimeArgs.LowMemoryMode ? GCLatencyMode.Interactive : GCLatencyMode.SustainedLowLatency;
+        // (BDSP fork) a GC timing hint only; Mono (the Android runtime packs) throws PlatformNotSupportedException for it
+        try { GCSettings.LatencyMode = runtimeArgs.LowMemoryMode ? GCLatencyMode.Interactive : GCLatencyMode.SustainedLowLatency; }
+        catch (PlatformNotSupportedException) { }
 
         if (runtimeArgs.WasmFrameworkJsFile != null)
             try

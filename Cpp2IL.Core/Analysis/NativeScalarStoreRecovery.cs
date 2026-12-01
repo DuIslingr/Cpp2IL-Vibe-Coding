@@ -18,7 +18,7 @@ public static class NativeScalarStoreRecovery
     public static bool MatchesReceiverOverwriteBodies(ReadOnlySpan<byte> caller, ReadOnlySpan<byte> getter)
     {
         if (caller.Length != 56 || getter.Length != 16) return false;
-        using var sha = SHA256.Create();
+        using var sha = Cpp2IL.Core.Utils.ManagedSha256.Create();
         string Hash(ReadOnlySpan<byte> value) => string.Concat(sha.ComputeHash(value.ToArray()).Select(b => b.ToString("x2")));
         return Hash(caller) == "4bc67eb46897947e99a08b0bef6a3ba24890243f83401e89dea92ac96c86699b"
             && Hash(getter) == "2e5e1b3f454d8ef320437b76749f1b4c097e2abce7b08a78a9b4bcd0f6b7a710";

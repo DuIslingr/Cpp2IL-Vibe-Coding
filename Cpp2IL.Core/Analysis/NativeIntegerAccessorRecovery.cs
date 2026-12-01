@@ -40,7 +40,7 @@ public static class NativeIntegerAccessorRecovery
         var expected=Environment.GetEnvironmentVariable("CPP2IL_INTEGER_ACCESSOR_PROOF_SHA256");
         if(!Path.IsPathFullyQualified(path) || expected?.Length!=64)throw new InvalidDataException("pinned integer accessor proof required");
         var raw=File.ReadAllBytes(path);
-        if(!Convert.ToHexString(SHA256.HashData(raw)).Equals(expected,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("integer accessor proof changed");
+        if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(raw)).Equals(expected,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("integer accessor proof changed");
         if(!CheckedUnboxRecovery.Supports(app))return [];
         using var doc=JsonDocument.Parse(raw);var root=doc.RootElement;
         if(Text(root,"schema")!="native-integer-accessor-counterparts-v1" || !root.GetProperty("diagnostic_only").GetBoolean()
@@ -49,13 +49,13 @@ public static class NativeIntegerAccessorRecovery
             || Text(root,"binary_sha256")!="6bda601c39e4aaede3e4b09d79a0fcc0491606eb01e45fe5a89a1c2e3cc1af26"
             || Text(root,"metadata_sha256")!="78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e"
             || app.Metadata.BaseStream is not MemoryStream metadata
-            || !Convert.ToHexString(SHA256.HashData(metadata.ToArray())).Equals(Text(root,"metadata_sha256"),StringComparison.OrdinalIgnoreCase))
+            || !Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())).Equals(Text(root,"metadata_sha256"),StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("integer accessor original profile differs");
         foreach(var pin in root.GetProperty("input_pins").EnumerateObject())
         {
             if(!Path.IsPathFullyQualified(pin.Name))throw new InvalidDataException("absolute integer proof input required");
             using var input=File.OpenRead(pin.Name);
-            if(!Convert.ToHexString(SHA256.HashData(input)).Equals(pin.Value.GetString(),StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("integer proof input changed");
+            if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(input)).Equals(pin.Value.GetString(),StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("integer proof input changed");
         }
         bool Matches(ulong address,byte[] bytes)=>address!=0 && address%4==0
             && app.Binary.TryMapVirtualAddressToRaw(address,out var offset) && offset>=0 && offset<=app.Binary.RawLength-bytes.Length

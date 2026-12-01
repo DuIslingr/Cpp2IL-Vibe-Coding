@@ -25,7 +25,7 @@ internal static class NativeFieldStoreProofs
         if(app.UnityVersion.Major!=2018 || app.UnityVersion.Minor!=4 || !CheckedUnboxRecovery.Supports(app))return new();
         if(!Path.IsPathFullyQualified(path) || expected?.Length!=64)throw new InvalidDataException("pinned direct-store proof required");
         var raw=File.ReadAllBytes(path);
-        if(!Convert.ToHexString(SHA256.HashData(raw)).Equals(expected,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("direct-store proof changed");
+        if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(raw)).Equals(expected,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("direct-store proof changed");
         using var document=JsonDocument.Parse(raw);var root=document.RootElement;
         if(root.GetProperty("schema").GetString()!="native-direct-field-store-leaves-v1"
             || !root.GetProperty("diagnostic_only").GetBoolean() || root.GetProperty("native_verified").GetBoolean()
@@ -33,13 +33,13 @@ internal static class NativeFieldStoreProofs
             || root.GetProperty("binary_sha256").GetString()!="6bda601c39e4aaede3e4b09d79a0fcc0491606eb01e45fe5a89a1c2e3cc1af26"
             || root.GetProperty("metadata_sha256").GetString()!="78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e"
             || app.Metadata.BaseStream is not MemoryStream metadata
-            || !Convert.ToHexString(SHA256.HashData(metadata.ToArray())).Equals(root.GetProperty("metadata_sha256").GetString(),StringComparison.OrdinalIgnoreCase))
+            || !Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())).Equals(root.GetProperty("metadata_sha256").GetString(),StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("direct-store original profile differs");
         foreach(var pin in root.GetProperty("original_input_pins").EnumerateObject())
         {
             if(!Path.IsPathFullyQualified(pin.Name))throw new InvalidDataException("absolute original store pin required");
             using var stream=File.OpenRead(pin.Name);
-            if(!Convert.ToHexString(SHA256.HashData(stream)).Equals(pin.Value.GetString(),StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("direct-store original input changed");
+            if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(stream)).Equals(pin.Value.GetString(),StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("direct-store original input changed");
         }
         var result=new Dictionary<ulong,Entry>();var functions=root.GetProperty("functions");
         if(functions.GetArrayLength()!=root.GetProperty("count").GetInt32())throw new InvalidDataException("direct-store extent count differs");
@@ -49,7 +49,7 @@ internal static class NativeFieldStoreProofs
             var bytes=Convert.FromHexString(row.GetProperty("bytes").GetString()!);
             if(address==0 || address%4!=0 || row.GetProperty("full_function_size").GetInt32()!=bytes.Length
                 || Decode(bytes) is not {} stores
-                || !Convert.ToHexString(SHA256.HashData(bytes)).Equals(row.GetProperty("sha256").GetString(),StringComparison.OrdinalIgnoreCase)
+                || !Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(bytes)).Equals(row.GetProperty("sha256").GetString(),StringComparison.OrdinalIgnoreCase)
                 || !app.Binary.TryMapVirtualAddressToRaw(address,out var offset)
                 || offset<0 || offset>app.Binary.RawLength-bytes.Length
                 || !app.Binary.GetRawBinaryContent().Slice((int)offset,bytes.Length).SequenceEqual(bytes)

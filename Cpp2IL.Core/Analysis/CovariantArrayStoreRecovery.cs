@@ -32,7 +32,7 @@ public static class CovariantArrayStoreRecovery
             var offset = checked((int)app.Binary.MapVirtualAddressToRaw(address));
             var bytes = app.Binary.GetRawBinaryContent();
             if (offset < 0 || offset > bytes.Length - 0xf0) return 0;
-            using var sha = SHA256.Create();
+            using var sha = Cpp2IL.Core.Utils.ManagedSha256.Create();
             if (string.Concat(sha.ComputeHash(bytes.Slice(offset, 0xf0).ToArray()).Select(b => b.ToString("x2"))) != HelperHash) return 0;
             }
         }

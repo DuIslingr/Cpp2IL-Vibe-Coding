@@ -17,7 +17,7 @@ public static class LateClassInitRecovery
     public static bool MatchesBody(ReadOnlySpan<byte> bytes)
     {
         if(bytes.Length!=64)return false;
-        using var sha=SHA256.Create();
+        using var sha=Cpp2IL.Core.Utils.ManagedSha256.Create();
         return string.Concat(sha.ComputeHash(bytes.ToArray()).Select(b=>b.ToString("X2")))==HelperHash;
     }
 

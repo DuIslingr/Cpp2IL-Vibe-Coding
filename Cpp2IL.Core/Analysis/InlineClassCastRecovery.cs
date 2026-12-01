@@ -31,7 +31,7 @@ public static class InlineClassCastRecovery
                 var offset = checked((int)binary.MapVirtualAddressToRaw(candidate));
                 var content = binary.GetRawBinaryContent();
                 if (offset < 0 || offset > content.Length - 0xB8) return false;
-                using var sha = SHA256.Create();
+                using var sha = Cpp2IL.Core.Utils.ManagedSha256.Create();
                 var hash = sha.ComputeHash(content.Slice(offset, 0xB8).ToArray());
                 return string.Concat(hash.Select(b => b.ToString("x2"))) == MessageBuilderHash;
             }

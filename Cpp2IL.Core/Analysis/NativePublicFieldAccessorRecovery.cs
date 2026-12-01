@@ -30,7 +30,7 @@ public static class NativePublicFieldAccessorRecovery
 
     private static Dictionary<FieldAnalysisContext,Contract> Build(ApplicationAnalysisContext app)
     {
-        if(app.Metadata.BaseStream is not MemoryStream metadata || !((Convert.ToHexString(SHA256.HashData(metadata.ToArray()))
+        if(app.Metadata.BaseStream is not MemoryStream metadata || !((Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray()))
             .Equals("78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e",StringComparison.OrdinalIgnoreCase) || CheckedUnboxRecovery.IsBdsp(app))))return new();
         var candidates=new Dictionary<FieldAnalysisContext,List<Contract>>();
         var properties=new Dictionary<FieldAnalysisContext,List<Contract>>();var binary=app.Binary;

@@ -80,7 +80,7 @@ internal static class NativeRegisteredReceiverLeafProofs
         var pin=Environment.GetEnvironmentVariable("CPP2IL_REGISTERED_RECEIVER_LEAF_PROOF_SHA256");
         if(!Path.IsPathFullyQualified(path)||pin?.Length!=64)throw new InvalidDataException("pinned receiver leaf evidence required");
         var raw=File.ReadAllBytes(path);
-        if(!Convert.ToHexString(SHA256.HashData(raw)).Equals(pin,StringComparison.OrdinalIgnoreCase))
+        if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(raw)).Equals(pin,StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("receiver leaf evidence changed");
         if(!CheckedUnboxRecovery.Supports(app))return [];
         using var document=JsonDocument.Parse(raw);var root=document.RootElement;
@@ -90,14 +90,14 @@ internal static class NativeRegisteredReceiverLeafProofs
             || root.GetProperty("adoption_allowed").GetBoolean() || root.GetProperty("target_executed").GetBoolean()
             || !root.GetProperty("input_pins_unchanged").GetBoolean() || root.GetProperty("scope_count").GetInt32()!=14845
             || app.Metadata.BaseStream is not MemoryStream metadata
-            || !Convert.ToHexString(SHA256.HashData(metadata.ToArray())).Equals(
+            || !Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())).Equals(
                 "78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e",StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("receiver evidence original profile differs");
         foreach(var input in root.GetProperty("input_pins").EnumerateObject())
         {
             if(!Path.IsPathFullyQualified(input.Name))throw new InvalidDataException("absolute receiver evidence input required");
             using var stream=File.OpenRead(input.Name);
-            if(!Convert.ToHexString(SHA256.HashData(stream)).Equals(input.Value.GetString(),StringComparison.OrdinalIgnoreCase))
+            if(!Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(stream)).Equals(input.Value.GetString(),StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("receiver proof provenance changed");
         }
         bool Actual(ulong entry,byte[] bytes)=>entry!=0 && entry%4==0
