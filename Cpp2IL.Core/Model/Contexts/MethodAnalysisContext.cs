@@ -421,6 +421,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // flag/temporary has a single, version-stable definition.
         FlagConditionRecovery.Run(this);
         DeadCodeEliminator.Run(this);
+        // (BDSP fork) a null-tested register's phi input on its zero edge is the constant 0 (before typing)
+        NullEdgePhiConstant.Run(this);
 
         // Resolve call targets, strings and getters, then run the combined type-propagation and
         // field-resolution fixpoint - all while still in SSA form, so every local is

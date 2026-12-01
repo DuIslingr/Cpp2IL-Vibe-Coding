@@ -19,14 +19,9 @@ public static class BitCastConstantRecovery
         foreach (var move in graph.Instructions)
         {
             if (move is not { OpCode: OpCode.Move, NativeBitCast: 4 or 8, Operands: [var target, var source] }) continue;
-            long? bits = source switch
-            {
-                Immediate immediate => immediate.Value,
-                LocalVariable local when (defs ??= graph.Instructions.Where(i => i.Destination is LocalVariable)
-                        .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single()))
-                    .TryGetValue(local, out var d) && d is { OpCode: OpCode.Move, Operands: [_, Immediate value] } => value.Value,
-                _ => null,
-            };
+            defs ??= graph.Instructions.Where(i => i.Destination is LocalVariable)
+                .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+            var bits = Constant(source, defs, 0);
             if (bits == null) continue;
             IOperand literal;
             if (move.NativeBitCast == 8)
@@ -46,5 +41,21 @@ public static class BitCastConstantRecovery
             count++;
         }
         return count;
+    }
+
+    // (BDSP fork) an integer constant, directly or through single-definition locals: a Move of one, or the MOVK lowering
+    // (x & keep) | inserted over one (mov w9, #0x8000; movk w9, #0x439d, lsl #16 -> 315f), masked to the native width
+    private static long? Constant(IOperand operand, Dictionary<LocalVariable, Instruction> defs, int depth)
+    {
+        if (operand is Immediate immediate) return immediate.Value;
+        if (depth > 6 || operand is not LocalVariable local || !defs.TryGetValue(local, out var d)) return null;
+        long Mask(long v) => d.NativeArithmeticSize == 4 ? v & 0xFFFFFFFFL : v;
+        return d switch
+        {
+            { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var inner] } => Constant(inner, defs, depth + 1),
+            { OpCode: OpCode.And, Operands: [_, var x, Immediate m] } when Constant(x, defs, depth + 1) is { } a => Mask(a & m.Value),
+            { OpCode: OpCode.Or, Operands: [_, var x, Immediate m] } when Constant(x, defs, depth + 1) is { } a => Mask(a | m.Value),
+            _ => null,
+        };
     }
 }

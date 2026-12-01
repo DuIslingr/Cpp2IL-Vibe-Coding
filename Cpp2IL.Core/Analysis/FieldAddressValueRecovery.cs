@@ -14,16 +14,33 @@ namespace Cpp2IL.Core.Analysis;
 // `A = &obj.field` (ldflda) and the set is typed `ref T`. Anything else leaves the arithmetic as it was.
 public static class FieldAddressValueRecovery
 {
+    // (BDSP fork) an address inside a struct field: the scalar leaf (Vector3.y of this._pos) that STARTS exactly there
+    // (`x = cond ? this.a.x : this.b.x` selects between such addresses); the set's uses then prove the width
+    private static FieldReference? LeafAt(TypeAnalysisContext owner, LocalVariable root, long offset, MethodAnalysisContext method)
+    {
+        foreach (var width in new[] { 4, 8, 2, 1 })
+        {
+            if (NestedFieldAccess.FindAddress(owner, root, offset, width, method) is not { } leaf || leaf.Parent == null) continue;
+            long start = 0;
+            for (var level = leaf; level != null; level = level.Parent) start += level.Offset;
+            var type = leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType : leaf.Field.FieldType;
+            if (start != offset || type == null || !TypeSizes.IsScalarValueType(type) || TypeSizes.UnboxedSize(type, 8) != width) continue;
+            return leaf;
+        }
+        return null;
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
         var defs = graph.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
-        // field address candidates
-        var adds = new Dictionary<LocalVariable, (Instruction Add, FieldReference Field)>();
-        foreach (var (local, list) in defs)
+        // field address candidates, per add instruction (a select lowers to `a = this+0x40; if (c) a = b`: a local may have
+        // several definitions, each a candidate add or a copy of another member)
+        var cands = new Dictionary<Instruction, (FieldReference Field, FieldReference? Leaf)>();
+        foreach (var add in graph.Instructions)
         {
-            if (list is not [{ OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [_, LocalVariable root, Immediate { Value: > 0 and <= int.MaxValue } offset] } add]
+            if (add is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable local, LocalVariable root, Immediate { Value: > 0 and <= int.MaxValue } offset] }
                 || root.Type is not { IsValueType: false } owner || owner is SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
                     or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
                 || owner.HasAnyGenericParameters()
@@ -32,46 +49,55 @@ public static class FieldAddressValueRecovery
             var field = local.Type is ByRefTypeAnalysisContext { ElementType: { } wanted }
                 && NestedFieldAccess.FindAddress(owner, root, offset.Value, (int)(wanted.IsValueType ? TypeSizes.UnboxedSize(wanted, 8) : 8), method) is { } nested
                 && TrivialConstructorRecovery.SameType(nested.Field.FieldType, wanted)
-                ? nested : FieldAt(owner, root, offset.Value, method);
-            if (field != null) adds[local] = (add, field);
+                ? nested : FieldAt(owner, root, offset.Value, method) ?? LeafAt(owner, root, offset.Value, method);
+            if (field != null) cands[add] = (field, LeafAt(owner, root, offset.Value, method));
         }
-        if (adds.Count == 0) return 0;
-        // copy-connected sets: a member is a candidate, or a local whose every definition copies a member
-        var members = new HashSet<LocalVariable>(adds.Keys);
+        if (cands.Count == 0) return 0;
+        static bool IsCopy(Instruction d) => d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable] };
+        // members: every definition a candidate add or a copy of a member (at least one candidate somewhere in the set)
+        var members = new HashSet<LocalVariable>(defs.Where(p => p.Value.All(cands.ContainsKey)).Select(p => p.Key));
         bool grew;
         do
         {
             grew = false;
             foreach (var (local, list) in defs)
-                if (!members.Contains(local) && list.All(d => d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] } && members.Contains(source)))
+                if (!members.Contains(local) && list.All(d => cands.ContainsKey(d) || IsCopy(d) && members.Contains((LocalVariable)d.Operands[1])))
                 { members.Add(local); grew = true; }
         } while (grew);
         // union-find over copies
         var parent = members.ToDictionary(m => m, m => m);
         LocalVariable Find(LocalVariable x) { while (!ReferenceEquals(parent[x], x)) x = parent[x] = parent[parent[x]]; return x; }
-        foreach (var local in members.Where(m => !adds.ContainsKey(m)))
-            foreach (var d in defs[local]) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
+        foreach (var local in members)
+            foreach (var d in defs[local].Where(IsCopy)) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
         var count = 0;
         foreach (var set in members.GroupBy(Find))
         {
-            var sources = set.Where(adds.ContainsKey).Select(m => adds[m].Field).ToList();
-            if (sources.Count == 0) continue;
-            var fieldType = sources[0].Field.FieldType;
-            if (sources.Any(f => !TrivialConstructorRecovery.SameType(f.Field.FieldType, fieldType))) continue;
-            var size = fieldType.IsValueType ? TypeSizes.UnboxedSize(fieldType, 8) : 8;
-            var byref = new ByRefTypeAnalysisContext(fieldType);
             var setMembers = set.ToHashSet();
-            if (!graph.Instructions.All(i => UsesAllowed(i, setMembers, size, method, fieldType))) continue;
-            foreach (var local in setMembers)
+            var adds = cands.Where(c => setMembers.Contains((LocalVariable)c.Key.Destination!)).Select(c => (Add: c.Key, c.Value.Field, c.Value.Leaf)).ToList();
+            if (adds.Count == 0) continue;
+            // the fields as found; or (BDSP fork) all as their first scalar leaves - a struct field and its first leaf start at
+            // the same offset (Vector3 _a at +0x20 used as _a.x, a 4-byte load): whichever the set's types and uses fit
+            List<FieldReference>? chosen = null; TypeAnalysisContext? fieldType = null; long size = 0;
+            foreach (var option in new[] { adds.Select(c => c.Field).ToList(), adds.All(c => c.Leaf != null) ? adds.Select(c => c.Leaf!).ToList() : null })
             {
-                if (adds.TryGetValue(local, out var candidate))
-                {
-                    candidate.Add.OpCode = OpCode.Move;
-                    candidate.Add.SetOperands(local, new AddressOf(candidate.Field));
-                    candidate.Add.NativeArithmeticSize = 0;
-                }
-                local.Type = byref;
+                if (option == null) continue;
+                var type = option[0].Field.FieldType;
+                if (option.Any(f => !TrivialConstructorRecovery.SameType(f.Field.FieldType, type))) continue;
+                var width = type.IsValueType ? TypeSizes.UnboxedSize(type, 8) : 8;
+                if (!graph.Instructions.All(i => UsesAllowed(i, setMembers, width, method, type))) continue;
+                chosen = option; fieldType = type; size = width; break;
             }
+            if (chosen == null || fieldType == null) continue;
+            var byref = new ByRefTypeAnalysisContext(fieldType);
+            for (var n = 0; n < adds.Count; n++)
+            {
+                var add = adds[n].Add;
+                var local = (LocalVariable)add.Destination!;
+                add.OpCode = OpCode.Move;
+                add.SetOperands(local, new AddressOf(chosen[n]));
+                add.NativeArithmeticSize = 0;
+            }
+            foreach (var local in setMembers) local.Type = byref;
             count++;
         }
         return count;
