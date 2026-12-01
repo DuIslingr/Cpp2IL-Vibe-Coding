@@ -19,6 +19,32 @@ public static class PointerAccessRecovery
         var system = method.AppContext.SystemTypes;
         var count = 0;
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        // pointer arithmetic: p + n / p - n with p a typed pointer and n an integer is that pointer type (untyped results only)
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var arithmetic in graph.Instructions)
+                if (arithmetic is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [LocalVariable { Type: null } sumDest, var x, var y] }
+                    && (x is LocalVariable { Type: PointerTypeAnalysisContext } ? x : y is LocalVariable { Type: PointerTypeAnalysisContext } && arithmetic.OpCode == OpCode.Add ? y : null) is LocalVariable { Type: { } pointerType } pointerOperand
+                    && (ReferenceEquals(pointerOperand, x) ? y : x) is Immediate or LocalVariable { Type.FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64" })
+                { sumDest.Type = pointerType; grew = true; }
+        }
+        // ... and a 64-bit integer operand of such a sum is converted to native int first (native int + int64 is no CIL)
+        foreach (var block in graph.Blocks)
+        foreach (var arithmetic in block.Instructions.ToArray())
+        {
+            if (arithmetic is not { OpCode: OpCode.Add or OpCode.Subtract, Operands: [LocalVariable { Type: PointerTypeAnalysisContext }, _, _] }) continue;
+            for (var k = 1; k <= 2; k++)
+            {
+                if (arithmetic.Operands[k] is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } wideOperand) continue;
+                var name = "pointer_offset_" + nextIndex;
+                var native = new LocalVariable(name, new Register(null, name), system.SystemIntPtrType);
+                method.Locals.Add(native);
+                block.Instructions.Insert(block.Instructions.IndexOf(arithmetic),
+                    new Instruction(nextIndex++, OpCode.NumericConvert, native, system.SystemIntPtrType, wideOperand.Type!, wideOperand));
+                arithmetic.SetOperand(k, native);
+            }
+        }
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
         {
@@ -29,6 +55,12 @@ public static class PointerAccessRecovery
             if (width is not (1 or 2 or 4 or 8)) continue;
             LocalVariable? pointer = null; IOperand? index = null; long scale = memory.Scale;
             if (memory.Base is LocalVariable { Type: PointerTypeAnalysisContext } b) { pointer = b; index = memory.Index; }
+            // (a base computed once as pointer + integer: (long)(nint)blockB + (long)i, then [that + 0x26])
+            else if (memory.Base is LocalVariable sum && memory.Index == null
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, sum)).ToList() is [{ OpCode: OpCode.Add,
+                    Operands: [_, LocalVariable { Type: PointerTypeAnalysisContext } summedPointer,
+                        LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" } summedIndex] }])
+            { pointer = summedPointer; index = summedIndex; scale = 1; }
             else if (memory.Base is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" } n
                 && memory.Index is LocalVariable { Type: PointerTypeAnalysisContext } p && memory.Scale is 0 or 1)
             { pointer = p; index = n; scale = 1; }
@@ -41,6 +73,9 @@ public static class PointerAccessRecovery
             // the pointer's own element type when it is a scalar of exactly this width (uint* code; *code)
             var pointee = ((PointerTypeAnalysisContext)pointer.Type!).ElementType;
             var pointeeScalar = pointee != null && pointee.FullName != "System.Void" ? Scalar(pointee) : null;
+            // a struct pointee: the field at the addend - a fixed buffer's element (<x>e__FixedBuffer.FixedElementField) or a scalar
+            if (pointee != null && pointee.IsValueType && pointeeScalar == null && pointee.FullName != "System.Void"
+                && FieldElement(pointee, memory.Addend, width) is { } fieldElement) { pointee = fieldElement; pointeeScalar = Scalar(fieldElement); }
             if (otherType != null && Scalar(otherType) is { } s && Size(s) == width) element = otherType.IsEnumType ? s : otherType;
             else if (pointeeScalar != null && Size(pointeeScalar) == width
                 && (slot == 1 ? other is LocalVariable dest && graph.Instructions.Count(i => ReferenceEquals(i.Destination, dest)) == 1
@@ -50,7 +85,8 @@ public static class PointerAccessRecovery
                 if (slot == 1) ((LocalVariable)other).Type = element;
             }
             else if (otherType is PointerTypeAnalysisContext && width == 8) element = otherType;
-            else if (slot == 1 && otherType == null || slot == 0 && other is Immediate)
+            else if (slot == 1 && otherType == null || slot == 0 && (other is Immediate
+                || otherType?.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte"))
                 element = width switch
                 {
                     1 => slot == 1 && !Unsigned(method.AppContext, instruction.NativeAddress) ? system.SystemSByteType : system.SystemByteType,
@@ -58,13 +94,72 @@ public static class PointerAccessRecovery
                     4 => slot == 1 && !Unsigned(method.AppContext, instruction.NativeAddress) ? system.SystemInt32Type : system.SystemUInt32Type,
                     _ => system.SystemInt64Type,
                 };
+            // a load into an integer local of another width (several definitions, typed nint): load the width, then convert
+            LocalVariable? convertInto = null;
+            if (element == null && slot == 1 && other is LocalVariable { Type: { } destType } multi
+                && destType.FullName is "System.IntPtr" or "System.UIntPtr" or "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32")
+            {
+                var unsignedLoad = Unsigned(method.AppContext, instruction.NativeAddress);
+                element = width switch
+                {
+                    1 => unsignedLoad ? system.SystemByteType : system.SystemSByteType,
+                    2 => unsignedLoad ? system.SystemUInt16Type : system.SystemInt16Type,
+                    4 => unsignedLoad ? system.SystemUInt32Type : system.SystemInt32Type,
+                    _ => system.SystemInt64Type,
+                };
+                convertInto = multi;
+            }
             if (element == null) continue;
+            if (convertInto != null)
+            {
+                var name = "pointer_load_" + nextIndex;
+                var loaded = new LocalVariable(name, new Register(null, name), element);
+                method.Locals.Add(loaded);
+                instruction.SetOperand(0, loaded);
+                instruction.SetOperand(1, new PointerAccess(pointer, index, scale, memory.Addend, element));
+                instruction.NativeReadSize = 0;
+                block.Instructions.Insert(block.Instructions.IndexOf(instruction) + 1,
+                    new Instruction(nextIndex++, OpCode.NumericConvert, convertInto, convertInto.Type!, element, loaded));
+                count++;
+                continue;
+            }
+            // a narrower store of a wider integer (str w8 of a 64-bit value): narrow it explicitly first
+            if (slot == 0 && other is LocalVariable { Type: { } wideType } wide && Scalar(wideType) is { } wideScalar
+                && Size(wideScalar) > width && wideScalar.FullName is "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32"
+                && Scalar(element) is { } narrowScalar && narrowScalar.FullName is not ("System.Single" or "System.Double"))
+            {
+                var name = "pointer_narrow_" + nextIndex;
+                var narrowed = new LocalVariable(name, new Register(null, name), element);
+                method.Locals.Add(narrowed);
+                block.Instructions.Insert(block.Instructions.IndexOf(instruction),
+                    new Instruction(nextIndex++, OpCode.NumericConvert, narrowed, element, wideType, wide));
+                instruction.SetOperand(1, narrowed);
+            }
             instruction.SetOperand(slot, new PointerAccess(pointer, index, scale, memory.Addend, element));
             if (slot == 1 && other is LocalVariable { Type: null } untyped) untyped.Type = element;
             if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
             count++;
         }
+        // the pointer + index sums folded into the accesses are dead now
+        if (count > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    private static TypeAnalysisContext? FieldElement(TypeAnalysisContext owner, long offset, int width)
+    {
+        foreach (var field in owner.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0))
+        {
+            var type = field.FieldType;
+            var size = type.IsValueType ? Size(type.IsEnumType ? type.EnumUnderlyingType ?? type : type) : 8;
+            if (offset < field.Offset || offset >= field.Offset + size) continue;
+            if (Scalar(type) is { } scalar) return field.Offset == offset && Size(scalar) == width ? type : null;
+            // fixed buffer: one FixedElementField, the buffer's elements of its type from the field's start
+            if (type.Name.Contains("e__FixedBuffer") && type.Fields.Where(f => !f.IsStatic).ToList() is [var element]
+                && Scalar(element.FieldType) is { } elementScalar && Size(elementScalar) == width && (offset - field.Offset) % width == 0)
+                return element.FieldType;
+            return null;
+        }
+        return null;
     }
 
     private static TypeAnalysisContext? Scalar(TypeAnalysisContext t)

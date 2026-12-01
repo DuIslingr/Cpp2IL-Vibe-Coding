@@ -443,6 +443,9 @@ public static class IlGenerator
                     "System.UInt64" => CilOpCodes.Conv_U8,
                     "System.Single" => CilOpCodes.Conv_R4,
                     "System.Double" => CilOpCodes.Conv_R8,
+                    // (BDSP fork) to native int: pointer arithmetic over a 64-bit integer
+                    "System.IntPtr" => CilOpCodes.Conv_I,
+                    "System.UIntPtr" => CilOpCodes.Conv_U,
                     _ => throw new DecompilerException("Unsupported numeric conversion target")
                 });
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
