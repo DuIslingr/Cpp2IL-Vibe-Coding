@@ -26,7 +26,9 @@ public static class NativeTryRegions
     public const string TryMarker = "il2cpp_eh_try";
     public const string CaughtMarker = "il2cpp_eh_caught";
 
-    public sealed record Region(int Id, ulong Start, ulong End, ulong Catch, ulong Continuation, string ExceptionRegister);
+    // Catch: where the handler path enters (the catch block); Begin: its begin_catch call (Catch, or after scheduled frame-address
+    // computations the handler keeps: add x21, sp, #0x30)
+    public sealed record Region(int Id, ulong Start, ulong End, ulong Catch, ulong Continuation, string ExceptionRegister, ulong Begin = 0);
 
     public sealed class Plan
     {
@@ -71,7 +73,7 @@ public static class NativeTryRegions
         sites = sites.Where(s => !Silent(s)).ToList();
 
         // pad -> (catch block, exception register, continuation)
-        var pads = new Dictionary<ulong, (ulong Catch, string Register, ulong Cont)>();
+        var pads = new Dictionary<ulong, (ulong Catch, string Register, ulong Cont, ulong Begin)>();
         foreach (var pad in sites.Where(s => s.LandingPad != 0).Select(s => s.LandingPad).Distinct())
         {
             // (BDSP fork) the pad may first save the unwind pointer (mov xS, x0) or copy the selector (mov x8, x1; cmp w8, #1), with
@@ -103,14 +105,21 @@ public static class NativeTryRegions
             // the catch block may restore the unwind pointer first (mov x0, xS): the handler enters at the begin_catch call
             if (Ins(catchAt) is { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.X0, Op1Kind: Arm64OperandKind.Register } restore
                 && saved.Contains(restore.Op1Reg) && restore.Op1Reg != Arm64Register.X0) catchAt += 4;
-            if (Ins(catchAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin
-                || Ins(catchAt + 4) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Kind: Arm64OperandKind.Register, Op1Kind: Arm64OperandKind.Memory,
+            // (BDSP fork) up to two frame-address computations scheduled before begin_catch (add x21, sp, #0x30 - used by the
+            // handler's cleanup later): they stay in the handler, which still enters at catchAt
+            var beginAt = catchAt;
+            for (var scheduled = 0; scheduled < 2 && Ins(beginAt) is { Mnemonic: Arm64Mnemonic.ADD or Arm64Mnemonic.SUB,
+                     Op1Kind: Arm64OperandKind.Register, Op2Kind: Arm64OperandKind.Immediate } frameAddress
+                 && frameAddress.Op1Reg is Arm64Register.X31 or Arm64Register.X29
+                 && frameAddress.Op0Reg is >= Arm64Register.X2 and <= Arm64Register.X28; scheduled++) beginAt += 4;
+            if (Ins(beginAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin
+                || Ins(beginAt + 4) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Kind: Arm64OperandKind.Register, Op1Kind: Arm64OperandKind.Memory,
                     MemBase: Arm64Register.X0, MemOffset: 0 } load
                 || load.Op0Reg is < Arm64Register.X0 or > Arm64Register.X28 || load.MemIsPreIndexed
-                || Ins(catchAt + 8) is not { Mnemonic: Arm64Mnemonic.BL } e || e.BranchTarget != end
-                || Ins(catchAt + 12) == null)
+                || Ins(beginAt + 8) is not { Mnemonic: Arm64Mnemonic.BL } e || e.BranchTarget != end
+                || Ins(beginAt + 12) == null)
                 throw new DecompilerException($"Native exception handlers: catch block 0x{catchAt:X} is not begin_catch/load/end_catch");
-            pads[pad] = (catchAt, register(load.Op0Reg), catchAt + 12);
+            pads[pad] = (catchAt, register(load.Op0Reg), beginAt + 12, beginAt);
         }
 
         // regions: the call sites whose pads reach the same catch block, as one contiguous native span
@@ -119,7 +128,7 @@ public static class NativeTryRegions
         {
             var start = group.Min(s => s.Start);
             var stop = group.Max(s => s.Start + s.Length);
-            var (catchAt, exception, cont) = pads[group.First().LandingPad];
+            var (catchAt, exception, cont, beginAt) = pads[group.First().LandingPad];
             // nothing else may unwind from inside the span: a call site with another pad (nesting) or none (propagates)
             if (sites.Any(s => s.Start < stop && s.Start + s.Length > start
                                && (s.LandingPad == 0 || pads[s.LandingPad].Catch != catchAt)))
@@ -128,7 +137,7 @@ public static class NativeTryRegions
                 throw new DecompilerException($"Native exception handlers: span 0x{start:X}-0x{stop:X} does not start/end on an instruction");
             if (catchAt >= start && catchAt < stop || cont >= start && cont < stop)
                 throw new DecompilerException($"Native exception handlers: catch 0x{catchAt:X} inside its own span");
-            regions.Add(new Region(regions.Count, start, stop, catchAt, cont, exception));
+            regions.Add(new Region(regions.Count, start, stop, catchAt, cont, exception, beginAt));
         }
         for (var i = 1; i < regions.Count; i++)
             if (regions[i].Start < regions[i - 1].End)
@@ -180,13 +189,14 @@ public static class NativeTryRegions
                 new Instruction(0, OpCode.Call, new StringLiteral(TryMarker), flag, new Immediate(region.Id)),
                 new Instruction(0, OpCode.ConditionalJump, new Immediate(unchecked((long)region.Catch)), flag),
             ];
-            plan.Replace[region.Catch] =
+            var beginCall = region.Begin != 0 ? region.Begin : region.Catch;
+            plan.Replace[beginCall] =
             [
                 new Instruction(0, OpCode.Call, new StringLiteral(CaughtMarker), new Register(null, region.ExceptionRegister), new Immediate(region.Id)),
                 new Instruction(0, OpCode.Jump, new Immediate(unchecked((long)region.Continuation))),
             ];
-            plan.Replace[region.Catch + 4] = [new Instruction(0, OpCode.Nop)];
-            plan.Replace[region.Catch + 8] = [new Instruction(0, OpCode.Nop)];
+            plan.Replace[beginCall + 4] = [new Instruction(0, OpCode.Nop)];
+            plan.Replace[beginCall + 8] = [new Instruction(0, OpCode.Nop)];
         }
         return plan;
     }
