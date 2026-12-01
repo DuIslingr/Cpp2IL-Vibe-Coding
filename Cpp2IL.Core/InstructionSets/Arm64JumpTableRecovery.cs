@@ -264,7 +264,7 @@ public static class Arm64JumpTableRecovery
             if(baseAdr==null && i.Mnemonic==Arm64Mnemonic.ADR && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){baseAdr=i;continue;}
             // (BDSP) a table base hoisted out of a loop: the base register's only writes in the function are ADRP + ADD #imm
             if(loadIndex<0 && page==null && i.Mnemonic is Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
-                && HoistedBase(body,i.MemBase) is var (hoistedPage,hoistedAdd)){page=hoistedPage;address=hoistedAdd;}
+                && (HoistedBase(body,i.MemBase) ?? ReachingBase(body,at,i.MemBase)) is var (hoistedPage,hoistedAdd)){page=hoistedPage;address=hoistedAdd;}
             if(loadIndex<0 && page!=null && address!=null && i.Mnemonic is Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
                 && i.MemBase==page.Value.Op0Reg && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemOffset==0
                 && i.MemExtendOrShiftAmount==(i.Mnemonic==Arm64Mnemonic.LDRB?0:1)
@@ -396,6 +396,60 @@ public static class Arm64JumpTableRecovery
             return false;
         }
         return Into(start,0);
+    }
+
+    // (BDSP fork) the base register's definitions that REACH this load (backward over fall-through and branch edges): every one an
+    // `add reg, reg, #imm` right after `adrp reg, page`, all giving the same address (the table base recomputed on several paths)
+    private static (Arm64Instruction Page,Arm64Instruction Add)? ReachingBase(IReadOnlyList<Arm64Instruction> body,int use,Arm64Register register)
+    {
+        if(register is < Arm64Register.X0 or > Arm64Register.X30)return null;
+        var w=Arm64Register.W0+(register-Arm64Register.X0);
+        var index=new Dictionary<ulong,int>();
+        for(var n=0;n<body.Count;n++)index[body[n].Address]=n;
+        var into=new Dictionary<int,List<int>>();
+        for(var n=0;n<body.Count;n++)
+        {
+            var i=body[n];
+            ulong? t=i.Mnemonic switch
+            {
+                Arm64Mnemonic.B=>i.BranchTarget,
+                Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ=>unchecked((ulong)((long)i.Address+i.Op1Imm)),
+                Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)i.Address+i.Op2Imm)),
+                _=>null
+            };
+            if(t is {} v && index.TryGetValue(v,out var k)){if(!into.TryGetValue(k,out var l))into[k]=l=new();l.Add(n);}
+        }
+        static bool Unconditional(Arm64Instruction i)=>i.Mnemonic is Arm64Mnemonic.BR or Arm64Mnemonic.RET
+            || i.Mnemonic==Arm64Mnemonic.B && i.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+        (Arm64Instruction,Arm64Instruction)? found=null;ulong? value=null;
+        var seen=new HashSet<int>();var pending=new Stack<int>();
+        // predecessors of instruction n: n-1 (fall-through) and every branch into n
+        void Preds(int n)
+        {
+            if(n>0 && body[n-1].Address+4==body[n].Address && !Unconditional(body[n-1]))pending.Push(n-1);
+            if(into.TryGetValue(n,out var l))foreach(var p in l)pending.Push(p);
+        }
+        Preds(use);
+        while(pending.Count>0)
+        {
+            var n=pending.Pop();
+            if(!seen.Add(n))continue;
+            if(seen.Count>4096)return null;
+            var i=body[n];
+            if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR && register is >= Arm64Register.X0 and <= Arm64Register.X18)return null;
+            var writes=i.Op0Kind==Arm64OperandKind.Register && (i.Op0Reg==register || i.Op0Reg==w)
+                && i.Mnemonic is not (Arm64Mnemonic.STR or Arm64Mnemonic.STRB or Arm64Mnemonic.STRH or Arm64Mnemonic.STP or Arm64Mnemonic.STUR
+                    or Arm64Mnemonic.CMP or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ
+                    or Arm64Mnemonic.BR or Arm64Mnemonic.BLR)
+                || i.Mnemonic is Arm64Mnemonic.LDP && i.Op1Kind==Arm64OperandKind.Register && i.Op1Reg==register;
+            if(!writes){Preds(n);if(n==0)return null;continue;}
+            if(i.Mnemonic!=Arm64Mnemonic.ADD || i.Op1Reg!=register || i.Op2Kind!=Arm64OperandKind.Immediate || n==0
+                || body[n-1] is not { Mnemonic: Arm64Mnemonic.ADRP } adrp || adrp.Op0Reg!=register)return null;
+            var address=unchecked((ulong)((long)(adrp.Address&~0xfffUL)+adrp.Op1Imm+i.Op2Imm));
+            if(value!=null && value!=address)return null;
+            value=address;found=(adrp,i);
+        }
+        return found;
     }
 
     private static (Arm64Instruction Page,Arm64Instruction Add)? HoistedBase(IReadOnlyList<Arm64Instruction> body,Arm64Register register)
