@@ -171,6 +171,14 @@ public static class DeadCodeEliminator
                 case ArrayLength { Array: { } lengthArray }:
                     yield return lengthArray;
                     break;
+                // (BDSP fork) the composite operands of the late passes read their parts
+                case PointerAccess pointerAccess:
+                    yield return pointerAccess.Base;
+                    if (pointerAccess.Index is LocalVariable pointerIndex) yield return pointerIndex;
+                    break;
+                case ConstantTable { Index: LocalVariable tableIndex }:
+                    yield return tableIndex;
+                    break;
             }
         }
     }

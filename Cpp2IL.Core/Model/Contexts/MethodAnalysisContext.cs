@@ -661,6 +661,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         PackedScalarConstantStoreRecovery.Run(this);
         NativePublicFieldAccessorRecovery.Run(this);
         ValueGetterFieldRecovery.Run(this);
+        // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
+        PointerAccessRecovery.Run(this);
         NativeStructCopyRecovery.Run(this);
         PackedFieldConstantSplit.Run(this);
         NativeValuePropertyRecovery.Run(this);

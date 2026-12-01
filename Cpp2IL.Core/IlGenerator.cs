@@ -1342,6 +1342,10 @@ public static class IlGenerator
                 LoadFieldReceiver(field, method, locals);
                 instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 break;
+            case PointerAccess pointerLoad:
+                EmitPointerAddress(pointerLoad, method, locals, writeLine);
+                instructions.Add(PointerLoad(pointerLoad.Element));
+                break;
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
                     && memory.Base is LocalVariable local2 && !NativePointer(local2))
@@ -1615,6 +1619,63 @@ public static class IlGenerator
         }
     }
 
+    // (BDSP fork) Base + Index*Scale + Addend as a native int
+    private static void EmitPointerAddress(PointerAccess access, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        LoadLocal(access.Base, method, locals);
+        if (access.Index != null)
+        {
+            LoadOperand(access.Index, method, locals, writeLine);
+            instructions.Add(CilOpCodes.Conv_I);
+            if (access.Scale > 1)
+            {
+                instructions.Add(CilOpCodes.Ldc_I4, checked((int)access.Scale));
+                instructions.Add(CilOpCodes.Conv_I);
+                instructions.Add(CilOpCodes.Mul);
+            }
+            instructions.Add(CilOpCodes.Add);
+        }
+        if (access.Addend != 0)
+        {
+            instructions.Add(CilOpCodes.Ldc_I8, access.Addend);
+            instructions.Add(CilOpCodes.Conv_I);
+            instructions.Add(CilOpCodes.Add);
+        }
+    }
+
+    private static CilInstruction PointerLoad(TypeAnalysisContext element) => element.FullName switch
+    {
+        "System.Byte" or "System.Boolean" => new(CilOpCodes.Ldind_U1),
+        "System.SByte" => new(CilOpCodes.Ldind_I1),
+        "System.Int16" => new(CilOpCodes.Ldind_I2),
+        "System.UInt16" or "System.Char" => new(CilOpCodes.Ldind_U2),
+        "System.Int32" => new(CilOpCodes.Ldind_I4),
+        "System.UInt32" => new(CilOpCodes.Ldind_U4),
+        "System.Int64" or "System.UInt64" => new(CilOpCodes.Ldind_I8),
+        "System.Single" => new(CilOpCodes.Ldind_R4),
+        "System.Double" => new(CilOpCodes.Ldind_R8),
+        "System.IntPtr" or "System.UIntPtr" => new(CilOpCodes.Ldind_I),
+        _ when element is PointerTypeAnalysisContext => new(CilOpCodes.Ldind_I),
+        _ when element.IsValueType => new(CilOpCodes.Ldobj, element.ToTypeSignature().ToTypeDefOrRef()),
+        _ => new(CilOpCodes.Ldind_Ref),
+    };
+
+    private static CilInstruction PointerStore(TypeAnalysisContext element) => element.FullName switch
+    {
+        "System.Byte" or "System.Boolean" or "System.SByte" => new(CilOpCodes.Stind_I1),
+        "System.Int16" or "System.UInt16" or "System.Char" => new(CilOpCodes.Stind_I2),
+        "System.Int32" or "System.UInt32" => new(CilOpCodes.Stind_I4),
+        "System.Int64" or "System.UInt64" => new(CilOpCodes.Stind_I8),
+        "System.Single" => new(CilOpCodes.Stind_R4),
+        "System.Double" => new(CilOpCodes.Stind_R8),
+        "System.IntPtr" or "System.UIntPtr" => new(CilOpCodes.Stind_I),
+        _ when element is PointerTypeAnalysisContext => new(CilOpCodes.Stind_I),
+        _ when element.IsValueType => new(CilOpCodes.Stobj, element.ToTypeSignature().ToTypeDefOrRef()),
+        _ => new(CilOpCodes.Stind_Ref),
+    };
+
     private static void StoreToOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
@@ -1659,6 +1720,17 @@ public static class IlGenerator
                 EmitArrayElement(instructions, elementType.ToTypeSignature(), true);
                 break;
 
+            case PointerAccess pointerStore:
+            {
+                // the value is on the stack: park it, compute the address, store
+                var parked = new CilLocalVariable(pointerStore.Element.ToTypeSignature());
+                method.CilMethodBody!.LocalVariables.Add(parked);
+                instructions.Add(CilOpCodes.Stloc, parked);
+                EmitPointerAddress(pointerStore, method, locals, writeLine);
+                instructions.Add(CilOpCodes.Ldloc, parked);
+                instructions.Add(PointerStore(pointerStore.Element));
+                break;
+            }
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
                     && memory.Base is LocalVariable local2 && !NativePointer(local2))
