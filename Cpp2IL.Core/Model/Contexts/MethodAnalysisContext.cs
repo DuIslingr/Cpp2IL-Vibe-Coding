@@ -635,6 +635,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         CounterTypeRecovery.Run(this);
         WholeStructStoreRecovery.Run(this);
         BitCastConstantRecovery.Run(this);
+        SmallStructMaskRecovery.Run(this);
         NativeScalarStorageRecovery.Run(this);
         SharedEnumDefaultReturnRecovery.Run(this);
 

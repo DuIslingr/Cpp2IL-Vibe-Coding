@@ -14,6 +14,18 @@ public static class CounterTypeRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
+        var system = method.AppContext.SystemTypes;
+        // (BDSP fork) x & 0xFFFFFFFF at 64 bits over a 32-bit integer is its zero-extension (a down-counter's start:
+        // `n = (ulong)(uint)array.Length`): the conversion, not an I4 & I8 mix
+        foreach (var and in graph.Instructions)
+            if (and is { OpCode: OpCode.And, NativeArithmeticSize: 8, Operands: [LocalVariable wide, LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" } narrow, Immediate { Value: 0xFFFFFFFFL }] }
+                && wide.Type?.FullName is null or "System.Int64" or "System.UInt64")
+            {
+                and.OpCode = OpCode.NumericConvert;
+                and.SetOperands(wide, wide.Type ?? system.SystemInt64Type, system.SystemUInt32Type, narrow);
+                and.NativeArithmeticSize = 0;
+                wide.Type ??= system.SystemInt64Type;
+            }
         var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToList());
         var candidates = defs.Where(p => p.Key.Type == null && !method.ParameterLocals.Contains(p.Key)).Select(p => p.Key).ToHashSet();
@@ -23,6 +35,9 @@ public static class CounterTypeRecovery
             { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, Immediate { Value: >= int.MinValue and <= int.MaxValue }] } => true,
             { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable src] } => candidates.Contains(src),
             { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable src, Immediate { Value: >= -4096 and <= 4096 }] } => candidates.Contains(src),
+            // (BDSP fork) a start converted from a typed integer (n = (ulong)(uint)len)
+            { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" },
+                TypeAnalysisContext, LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.UInt16" or "System.Byte" }] } => true,
             _ => false,
         };
         for (var removed = true; removed;)
@@ -43,6 +58,13 @@ public static class CounterTypeRecovery
             var steps = set.SelectMany(l => defs[l]).Where(d => d.OpCode is OpCode.Add or OpCode.Subtract).ToList();
             if (steps.Count == 0) continue;
             var type = steps.Any(s => s.NativeArithmeticSize == 4) ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
+            // a converted start fixes the type (all such starts must agree)
+            var seeds = set.SelectMany(l => defs[l]).Where(d => d.OpCode == OpCode.NumericConvert).Select(d => (TypeAnalysisContext)d.Operands[1]).ToList();
+            if (seeds.Count > 0)
+            {
+                if (seeds.Any(t => t.FullName != seeds[0].FullName)) continue;
+                type = seeds[0];
+            }
             foreach (var l in set) l.Type = type;
             count++;
         }
