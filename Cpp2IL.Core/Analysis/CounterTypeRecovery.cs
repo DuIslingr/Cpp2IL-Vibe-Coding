@@ -138,6 +138,11 @@ public static class CounterTypeRecovery
                     }
                 }
                 else ok = false;
+                // (BDSP fork) arithmetic on constants only (`4 - 4` left by folding): Int32, Int64 at a 64-bit native width
+                if (ok && t == null && d.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor
+                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                    && d.Operands.Skip(1).All(o => o is Immediate))
+                    t = d.NativeArithmeticSize == 8 ? method.AppContext.SystemTypes.SystemInt64Type : method.AppContext.SystemTypes.SystemInt32Type;
                 if (!ok || t == null) continue;
                 dest.Type = t; grew = true;
             }
