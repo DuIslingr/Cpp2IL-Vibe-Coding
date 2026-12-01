@@ -26,6 +26,34 @@ public static class CounterTypeRecovery
                 and.NativeArithmeticSize = 0;
                 wide.Type ??= system.SystemInt64Type;
             }
+        // (BDSP fork) a 32-bit and with all ones over a 64-bit integer is its truncation (`and w8, w8, #0xffffffff` after a
+        // 64-bit length): the conversion, not an I8 & I4 mix
+        foreach (var and in graph.Instructions)
+            if (and is { OpCode: OpCode.And, Operands: [LocalVariable low, LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } full, Immediate { Value: 0xFFFFFFFFL or -1 }] }
+                && (and.NativeArithmeticSize == 4 ? low.Type?.FullName is null or "System.Int32" or "System.UInt32" : low.Type?.FullName is "System.Int32" or "System.UInt32"))
+            {
+                var lowType = low.Type ?? system.SystemUInt32Type;
+                and.OpCode = OpCode.NumericConvert;
+                and.SetOperands(low, lowType, full.Type!, full);
+                and.NativeArithmeticSize = 0;
+                low.Type ??= lowType;
+            }
+        // ... and a 64-bit `x & 0xFFFFFFFF` over a 64-bit integer keeps its low half: (ulong)(uint)x
+        foreach (var block in graph.Blocks)
+        foreach (var and in block.Instructions.ToArray())
+            if (and is { OpCode: OpCode.And, NativeArithmeticSize: 8, Operands: [LocalVariable kept, LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } whole, Immediate { Value: 0xFFFFFFFFL }] }
+                && kept.Type?.FullName is null or "System.Int64" or "System.UInt64")
+            {
+                var name = "low_half_" + and.Index;
+                var half = new LocalVariable(name, new Register(null, name), system.SystemUInt32Type);
+                method.Locals.Add(half);
+                block.Instructions.Insert(block.Instructions.IndexOf(and), new Instruction(and.Index, OpCode.NumericConvert, half, system.SystemUInt32Type, whole.Type!, whole));
+                var keptType = kept.Type ?? whole.Type!;
+                and.OpCode = OpCode.NumericConvert;
+                and.SetOperands(kept, keptType, system.SystemUInt32Type, half);
+                and.NativeArithmeticSize = 0;
+                kept.Type ??= keptType;
+            }
         var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToList());
         var candidates = defs.Where(p => p.Key.Type == null && !method.ParameterLocals.Contains(p.Key)).Select(p => p.Key).ToHashSet();

@@ -41,7 +41,9 @@ public static class CovariantArrayStoreRecovery
         // HoistedLength's; the pointer's add is then dead unless something else uses it)
         var cfgForLengths = method.ControlFlowGraph!;
         var lengths = 0;
-        foreach (var load in cfgForLengths.Instructions.ToArray())
+        foreach (var block in cfgForLengths.Blocks)
+        foreach (var load in block.Instructions.ToArray())
+        {
             if (load is { OpCode: OpCode.Move, NativeReadSize: 4, Operands: [LocalVariable lengthTarget, MemoryOperand lengthSource] }
                 && HoistedLength(cfgForLengths, lengthSource) is { } hoistedLength)
             {
@@ -49,6 +51,23 @@ public static class CovariantArrayStoreRecovery
                 lengthTarget.Type ??= app.SystemTypes.SystemInt32Type;
                 lengths++;
             }
+            // (BDSP fork) max_length is pointer-sized: an 8-byte read of it (ldr x9, [x22, #-8] through &arr[0]) is the
+            // length widened - (long)array.Length (never negative, so either extension)
+            else if (load is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [LocalVariable wideTarget, MemoryOperand wideSource] }
+                && wideTarget.Type?.FullName is null or "System.Int64" or "System.UInt64"
+                && HoistedLength(cfgForLengths, wideSource) is { } wideLength)
+            {
+                var name = "hoisted_length_" + load.Index;
+                var narrow = new LocalVariable(name, new Register(null, name), app.SystemTypes.SystemInt32Type);
+                method.Locals.Add(narrow);
+                block.Instructions.Insert(block.Instructions.IndexOf(load), new Instruction(load.Index, OpCode.Move, narrow, wideLength));
+                wideTarget.Type ??= app.SystemTypes.SystemInt64Type;
+                load.OpCode = OpCode.NumericConvert;
+                load.SetOperands(wideTarget, wideTarget.Type, app.SystemTypes.SystemInt32Type, narrow);
+                load.NativeReadSize = 0;
+                lengths++;
+            }
+        }
         if (lengths > 0) DeadCodeEliminator.Run(method);
         var changes = 0;
         foreach (var guard in method.ControlFlowGraph!.Blocks.ToArray())
@@ -237,6 +256,8 @@ public static class CovariantArrayStoreRecovery
             array=candidate;
         }
         if(array==null)return null;
+        // (BDSP fork) an array defined once (or a parameter never written) is the only array any pointer from it can name
+        if(cfg.Instructions.Count(i=>ReferenceEquals(i.Destination,array))<=1)return new ArrayLength(array);
         foreach(var block in cfg.Blocks)
             for(var n=0;n<block.Instructions.Count;n++)
             {
