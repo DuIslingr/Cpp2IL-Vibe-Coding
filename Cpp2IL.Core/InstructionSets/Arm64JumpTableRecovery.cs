@@ -283,6 +283,10 @@ public static class Arm64JumpTableRecovery
                 && (i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X30
                     || i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30 && i.Op1Reg is >= Arm64Register.W0 and <= Arm64Register.W30))
             {scheduledMoves.Add(i);continue;}
+            // (BDSP) ... and constant materializations (mov w0, #7 - the shared return value of several arms)
+            if(i.Mnemonic==Arm64Mnemonic.MOV && i.Op1Kind==Arm64OperandKind.Immediate
+                && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 or >= Arm64Register.W0 and <= Arm64Register.W30)
+            {scheduledMoves.Add(i);continue;}
             if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")
                 Console.Error.WriteLine($"compressed-scan @{cmp.Address:X}: stop at {i} (page={page!=null} addr={address!=null} adr={baseAdr!=null} load={loadIndex} add={addIndex}) mem {i.MemBase}+{i.MemAddendReg} amt {i.MemExtendOrShiftAmount} sel {selector} copied {copied}");
             return null;
