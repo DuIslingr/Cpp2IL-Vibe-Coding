@@ -30,19 +30,45 @@ public static class InlineClassTestRecovery
                 .GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1)
                 .ToDictionary(g=>g.Key,g=>g.Single());
             var match=InlineClassCastRecovery.TryMatch(depth,defs);
-            if(match?.Object is not LocalVariable {Type.IsValueType:false} source
-                || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
-                || !InlineClassCastRecovery.HasNullBypass(match,defs))continue;
+            if(match==null){Trace(method,depth,"no kernel match L"+InlineClassCastRecovery.MissLine+(InlineClassCastRecovery.MissLine==383?" "+InlineClassCastRecovery.MissDetail:""));continue;}
+            if(match.Object is not LocalVariable {Type.IsValueType:false} source
+                || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext){Trace(method,depth,"source");continue;}
+            // (BDSP fork) `this` of an instance method needs no null bypass: callers reach it through callvirt (null-checked),
+            // and the native kernel loads [this] unconditionally anyway. Departure only for a null `this` (never in C#).
+            var thisSource=!method.IsStatic && source.IsThis && !cfg.Instructions.Any(i=>ReferenceEquals(i.Destination,source));
+            if(!thisSource && !InlineClassCastRecovery.HasNullBypass(match,defs)){Trace(method,depth,"no null bypass");continue;}
             var insertion=CheckInsertionBlock(method,match,source);
-            if(insertion==null)continue;
+            if(insertion==null){Trace(method,depth,"insertion");continue;}
             var kernel=new HashSet<Block>{depth,match.Ancestor};
-            var instructions=kernel.SelectMany(b=>b.Instructions).ToArray();
-            if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernel(match)
+            // (BDSP fork) clang may schedule unrelated work into the depth block (`x._entity = this` before the test): the
+            // kernel is the backward slice of the two conditional jumps; the rest stays in place, independent of it
+            var slice=Slice(depth,match.Ancestor,out var extras);
+            if(slice==null){Trace(method,depth,"extras depend on the kernel");continue;}
+            var instructions=slice.Concat(match.Ancestor.Instructions).ToArray();
+            if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernelOf(instructions)
                 || match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi)
-                || match.Failure.Instructions.Any(i=>i.OpCode==OpCode.Phi))continue;
+                || match.Failure.Instructions.Any(i=>i.OpCode==OpCode.Phi)){Trace(method,depth,"impure kernel or phi");continue;}
             var defined=instructions.Select(i=>i.Destination).OfType<LocalVariable>().ToArray();
-            if(cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).SelectMany(i=>i.Operands)
-                .Any(o=>defined.Any(l=>Contains(o,l))))continue;
+            // (BDSP fork) the object's klass pointer (k = [source], 8 bytes) may be shared with a later sealed-type test
+            // (k == typeof(X)): that one load stays in place for it; the rest of the kernel goes
+            var klassLoad=slice.FirstOrDefault(i=>i is {OpCode:OpCode.Move,NativeReadSize:8,
+                Operands:[LocalVariable,MemoryOperand {Addend:0,Index:null,Scale:0,Base:var klassBase}]} && ReferenceEquals(klassBase,source));
+            if(klassLoad!=null && cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions)
+                    .Any(i=>i.Operands.Any(o=>Contains(o,(LocalVariable)klassLoad.Destination!))))
+            {
+                defined=defined.Where(l=>!ReferenceEquals(l,klassLoad.Destination)).ToArray();
+                extras.Insert(0,klassLoad);
+            }
+            if(cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).Concat(extras).SelectMany(i=>i.Operands)
+                .Any(o=>defined.Any(l=>Contains(o,l))))
+            {
+                if(System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } f && method.FullName.Contains(f))
+                    foreach(var u in cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).Concat(extras)
+                        .Where(i=>i.Operands.Any(o=>defined.Any(l=>Contains(o,l)))).Take(3))
+                        Trace(method,depth,"kernel value used outside: "+u);
+                else Trace(method,depth,"kernel value used outside");
+                continue;
+            }
             var bypass=new HashSet<Block>();var pending=new Queue<Block>();pending.Enqueue(cfg.EntryBlock);
             while(pending.TryDequeue(out var block))
             {
@@ -54,12 +80,12 @@ public static class InlineClassTestRecovery
             method.Locals.Add(result);method.Locals.Add(flag);
             var index=depth.Instructions.Last().Index;
             var managedCheck=new Instruction(index,OpCode.IsInst,result,match.Target,source);
-            depth.Instructions=[new(index,OpCode.CheckEqual,flag,result,new Immediate(0)),
+            depth.Instructions=[..extras,new(index,OpCode.CheckEqual,flag,result,new Immediate(0)),
                 new(index,OpCode.ConditionalJump,match.Failure,flag)];
-            if(ReferenceEquals(insertion,depth))depth.Instructions.Insert(0,managedCheck);
+            if(ReferenceEquals(insertion,depth))depth.Instructions.Insert(extras.Count,managedCheck);
             else insertion.Instructions.Insert(insertion.Instructions.Count-1,managedCheck);
-            cfg.RemoveEdge(depth,match.Ancestor);cfg.RemoveEdge(match.Ancestor,match.Failure);
-            cfg.RemoveEdge(match.Ancestor,match.Success);
+            cfg.RemoveEdge(depth,match.Ancestor);
+            foreach(var next in match.Ancestor.Successors.ToArray())cfg.RemoveEdge(match.Ancestor,next);
             depth.Successors.Add(match.Success);match.Success.Predecessors.Add(depth);
             cfg.RemoveUnreachableBlocks();
             foreach(var block in cfg.Blocks.Where(b=>!bypass.Contains(b)))
@@ -104,9 +130,48 @@ public static class InlineClassTestRecovery
         return new DominatorInfo(cfg).Dominates(blocks[0],consumer);
     }
 
-    internal static bool PureKernel(InlineClassCastRecovery.Match match)
+    private static void Trace(MethodAnalysisContext method,Block depth,string why)
     {
-        var instructions=match.Depth.Instructions.Concat(match.Ancestor.Instructions).ToArray();
+        if(System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } filter && method.FullName.Contains(filter))
+            System.Console.Error.WriteLine($"classtest {method.FullName} b{depth.ID}: {why}");
+    }
+
+    // The depth block's instructions the two jumps depend on (plus its jump); the others come back in extras. Null when
+    // an extra reads a slice value or the slice reads an extra's (they could not stay put independently).
+    private static List<Instruction>? Slice(Block depth,Block ancestor,out List<Instruction> extras)
+    {
+        extras=[];
+        var needed=new HashSet<LocalVariable>();
+        void Reads(Instruction i){foreach(var o in i.Sources)Collect(o);}
+        void Collect(IOperand o)
+        {
+            switch(o)
+            {
+                case LocalVariable l: needed.Add(l); break;
+                case MemoryOperand m: if(m.Base!=null)Collect(m.Base); if(m.Index!=null)Collect(m.Index); break;
+            }
+        }
+        foreach(var i in ancestor.Instructions)Reads(i);
+        var slice=new List<Instruction>();
+        for(var n=depth.Instructions.Count-1;n>=0;n--)
+        {
+            var i=depth.Instructions[n];
+            if(n==depth.Instructions.Count-1 || i.Destination is LocalVariable d && needed.Contains(d)){slice.Insert(0,i);Reads(i);}
+            else extras.Insert(0,i);
+        }
+        var sliceDefined=slice.Select(i=>i.Destination).OfType<LocalVariable>().ToHashSet();
+        var extraDefined=extras.Select(i=>i.Destination).OfType<LocalVariable>().ToHashSet();
+        if(extras.Any(i=>i.OpCode==OpCode.Phi || i.Operands.Any(o=>!(o is LocalVariable && ReferenceEquals(o,i.Destination))
+                && sliceDefined.Any(l=>Contains(o,l))))
+            || extraDefined.Overlaps(needed))return null;
+        return slice;
+    }
+
+    internal static bool PureKernel(InlineClassCastRecovery.Match match)
+        => PureKernelOf(match.Depth.Instructions.Concat(match.Ancestor.Instructions).ToArray());
+
+    internal static bool PureKernelOf(Instruction[] instructions)
+    {
         if(instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add
                 or OpCode.ShiftLeft or OpCode.CheckLess or OpCode.CheckGreaterOrEqual
                 or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.Not or OpCode.ConditionalJump)

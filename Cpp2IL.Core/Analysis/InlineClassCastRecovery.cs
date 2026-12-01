@@ -313,6 +313,39 @@ public static class InlineClassCastRecovery
         return changes;
     }
 
+    // (BDSP fork) two blocks that do the same thing: identical instruction lists (same opcodes; operands the same local,
+    // the same constant, the same type/method/block) and the same successors, no phis
+    internal static bool SameTerminalBlock(Block a, Block b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        // `return c` and `r = c; goto R` with R = `return r` (the shared return block) return the same constant
+        if (ReturnedConstant(a) is { } ca && ReturnedConstant(b) is { } cb) return ca == cb;
+        if (a.Instructions.Count != b.Instructions.Count || a.Instructions.Count is 0 or > 4
+            || a.Successors.Count != b.Successors.Count || !a.Successors.SequenceEqual(b.Successors)) return false;
+        for (var n = 0; n < a.Instructions.Count; n++)
+        {
+            var x = a.Instructions[n]; var y = b.Instructions[n];
+            if (x.OpCode != y.OpCode || x.OpCode == OpCode.Phi || x.Operands.Count != y.Operands.Count) return false;
+            for (var k = 0; k < x.Operands.Count; k++)
+                if (!(ReferenceEquals(x.Operands[k], y.Operands[k])
+                      || x.Operands[k] is Immediate i && y.Operands[k] is Immediate j && i.Value == j.Value)) return false;
+        }
+        return true;
+    }
+
+    private static long? ReturnedConstant(Block block)
+    {
+        var body = block.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList();
+        if (body is [{ OpCode: OpCode.Return, Operands: [Immediate direct] }]) return direct.Value;
+        if (body.Count is < 1 or > 2 || body.Count == 2 && body[1].OpCode != OpCode.Jump
+            || body[0] is not { OpCode: OpCode.Move, Operands: [LocalVariable r, Immediate c] }
+            || block.Successors is not [var shared]) return null;
+        var ret = shared.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList();
+        return ret is [{ OpCode: OpCode.Return, Operands: [LocalVariable returned] }] && ReferenceEquals(returned, r) ? c.Value : null;
+    }
+
+    [System.ThreadStatic] internal static int MissLine;
+    [System.ThreadStatic] internal static string? MissDetail;
     public static Match? TryMatch(Block depth, IReadOnlyDictionary<LocalVariable, Instruction> defs)
     {
         IOperand Resolve(IOperand value)
@@ -334,7 +367,7 @@ public static class InlineClassCastRecovery
                 { inverted=!inverted;value=operand;continue; }
                 return definition;
             }
-            return null;
+            { MissLine = 355; return null; }
         }
         TypeAnalysisContext? Class(IOperand value) => value switch
         {
@@ -344,46 +377,59 @@ public static class InlineClassCastRecovery
             _ => null
         };
         if (depth.Successors.Count!=2 || depth.Instructions.LastOrDefault() is not
-            { OpCode: OpCode.ConditionalJump, Operands: [Block depthTarget, var condition] }) return null;
-        if (!depth.Successors.Contains(depthTarget) || depth.Successors.Distinct().Count()!=2) return null;
+            { OpCode: OpCode.ConditionalJump, Operands: [Block depthTarget, var condition] }) { MissLine = 365; return null; }
+        if (!depth.Successors.Contains(depthTarget) || depth.Successors.Distinct().Count()!=2) { MissLine = 366; return null; }
         var comparison=Predicate(condition,out var inverted);
-        if (comparison is not { OpCode:OpCode.CheckLess or OpCode.CheckGreaterOrEqual, Operands: [_, var first, var second] }) return null;
+        if (comparison is not { OpCode:OpCode.CheckLess or OpCode.CheckGreaterOrEqual, Operands: [_, var first, var second] }) { MissLine = 368; return null; }
         var failure=(comparison.OpCode==OpCode.CheckLess)!=inverted ?depthTarget
             :depth.Successors.Single(b=>!ReferenceEquals(b,depthTarget));
         if (Resolve(first) is not MemoryOperand { Addend: var firstDepth, Index: null, Scale: 0, Base: { } sourceClass }
             || Resolve(second) is not MemoryOperand { Addend: var secondDepth, Index: null, Scale: 0, Base: { } targetClass }
-            || firstDepth != RuntimeMetadataLayout.HierarchyDepth || secondDepth != RuntimeMetadataLayout.HierarchyDepth) return null;
+            || firstDepth != RuntimeMetadataLayout.HierarchyDepth || secondDepth != RuntimeMetadataLayout.HierarchyDepth) { MissLine = 373; return null; }
         var target=Class(targetClass) ?? Class(Resolve(targetClass));
-        if (target==null || target.IsValueType || target.IsInterface || Class(sourceClass)==null) return null;
-        if (Resolve(sourceClass) is not MemoryOperand { Addend: 0, Index: null, Scale: 0, Base: { } sourceObject }) return null;
+        if (target==null || target.IsValueType || target.IsInterface || Class(sourceClass)==null) { MissLine = 375; return null; }
+        if (Resolve(sourceClass) is not MemoryOperand { Addend: 0, Index: null, Scale: 0, Base: { } sourceObject }) { MissLine = 376; return null; }
         var ancestor=depth.Successors.SingleOrDefault(b=>!ReferenceEquals(b,failure));
+        // (BDSP fork) clang may tail-duplicate the failure block (`return null` twice): the ancestor's failure edge may
+        // go to an instruction-for-instruction copy of the depth check's failure block
+        var ancestorFailure=ancestor?.Successors.FirstOrDefault(b=>ReferenceEquals(b,failure))
+            ?? ancestor?.Successors.FirstOrDefault(b=>!ReferenceEquals(b,ancestor) && SameTerminalBlock(b,failure));
         if (ancestor==null || ancestor.Predecessors.Count!=1 || !ReferenceEquals(ancestor.Predecessors[0],depth)
-            || ancestor.Successors.Count!=2 || !ancestor.Successors.Contains(failure)) return null;
+            || ancestor.Successors.Count!=2 || ancestorFailure==null)
+        {
+            MissLine = 383;
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") != null && ancestor != null)
+                MissDetail = $"failure b{failure.ID} [{string.Join("; ", failure.Instructions.Take(3))}] -> {string.Join(",", failure.Successors.Select(b => "b" + b.ID))}"
+                    + $" | ancestor b{ancestor.ID} preds {ancestor.Predecessors.Count} succs " + string.Join(" / ", ancestor.Successors.Select(b =>
+                        $"b{b.ID} [{string.Join("; ", b.Instructions.Take(3))}] -> {string.Join(",", b.Successors.Select(x => "b" + x.ID))}"));
+            return null;
+        }
         if (ancestor.Instructions.LastOrDefault() is not
             { OpCode: OpCode.ConditionalJump, Operands: [Block ancestorTarget, var ancestorCondition] }
-            || !ancestor.Successors.Contains(ancestorTarget) || ancestor.Successors.Distinct().Count()!=2) return null;
+            || !ancestor.Successors.Contains(ancestorTarget) || ancestor.Successors.Distinct().Count()!=2) { MissLine = 386; return null; }
         var equality=Predicate(ancestorCondition,out inverted);
-        if (equality is not {OpCode:OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var slot, var expected] }) return null;
+        if (equality is not {OpCode:OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var slot, var expected] }) { MissLine = 388; return null; }
         var success=(equality.OpCode==OpCode.CheckEqual)!=inverted ?ancestorTarget
             :ancestor.Successors.Single(b=>!ReferenceEquals(b,ancestorTarget));
-        if(ReferenceEquals(success,failure))return null;
-        if (!ReferenceEquals(Class(expected) ?? Class(Resolve(expected)),target)) return null;
+        if(ReferenceEquals(success,failure) || ReferenceEquals(success,ancestorFailure)){ MissLine = 391; return null; }
+        if(!ReferenceEquals(ancestor.Successors.Single(b=>!ReferenceEquals(b,success)),ancestorFailure)){ MissLine = 392; return null; }
+        if (!ReferenceEquals(Class(expected) ?? Class(Resolve(expected)),target)) { MissLine = 393; return null; }
         if (Resolve(slot) is not MemoryOperand { Addend: -8, Index: null, Scale: 0, Base: LocalVariable address }
             || !defs.TryGetValue(address,out var add)
-            || add is not { OpCode: OpCode.Add, Operands: [_, var table, LocalVariable index] }) return null;
+            || add is not { OpCode: OpCode.Add, Operands: [_, var table, LocalVariable index] }) { MissLine = 396; return null; }
         if (Resolve(table) is not MemoryOperand { Addend: 0xC8, Index: null, Scale: 0, Base: { } tableClass }
-            || !ReferenceEquals(Resolve(tableClass),Resolve(sourceClass))) return null;
+            || !ReferenceEquals(Resolve(tableClass),Resolve(sourceClass))) { MissLine = 398; return null; }
         if (!defs.TryGetValue(index,out var shift)
             || shift is not { OpCode: OpCode.ShiftLeft, Operands: [_, var targetDepth, Immediate { Value: 3 }] }
             || Resolve(targetDepth) is not MemoryOperand { Addend: var shiftedDepth, Index: null, Scale: 0, Base: { } shiftedClass }
             || shiftedDepth != RuntimeMetadataLayout.HierarchyDepth
-            || !ReferenceEquals(Class(shiftedClass) ?? Class(Resolve(shiftedClass)),target)) return null;
+            || !ReferenceEquals(Class(shiftedClass) ?? Class(Resolve(shiftedClass)),target)) { MissLine = 403; return null; }
         // Never classify a lookup with calls/stores/custom effects as an inline type test.
         if (ancestor.Instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.Subtract
             or OpCode.ShiftLeft or OpCode.Xor or OpCode.And or OpCode.Or or OpCode.Not
             or OpCode.CheckEqual or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckNotEqual
-            or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual or OpCode.ConditionalJump))) return null;
-        if (ancestor.Instructions.Any(i=>i.Destination is MemoryOperand or FieldReference)) return null;
+            or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual or OpCode.ConditionalJump))) { MissLine = 408; return null; }
+        if (ancestor.Instructions.Any(i=>i.Destination is MemoryOperand or FieldReference)) { MissLine = 409; return null; }
         return new(depth,ancestor,failure,success,sourceObject,target);
     }
 }

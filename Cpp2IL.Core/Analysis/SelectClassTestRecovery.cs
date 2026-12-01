@@ -273,7 +273,10 @@ public static class SelectClassTestRecovery
                     || !SealedClassCastRecovery.ClosedTarget(target)
                     || source.Type is not { IsValueType: false }
                     || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
-                    || !DominatingReferenceGuardProof.NonNullAt(method, source, block)) continue;
+                    // (BDSP fork) `this` of an instance method, never reassigned, counts as non-null (callvirt null-checks it;
+                    // the native exact compare loads [this] unconditionally) - see InlineClassTestRecovery
+                    || !(source.IsThis && !method.IsStatic && !cfg.Instructions.Any(i => ReferenceEquals(i.Destination, source)))
+                        && !DominatingReferenceGuardProof.NonNullAt(method, source, block)) continue;
                 var result = new LocalVariable("sealed_isinst_" + block.ID + "_" + n, new(null, "sealed_isinst_" + block.ID + "_" + n), target);
                 method.Locals.Add(result);
                 block.Instructions.Insert(n, new(test.Index, OpCode.IsInst, result, target, source));
