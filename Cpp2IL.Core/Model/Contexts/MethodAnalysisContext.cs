@@ -667,6 +667,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UnsignedSmallLoadRecovery.Run(this);
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
         SingleFieldStructOperandRecovery.Run(this);
+        // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
+        DelegateConstructionRecovery.Run(this);
         NativeStructCopyRecovery.Run(this);
         PackedFieldConstantSplit.Run(this);
         NativeValuePropertyRecovery.Run(this);
