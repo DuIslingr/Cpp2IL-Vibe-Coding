@@ -74,13 +74,35 @@ public static class NativeTryRegions
         var pads = new Dictionary<ulong, (ulong Catch, string Register, ulong Cont)>();
         foreach (var pad in sites.Where(s => s.LandingPad != 0).Select(s => s.LandingPad).Distinct())
         {
-            if (Ins(pad) is not { Mnemonic: Arm64Mnemonic.CMP, Op0Reg: Arm64Register.W1, Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 1 }
-                || Ins(pad + 4) is not { Mnemonic: Arm64Mnemonic.B } branch)
+            // (BDSP fork) the pad may first save the unwind pointer (mov xS, x0) or copy the selector (mov x8, x1; cmp w8, #1), with
+            // such moves also scheduled between the compare and its branch. The pad itself is never emitted (the handler path
+            // enters at the catch block), and these registers hold only the unwind pointer / selector, which the managed handler
+            // never reads. Frame reloads or other work before the compare are still refused (the handler would see other values).
+            var selector = Arm64Register.W1;
+            var saved = new HashSet<Arm64Register> { Arm64Register.X0 };
+            var cursor = pad;
+            bool SaveOrCopy(Arm64Instruction? n)
+            {
+                if (n is not { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register } m
+                    || m.Op0Reg is < Arm64Register.X2 or > Arm64Register.X28) return false;
+                if (m.Op1Reg == Arm64Register.X0) { saved.Add(m.Op0Reg); return true; }
+                if (m.Op1Reg == Arm64Register.X1 && selector == Arm64Register.W1) { selector = Arm64Register.W0 + (m.Op0Reg - Arm64Register.X0); return true; }
+                return false;
+            }
+            for (var skipped = 0; skipped < 3 && SaveOrCopy(Ins(cursor)); skipped++) cursor += 4;
+            if (Ins(cursor) is not { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 1 } compare || compare.Op0Reg != selector)
+                throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} is not a managed catch (cleanup or unknown shape)");
+            cursor += 4;
+            for (var skipped = 0; skipped < 2 && SaveOrCopy(Ins(cursor)); skipped++) cursor += 4;
+            if (Ins(cursor) is not { Mnemonic: Arm64Mnemonic.B } branch)
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} is not a managed catch (cleanup or unknown shape)");
             ulong catchAt;
             if (branch.MnemonicConditionCode == Arm64ConditionCode.EQ) catchAt = branch.BranchTarget;
-            else if (branch.MnemonicConditionCode == Arm64ConditionCode.NE) catchAt = pad + 8;
+            else if (branch.MnemonicConditionCode == Arm64ConditionCode.NE) catchAt = cursor + 4;
             else throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} selector branch");
+            // the catch block may restore the unwind pointer first (mov x0, xS): the handler enters at the begin_catch call
+            if (Ins(catchAt) is { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.X0, Op1Kind: Arm64OperandKind.Register } restore
+                && saved.Contains(restore.Op1Reg) && restore.Op1Reg != Arm64Register.X0) catchAt += 4;
             if (Ins(catchAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin
                 || Ins(catchAt + 4) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Kind: Arm64OperandKind.Register, Op1Kind: Arm64OperandKind.Memory,
                     MemBase: Arm64Register.X0, MemOffset: 0 } load
