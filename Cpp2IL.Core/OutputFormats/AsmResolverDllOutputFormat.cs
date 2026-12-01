@@ -82,6 +82,40 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         if (!Directory.Exists(outputRoot))
             Directory.CreateDirectory(outputRoot);
 
+        // (BDSP fork) CPP2IL_ADDRESS_MAP=<file>: every generated method's AsmResolver full name and native address (RVA), for the
+        // native cross-check (work/native_check/callflow). A side file: the DLLs are unchanged.
+        if (Environment.GetEnvironmentVariable("CPP2IL_ADDRESS_MAP") is { Length: > 0 } mapPath)
+        {
+            using var map = new StreamWriter(mapPath);
+            foreach (var assembly in context.Assemblies)
+            foreach (var type in assembly.Types)
+            foreach (var method in type.Methods)
+            {
+                if (method.GetExtraData<MethodDefinition>("AsmResolverMethod") is not { } def) continue;
+                ulong pointer;
+                try { pointer = method.UnderlyingPointer; } catch (Exception) { continue; }
+                if (pointer == 0) continue;
+                map.WriteLine($"{def.FullName}\t{method.Rva:X}\t{assembly.CleanAssemblyName}");
+            }
+            // concrete generic instances (GetInput<Playable> has its own code): the base method's name, the instance's address
+            foreach (var generic in context.ConcreteGenericMethodsByRef.Values)
+            {
+                if (generic.BaseMethodContext.GetExtraData<MethodDefinition>("AsmResolverMethod") is not { } def) continue;
+                ulong pointer;
+                try { pointer = generic.UnderlyingPointer; } catch (Exception) { continue; }
+                if (pointer == 0) continue;
+                map.WriteLine($"{def.FullName}\t{generic.Rva:X}\tgeneric-instance");
+            }
+            // and every instance field's native offset (F <tab> field full name <tab> offset)
+            foreach (var assembly in context.Assemblies)
+            foreach (var type in assembly.Types)
+            foreach (var field in type.Fields)
+            {
+                if (field.IsStatic || field.Offset < 0 || field.GetExtraData<FieldDefinition>("AsmResolverField") is not { } fdef) continue;
+                map.WriteLine($"F\t{fdef.FullName}\t{field.Offset:X}");
+            }
+        }
+
         //Convert assembly definitions to PE files
         var peImagesToWrite = ret
             .AsParallel()

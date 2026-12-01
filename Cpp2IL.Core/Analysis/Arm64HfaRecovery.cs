@@ -54,6 +54,13 @@ public static class Arm64HfaRecovery
                 && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets) && targets.Count==1)
             {
                 var target=targets[0];var arguments=resolver.ResolveForManaged(target);
+                // (BDSP fork) one name per call site: ResolveForManaged names a pair argument "pair_arg_<parameter index>" for EVERY
+                // call, so a pair this pass cannot define silently took the previous call's definition in SSA (AnimationPlayer
+                // .get_currentPlayable: op_Explicit received GetInput's argument, the mixer, instead of GetInput's result)
+                var renamed=false;
+                for(var k=0;k<arguments.Length;k++)
+                    if(arguments[k] is Register {Name:var pairName} && pairName.StartsWith("pair_arg_"))
+                    {arguments[k]=new Register(null,pairName+"_c"+serial++);renamed=true;}
                 var prefix=new List<Instruction>();
                 foreach(var item in Parameters(target,arguments))
                 {
@@ -71,7 +78,9 @@ public static class Arm64HfaRecovery
                 foreach(var (storage,first) in UnlanedPairs(target,arguments))
                     if(AdjacentPairLoad(block,index,first) is { } source)
                         prefix.Add(new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16});
-                if(prefix.Count>0)
+                    else if(first==0 && PairFromCallResult(method,block,index,storage.Name) is { } x0)
+                        prefix.Add(new Instruction(-1,OpCode.Move,storage,x0));   // the previous call's struct result, still in X0:X1
+                if(prefix.Count>0 || renamed)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
                     var first=instruction.OpCode==OpCode.CallVoid?1:2;
@@ -97,7 +106,7 @@ public static class Arm64HfaRecovery
                 // (BDSP) a 9..16-byte struct comes back in X0:X1; X0 stays the struct value (existing convention), X1 is
                 // its upper 8 bytes packed - not the stale pre-call X1 (Macro.GetValue(..) passed on to Macro.ParseX(Value)).
                 else if(instruction.OpCode==OpCode.Call && Arm64CallingConventionResolver.PairSize(target.ReturnType)>0
-                    && PairFields(target.ReturnType) is { } pairFields && instruction.Destination is Register { Name: "X0" } x0)
+                    && ReturnPairFields(target.ReturnType) is { } pairFields && instruction.Destination is Register { Name: "X0" } x0)
                 {
                     var suffix=PackPair(method,new Pair(x0,target.ReturnType,0,pairFields),ref serial,onlyHalf:1).ToList();
                     var projection=new Block {ID=graph.Blocks.Max(b=>b.ID)+1,BlockType=BlockType.Fall,Instructions=suffix};
@@ -228,6 +237,53 @@ public static class Arm64HfaRecovery
         }
     }
 
+    // (BDSP fork) a pair argument in X0:X1 that is the result of an earlier call: X0 last written (this block, then up to three
+    // single-predecessor blocks back - the pair projection block sits between) by a call returning that very struct type, and
+    // X1 written since only by that call's projection (its upper half). Then the argument is that result: X0. Anything else:
+    // null - the argument stays undefined and the body is refused downstream, never silently another value.
+    private static Register? PairFromCallResult(MethodAnalysisContext method, Block block, int callIndex, string storageName)
+    {
+        var call = block.Instructions[callIndex];
+        if (call.Operands[0] is not Immediate address || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var callees)
+            || callees.Count != 1) return null;
+        var callee = callees[0];
+        var resolver = method.AppContext.InstructionSet.CallingConventionResolver!;
+        var args = resolver.ResolveForManaged(callee);
+        var ordinal = -1;
+        for (var k = 0; k < args.Length; k++)
+            if (args[k] is Register { Name: var n } && storageName.StartsWith(n + "_c")) { ordinal = k; break; }
+        if (ordinal < 0) return null;
+        var paramIndex = ordinal - (callee.IsStatic ? 0 : 1);
+        if (paramIndex < 0 || paramIndex >= callee.Parameters.Count) return null;
+        var wanted = callee.Parameters[paramIndex].ParameterType;
+        var x1Writers = 0;
+        var current = block; var end = callIndex;
+        for (var hop = 0; hop < 4 && current != null; hop++)
+        {
+            for (var k = end - 1; k >= 0; k--)
+            {
+                var i = current.Instructions[k];
+                if (i.IsCall)
+                {
+                    if (i.Destination is not Register { Name: "X0" } || i.Operands[0] is not Immediate producerAddress
+                        || !method.AppContext.MethodsByAddress.TryGetValue(producerAddress.UnsignedValue, out var producers) || producers.Count != 1
+                        || !TrivialConstructorRecovery.SameType(producers[0].ReturnType, wanted)) return null;
+                    // X1 written only in the projection block after this call (hop 1 = the block right after it)
+                    return x1Writers == 0 || hop >= 1 ? new Register(null, "X0") : null;
+                }
+                if (i.Destination is Register { Name: "X0" }) return null;
+                if (i.Destination is Register { Name: "X1" })
+                {
+                    if (hop == 0) return null;               // X1 changed after the projection, in the argument's own block
+                    x1Writers++;
+                }
+            }
+            if (current.Predecessors.Count != 1) return null;
+            current = current.Predecessors[0]; end = current.Instructions.Count;
+        }
+        return null;
+    }
+
     // X[first] and X[first+1] last written, in this block before the call, by 8-byte loads [B + off] and [B + off + 8] of one
     // base register B (not SP/FP), with no call and no write of B between those loads and the call: [B + off]
     private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first)
@@ -277,23 +333,46 @@ public static class Arm64HfaRecovery
         }
     }
 
+    // the direct scalar fields of a 9..16-byte struct (argument pairs: a nested struct is left to UnlanedPairs' whole-struct loads)
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? PairFields(TypeAnalysisContext type)
     {
         var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
+        return Leaves(type, 0, list, 0, false) && list.Count > 0 ? list.ToArray() : null;
+    }
+
+    // (BDSP fork) a returned pair: nested structs flattened at their summed offsets, so X1 after the call is the result's upper
+    // half (Playable holds a PlayableHandle {IntPtr, UInt32}: X1 stayed the stale pre-call value - AnimationPlayer
+    // .get_currentPlayable cast the mixer instead of GetInput's result, 2026-12-01)
+    private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? ReturnPairFields(TypeAnalysisContext type)
+    {
+        var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
+        return Leaves(type, 0, list, 0, true) && list.Count > 0 ? list.ToArray() : null;
+    }
+
+    private static bool Leaves(TypeAnalysisContext type, long baseOffset, List<(FieldAnalysisContext, long, int, TypeAnalysisContext)> list, int depth, bool nested)
+    {
+        if (depth > 4) return false;
         foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
         {
             var fieldType = field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType! : field.FieldType;
+            var offset = baseOffset + field.Offset;
             int size;
             if (!fieldType.IsValueType) size = 8;
             else if (fieldType.FullName is "System.Boolean" or "System.Byte" or "System.SByte") size = 1;
             else if (fieldType.FullName is "System.Char" or "System.Int16" or "System.UInt16") size = 2;
             else if (fieldType.FullName is "System.Int32" or "System.UInt32") size = 4;
             else if (fieldType.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr") size = 8;
-            else return null;
-            if (field.Offset / 8 != (field.Offset + size - 1) / 8 || field.Offset + size > 16) return null;
-            list.Add((field, field.Offset, size, fieldType));
+            else if (nested && !TypeSizes.IsScalarValueType(fieldType) && fieldType is not GenericInstanceTypeAnalysisContext
+                     && !fieldType.HasAnyGenericParameters() && Arm64HfaLayout.Fields(fieldType) == null)
+            {
+                if (!Leaves(fieldType, offset, list, depth + 1, true)) return false;    // a nested struct: its own leaves
+                continue;
+            }
+            else return false;
+            if (offset / 8 != (offset + size - 1) / 8 || offset + size > 16) return false;
+            list.Add((field, offset, size, fieldType));
         }
-        return list.Count > 0 ? list.ToArray() : null;
+        return true;
     }
 
     private static TypeAnalysisContext Unsigned(MethodAnalysisContext method, int size)
