@@ -48,7 +48,7 @@ public static class NativeImportRecovery
     private static Dictionary<ulong, string> Load()
     {
         var result = new Dictionary<ulong, string>();
-        var path = Environment.GetEnvironmentVariable("CPP2IL_NATIVE_IMPORTS");
+        var path = Cpp2IL.Core.Api.GeneratorProfile.NativeImports;
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return result;
         foreach (var line in File.ReadAllLines(path))
         {

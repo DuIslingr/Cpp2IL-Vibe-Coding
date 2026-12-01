@@ -101,7 +101,7 @@ public static class NativeStructCopyRecovery
         var set = new HashSet<ulong>();
         try
         {
-            var path = Environment.GetEnvironmentVariable("CPP2IL_NATIVE_IMPORTS");
+            var path = Cpp2IL.Core.Api.GeneratorProfile.NativeImports;
             if (!string.IsNullOrEmpty(path) && System.IO.File.Exists(path))
                 foreach (var line in System.IO.File.ReadLines(path))
                 {

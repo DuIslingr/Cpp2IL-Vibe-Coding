@@ -42,14 +42,14 @@ public static class NativeTryRegions
     // exception (il2cpp_codegen_initialize_method): CPP2IL_EH_HELPERS="0xBEGIN,0xEND,0xRESUME[,0xQUIET...]"
     private static (ulong Begin, ulong End, ulong Resume)? Helpers()
     {
-        var value = Environment.GetEnvironmentVariable("CPP2IL_EH_HELPERS");
+        var value = Cpp2IL.Core.Api.GeneratorProfile.Eh;
         if (value == null) return null;
         var parts = value.Split(',').Select(p => Convert.ToUInt64(p.Trim(), 16)).ToArray();
         return parts.Length >= 3 ? (parts[0], parts[1], parts[2]) : null;
     }
 
     private static HashSet<ulong> Quiet()
-        => (Environment.GetEnvironmentVariable("CPP2IL_EH_HELPERS") ?? "").Split(',').Skip(3)
+        => (Cpp2IL.Core.Api.GeneratorProfile.Eh ?? "").Split(',').Skip(3)
             .Select(p => Convert.ToUInt64(p.Trim(), 16)).ToHashSet();
 
     public static bool Enabled => Helpers() != null;

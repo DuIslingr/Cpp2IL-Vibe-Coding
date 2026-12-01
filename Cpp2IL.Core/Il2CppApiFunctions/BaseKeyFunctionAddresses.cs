@@ -143,7 +143,7 @@ public abstract class BaseKeyFunctionAddresses
 
     private void ApplyOverrides()
     {
-        var path = System.Environment.GetEnvironmentVariable("CPP2IL_KEY_FUNCTIONS");
+        var path = Cpp2IL.Core.Api.GeneratorProfile.KeyFunctions;
         if (string.IsNullOrEmpty(path))
             return;
         foreach (var raw in System.IO.File.ReadAllLines(path))
