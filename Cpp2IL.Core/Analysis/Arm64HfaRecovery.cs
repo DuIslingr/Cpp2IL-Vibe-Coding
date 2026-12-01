@@ -66,6 +66,11 @@ public static class Arm64HfaRecovery
                     prefix.Add(Move(pair.Storage,new DefaultStructValue(pair.Type)));
                     prefix.AddRange(UnpackPair(method,pair,ref serial));
                 }
+                // (BDSP fork) a pair whose fields are not all scalars (Playable { PlayableHandle }) has no lanes to unpack; when both
+                // halves were loaded from one struct in memory (ldp x0, x1, [x19, #0x20]) that storage is the argument
+                foreach(var (storage,first) in UnlanedPairs(target,arguments))
+                    if(AdjacentPairLoad(block,index,first) is { } source)
+                        prefix.Add(new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16});
                 if(prefix.Count>0)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
@@ -203,6 +208,56 @@ public static class Arm64HfaRecovery
     // an integer, enum, bool, char or reference of 1/2/4/8 bytes inside one 8-byte half. Others are not projected (their
     // register uses stay unbound, so the unassigned/marker gates refuse the body).
     internal sealed record Pair(Register Storage, TypeAnalysisContext Type, int FirstRegister, (FieldAnalysisContext Field, long Offset, int Size, TypeAnalysisContext Storage)[] Fields);
+
+    // the pair arguments Pairs() cannot project (PairFields null), with their first X register
+    private static IEnumerable<(Register Storage, int First)> UnlanedPairs(MethodAnalysisContext method, IOperand[] operands)
+    {
+        var integer = method.IsStatic ? 0 : 1;
+        for (var p = 0; p < method.Parameters.Count && integer < 8; p++)
+        {
+            var type = method.Parameters[p].ParameterType;
+            var ordinal = p + (method.IsStatic ? 0 : 1);
+            if (Arm64CallingConventionResolver.PairSize(type) > 0)
+            {
+                if (operands.Length > ordinal && operands[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_")
+                    && PairFields(type) == null)
+                    yield return (storage, integer);
+                if (operands.Length > ordinal && operands[ordinal] is Register) integer += 2; else integer = 8;
+            }
+            else if (Arm64HfaLayout.Fields(type) == null && !BaseCallingConventionResolver.IsFloatingPoint(type)) integer++;
+        }
+    }
+
+    // X[first] and X[first+1] last written, in this block before the call, by 8-byte loads [B + off] and [B + off + 8] of one
+    // base register B (not SP/FP), with no call and no write of B between those loads and the call: [B + off]
+    private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first)
+    {
+        string low = "X" + first, high = "X" + (first + 1);
+        MemoryOperand? lowLoad = null, highLoad = null; var lowAt = -1; var highAt = -1;
+        for (var k = callIndex - 1; k >= 0 && (lowLoad == null || highLoad == null); k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall) return null;
+            if (i.Destination is not Register { Name: var written }) continue;
+            if (written == low && lowLoad == null)
+            {
+                if (i is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register, Index: null, Scale: 0 } m] }) return null;
+                lowLoad = m; lowAt = k;
+            }
+            else if (written == high && highLoad == null)
+            {
+                if (i is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register, Index: null, Scale: 0 } m] }) return null;
+                highLoad = m; highAt = k;
+            }
+        }
+        if (lowLoad is not { } lo || highLoad is not { } hi || ((Register)lo.Base!).Name != ((Register)hi.Base!).Name
+            || hi.Addend != lo.Addend + 8 || lo.Addend < 0) return null;
+        var baseName = ((Register)lo.Base!).Name;
+        if (baseName is "X31" or "SP" or "X29") return null;
+        for (var k = System.Math.Min(lowAt, highAt) + 1; k < callIndex; k++)
+            if (block.Instructions[k].Destination is Register { Name: var w } && w == baseName) return null;
+        return new MemoryOperand(lo.Base, addend: lo.Addend);
+    }
 
     private static IEnumerable<Pair> Pairs(MethodAnalysisContext method, IOperand[] operands)
     {
