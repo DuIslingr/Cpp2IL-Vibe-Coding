@@ -56,6 +56,7 @@ public static class AggregateMemoryReturnRecovery
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
         {
+            if (Trace && instruction.OpCode == OpCode.Return) Console.Error.WriteLine($"AGGREGATE_RETURN {method.FullName}: return {instruction}");
             // (BDSP) `return default`: both X0 and X1 last set from zero before this RET
             if (instruction is { OpCode: OpCode.Return, Operands: [Immediate { Value: 0 }] } && instruction.NativeAddress != 0
                 && ZeroHalves(method.AppContext, instruction.NativeAddress))
@@ -66,14 +67,26 @@ public static class AggregateMemoryReturnRecovery
             }
             // (BDSP) already resolved to the struct's FIRST field (return obj.data.head): if X0 is that field's 8 bytes and
             // X1 the next 8 from the same base, the method returns the whole parent struct (return obj.data)
-            if (instruction is { OpCode: OpCode.Return, Operands: [FieldReference { Parent: { } parent } first] }
-                && instruction.NativeAddress != 0 && TrivialConstructorRecovery.SameType(parent.Field.FieldType, returned)
-                && returned.Fields.Where(f => !f.IsStatic).OrderBy(f => f.Offset).FirstOrDefault() is { } head
-                && ReferenceEquals(head, first.Field)
+            if (instruction is { OpCode: OpCode.Return, Operands: [FieldReference { Parent: not null } first] }
+                && instruction.NativeAddress != 0 && HeadAncestor(first, returned) is { } parent
+                && Halves(method.AppContext, instruction.NativeAddress, StraightStart(method, block, instruction.NativeAddress)) != null)
+            {
+                instruction.SetOperands(parent);
+                count++;
+                continue;
+            }
+            // ... or through a local only returned: L = obj.clip.m_Handle.m_Handle; return L
+            if (instruction is { OpCode: OpCode.Return, Operands: [LocalVariable headLocal] } && instruction.NativeAddress != 0
+                && definitions.TryGetValue(headLocal, out var headDef) && headDef is { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: not null } headField] }
+                && HeadAncestor(headField, returned) is { } whole
+                && !graph.Instructions.Any(i => !ReferenceEquals(i, headDef) && !ReferenceEquals(i, instruction)
+                    && i.Operands.Any(o => ReferenceEquals(o, headLocal)))
                 && Halves(method.AppContext, instruction.NativeAddress,
                     block.Instructions.Where(i => i.NativeAddress != 0).Select(i => i.NativeAddress).DefaultIfEmpty(0UL).Min()) != null)
             {
-                instruction.SetOperands(parent);
+                headDef.SetOperand(1, whole);
+                headDef.NativeReadSize = 0;
+                headLocal.Type = returned;
                 count++;
                 continue;
             }
@@ -168,6 +181,45 @@ public static class AggregateMemoryReturnRecovery
     // rewritten between the two loads, and nothing branching into the window (it starts inside the Return's block).
     private static bool NativeHalves(ApplicationAnalysisContext app, ulong ret, ulong blockStart, string baseRegister, long offset)
         => Halves(app, ret, blockStart) is var (rn, at) && "X" + rn == baseRegister && at == offset;
+
+    // (BDSP fork) where the straight-line native code before `ret` begins: the block's first remaining instruction, or - when the
+    // loads were folded into the Return and only the RET is left - the last branch target at or before it (else the method start)
+    private static ulong StraightStart(MethodAnalysisContext method, Cpp2IL.Core.Graphs.Block block, ulong ret)
+    {
+        var isil = block.Instructions.Where(i => i.NativeAddress != 0).Select(i => i.NativeAddress).DefaultIfEmpty(0UL).Min();
+        if (isil != 0 && isil < ret) return isil;
+        var start = method.UnderlyingPointer;
+        if (start == 0 || ret <= start || ret - start > 1 << 20) return isil;
+        byte[]? code = method.AppContext.Binary is LibCpp2IL.NintendoSwitch.NsoFile nso ? nso.ReadOnlyMappedData(start, (int)(ret - start) + 4) : null;
+        if (code == null) return isil;
+        var last = start;
+        for (var at = 0; at + 4 <= code.Length; at += 4)
+        {
+            var w = BitConverter.ToUInt32(code, at); var address = start + (ulong)at;
+            long? delta = null;
+            if ((w & 0xFC000000u) == 0x14000000u) delta = ((long)(w & 0x3FFFFFF) << 38) >> 36;               // B
+            else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u)                   // B.cond, CBZ/CBNZ
+                delta = ((long)((w >> 5) & 0x7FFFF) << 45) >> 43;
+            else if ((w & 0x7E000000u) == 0x36000000u) delta = ((long)((w >> 5) & 0x3FFF) << 50) >> 48;      // TBZ/TBNZ
+            if (delta is { } d && (ulong)((long)address + d) is var target && target > last && target <= ret) last = target;
+        }
+        return last;
+    }
+
+    // (BDSP fork) the ancestor of `first` of exactly the returned type, every link down to `first` being the FIRST field of its
+    // container (offset 0): return obj.clip.m_Handle.m_Handle (X0) with X1 the next 8 bytes -> return obj.clip
+    private static FieldReference? HeadAncestor(FieldReference first, TypeAnalysisContext returned)
+    {
+        var child = first;
+        for (var depth = 0; depth < 4 && child.Parent is { } parent; depth++, child = parent)
+        {
+            var container = parent.Field.FieldType;
+            if (container.Fields.Where(f => !f.IsStatic).OrderBy(f => f.Offset).FirstOrDefault() is not { } head
+                || head.Name != child.Field.Name || head.Offset != child.Field.Offset) return null;
+            if (TrivialConstructorRecovery.SameType(container, returned)) return parent;
+        }
+        return null;
+    }
 
     private static (int Register, long Offset)? Halves(ApplicationAnalysisContext app, ulong ret, ulong blockStart)
     {
