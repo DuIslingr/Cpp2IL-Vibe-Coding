@@ -178,6 +178,22 @@ public static class Arm64AtomicCompareExchangeRecovery
             if (definition is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0,
                     NativeRegisterCopySize: 8, Operands: [LocalVariable, LocalVariable copied] })
             { value = copied; consumer = definition; continue; }
+            // (BDSP fork) a static field's address: klass->static_fields + offset (a static event's add/remove CAS loop,
+            // Interlocked.CompareExchange(ref s_field, ...)). Exactly one 8-byte static field of the owner at that offset.
+            if (definition is { OpCode: OpCode.Add, NativeReadSize: 0, NativeWriteSize: 0, NativeArithmeticSize: 8,
+                    Operands: [LocalVariable, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext { OwnerType: { } staticOwner } } storage,
+                        Immediate { Value: >= 0 and <= int.MaxValue } staticDisplacement] })
+            {
+                if (staticOwner.HasAnyGenericParameters() || staticOwner.GenericParameters.Count > 0) return null;
+                var staticMatches = staticOwner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+                    && f.BackingData?.FieldOffset == staticDisplacement.Value).ToList();
+                if (staticMatches is not [var staticTarget]) return null;
+                var staticSize = !staticTarget.FieldType.IsValueType ? 8 : TypeSizes.UnboxedSize(staticTarget.FieldType, 8);
+                if (staticSize != 8 || staticTarget.Attributes.HasFlag(FieldAttributes.InitOnly)
+                    || staticTarget.Visibility != FieldAttributes.Public
+                        && !TrivialConstructorRecovery.SameType(staticTarget.DeclaringType, method.DeclaringType)) return null;
+                return new AddressOf(new FieldReference(staticTarget, storage, (int)staticDisplacement.Value));
+            }
             if (definition is not { OpCode: OpCode.Add, NativeReadSize: 0, NativeWriteSize: 0,
                     NativeArithmeticSize: 8,
                     Operands: [LocalVariable, LocalVariable receiver, Immediate { Value: >= 16 and <= int.MaxValue } displacement] }

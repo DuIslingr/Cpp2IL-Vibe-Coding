@@ -37,6 +37,19 @@ public static class CovariantArrayStoreRecovery
             }
         }
         catch (Exception) { return 0; }
+        // (BDSP fork) reads of array.Length through a hoisted &array->max_length become ArrayLength first (the proof is
+        // HoistedLength's; the pointer's add is then dead unless something else uses it)
+        var cfgForLengths = method.ControlFlowGraph!;
+        var lengths = 0;
+        foreach (var load in cfgForLengths.Instructions.ToArray())
+            if (load is { OpCode: OpCode.Move, NativeReadSize: 4, Operands: [LocalVariable lengthTarget, MemoryOperand lengthSource] }
+                && HoistedLength(cfgForLengths, lengthSource) is { } hoistedLength)
+            {
+                load.SetOperand(1, hoistedLength);
+                lengthTarget.Type ??= app.SystemTypes.SystemInt32Type;
+                lengths++;
+            }
+        if (lengths > 0) DeadCodeEliminator.Run(method);
         var changes = 0;
         foreach (var guard in method.ControlFlowGraph!.Blocks.ToArray())
             if (TryRecover(method, guard)) changes++;
@@ -120,6 +133,7 @@ public static class CovariantArrayStoreRecovery
                     if (!ReferenceEquals(access.Array, array)
                         || !SameReferenceValue(stored, value) && !(stored is LocalVariable copy && aliases.Contains(copy))
                         || (boundsIndex != null && !SameIndex(access.Index, boundsIndex) && !Widened(access.Index, boundsIndex, defs)
+                            && !SameZeroExtended(access.Index, boundsIndex, defs)
                             && !Word32ArrayIndexProof.SameIndex(method,boundsComparison,boundsIndex,access.Index,instruction)))
                     {
                         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_COVARIANT") is { } f && f != "1" && _traceMethod?.Contains(f) == true)
@@ -160,8 +174,8 @@ public static class CovariantArrayStoreRecovery
                 index=new Immediate(0);
                 passOnTarget=(comparison.OpCode==OpCode.CheckNotEqual)!=invert;
             }
-            else if (TryCompoundBounds(comparison,defs,array,cfg,current,out var constantIndex,out var negated))
-            { index=new Immediate(constantIndex); passOnTarget=!invert!=negated; }
+            else if (TryCompoundBounds(comparison,defs,array,cfg,current,out var compoundIndex,out var negated))
+            { index=compoundIndex; passOnTarget=!invert!=negated; }
             else return Fail(158);
             var pass = passOnTarget ? target : current.Successors.Single(b => !ReferenceEquals(b, target));
             var fail = current.Successors.Single(b => !ReferenceEquals(b, pass));
@@ -203,7 +217,41 @@ public static class CovariantArrayStoreRecovery
         var start=block.Instructions.IndexOf(load);var end=block.Instructions.IndexOf(consumer);
         if(end<=start || block.Instructions.Skip(start+1).Take(end-start-1).Any(i=>i.IsCall)
             || cfg.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,snapshot))))return null;
-        return source;
+        return width==4 && HoistedLength(cfg,source) is { } hoisted ? hoisted : source;
+    }
+
+    // (BDSP fork) clang keeps &array->max_length (array + 24) in a register across a loop and reads the length
+    // through it: [p] is array.Length when every definition of p is `p = array + k` (one array local, one k,
+    // k + addend = 24) and every redefinition of the array is followed in its block by p's re-derivation with no
+    // read of p in between (so p always points into the CURRENT array).
+    private static ArrayLength? HoistedLength(ISILControlFlowGraph cfg,IOperand source)
+    {
+        if(source is not MemoryOperand { Base: LocalVariable pointer, Index: null, Scale: 0, Addend: var addend })return null;
+        var definitions=cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,pointer)).ToArray();
+        LocalVariable? array=null;
+        foreach(var definition in definitions)
+        {
+            if(definition is not { OpCode: OpCode.Add, NativeReadSize: 0, NativeWriteSize: 0,
+                    Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } candidate, Immediate { Value: var displacement }] }
+                || displacement+addend!=24 || array!=null && !ReferenceEquals(array,candidate))return null;
+            array=candidate;
+        }
+        if(array==null)return null;
+        foreach(var block in cfg.Blocks)
+            for(var n=0;n<block.Instructions.Count;n++)
+            {
+                if(!ReferenceEquals(block.Instructions[n].Destination,array))continue;
+                var rederived=false;
+                for(var m=n+1;m<block.Instructions.Count && !rederived;m++)
+                {
+                    var later=block.Instructions[m];
+                    if(definitions.Contains(later)){rederived=true;break;}
+                    if(later.Operands.Any(o=>!ReferenceEquals(o,later.Destination) && Contains(o,pointer))
+                        || ReferenceEquals(later.Destination,array))return null;
+                }
+                if(!rederived)return null;
+            }
+        return new ArrayLength(array);
     }
 
     private static bool AddressEscapes(IOperand operand,LocalVariable local) => operand switch
@@ -223,10 +271,26 @@ public static class CovariantArrayStoreRecovery
             => ReferenceEquals(length.Array,array) && defs.TryGetValue(snapshot,out var definition)
                 && ReferenceEquals(definition,instruction)
                 && !cfg.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,snapshot))),
+        // (BDSP fork) the same length read through a hoisted &array->max_length
+        {OpCode:OpCode.Move,Operands:[LocalVariable hoistedSnapshot,MemoryOperand hoisted],NativeReadSize:4}
+            => HoistedLength(cfg,hoisted) is { } hoistedLength && ReferenceEquals(hoistedLength.Array,array)
+                && defs.TryGetValue(hoistedSnapshot,out var hoistedDefinition) && ReferenceEquals(hoistedDefinition,instruction)
+                && !cfg.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,hoistedSnapshot))),
+        // ... and that pointer's own computation
+        {OpCode:OpCode.Add,NativeReadSize:0,NativeWriteSize:0,Operands:[LocalVariable,LocalVariable addressed,Immediate { Value: 24 }]}
+            => ReferenceEquals(addressed,array),
         { OpCode: OpCode.Subtract, Operands: [LocalVariable { Type.FullName: "System.Int32" },
             var lengthOperand,Immediate { Value: >=0 and <=int.MaxValue }] }
             => ResolveSnapshot(cfg,block,instruction,lengthOperand,4) is ArrayLength length
                 && ReferenceEquals(length.Array,array),
+        // (BDSP fork) length - idx for the Z half of a variable-index B.LS check
+        { OpCode: OpCode.Subtract, Operands: [LocalVariable, var variableLengthOperand, LocalVariable or Immediate { Value: >=0 and <=int.MaxValue }] }
+            => ResolveSnapshot(cfg,block,instruction,variableLengthOperand,4) is ArrayLength variableLength
+                && ReferenceEquals(variableLength.Array,array),
+        // (BDSP fork) integer widening/narrowing of the index (conv.* never throws)
+        { OpCode: OpCode.NumericConvert, Operands: [LocalVariable, TypeAnalysisContext { FullName: "System.Byte" or "System.UInt16" or "System.UInt32"
+                or "System.Int32" or "System.UInt64" or "System.Int64" }, TypeAnalysisContext { FullName: "System.Byte" or "System.UInt16"
+                or "System.UInt32" or "System.Int32" or "System.UInt64" or "System.Int64" }, LocalVariable or Immediate] } => true,
         { OpCode: OpCode.And or OpCode.Or, Operands: [LocalVariable { Type.FullName: "System.Boolean" },
             LocalVariable { Type.FullName: "System.Boolean" },LocalVariable { Type.FullName: "System.Boolean" }] } => true,
         _ => false
@@ -236,22 +300,23 @@ public static class CovariantArrayStoreRecovery
     // Require BOTH predicates and the identical array/constant: length>=k
     // and (length-k)!=0 imply length>k. Never accept a mere length!=k test.
     private static bool TryCompoundBounds(Instruction? comparison,Dictionary<LocalVariable,Instruction> defs,
-        LocalVariable array,ISILControlFlowGraph cfg,Block block,out long index,out bool negated)
+        LocalVariable array,ISILControlFlowGraph cfg,Block block,out IOperand index,out bool negated)
     {
-        index=0;
+        index=new Immediate(0);
         // (BDSP fork) B.LS to the failure gives the complement: (!C || Z) == !(C && !Z)
         negated=comparison is { OpCode: OpCode.Or };
         if(comparison is not { OpCode: OpCode.And or OpCode.Or, Operands: [_,var left,var right] })return false;
         var flip=negated;
         return Match(left,right,out index) || Match(right,left,out index);
-        bool Match(IOperand lowerOperand,IOperand unequalOperand,out long constant)
+        // (BDSP fork) the bound may also be a variable index: CMP length, idx; B.LS fail (the same idx local in both)
+        bool Match(IOperand lowerOperand,IOperand unequalOperand,out IOperand constant)
         {
-            constant=0;
+            constant=new Immediate(0);
             var lowerInvert=flip;var unequalInvert=flip;
             var lower=ResolveFlag(lowerOperand,defs,ref lowerInvert);
             var unequal=ResolveFlag(unequalOperand,defs,ref unequalInvert);
-            if(lower is not { OpCode: OpCode.CheckLess,Operands: [_,var lowerLengthOperand,
-                    Immediate { Value: >=0 and <=int.MaxValue } bound] }
+            if(lower is not { OpCode: OpCode.CheckLess,Operands: [_,var lowerLengthOperand,var bound] }
+                || bound is not (Immediate { Value: >=0 and <=int.MaxValue } or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" })
                 || ResolveSnapshot(cfg,block,lower,lowerLengthOperand,4) is not ArrayLength lowerLength
                 || !lowerInvert || !ReferenceEquals(lowerLength.Array,array)
                 || unequal is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
@@ -259,10 +324,10 @@ public static class CovariantArrayStoreRecovery
                 || (unequal.OpCode==OpCode.CheckNotEqual)==unequalInvert
                 || !defs.TryGetValue(difference,out var subtraction)
                 || subtraction is not { OpCode: OpCode.Subtract,
-                    Operands: [_,var differenceLengthOperand,Immediate differenceBound] }
+                    Operands: [_,var differenceLengthOperand,var differenceBound] }
                 || ResolveSnapshot(cfg,block,subtraction,differenceLengthOperand,4) is not ArrayLength differenceLength
-                || !ReferenceEquals(differenceLength.Array,array) || differenceBound.Value!=bound.Value)return false;
-            constant=bound.Value;return true;
+                || !ReferenceEquals(differenceLength.Array,array) || !SameIndex(differenceBound,bound))return false;
+            constant=bound;return true;
         }
     }
 
@@ -283,6 +348,31 @@ public static class CovariantArrayStoreRecovery
             break;
         }
         return ReferenceEquals(current, bounds);
+    }
+
+    // (BDSP fork) zero-extensions keep the value: (uint)(ushort)i and (ulong)(ushort)i name the same element
+    private static bool SameZeroExtended(IOperand a, IOperand b, Dictionary<LocalVariable, Instruction> defs)
+    {
+        IOperand Root(IOperand operand)
+        {
+            for (var depth = 0; depth < 6 && operand is LocalVariable local && defs.TryGetValue(local, out var d); depth++)
+            {
+                if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }) { operand = copied; continue; }
+                if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, LocalVariable inner] }
+                    && from.FullName is "System.Byte" or "System.UInt16" or "System.UInt32"
+                    && inner.Type?.FullName == from.FullName
+                    && Width(to) >= Width(from) && Width(from) > 0)
+                { operand = inner; continue; }
+                break;
+            }
+            return operand;
+        }
+        static int Width(TypeAnalysisContext t) => t.FullName switch
+        {
+            "System.Byte" => 1, "System.UInt16" => 2, "System.UInt32" or "System.Int32" => 4, "System.UInt64" or "System.Int64" => 8, _ => 0,
+        };
+        var ra = Root(a); var rb = Root(b);
+        return ra is LocalVariable && ReferenceEquals(ra, rb);
     }
 
     private static bool SameIndex(IOperand a,IOperand b) => ReferenceEquals(a,b)
