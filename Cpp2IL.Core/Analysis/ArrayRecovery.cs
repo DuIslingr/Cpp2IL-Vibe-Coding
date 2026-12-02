@@ -235,7 +235,9 @@ public static class ArrayRecovery
     // Lower exact component ranges into an existing managed array address and
     // field reference. No new operand kind: ldelema + ldfld/stfld preserves the
     // actual element storage instead of silently updating a value-type copy.
-    public static bool RecoverStructComponents(MethodAnalysisContext method)
+    public static bool RecoverStructComponents(MethodAnalysisContext method) => RecoverStructComponents(method, false);
+
+    public static bool RecoverStructComponents(MethodAnalysisContext method, bool soleFieldOfUntyped)
     {
         var cfg = method.ControlFlowGraph!;
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
@@ -318,8 +320,25 @@ public static class ArrayRecovery
                     if (element.IsValueType && !element.HasAnyGenericParameters()
                         && ElementSize(element.IsEnumType ? element.EnumUnderlyingType ?? element : element, pointerSize) is var scalarSize and > 0)
                     {
-                        if (width != scalarSize || offset - ElementsOffset(pointerSize) is var scalarDelta && scalarDelta < 0) continue;
+                        if (offset - ElementsOffset(pointerSize) is var scalarDelta && scalarDelta < 0) continue;
                         var scalarIndices = terms.Where(t => t.Value != 0 && !ReferenceEquals(t.Key, array)).ToArray();
+                        // (gap-typetail) a narrower zero-extending load inside an element: (byte)arr[i], (byte)(arr[i] >> 8)
+                        if (width < scalarSize)
+                        {
+                            if (slot != 1 || !FullWidthAddressStable(memory.Base, instruction)) continue;
+                            IOperand narrowIndex; long narrowInner;
+                            if (scalarIndices.Length == 0) { narrowIndex = new Immediate(scalarDelta / scalarSize); narrowInner = scalarDelta % scalarSize; }
+                            else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta < scalarSize
+                                && StableFullWidthTerm(scalarIndices[0].Key, instruction)) { narrowIndex = scalarIndices[0].Key; narrowInner = scalarDelta; }
+                            else continue;
+                            if (TypeTailRecovery.NarrowElementLoad(method, instruction, array, element, narrowIndex, narrowInner, width,
+                                    ref nextIndex, out var narrowPart, out var narrowPartType) is not { } narrowPrefix) continue;
+                            prefixes.AddRange(narrowPrefix);
+                            TypeTailRecovery.ConvertLoad(method, instruction, narrowPart!, narrowPartType!);
+                            changed = true;
+                            continue;
+                        }
+                        if (width != scalarSize) continue;
                         IOperand scalarIndex;
                         if (scalarIndices.Length == 0 && scalarDelta % scalarSize == 0) scalarIndex = new Immediate(scalarDelta / scalarSize);
                         else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta == 0
@@ -363,6 +382,13 @@ public static class ArrayRecovery
                         var value=instruction.Operands[slot==0?1:0];
                         if(slot==1 && value is not LocalVariable)continue;
                         var fullValueType=MaterializedType(value);
+                        // (gap-typetail) once the fixpoint settled with the loaded value still untyped: a single-scalar-field
+                        // element (CounterDesc { ulong max }) loaded into an integer register is its field
+                        if(fullValueType==null && soleFieldOfUntyped && slot==1 && value is LocalVariable {Type:null}
+                            && element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray()
+                                is [{Offset:0} soleField] && TypeSizes.IsScalarValueType(soleField.FieldType)
+                            && soleField.FieldType.FullName is not ("System.Single" or "System.Double"))
+                            fullValueType=soleField.FieldType;
                         if(fullValueType==null)continue;
                         if(TrivialConstructorRecovery.SameType(fullValueType,element))
                         {

@@ -25,19 +25,32 @@ public static class SubFieldLoadRecovery
         foreach (var block in graph.Blocks)
         foreach (var load in block.Instructions.ToArray())
         {
-            if (load is not { OpCode: OpCode.Move, NativeReadSize: 1 or 2 or 4, Operands: [LocalVariable destination,
+            if (load is not { OpCode: OpCode.Move, NativeReadSize: 1 or 2 or 4, Operands: [var loadTarget,
                     MemoryOperand { Index: null, Scale: 0, Base: LocalVariable { Type: { } baseType } root, Addend: > 0 and <= int.MaxValue } memory] })
                 continue;
+            // (gap-typetail) a load folded straight into a store ([out] = [ref+4]): the part goes through a new local
+            if (loadTarget is not (LocalVariable or MemoryOperand)) continue;
+            var destination = loadTarget as LocalVariable;
             var width = load.NativeReadSize;
             // ISIL does not keep LDRSB/LDRSH apart from LDRB/LDRH: read the word, require opc=01 (zero-extending load).
             if (!UnsignedLoad(method.AppContext, load.NativeAddress)) continue;
             var isStatic = baseType is StaticFieldStorageTypeAnalysisContext;
             var owner = baseType is StaticFieldStorageTypeAnalysisContext storage ? storage.OwnerType : baseType;
+            // (gap-typetail) a pointer to a struct: a ref to it, or `this` of the struct's own instance method (BTL_SICKCONT
+            // { long raw } getters: ldrb w8, [x0, #1] = (byte)(raw >> 8)). A struct-typed local that is not `this` may be the
+            // struct's VALUE in a register, so it stays excluded.
+            var structPointer = false;
+            if (!isStatic && baseType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } referent }
+                && !TypeSizes.IsScalarValueType(referent))
+            { owner = referent; structPointer = true; }
+            else if (!isStatic && root.IsThis && owner.IsValueType && !owner.IsEnumType && method.DeclaringType is { } declaring
+                && TrivialConstructorRecovery.SameType(declaring, owner))
+                structPointer = true;
             if (owner.HasAnyGenericParameters() || owner is GenericInstanceTypeAnalysisContext
-                || !isStatic && (owner.IsValueType || owner is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext
+                || !isStatic && !structPointer && (owner.IsValueType || owner is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext
                     or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext)) continue;
             FieldAnalysisContext? container = null; var containerOffset = 0L; var ambiguous = false;
-            for (var type = owner; type != null; type = isStatic ? null : type.BaseType)
+            for (var type = owner; type != null; type = isStatic || structPointer ? null : type.BaseType)
             foreach (var field in type.Fields)
             {
                 if (field.IsStatic != isStatic || (field.Attributes & FieldAttributes.Literal) != 0 || field.BackingData == null) continue;
@@ -61,7 +74,7 @@ public static class SubFieldLoadRecovery
             var delta = memory.Addend - containerOffset;
             if (unsignedType == null || storageType == null || delta <= 0
                 || delta + width > TypeSizes.UnboxedSize(unsignedType, 8)) continue;
-            if (destination.Type != null && destination.Type.FullName is not ("System.Byte" or "System.UInt16" or "System.UInt32"
+            if (destination?.Type != null && destination.Type.FullName is not ("System.Byte" or "System.UInt16" or "System.UInt32"
                     or "System.Int32" or "System.Int64" or "System.UInt64" or "System.SByte" or "System.Int16" or "System.Boolean")) continue;
             LocalVariable Temp(string stem, TypeAnalysisContext type)
             {
@@ -81,11 +94,19 @@ public static class SubFieldLoadRecovery
             prefixes.Add(new Instruction(nextIndex++, OpCode.NumericConvert, narrow, narrowType, unsignedType, shifted));
             block.Instructions.InsertRange(block.Instructions.IndexOf(load), prefixes);
             // ldrb/ldrh/ldr w zero-extend into the register.
-            var target = destination.Type ?? system.SystemUInt32Type;
-            if (destination.Type == null) destination.Type = target;
-            load.OpCode = OpCode.NumericConvert;
-            load.SetOperands(destination, target, narrowType, narrow);
-            load.NativeReadSize = 0;
+            if (destination == null)
+            {
+                load.SetOperand(1, narrow);
+                load.NativeReadSize = 0;
+            }
+            else
+            {
+                var target = destination.Type ?? system.SystemUInt32Type;
+                if (destination.Type == null) destination.Type = target;
+                load.OpCode = OpCode.NumericConvert;
+                load.SetOperands(destination, target, narrowType, narrow);
+                load.NativeReadSize = 0;
+            }
             foreach (var branch in graph.Instructions)
             for (var slot = 0; slot < branch.Operands.Count; slot++)
                 if (ReferenceEquals(branch.Operands[slot], load)) branch.SetOperand(slot, prefixes[0]);
