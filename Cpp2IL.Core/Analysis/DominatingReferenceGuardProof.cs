@@ -74,7 +74,7 @@ internal static class DominatingReferenceGuardProof
         return nonNull[consumer];
     }
 
-    private static bool NonNullEdge(ISILControlFlowGraph graph,LocalVariable source,Block guard,Block to,Dictionary<LocalVariable,Instruction> defs)
+    internal static bool NonNullEdge(ISILControlFlowGraph graph,LocalVariable source,Block guard,Block to,Dictionary<LocalVariable,Instruction> defs)
     {
         if(guard.Successors.Count!=2||guard.Successors.Distinct().Count()!=2
             || guard.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump,Operands:[Block target,LocalVariable flag]}
