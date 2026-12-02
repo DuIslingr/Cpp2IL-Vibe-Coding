@@ -135,6 +135,8 @@ public static class NativeTryRegions
         // call sites whose only calls go to helpers that cannot throw a managed exception (the method's metadata init, which the
         // native code keeps inside the C++ try scope): nothing can unwind from them - they shape no span
         var quiet = Quiet();
+        // (2026-12-02) the GC write barrier never throws (and the lift drops it: a try holding only it would be empty)
+        if (method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier is var barrier and not 0) quiet.Add(barrier);
         bool Silent(NativeExceptionHandlers.CallSite site)
         {
             var calls = insns.Where(n => n.Address >= site.Start && n.Address < site.Start + site.Length
