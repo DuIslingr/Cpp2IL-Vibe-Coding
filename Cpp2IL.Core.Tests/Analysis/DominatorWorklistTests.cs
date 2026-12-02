@@ -82,3 +82,39 @@ public class DominatorWorklistTests
         }
     }
 }
+
+// (BDSP 2026-12-02) the tree-numbered dominators against the set iteration they replaced, on graphs with extra roots (blocks
+// without predecessors), joins, back edges and edges into the entry
+public class DominatorFastPathTests
+{
+    [TestCase(6)] [TestCase(16)] [TestCase(48)] [TestCase(200)]
+    public void MatchesTheSetIteration(int count)
+    {
+        var random=new Random(77+count);
+        for(var attempt=0;attempt<40;attempt++)
+        {
+            var graph=new ISILControlFlowGraph([]);
+            graph.Blocks=[graph.EntryBlock,graph.ExitBlock];
+            for(var n=2;n<count;n++)graph.Blocks.Add(new Block{ID=n});
+            var nodes=graph.Blocks.ToArray();
+            foreach(var block in nodes){block.Successors.Clear();block.Predecessors.Clear();}
+            void Edge(int a,int b){if(nodes[a].Successors.Contains(nodes[b]))return;nodes[a].Successors.Add(nodes[b]);nodes[b].Predecessors.Add(nodes[a]);}
+            for(var n=2;n<count;n++)
+            {
+                if(random.Next(8)!=0)Edge(random.Next(n)is var p&&p==1?0:p,n);   // most blocks reachable, some extra roots
+                for(var k=random.Next(3);k>0;k--)Edge(n,random.Next(count));
+            }
+            Edge(count-1,1);
+            var fast=new DominatorInfo(graph);
+            var slow=DominatorInfo.SetIteration(graph);
+            foreach(var b in nodes)
+            {
+                Assert.That(fast.ImmediateDominators[b],Is.SameAs(slow.ImmediateDominators[b]),$"idom {b.ID} attempt {attempt}");
+                Assert.That(fast.Dominators[b],Is.EquivalentTo(slow.Dominators[b]));
+                Assert.That(fast.DominanceFrontier[b],Is.EquivalentTo(slow.DominanceFrontier[b]));
+                Assert.That(fast.DominanceTree.GetValueOrDefault(b)??[],Is.EqualTo(slow.DominanceTree.GetValueOrDefault(b)??[]));
+                foreach(var a in nodes)Assert.That(fast.Dominates(a,b),Is.EqualTo(slow.Dominates(a,b)),$"{a.ID} dom {b.ID}");
+            }
+        }
+    }
+}

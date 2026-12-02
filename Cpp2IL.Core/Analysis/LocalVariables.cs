@@ -233,14 +233,14 @@ public static class LocalVariables
                 destination.Type=value.Type;
         // Seed types from fixed ground truth - the method's own signature, and type-metadata global
         // loads. Applied once up front and, being applied first, they win over anything inferred later.
-        ZeroEdgeReturnRecovery.Run(method);
-        PropagateFromReturn(method);
-        PropagateFromParameters(method);
-        SeedRuntimeClassTypes(method);
-        SeedNewobjResults(method);
-        SeedMethodInfoTypes(method);
-        SeedComparisonResults(method);
-        SeedFloatLiterals(method);
+        ZeroEdgeReturnRecovery.Run(method); AnalysisProfiler.Here();
+        PropagateFromReturn(method); AnalysisProfiler.Here();
+        PropagateFromParameters(method); AnalysisProfiler.Here();
+        SeedRuntimeClassTypes(method); AnalysisProfiler.Here();
+        SeedNewobjResults(method); AnalysisProfiler.Here();
+        SeedMethodInfoTypes(method); AnalysisProfiler.Here();
+        SeedComparisonResults(method); AnalysisProfiler.Here();
+        SeedFloatLiterals(method); AnalysisProfiler.Here();
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.NumericConvert,
                 Operands: [LocalVariable destination, TypeAnalysisContext targetType, TypeAnalysisContext sourceType, var source] })
@@ -259,7 +259,7 @@ public static class LocalVariables
             }
 
         // Everywhere there's a CallVoid after a Newobj, we can resolve the constructor call.
-        MetadataResolver.ResolveConstructorCalls(method);
+        MetadataResolver.ResolveConstructorCalls(method); AnalysisProfiler.Here();
 
         // Everything else is mutually enabling and so runs to a fixpoint: a typed receiver lets an
         // ambiguous call resolve, a resolved call types its return value and arguments, a typed base
@@ -275,30 +275,30 @@ public static class LocalVariables
                 throw new DecompilerException($"Type and field resolution not settling! (looped {MaxTypePropagationLoopCount} times)");
 
             changed = false;
-            changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
-            changed |= MethodInfoTailRecovery.Run(method);
-            changed |= MetadataResolver.ResolveAmbiguousCalls(method);
-            changed |= MetadataResolver.ResolveVirtualCalls(method);
-            changed |= PropagateFromCallParameters(method);
-            changed |= ArrayRecovery.RecoverSplitAccesses(method);
-            changed |= ArrayRecovery.RecoverStructComponents(method);
-            changed |= CheckedUnboxRecovery.Run(method);
-            changed |= MetadataResolver.ResolveFieldOffsets(method);
-            changed |= StackFieldRecovery.Run(method);
-            changed |= StackFieldZeroRecovery.Run(method);
-            changed |= RgctxResolver.Run(method);
-            changed |= PropagateStaticFieldStorage(method);
-            changed |= TypeAddressedLocals(method);
-            changed |= PropagateTypesOnce(method);
+            changed |= MetadataResolver.ResolveCallsViaMethodInfo(method); AnalysisProfiler.Here();
+            changed |= MethodInfoTailRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveAmbiguousCalls(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveVirtualCalls(method); AnalysisProfiler.Here();
+            changed |= PropagateFromCallParameters(method); AnalysisProfiler.Here();
+            changed |= ArrayRecovery.RecoverSplitAccesses(method); AnalysisProfiler.Here();
+            changed |= ArrayRecovery.RecoverStructComponents(method); AnalysisProfiler.Here();
+            changed |= CheckedUnboxRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveFieldOffsets(method); AnalysisProfiler.Here();
+            changed |= StackFieldRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= StackFieldZeroRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= RgctxResolver.Run(method); AnalysisProfiler.Here();
+            changed |= PropagateStaticFieldStorage(method); AnalysisProfiler.Here();
+            changed |= TypeAddressedLocals(method); AnalysisProfiler.Here();
+            changed |= PropagateTypesOnce(method); AnalysisProfiler.Here();
             // Copies/phis can acquire their exact Il2CppClass type only during
             // this fixpoint. Preserve newly proven allocation metadata before
             // constructor passes; do not infer it from a widened result local.
-            changed |= NormalizePendingAllocations(method);
-            changed |= MetadataResolver.ResolveConstructorCalls(method);
+            changed |= NormalizePendingAllocations(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveConstructorCalls(method); AnalysisProfiler.Here();
             // Only after all ordinary metadata constraints settle, recover a
             // proven integral induction cycle used as a managed array index.
-            if (!changed) changed = ArrayIndexInductionRecovery.Run(method);
-            if (!changed) changed = BooleanConstantPhiRecovery.Run(method) > 0;
+            if (!changed) changed = ArrayIndexInductionRecovery.Run(method); AnalysisProfiler.Here();
+            if (!changed) changed = BooleanConstantPhiRecovery.Run(method) > 0; AnalysisProfiler.Here();
         }
     }
 

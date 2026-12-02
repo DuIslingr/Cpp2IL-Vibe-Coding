@@ -16,10 +16,14 @@ public class ISILControlFlowGraph
     {
         get
         {
-            // BFS search
-            var visited = new HashSet<Block>();
+            // BFS search. (BDSP 2026-12-02) The same walk and order, but visits are marked with a per-walk stamp on the blocks
+            // (owner = this walk's marker object, so a block shared with another graph is never confused) and the result is
+            // sized from the last walk: this getter runs hundreds of times per method and its HashSet + growing list were a
+            // large share of all the generator's allocations.
+            var stamp = unchecked(++_walkStamp);
+            var owner = _walkOwner;
             var queue = new Queue<Block>();
-            var result = new List<Instruction>();
+            var result = new List<Instruction>(_lastWalkCount);
 
             queue.Enqueue(EntryBlock);
 
@@ -27,21 +31,28 @@ public class ISILControlFlowGraph
             {
                 var current = queue.Dequeue();
 
-                if (!visited.Add(current))
+                if (ReferenceEquals(current.WalkOwner, owner) && current.WalkStamp == stamp)
                     continue;
+                current.WalkOwner = owner;
+                current.WalkStamp = stamp;
 
                 result.AddRange(current.Instructions);
 
                 foreach (var successor in current.Successors)
                 {
-                    if (!visited.Contains(successor))
+                    if (!(ReferenceEquals(successor.WalkOwner, owner) && successor.WalkStamp == stamp))
                         queue.Enqueue(successor);
                 }
             }
 
+            _lastWalkCount = result.Count;
             return result; // Should this be cached?
         }
     }
+
+    private int _walkStamp;
+    private int _lastWalkCount;
+    private readonly object _walkOwner = new();
 
     private int idCounter;
 
@@ -108,7 +119,8 @@ public class ISILControlFlowGraph
 
         // Get blocks reachable from entry
         var reachable = new List<Block>();
-        var visited = new List<Block> { EntryBlock };
+        // (BDSP 2026-12-02) a set (the list's Contains/Remove made this quadratic in the block count; same answers)
+        var visited = new HashSet<Block>(ReferenceEqualityComparer.Instance) { EntryBlock };
         reachable.Add(EntryBlock);
 
         var total = 0;
@@ -130,6 +142,7 @@ public class ISILControlFlowGraph
         var unreachable = Blocks.Where(block => !visited.Remove(block)).ToList();
 
         // Remove those
+        var detached = new List<Block>();
         foreach (var block in unreachable)
         {
             // Don't remove entry or exit
@@ -146,8 +159,9 @@ public class ISILControlFlowGraph
 
             block.Successors.Clear();
             block.Predecessors.Clear();
-            Blocks.Remove(block);
+            detached.Add(block);
         }
+        RemoveFirstOccurrences(Blocks, detached);
     }
 
     public void RemoveNops()
@@ -255,8 +269,23 @@ public class ISILControlFlowGraph
             }
         }
 
-        foreach (var block in toRemove)
-            Blocks.Remove(block);
+        RemoveFirstOccurrences(Blocks, toRemove);
+    }
+
+    // (BDSP 2026-12-02) what `foreach (b in toRemove) list.Remove(b)` does - each removes the first remaining occurrence -
+    // in one pass instead of one scan per removal (quadratic when thousands of blocks empty at once)
+    internal static void RemoveFirstOccurrences(List<Block> list, List<Block> toRemove)
+    {
+        if (toRemove.Count == 0) return;
+        if (toRemove.Count == 1) { list.Remove(toRemove[0]); return; }
+        var left = new Dictionary<Block, int>(ReferenceEqualityComparer.Instance);
+        foreach (var block in toRemove) left[block] = left.GetValueOrDefault(block) + 1;
+        list.RemoveAll(block =>
+        {
+            if (!left.TryGetValue(block, out var count) || count == 0) return false;
+            left[block] = count - 1;
+            return true;
+        });
     }
 
     private bool HasJumpOperandTo(Block block) =>
@@ -331,8 +360,7 @@ public class ISILControlFlowGraph
         }
 
         // Remove all merged blocks
-        foreach (var removed in toRemove)
-            Blocks.Remove(removed);
+        RemoveFirstOccurrences(Blocks, toRemove);
 
         foreach (var block in Blocks)
             block.CalculateBlockType();
@@ -357,7 +385,7 @@ public class ISILControlFlowGraph
                 case OpCode.Jump:
                 case OpCode.ConditionalJump:
                 case OpCode.IndirectJump:
-                    currentBlock.AddInstruction(instructions[i]);
+                    Place(currentBlock, instructions[i]);
 
                     if (!isLast)
                     {
@@ -395,7 +423,7 @@ public class ISILControlFlowGraph
                 case OpCode.Return:
                     var isReturn = instructions[i].OpCode == OpCode.Return;
 
-                    currentBlock.AddInstruction(instructions[i]);
+                    Place(currentBlock, instructions[i]);
 
                     if (!isLast)
                     {
@@ -414,7 +442,7 @@ public class ISILControlFlowGraph
                     break;
 
                 default:
-                    currentBlock.AddInstruction(instructions[i]);
+                    Place(currentBlock, instructions[i]);
                     if (isLast)
                     {
                         AddDirectedEdge(currentBlock, ExitBlock);
@@ -442,8 +470,26 @@ public class ISILControlFlowGraph
         foreach (var instruction in Blocks.SelectMany(block => block.Instructions))
         {
             if (instruction.Operands.Count > 0 && instruction.Operands[0] is Instruction target)
-                instruction.SetOperand(0, FindBlockByInstruction(target)!);
+                instruction.SetOperand(0, HomeOf(target)!);
         }
+        _homes = null;
+    }
+
+    // (BDSP 2026-12-02) Build's own instruction -> block index: FindBlockByInstruction scans every instruction, once per jump
+    // and once per branch target, which is quadratic on methods with thousands of blocks. Kept exact through block splits;
+    // if the input lists an instruction twice, Build falls back to the scan (FindBlockByInstruction's first match).
+    private Dictionary<Instruction, Block>? _homes = new(ReferenceEqualityComparer.Instance);
+
+    private void Place(Block block, Instruction instruction)
+    {
+        block.AddInstruction(instruction);
+        if (_homes != null && !_homes.TryAdd(instruction, block)) _homes = null;
+    }
+
+    private Block? HomeOf(Instruction? instruction)
+    {
+        if (_homes == null) return FindBlockByInstruction(instruction);
+        return instruction != null && _homes.TryGetValue(instruction, out var block) ? block : null;
     }
 
     private void FixBlock(Block block, bool removeJmp = false)
@@ -455,7 +501,7 @@ public class ISILControlFlowGraph
 
         var targetInstruction = jump.Operands[0] as Instruction;
 
-        var destination = FindBlockByInstruction(targetInstruction);
+        var destination = HomeOf(targetInstruction);
 
         if (destination == null)
         {
@@ -473,7 +519,10 @@ public class ISILControlFlowGraph
         block.Dirty = false;
 
         if (removeJmp)
+        {
             block.Instructions.Remove(jump);
+            if (_homes != null && !block.Instructions.Contains(jump)) _homes.Remove(jump);
+        }
     }
 
     public Block? FindBlockByInstruction(Instruction? instruction)
@@ -517,6 +566,8 @@ public class ISILControlFlowGraph
 
         // Add those to the newNode
         newBlock.Instructions.AddRange(instructions);
+        if (_homes != null)
+            foreach (var moved in instructions) _homes[moved] = newBlock;
         // Transfer control flow
         newBlock.BlockType = target.BlockType;
         target.BlockType = BlockType.Fall;

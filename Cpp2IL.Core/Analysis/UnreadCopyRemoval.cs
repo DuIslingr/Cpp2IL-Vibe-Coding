@@ -23,6 +23,22 @@ public static class UnreadCopyRemoval
         _ => false,
     };
 
+    // (BDSP gap-bigmethods) every local Mentions(operand, local) is true for: removing exactly those from the candidates is
+    // what RemoveWhere(c => Mentions(operand, c)) did, without testing every candidate against every operand (quadratic)
+    private static void Mentioned(IOperand? operand, HashSet<LocalVariable> into)
+    {
+        switch (operand)
+        {
+            case LocalVariable l: into.Add(l); break;
+            case MemoryOperand m: Mentioned(m.Base, into); Mentioned(m.Index, into); break;
+            case FieldReference f: into.Add(f.Local); Mentioned(f.Parent, into); break;
+            case AddressOf a: Mentioned(a.Target, into); break;
+            case ArrayAccess a: into.Add(a.Array); Mentioned(a.Index, into); break;
+            case ArrayLength l: into.Add(l.Array); break;
+            case PointerAccess p: Mentioned(p.Base, into); Mentioned(p.Index, into); break;
+        }
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
@@ -35,6 +51,7 @@ public static class UnreadCopyRemoval
             var candidates = copies.Select(p => (LocalVariable)p.Instruction.Operands[0]).Distinct()
                 .Where(l => !method.ParameterLocals.Contains(l) && !l.IsThis).ToHashSet();
             // only locals every definition of which is such a copy, and that no operand reads
+            var mentioned = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
             foreach (var instruction in graph.Instructions)
             {
                 for (var slot = 0; slot < instruction.Operands.Count; slot++)
@@ -49,10 +66,12 @@ public static class UnreadCopyRemoval
                             candidates.Remove(written);
                         continue;
                     }
-                    candidates.RemoveWhere(c => Mentions(operand, c));
+                    mentioned.Clear();
+                    Mentioned(operand, mentioned);
+                    foreach (var local in mentioned) candidates.Remove(local);
                 }
-                if (instruction.ImplicitDefinition != null)
-                    candidates.RemoveWhere(c => c.Register.Number == instruction.ImplicitDefinition.Value.Number && c.Register.Name == instruction.ImplicitDefinition.Value.Name);
+                if (instruction.ImplicitDefinition is { } clobbered && candidates.Count > 0)
+                    candidates.RemoveWhere(c => c.Register.Number == clobbered.Number && c.Register.Name == clobbered.Name);
             }
             if (candidates.Count == 0) break;
             var dead = copies.Where(p => candidates.Contains((LocalVariable)p.Instruction.Operands[0])).ToList();
@@ -64,7 +83,10 @@ public static class UnreadCopyRemoval
                 else block.Instructions.RemoveAt(index);
                 removed++;
             }
-            foreach (var local in candidates) method.Locals.Remove(local);
+            // (BDSP gap-bigmethods) one pass: Remove per local was quadratic in the locals count
+            var drop = new Dictionary<LocalVariable, int>(ReferenceEqualityComparer.Instance);
+            foreach (var local in candidates) drop[local] = 1;
+            method.Locals.RemoveEach(drop);
         }
         return removed;
     }

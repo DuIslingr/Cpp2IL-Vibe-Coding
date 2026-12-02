@@ -62,6 +62,8 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     /// </summary>
     public virtual ClassReadingBinaryReader Reader => this;
 
+    protected override bool NUintReadsOwnStream => ReferenceEquals(Reader, this);
+
     public sealed override float MetadataVersion =>
         _context?.Metadata.MetadataVersion ?? 0;
 

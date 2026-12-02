@@ -77,6 +77,23 @@ public static class WholeStructInitializationRecovery
         if(trace)foreach(var target in targets)System.Console.Error.WriteLine("Typed struct target: "+target.Storage+" "+target.Type.FullName);
         DominatorInfo? dominance=null;
         var changed=false;
+        // (BDSP 2026-12-02) RecoverGroup succeeds only from a store whose first instruction writes a stack slot inside the
+        // target's bytes (or from a nop still carrying a write width, which it skips): index those positions by slot offset
+        // once and visit, per target, only the ones in its range - in the same block/instruction order. Every target scanning
+        // every instruction was quadratic on static constructors with a thousand struct temporaries.
+        var positions=new List<(int Offset,int Order,Block Block,int Start)>();
+        var wild=new List<(int Order,Block Block,int Start)>();
+        var order=0;
+        foreach(var block in graph.Blocks)
+        for(var start=0;start<block.Instructions.Count;start++,order++)
+        {
+            var instruction=block.Instructions[start];
+            if(instruction.NativeWriteSize==0) continue;
+            if(instruction.OpCode==OpCode.Nop) wild.Add((order,block,start));
+            else if(instruction is {OpCode:OpCode.Move,Operands:[Register slot,_]} && Offset(slot,out var slotOffset))
+                positions.Add((slotOffset,order,block,start));
+        }
+        positions.Sort((a,b)=>a.Offset!=b.Offset?a.Offset.CompareTo(b.Offset):a.Order.CompareTo(b.Order));
         foreach(var group in targets.GroupBy(t=>t.Storage.Name))
         {
             var types=group.Select(t=>t.Type).Distinct().ToArray();
@@ -84,8 +101,13 @@ public static class WholeStructInitializationRecovery
             var target=group.First();
             var size=TypeSizes.UnboxedSize(target.Type,method.AppContext.Binary.PointerSizeBytes);
             if(size<=0 || size>int.MaxValue) continue;
-            foreach(var block in graph.Blocks)
-            for(var start=0;start<block.Instructions.Count;start++)
+            if(!Offset(target.Storage,out var basis)) continue;   // RecoverGroup refuses every start
+            var low=LowerBound(positions,basis);
+            var candidates=new List<(int Order,Block Block,int Start)>(wild);
+            for(var n=low;n<positions.Count && positions[n].Offset<(long)basis+size;n++)
+                candidates.Add((positions[n].Order,positions[n].Block,positions[n].Start));
+            candidates.Sort((a,b)=>a.Order.CompareTo(b.Order));
+            foreach(var (_,block,start) in candidates)
             {
                 if(block.Instructions[start].NativeWriteSize==0) continue;
                 if(!group.Any(t=>block==t.Block
@@ -102,6 +124,13 @@ public static class WholeStructInitializationRecovery
             changed |= TypeArgumentCopy(method,target.Block,target.Call,target.Storage,target.Type);
         }
         return changed;
+    }
+
+    private static int LowerBound(List<(int Offset,int Order,Block Block,int Start)> positions,int offset)
+    {
+        int lo=0,hi=positions.Count;
+        while(lo<hi){var mid=(lo+hi)/2;if(positions[mid].Offset<offset)lo=mid+1;else hi=mid;}
+        return lo;
     }
 
     // (BDSP fork) The caller's copy of a by-value struct argument, built in the call's block by field stores ([slot+off] after

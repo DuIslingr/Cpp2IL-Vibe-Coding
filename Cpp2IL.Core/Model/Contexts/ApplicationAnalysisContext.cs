@@ -394,13 +394,15 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
 
     public BaseKeyFunctionAddresses GetOrCreateKeyFunctionAddresses()
     {
-        lock (InstructionSet)
+        LibCpp2IL.LockProfiler.Enter(InstructionSet, "KeyFunctionAddresses");
+        try
         {
             if (_keyFunctionAddresses == null)
                 (_keyFunctionAddresses = InstructionSet.CreateKeyFunctionAddressesInstance()).Find(this);
 
             return _keyFunctionAddresses;
         }
+        finally { System.Threading.Monitor.Exit(InstructionSet); }
     }
 
     public MultiAssemblyInjectedType InjectTypeIntoAllAssemblies(string ns, string name, TypeAnalysisContext? baseType, TypeAttributes typeAttributes = TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Sealed)

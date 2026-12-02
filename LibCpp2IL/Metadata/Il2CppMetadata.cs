@@ -792,6 +792,9 @@ public class Il2CppMetadata : ClassReadingBinaryReader
 
     public string GetStringFromIndex(int index)
     {
+        // (BDSP 2026-12-02) a string read once is served from the cache without the position lock (the same string object)
+        if (_cachedStrings.TryGetValue(index, out var cached))
+            return cached;
         GetLockOrThrow();
         try
         {
