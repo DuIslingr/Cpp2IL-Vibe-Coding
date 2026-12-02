@@ -394,6 +394,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeFloatingLoadLeafExpansion.Run(this);
         NativeIntegerLoadLeafExpansion.Run(this);
         StackAnalyzer.Analyze(this);
+        SelectedStackAddressMerge.Run(this);
         InlineBoxedHfaRecovery.Run(this);
         NativeNullableConstructorRecovery.PrepareStackReceivers(this);
         NativeNullableAccessorRecovery.PrepareStackReceivers(this);
@@ -550,6 +551,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
+        // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
+        PartialWholeCopyRefusal.Run(this);
         SsaForm.Remove(this);
         TraceAnalysis("ssa-removed");
 
@@ -709,6 +712,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SignedConstantDivisionRecovery.Run(this);
         FrameworkInternalStaticRecovery.Run(this);
         StaleCallArgumentTrim.Run(this);
+        ConstantAddressLocalPropagation.Run(this);
+        HiddenBufferReturnRecovery.Run(this);
         LocalVariables.RemoveUnused(this);
         TraceAnalysis("final");
     }

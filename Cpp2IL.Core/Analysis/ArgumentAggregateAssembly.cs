@@ -34,7 +34,7 @@ public static class ArgumentAggregateAssembly
         if (method.AppContext.InstructionSet.CallingConventionResolver is not Arm64CallingConventionResolver resolver
             || !Offset(storage, out var destination) || type.HasAnyGenericParameters()) return false;
         var size = (int)TypeSizes.UnboxedSize(type, 8);
-        if (size is <= 16 or > 4096) return false;
+        if (size is <= 8 or > 4096) return false;
         // the straight-line run that ends with the call
         var chain = new List<Block> { block };
         for (var current = block; chain.Count < 16 && current.Predecessors.Count == 1 && current.Predecessors[0].Successors.Count == 1;)
@@ -86,6 +86,10 @@ public static class ArgumentAggregateAssembly
                     var value = instruction.Operands[1];
                     if (value is DefaultStructValue zero && TypeSizes.UnboxedSize(zero.Type, 8) is var zeroSize and > 0)
                     { Write(at, Enumerable.Repeat(Byte.Constant(0), (int)zeroSize).ToArray()); lastWholeWrite = instruction; continue; }
+                    // a whole field read through a stack slot base (`slice = data.SaveTime`, emitted for a ref argument)
+                    if (value is MemoryOperand { Base: Register memoryBase, Index: null } fieldRead && Offset(memoryBase, out var fieldBase)
+                        && instruction.NativeReadSize > 0)
+                    { Write(at, Read(fieldBase + (int)fieldRead.Addend, instruction.NativeReadSize)); continue; }
                     if (instruction.NativeWriteSize == 0)
                     {
                         // a whole value: a region's complete copy, else nothing is known any more
@@ -152,6 +156,19 @@ public static class ArgumentAggregateAssembly
         var candidates = regions.Select((r, i) => (Region: r, Index: i, Count: copy.Where((b, k) => b.Region == i && b.Offset == k).Count()))
             .Where(c => TrivialConstructorRecovery.SameType(c.Region.Type, type) && c.Count > 0 && c.Region.Base != destination).OrderByDescending(c => c.Count).ToList();
         var baseRegion = candidates.Count > 0 ? candidates[0].Index : -1;
+        // or a struct field of another value, read whole: every byte comes from region r at one constant shift c, and r's type
+        // has a field of the parameter's type at c (SetTime(ref data.SaveTime): the slice is SYSTEMDATA.SaveTime)
+        if (baseRegion < 0 && copy[0].Region >= 0 && copy.Select((b, k) => b.Region == copy[0].Region && b.Offset == copy[0].Offset + k).All(x => x)
+            && regions[copy[0].Region] is var whole && copy[0].Offset + size <= whole.Size
+            && FieldsAt(whole.Type, new LocalVariable("layout-proof", whole.Slot, whole.Type), copy[0].Offset, method)
+                .Any(f => f.Width == size && TrivialConstructorRecovery.SameType(f.Type, type))
+            && Read(whole.Base, whole.Size).Select((b, k) => b == new Byte(copy[0].Region, k)).All(x => x)
+            && !(whole.Base < destination + size && destination < whole.Base + whole.Size))
+        {
+            block.Instructions.Insert(block.Instructions.IndexOf(call), new Instruction(-1, OpCode.Move, storage,
+                new MemoryOperand(whole.Slot, addend: copy[0].Offset)) { NativeReadSize = size });
+            return true;
+        }
         bool Intact(int region) => Read(regions[region].Base, regions[region].Size).Select((b, k) => b == new Byte(region, k)).All(x => x)
             && !(regions[region].Base < destination + size && destination < regions[region].Base + regions[region].Size);
         if (baseRegion >= 0 && !Intact(baseRegion)) return false;
