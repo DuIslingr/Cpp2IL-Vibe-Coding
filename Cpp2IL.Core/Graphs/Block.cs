@@ -21,6 +21,10 @@ public class Block : ISIL.IOperand
     public bool Dirty { get; set; }
     public bool Visited = false;
 
+    // (BDSP 2026-12-02) ISILControlFlowGraph.Instructions' visit mark (a stamp per walk instead of a HashSet per call)
+    internal object? WalkOwner;
+    internal int WalkStamp;
+
     public override string ToString()
     {
         StringBuilder stringBuilder = new StringBuilder();

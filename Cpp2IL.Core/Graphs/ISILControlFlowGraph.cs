@@ -16,10 +16,14 @@ public class ISILControlFlowGraph
     {
         get
         {
-            // BFS search
-            var visited = new HashSet<Block>();
+            // BFS search. (BDSP 2026-12-02) The same walk and order, but visits are marked with a per-walk stamp on the blocks
+            // (owner = this walk's marker object, so a block shared with another graph is never confused) and the result is
+            // sized from the last walk: this getter runs hundreds of times per method and its HashSet + growing list were a
+            // large share of all the generator's allocations.
+            var stamp = unchecked(++_walkStamp);
+            var owner = _walkOwner;
             var queue = new Queue<Block>();
-            var result = new List<Instruction>();
+            var result = new List<Instruction>(_lastWalkCount);
 
             queue.Enqueue(EntryBlock);
 
@@ -27,21 +31,28 @@ public class ISILControlFlowGraph
             {
                 var current = queue.Dequeue();
 
-                if (!visited.Add(current))
+                if (ReferenceEquals(current.WalkOwner, owner) && current.WalkStamp == stamp)
                     continue;
+                current.WalkOwner = owner;
+                current.WalkStamp = stamp;
 
                 result.AddRange(current.Instructions);
 
                 foreach (var successor in current.Successors)
                 {
-                    if (!visited.Contains(successor))
+                    if (!(ReferenceEquals(successor.WalkOwner, owner) && successor.WalkStamp == stamp))
                         queue.Enqueue(successor);
                 }
             }
 
+            _lastWalkCount = result.Count;
             return result; // Should this be cached?
         }
     }
+
+    private int _walkStamp;
+    private int _lastWalkCount;
+    private readonly object _walkOwner = new();
 
     private int idCounter;
 
