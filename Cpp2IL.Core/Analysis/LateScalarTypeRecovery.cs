@@ -16,6 +16,11 @@ public static class LateScalarTypeRecovery
         "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or "System.Char"
         or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
 
+    // (BDSP fork) a copied/loaded value may also be a Boolean or an enum (its integral storage): `trg = cmd.trg` of a field the
+    // late class-cast recovery resolved only after the type fixpoint (SEQ_DEF_TRAINER_ADD, bool relative)
+    private static bool Copyable(TypeAnalysisContext? type) => Integral(type) || type?.FullName == "System.Boolean"
+        || type is { IsEnumType: true, EnumUnderlyingType: var underlying } && Integral(underlying);
+
     private static bool Contains(IOperand? operand, LocalVariable value) => operand switch
     {
         LocalVariable local => ReferenceEquals(local, value),
@@ -48,7 +53,8 @@ public static class LateScalarTypeRecovery
                 System.Console.Error.WriteLine($"late-scalar untyped: {probe} read={probe.NativeReadSize} write={probe.NativeWriteSize} arith={probe.NativeArithmeticSize}");
         if (!instructions.Any(i => i.Destination is LocalVariable {Type: null}
             && i.Operands.Any(o => o is LocalVariable local && Integral(local.Type)
-                || o is FieldReference field && Integral(field.Field.FieldType)
+                || o is FieldReference field && Copyable(field.Field.FieldType)
+                || o is LocalVariable copied && Copyable(copied.Type)
                 || o is ArrayLength))) return 0;
         var definitions = instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToArray());
@@ -115,7 +121,7 @@ public static class LateScalarTypeRecovery
                             ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
                 }
                 else if (instruction is {OpCode: OpCode.Move, Operands: [_, LocalVariable source]}
-                    && Integral(source.Type) && StableAt(source, instruction)
+                    && Copyable(source.Type) && StableAt(source, instruction)
                     && (instruction.NativeRegisterCopySize == TypeSizes.UnboxedSize(source.Type!, method.AppContext.Binary.PointerSizeBytes)
                         || instruction.Index == -1 && instruction.NativeRegisterCopySize == 0)
                     && instruction.NativeReadSize == 0 && instruction.NativeWriteSize == 0)
@@ -126,7 +132,7 @@ public static class LateScalarTypeRecovery
                     && instruction.NativeReadSize is 0 or 4 or 8)
                     type = method.AppContext.SystemTypes.SystemInt32Type;
                 else if (instruction is {OpCode: OpCode.Move, Operands: [_, FieldReference field]}
-                    && Integral(field.Field.FieldType) && instruction.NativeWriteSize == 0
+                    && Copyable(field.Field.FieldType) && instruction.NativeWriteSize == 0
                     && instruction.NativeReadSize == TypeSizes.UnboxedSize(field.Field.FieldType, method.AppContext.Binary.PointerSizeBytes))
                     type = field.Field.FieldType;
                 if (type == null) continue;
