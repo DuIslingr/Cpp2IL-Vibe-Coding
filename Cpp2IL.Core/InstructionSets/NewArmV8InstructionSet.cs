@@ -153,6 +153,186 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         return target != 0 && (target & 3) == 0 && target != body[0].Address && target != body[1].Address ? target : 0;
     }
 
+    // (BDSP fork) P/Invoke wrappers. On a statically linked IL2CPP player (Switch: DllImport "__Internal") a P/Invoke method's
+    // body is the marshalling wrapper around a direct call to the native function, and clang inlines that wrapper into its
+    // managed callers, which then call the native function itself - an address no metadata names ("Method not found").
+    // Only a wrapper that marshals nothing maps back to its managed method, so a call there means exactly a call of the P/Invoke:
+    //   b N                                                  (arguments and result pass through unchanged; Wwise, Pia, NEX...)
+    //   stp x29,x30,[sp,#-16]!; mov x29,sp; bl N; <norm>; ldp x29,x30,[sp],#16; ret
+    // where <norm> only normalises the native result to the managed return type: cmp w0,#0 + cset w0,ne / tst w0,#0xff +
+    // cset w0,ne (bool), and w0,w0,#1 (bool), and x0,x0,#0xffffffff (a 4-byte value). Before the transfer it allows a bool
+    // argument's `and wK,wK,#1` and a same-slot `ldr r,[sp,#k]; str r,[sp,#k]` through a register no argument uses. Anything
+    // else (string / array / delegate / struct marshalling) is not a pass-through and stays unresolved.
+    public override ulong GetPInvokeForwardTarget(MethodAnalysisContext method)
+    {
+        if ((method.Attributes & System.Reflection.MethodAttributes.PinvokeImpl) == 0 || method.UnderlyingPointer == 0
+            || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var binary = method.AppContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(method.UnderlyingPointer, out var mapped)) return 0;
+        const int window = 64;
+        var raw = (int)mapped;
+        if (raw < 0 || raw > binary.RawLength - window) return 0;
+        var body = new List<Arm64Instruction>();
+        try
+        {
+            foreach (var instruction in Disassembler.Disassemble(binary.GetRawBinaryContent().Slice(raw, window), method.UnderlyingPointer, new(true, true, false)))
+            {
+                body.Add(instruction);
+                if (instruction.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.RET or Arm64Mnemonic.BR) break;
+            }
+        }
+        catch
+        {
+            return 0;
+        }
+        return RecognizePInvokeForward(body, method);
+    }
+
+    public static ulong RecognizePInvokeForward(IReadOnlyList<Arm64Instruction> body, MethodAnalysisContext method)
+    {
+        var types = method.AppContext.SystemTypes;
+        // FP argument registers the managed signature occupies (AAPCS64; HFAs take one V register per field); X0-X7 are never scratch
+        // V registers that carry an argument: an HFA that no longer fits goes to the stack and closes the V registers (NSRN = 8)
+        // without occupying the ones left
+        var floatingAllocated = 0;
+        var floatingUsed = 0;
+        foreach (var parameter in method.Parameters)
+        {
+            if (Arm64HfaLayout.Fields(parameter.ParameterType) is { } fields)
+            {
+                if (floatingAllocated + fields.Length <= 8) floatingUsed = floatingAllocated += fields.Length;
+                else floatingAllocated = 8;
+            }
+            else if (BaseCallingConventionResolver.IsFloatingPoint(parameter.ParameterType))
+            {
+                if (floatingAllocated < 8) floatingUsed = ++floatingAllocated;
+            }
+        }
+        bool Scratch(Arm64Register register) => register switch
+        {
+            >= Arm64Register.X0 and <= Arm64Register.X7 or >= Arm64Register.W0 and <= Arm64Register.W7 => false,
+            >= Arm64Register.X8 and <= Arm64Register.X17 or >= Arm64Register.W8 and <= Arm64Register.W17 => true,
+            >= Arm64Register.S0 and <= Arm64Register.S31 => register - Arm64Register.S0 >= floatingUsed,
+            >= Arm64Register.D0 and <= Arm64Register.D31 => register - Arm64Register.D0 >= floatingUsed,
+            _ => false,
+        };
+        bool Unconditional(Arm64Instruction instruction) => instruction.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+        bool IsImmediate(Arm64Instruction instruction, int index, long value) => index switch
+        {
+            1 => instruction.Op1Kind == Arm64OperandKind.Immediate && instruction.Op1Imm == value,
+            2 => instruction.Op2Kind == Arm64OperandKind.Immediate && instruction.Op2Imm == value,
+            _ => false,
+        };
+        // pass-through steps before the transfer
+        bool ArgumentStep(IReadOnlyList<Arm64Instruction> code, ref int at)
+        {
+            var instruction = code[at];
+            // a bool argument: and wK, wK, #1
+            if (instruction.Mnemonic == Arm64Mnemonic.AND && instruction.Op0Kind == Arm64OperandKind.Register
+                && instruction.Op1Kind == Arm64OperandKind.Register && instruction.Op0Reg == instruction.Op1Reg
+                && instruction.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W7 && IsImmediate(instruction, 2, 1))
+            {
+                // the K-th integer register must be a bool parameter: only simple (one-register integer) parameters before it
+                var integer = method.IsStatic ? 0 : 1;
+                foreach (var parameter in method.Parameters)
+                {
+                    if (Arm64HfaLayout.Fields(parameter.ParameterType) != null || BaseCallingConventionResolver.IsFloatingPoint(parameter.ParameterType))
+                        continue;
+                    if (Arm64CallingConventionResolver.PairSize(parameter.ParameterType) > 0) return false;
+                    if (integer == instruction.Op0Reg - Arm64Register.W0)
+                    {
+                        if (parameter.ParameterType != types.SystemBooleanType) return false;
+                        at++;
+                        return true;
+                    }
+                    integer++;
+                }
+                return false;
+            }
+            // ldr r, [sp, #k]; str r, [sp, #k] through a scratch register: the stack argument stays as it was
+            if (instruction.Mnemonic == Arm64Mnemonic.LDR && at + 1 < code.Count && code[at + 1] is var store
+                && store.Mnemonic == Arm64Mnemonic.STR && Scratch(instruction.Op0Reg) && store.Op0Reg == instruction.Op0Reg
+                && IsReg31(instruction.MemBase) && IsReg31(store.MemBase)
+                && instruction.MemIndexMode == Arm64MemoryIndexMode.Offset && store.MemIndexMode == Arm64MemoryIndexMode.Offset
+                && instruction.MemOffset == store.MemOffset)
+            {
+                at += 2;
+                return true;
+            }
+            return false;
+        }
+        bool Inside(ulong target) => target >= body[0].Address && target < body[0].Address + 64;
+
+        var i = 0;
+        while (i < body.Count && ArgumentStep(body, ref i)) { }
+        if (i >= body.Count) return 0;
+        // the tail jump
+        if (body[i].Mnemonic == Arm64Mnemonic.B && Unconditional(body[i]))
+            return body[i].BranchTarget is not 0 and var tail && !Inside(tail) && (tail & 3) == 0 ? tail : 0;
+        // the framed call: stp x29, x30, [sp, #-16]!; mov x29, sp
+        if (!(body[i].Mnemonic == Arm64Mnemonic.STP && body[i].Op0Reg == Arm64Register.X29 && body[i].Op1Reg == Arm64Register.X30
+              && IsReg31(body[i].MemBase) && body[i].MemIndexMode == Arm64MemoryIndexMode.PreIndex && body[i].MemOffset == -16))
+            return 0;
+        i++;
+        if (i >= body.Count || body[i].Op0Reg != Arm64Register.X29 || body[i].Mnemonic is not (Arm64Mnemonic.MOV or Arm64Mnemonic.ADD)) return 0;
+        i++;
+        while (i < body.Count && ArgumentStep(body, ref i)) { }
+        if (i >= body.Count || body[i].Mnemonic != Arm64Mnemonic.BL || body[i].BranchTarget == 0 || Inside(body[i].BranchTarget)) return 0;
+        var target = body[i].BranchTarget;
+        if ((target & 3) != 0) return 0;
+        i++;
+        // the result's normalisation
+        var returnsBool = method.ReturnType == types.SystemBooleanType;
+        if (i + 1 < body.Count && returnsBool && body[i + 1].Mnemonic == Arm64Mnemonic.CSET && body[i + 1].Op0Reg == Arm64Register.W0
+            && body[i + 1].FinalOpConditionCode == Arm64ConditionCode.NE && body[i].Op0Reg == Arm64Register.W0
+            && (body[i].Mnemonic == Arm64Mnemonic.CMP && IsImmediate(body[i], 1, 0)
+                || body[i].Mnemonic == Arm64Mnemonic.TST && IsImmediate(body[i], 1, 0xff)))
+            i += 2;
+        else if (i < body.Count && body[i].Mnemonic == Arm64Mnemonic.AND && body[i].Op1Kind == Arm64OperandKind.Register
+                 && (returnsBool && body[i].Op0Reg == Arm64Register.W0 && body[i].Op1Reg == Arm64Register.W0 && IsImmediate(body[i], 2, 1)
+                     || !returnsBool && body[i].Op0Reg == Arm64Register.X0 && body[i].Op1Reg == Arm64Register.X0
+                        && IsImmediate(body[i], 2, 0xffffffffL) && method.ReturnType.IsValueType
+                        && TypeSizes.UnboxedSize(method.ReturnType, 8) == 4))
+            i++;
+        // ldp x29, x30, [sp], #16; ret
+        if (i + 1 >= body.Count || body[i].Mnemonic != Arm64Mnemonic.LDP || body[i].Op0Reg != Arm64Register.X29
+            || body[i].MemIndexMode != Arm64MemoryIndexMode.PostIndex || body[i + 1].Mnemonic != Arm64Mnemonic.RET)
+            return 0;
+        return target;
+    }
+
+    // Multiple methods folded onto one address: the one whose argument list the call is lifted with (before any of them is
+    // chosen), the one with the most arguments so nothing gets truncated. (BDSP fork) Count argument REGISTERS, not parameters:
+    // identical folded code has one ABI, but a 9..16-byte struct is modelled as an X register pair only when its size is proven
+    // (not for a generic instance such as ScriptPlayable<T>), so the first of IsValid<ScriptPlayable<T>> /
+    // IsValid<AnimationClipPlayable> took X0 for the struct and X1 for the MethodInfo the caller really passes in X2 - which then
+    // could not pick the instance. Arm64HfaRecovery builds the pair / HFA arguments of such a call with this same method.
+    public static MethodAnalysisContext RepresentativeCallee(IReadOnlyList<MethodAnalysisContext> candidates)
+    {
+        if (candidates.Count == 1) return candidates[0];
+        // an open generic definition sits at its first instance's address without code of its own (see
+        // MetadataResolver.SoleConcreteInstance): its signature (U for a struct) is not the ABI of the code there
+        var definitions = candidates.OfType<ConcreteGenericMethodAnalysisContext>().Select(c => c.BaseMethodContext).ToHashSet();
+        if (definitions.Count > 0 && candidates.Where(c => !definitions.Contains(c)).ToList() is { Count: > 0 } real)
+            candidates = real;
+        var chosen = candidates[0];
+        var mostArguments = -1;
+        var mostRegisters = -1;
+        foreach (var method in candidates)
+        {
+            var arguments = method.Parameters.Count + (method.IsStatic ? 0 : 1);
+            var registers = CallingConventions.ResolveForManaged(method)
+                .Sum(o => o is Register { Name: var name } && name.StartsWith("pair_arg_", StringComparison.Ordinal) ? 2 : 1);
+            if (registers > mostRegisters || registers == mostRegisters && arguments > mostArguments)
+            {
+                mostArguments = arguments;
+                mostRegisters = registers;
+                chosen = method;
+            }
+        }
+        return chosen;
+    }
+
     private ulong AnalysisPointer(MethodAnalysisContext context)
         => GetUnboxedMethodTarget(context) is not 0 and var target ? target : context.UnderlyingPointer;
 
@@ -528,18 +708,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 }
                 else
                 {
-                    // multiple methods folded onto one address, pick the one with the most arguments so nothing gets truncated
-                    ctx = possibleMethods[0];
-                    var mostArguments = -1;
-                    foreach (var method in possibleMethods)
-                    {
-                        var arguments = method.Parameters.Count + (method.IsStatic ? 0 : 1);
-                        if (arguments > mostArguments)
-                        {
-                            mostArguments = arguments;
-                            ctx = method;
-                        }
-                    }
+                    ctx = RepresentativeCallee(possibleMethods);
                 }
 
                 // (BDSP fork) an open generic definition registered at one of its instantiations' addresses
@@ -600,6 +769,17 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     Add(address, OpCode.Modulo, CallingConventions.ReturnRegister(proxy), registers[0], registers[1])
                         .NativeFloatingPointSize = import.Single ? 4 : 8;
                 }
+            }
+            else if (Cpp2IL.Core.Analysis.PInvokeStringMarshalRecovery.For(context.AppContext, target) is { } wrapper)
+            {
+                // (BDSP fork) the native function of a string-marshalling P/Invoke (its wrapper inlined here): a call of the
+                // P/Invoke with its own registers; PInvokeStringMarshalRecovery.Run folds the inlined marshal_string / free.
+                // No NativeDirectCallTarget: the managed method is not at that address.
+                var pinvoke = wrapper.Method;
+                var call = pinvoke.IsVoid
+                    ? Add(address, OpCode.CallVoid, pinvoke)
+                    : Add(address, OpCode.Call, pinvoke, CallingConventions.ReturnRegister(pinvoke));
+                call.AddOperands(CallingConventions.ResolveForManaged(pinvoke));
             }
             else
             {

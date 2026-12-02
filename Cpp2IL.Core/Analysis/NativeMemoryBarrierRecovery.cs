@@ -31,15 +31,39 @@ public static class NativeMemoryBarrierRecovery
                 return Matches(owner.Binary.GetRawBinaryContent().Slice((int)raw,8));
             })).Value;
 
+    // (BDSP fork) any native function whose complete body is DMB ISH; RET - or an unconditional B straight to one (the codegen
+    // helper thunk: BDSP 0x2AFAF0 -> 0x270DB4) - is a full fence, whatever binary it is in: IL2CPP's il2cpp_codegen_memory_barrier,
+    // which a volatile field access (ldrb; bl barrier) and Thread.MemoryBarrier / Volatile.* compile to. Proven from the bytes.
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext,System.Collections.Concurrent.ConcurrentDictionary<ulong,bool>> Fences=new();
+
+    internal static bool IsFullFenceFunction(ApplicationAnalysisContext app,ulong address)
+    {
+        if(app.Binary.PointerSizeBytes!=8 || app.MethodsByAddress.ContainsKey(address))return false;
+        return Fences.GetValue(app,_=>new()).GetOrAdd(address,a=>
+        {
+            bool Fence(ulong at)=>app.Binary.TryMapVirtualAddressToRaw(at,out var raw) && raw>=0 && raw<=app.Binary.RawLength-8
+                && Matches(app.Binary.GetRawBinaryContent().Slice((int)raw,8));
+            if(Fence(a))return true;
+            if(!app.Binary.TryMapVirtualAddressToRaw(a,out var start) || start<0 || start>app.Binary.RawLength-4)return false;
+            var word=System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(app.Binary.GetRawBinaryContent().Slice((int)start,4));
+            if((word&0xFC000000u)!=0x14000000u)return false;   // B imm26
+            var offset=((long)(word&0x03FFFFFFu)<<38)>>36;      // sign-extended imm26 * 4
+            var target=(ulong)((long)a+offset);
+            return target!=a && !app.MethodsByAddress.ContainsKey(target) && Fence(target);
+        });
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
-        if(method.ControlFlowGraph is not {} graph
-            || !graph.Instructions.Any(i=>i.IsCall && i.Operands.Count>0 && i.Operands[0] is Immediate {UnsignedValue:Address})
-            || !Supports(method.AppContext) || method.AppContext.MethodsByAddress.ContainsKey(Address))return 0;
-        var targets=method.AppContext.Assemblies.Where(a=>a.Name=="mscorlib").SelectMany(a=>a.Types)
+        if(method.ControlFlowGraph is not {} graph)return 0;
+        var app=method.AppContext;
+        bool Legacy(ulong address)=>address==Address && Supports(app) && !app.MethodsByAddress.ContainsKey(Address);
+        bool Proven(ulong address)=>Legacy(address) || IsFullFenceFunction(app,address);
+        if(!graph.Instructions.Any(i=>i.IsCall && i.Operands.Count>0 && i.Operands[0] is Immediate imm && Proven(imm.UnsignedValue)))return 0;
+        var targets=app.Assemblies.Where(a=>a.Name=="mscorlib").SelectMany(a=>a.Types)
             .Where(t=>t.FullName=="System.Threading.Thread").SelectMany(t=>t.Methods)
             .Where(ValidTarget).Take(2).ToArray();
-        return targets.Length==1?Rewrite(method,targets[0],address=>address==Address):0;
+        return targets.Length==1?Rewrite(method,targets[0],Proven):0;
     }
 
     private static bool ValidTarget(MethodAnalysisContext target)
