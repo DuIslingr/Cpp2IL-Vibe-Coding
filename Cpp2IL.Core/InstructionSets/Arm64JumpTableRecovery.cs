@@ -233,11 +233,18 @@ public static class Arm64JumpTableRecovery
     private static Table? RecognizeCompressed(IReadOnlyList<Arm64Instruction> body,int start,
         Func<ulong,int,byte[]?> readOnlyData,bool rejectOtherComputedJumps=true)
     {
-        if(start<1 || start+7>=body.Count)return null;
-        var cmp=body[start];var guard=body[start+1];
+        // (BDSP fork) the dispatch may open the function (`cmp w1,#4; b.hi; mov w8,w1; ...` - a switch on an argument as the
+        // whole body): start 0 is fine, since an un-copied selector still needs ZeroExtendedSeed, which has no path to prove there
+        if(start<0 || start+7>=body.Count)return null;
+        // (BDSP fork) clang may schedule plain stores between the CMP and its B.HI (`cmp w9,#0x22; stp xzr,xzr,[sp]; b.hi`):
+        // a store without writeback changes neither the flags nor any register, so the bound still holds at the B.HI
+        var guardAt=start+1;
+        while(guardAt<body.Count && guardAt<=start+3 && PlainStore(body[guardAt]))guardAt++;
+        if(guardAt>=body.Count)return null;
+        var cmp=body[start];var guard=body[guardAt];
         if(cmp.Mnemonic!=Arm64Mnemonic.CMP || cmp.Op0Reg is < Arm64Register.W0 or > Arm64Register.W30
             || cmp.Op1Kind!=Arm64OperandKind.Immediate || cmp.Op1Imm is <1 or >4095
-            || guard.Address!=cmp.Address+4
+            || Enumerable.Range(start+1,guardAt-start).Any(n=>body[n].Address!=cmp.Address+(ulong)(4*(n-start)))
             || guard.Mnemonic!=Arm64Mnemonic.B || guard.MnemonicConditionCode!=Arm64ConditionCode.HI)return null;
         static Arm64Register X(Arm64Register w)=>w is >= Arm64Register.W0 and <= Arm64Register.W30
             ? Arm64Register.X0+(w-Arm64Register.W0) : w;
@@ -245,13 +252,19 @@ public static class Arm64JumpTableRecovery
         Arm64Instruction? page=null,address=null,baseAdr=null;var copied=Arm64Register.INVALID;
         int loadIndex=-1,addIndex=-1,branchIndex=-1;
         var scheduledMoves=new List<Arm64Instruction>();
-        for(var at=start+2;at<body.Count && at<=start+12;at++)
+        var copyIndex=-1;
+        for(var at=guardAt+1;at<body.Count && at<=guardAt+11;at++)
         {
             var i=body[at];
             if(i.Address!=cmp.Address+(ulong)(4*(at-start)))return null;
             if(IndependentConstant(i))continue;
             if(loadIndex<0)
             {
+                // (BDSP fork) `and x8, x25, #0xffffffff` (UXTW) is the same zero-extending copy as `mov w8, w25`
+                if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.AND
+                    && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Kind==Arm64OperandKind.Register
+                    && i.Op1Reg==selector && i.Op2Kind==Arm64OperandKind.Immediate && (ulong)i.Op2Imm==0xFFFFFFFFUL
+                    && i.Op3Kind!=Arm64OperandKind.Immediate){copied=i.Op0Reg;copyIndex=at;continue;}
                 if(page==null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){page=i;continue;}
                 if(address==null && page!=null && i.Mnemonic==Arm64Mnemonic.ADD
                     && i.Op0Reg==page.Value.Op0Reg && i.Op1Reg==page.Value.Op0Reg
@@ -259,7 +272,7 @@ public static class Arm64JumpTableRecovery
                     && !(i.Op3Kind==Arm64OperandKind.Immediate && i.Op3Imm!=0)){address=i;continue;}
                 if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.MOV
                     && i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
-                    && i.Op1Kind==Arm64OperandKind.Register && i.Op1Reg==cmp.Op0Reg){copied=X(i.Op0Reg);continue;}
+                    && i.Op1Kind==Arm64OperandKind.Register && i.Op1Reg==cmp.Op0Reg){copied=X(i.Op0Reg);copyIndex=at;continue;}
             }
             if(baseAdr==null && i.Mnemonic==Arm64Mnemonic.ADR && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){baseAdr=i;continue;}
             // (BDSP) a table base hoisted out of a loop: the base register's only writes in the function are ADRP + ADD #imm
@@ -318,7 +331,12 @@ public static class Arm64JumpTableRecovery
                 _=>null
             };
             // Re-entering at the CMP (a switch inside a loop) re-runs the whole guarded dispatch.
-            if(into>cmp.Address && into<=branch.Address){if(trace)Console.Error.WriteLine(" into from "+i);return null;}
+            // (BDSP fork) clang also duplicates the bound check into a predecessor: `cmp w8,#3; b.ls <the copy>` enters past
+            // the guard with the same register proven in range by its own compare (LS: <= imm, LO: < imm + 1); the zero-
+            // extending copy and everything after it run on that path too
+            if(into>cmp.Address && into<=branch.Address && !(copyIndex>=0 && into>guard.Address && into<=body[copyIndex].Address
+                && DuplicatedGuard(body,i,cmp)))
+            {if(trace)Console.Error.WriteLine(" into from "+i);return null;}
         }
         var tableAddress=unchecked((ulong)((long)(page.Value.Address&~0xfffUL)+page.Value.Op1Imm+address.Value.Op2Imm));
         if(trace)Console.Error.WriteLine($" table {tableAddress:X}");
@@ -335,6 +353,25 @@ public static class Arm64JumpTableRecovery
             targets[n]=to;
         }
         return new(loadIndex,branchIndex,index,target,targets,addIndex,start);
+    }
+
+    // a store with an immediate offset and no writeback: it writes neither the flags nor any register
+    private static bool PlainStore(Arm64Instruction i)
+        => i.Mnemonic is Arm64Mnemonic.STR or Arm64Mnemonic.STRB or Arm64Mnemonic.STRH or Arm64Mnemonic.STUR
+               or Arm64Mnemonic.STURB or Arm64Mnemonic.STURH or Arm64Mnemonic.STP
+           && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemAddendReg==Arm64Register.INVALID;
+
+    // `cmp wS, #imm; b.ls` (or `cmp wS, #imm-1; b.lo`) right before a branch into a dispatch guarded by `cmp wS, #imm; b.hi`
+    private static bool DuplicatedGuard(IReadOnlyList<Arm64Instruction> body,Arm64Instruction branch,Arm64Instruction cmp)
+    {
+        if(branch.Mnemonic!=Arm64Mnemonic.B || branch.MnemonicConditionCode is not (Arm64ConditionCode.LS or Arm64ConditionCode.CC))return false;
+        var at=-1;
+        for(var n=0;n<body.Count;n++)if(body[n].Address==branch.Address){at=n;break;}
+        if(at<1)return false;
+        var check=body[at-1];
+        if(check.Address+4!=branch.Address || check.Mnemonic!=Arm64Mnemonic.CMP || check.Op0Reg!=cmp.Op0Reg
+            || check.Op1Kind!=Arm64OperandKind.Immediate)return false;
+        return branch.MnemonicConditionCode==Arm64ConditionCode.LS ? check.Op1Imm<=cmp.Op1Imm : check.Op1Imm<=cmp.Op1Imm+1;
     }
 
     // The selector's high bits are zero when its latest definition before the CMP,
