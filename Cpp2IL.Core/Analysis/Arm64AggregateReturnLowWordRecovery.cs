@@ -31,8 +31,10 @@ public static class Arm64AggregateReturnLowWordRecovery
             // (BDSP fork 2026-12-02) a W arithmetic (`sub w8, w0, w1` of GetUgItem(id).Count - num) reads the same view
             var arithmetic = instruction is { NativeArithmeticSize: 4, NativeFloatingPointSize: 0,
                 OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor };
+            // (BDSP fork) a narrow mask (`and w8, w0, #0xffff` of GetAffixSealData(..).SealId) reads the first field of that width
+            var maskWidth = instruction is { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: 0xFF or 0xFFFF } mask] } ? (mask.Value == 0xFF ? 1 : 2) : 0;
             if (instruction.Operands.Count != 3
-                || !arithmetic && (instruction.NativeComparisonSize != 4 || instruction.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual
+                || maskWidth == 0 && !arithmetic && (instruction.NativeComparisonSize != 4 || instruction.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual
                     or OpCode.CheckLess or OpCode.CheckLessOrEqual
                     or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual))) continue;
             for (var index = 1; index <= 2; index++)
@@ -55,6 +57,18 @@ public static class Arm64AggregateReturnLowWordRecovery
                     || !ProveReturnAliases(method, target, aliases)
                     || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
                     || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) continue;
+                if (maskWidth != 0)
+                {
+                    if (index != 1 || offset != 0 || NestedFieldAccess.Find(type, root, 0, maskWidth, method) is not { Parent: null } narrow
+                        || narrow.Field.IsStatic || narrow.Field.Offset != 0 || narrow.Field.BackingData == null
+                        || (narrow.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(narrow.Field.DeclaringType, method.DeclaringType))
+                        || (narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType : narrow.Field.FieldType)?.FullName is not
+                            ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char")
+                        || TypeSizes.UnboxedSize(narrow.Field.FieldType, 8) != maskWidth) continue;
+                    instruction.SetOperand(index, narrow);
+                    changed++;
+                    continue;
+                }
                 var field = NestedFieldAccess.Find(type, root, offset, 4, method);
                 if (field == null || field.Parent != null
                     || !ProveField(field.Field, method, instruction, offset)) continue;
@@ -62,7 +76,45 @@ public static class Arm64AggregateReturnLowWordRecovery
                 changed++;
             }
         }
+        changed += RecoverMaskedNot(method, graph, definitions);
         changed += RecoverReferenceArguments(method, graph, definitions);
+        return changed;
+    }
+
+    // (BDSP fork 2026-12-02) `~ret & 0xFF` (mvn w8, w0; and w8, w8, #0xff - !Array.Find(..).IsNull inlined over PoffinData's
+    // first byte): a Not of a small aggregate return whose every use masks it to one narrow width reads the first field of
+    // that width
+    private static int RecoverMaskedNot(MethodAnalysisContext method, ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        var changed = 0;
+        foreach (var not in graph.Instructions.ToArray())
+        {
+            if (not is not { OpCode: OpCode.Not, Operands: [LocalVariable result, LocalVariable value] }
+                || !TryResolveRegisterView(graph, definitions, not, value, out var root, out var origin, out var offset) || offset != 0
+                || root.Type is not { IsValueType: true } type || TypeSizes.IsScalarValueType(type) || type.IsGenericInstance
+                || type.HasAnyGenericParameters() || type.Definition?.RawSizes == null || TypeSizes.UnboxedSize(type, 8) is <= 1 or > 16
+                || Arm64HfaLayout.Fields(type) != null) continue;
+            if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false, Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
+                || !ReferenceEquals(returned, root) || root.Register.Name != "X0" || target.Definition == null || target.UnderlyingPointer == 0
+                || origin.NativeDirectCallTarget != target.UnderlyingPointer
+                || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
+                || !ProveReturnAliases(method, target, aliases) || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
+                || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) continue;
+            var uses = graph.Instructions.Where(i => !ReferenceEquals(i, not) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, result))).ToList();
+            var widths = uses.Select(u => u is { OpCode: OpCode.And, Operands: [_, LocalVariable masked, Immediate { Value: 0xFF or 0xFFFF } mask] }
+                && ReferenceEquals(masked, result) ? (mask.Value == 0xFF ? 1 : 2) : 0).Distinct().ToList();
+            if (uses.Count == 0 || widths is not [var width and > 0]) continue;
+            if (NestedFieldAccess.Find(type, root, 0, width, method) is not { Parent: null } narrow
+                || narrow.Field.IsStatic || narrow.Field.Offset != 0 || narrow.Field.BackingData == null
+                || (narrow.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(narrow.Field.DeclaringType, method.DeclaringType))
+                || (narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType : narrow.Field.FieldType)?.FullName is not
+                    ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char" or "System.Boolean")
+                || TypeSizes.UnboxedSize(narrow.Field.FieldType, 8) != width) continue;
+            not.SetOperand(1, narrow);
+            if (result.Type == null || result.Type.IsValueType && !TypeSizes.IsScalarValueType(result.Type))
+                result.Type = method.AppContext.SystemTypes.SystemInt32Type;
+            changed++;
+        }
         return changed;
     }
 
