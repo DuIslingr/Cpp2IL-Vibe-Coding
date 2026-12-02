@@ -61,6 +61,12 @@ public abstract class BaseKeyFunctionAddresses
     public ulong il2cpp_codegen_marshal_string;
     public ulong il2cpp_codegen_marshal_free;
 
+    // (gap-calls) il2cpp_codegen_type_append_assembly_name_if_necessary(String* typeName, const char* callingAssembly) -> String*
+    // = vm::Type::AppendAssemblyNameIfNecessary: what IL2CPP's il2cpp_codegen_get_type puts in front of Type.GetType(string[, bool])
+    // (t = GetType(qualified); if (t == null) t = GetType(typeName)) - the calling assembly as a lookup hint. Folded to the type
+    // name itself: CoreCLR's Type.GetType(string) searches the calling assembly on its own.
+    public ulong il2cpp_codegen_type_append_assembly_name;
+
     public IEnumerable<KeyValuePair<string, ulong>> Pairs => resolvedAddressMap;
 
     protected ApplicationAnalysisContext _appContext = null!; //Always initialized before used
@@ -447,6 +453,7 @@ public abstract class BaseKeyFunctionAddresses
 
         AddResolved(il2cpp_codegen_marshal_string);
         AddResolved(il2cpp_codegen_marshal_free);
+        AddResolved(il2cpp_codegen_type_append_assembly_name);
 
         void AddResolved(ulong address, [CallerArgumentExpression(nameof(address))] string name = "")
         {

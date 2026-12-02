@@ -50,7 +50,10 @@ public static class MethodInfoTailRecovery
                 continue;
             // Exact return identity makes the tail result ABI identical, including open T.
             // Never invent a conversion, discarded return value, or hidden-buffer remapping.
-            if (tail && !TrivialConstructorRecovery.SameType(method.ReturnType, target.ReturnType) || resolver.ReturnsViaHiddenBuffer(target)
+            // (gap-calls r2) a void method tail-calling a value-returning one (CacheList<T>.Remove(item) => _caches.Remove(item)):
+            // the callee's register result goes to a caller that expects none - the call, its result dropped, then return
+            var discardedTail = tail && method.IsVoid && !target.IsVoid;
+            if (tail && !discardedTail && !TrivialConstructorRecovery.SameType(method.ReturnType, target.ReturnType) || resolver.ReturnsViaHiddenBuffer(target)
                 || target.Parameters.Any(p => p.ParameterType is GenericParameterTypeAnalysisContext && !PassThroughGeneric(p)
                     || p.ParameterType.IsValueType && !BaseCallingConventionResolver.IsFloatingPoint(p.ParameterType)
                     && !IsSupportedWordValue(p.ParameterType)))
@@ -124,7 +127,7 @@ public static class MethodInfoTailRecovery
             if (tail)
             {
                 block.AddInstruction(new Instruction(-1, OpCode.Return,
-                    target.IsVoid ? [] : new List<IOperand> { result! }));
+                    target.IsVoid || discardedTail ? [] : new List<IOperand> { result! }));
                 block.CalculateBlockType();
             }
             changed = true;

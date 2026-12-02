@@ -238,20 +238,30 @@ public static class Arm64JumpTableRecovery
         if(start<0 || start+7>=body.Count)return null;
         // (BDSP fork) clang may schedule plain stores between the CMP and its B.HI (`cmp w9,#0x22; stp xzr,xzr,[sp]; b.hi`):
         // a store without writeback changes neither the flags nor any register, so the bound still holds at the B.HI
-        var guardAt=start+1;
-        while(guardAt<body.Count && guardAt<=start+3 && PlainStore(body[guardAt]))guardAt++;
-        if(guardAt>=body.Count)return null;
-        var cmp=body[start];var guard=body[guardAt];
-        if(cmp.Mnemonic!=Arm64Mnemonic.CMP || cmp.Op0Reg is < Arm64Register.W0 or > Arm64Register.W30
-            || cmp.Op1Kind!=Arm64OperandKind.Immediate || cmp.Op1Imm is <1 or >4095
-            || Enumerable.Range(start+1,guardAt-start).Any(n=>body[n].Address!=cmp.Address+(ulong)(4*(n-start)))
-            || guard.Mnemonic!=Arm64Mnemonic.B || guard.MnemonicConditionCode!=Arm64ConditionCode.HI)return null;
+        // (gap-calls) a 64-bit CMP Xn selector bounds the whole index itself (b.hi is unsigned)
+        var cmp=body[start];
+        if(cmp.Mnemonic!=Arm64Mnemonic.CMP
+            || !(cmp.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30 or >= Arm64Register.X0 and <= Arm64Register.X30)
+            || cmp.Op1Kind!=Arm64OperandKind.Immediate || cmp.Op1Imm is <1 or >4095)return null;
         static Arm64Register X(Arm64Register w)=>w is >= Arm64Register.W0 and <= Arm64Register.W30
             ? Arm64Register.X0+(w-Arm64Register.W0) : w;
         var selector=X(cmp.Op0Reg);
+        // (gap-calls) ... and plain loads (ldr s4, [x9, #0x90]) that do not write the selector: flag-neutral too. They are lifted
+        // in order; the scheduled-work check below proves they write no register the dispatch reads.
+        var guardAt=start+1;
+        // (up to 64: a struct copied field by field between them - ldp s15, s4, [x9, #0x30]; ldr s4, [x9, #0x78];
+        // stur s4, [x29, #-0x98]; ...)
+        while(guardAt<body.Count && guardAt<=start+64
+              && (PlainStore(body[guardAt]) || ScheduledLoad(body[guardAt]) && X(body[guardAt].Op0Reg)!=selector
+                  || FloatingPointLoadPair(body[guardAt])))guardAt++;
+        if(guardAt>=body.Count)return null;
+        var guard=body[guardAt];
+        if(Enumerable.Range(start+1,guardAt-start).Any(n=>body[n].Address!=cmp.Address+(ulong)(4*(n-start)))
+            || guard.Mnemonic!=Arm64Mnemonic.B || guard.MnemonicConditionCode!=Arm64ConditionCode.HI)return null;
         Arm64Instruction? page=null,address=null,baseAdr=null;var copied=Arm64Register.INVALID;
         int loadIndex=-1,addIndex=-1,branchIndex=-1;
         var scheduledMoves=new List<Arm64Instruction>();
+        for(var n=start+1;n<guardAt;n++)if(ScheduledLoad(body[n]))scheduledMoves.Add(body[n]);
         var copyIndex=-1;
         for(var at=guardAt+1;at<body.Count && at<=guardAt+11;at++)
         {
@@ -266,6 +276,10 @@ public static class Arm64JumpTableRecovery
                     && i.Op1Reg==selector && i.Op2Kind==Arm64OperandKind.Immediate && (ulong)i.Op2Imm==0xFFFFFFFFUL
                     && i.Op3Kind!=Arm64OperandKind.Immediate){copied=i.Op0Reg;copyIndex=at;continue;}
                 if(page==null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){page=i;continue;}
+                // (gap-calls) an earlier ADRP that got no ADD was a scheduled metadata load (adrp x21, page; ldr x21, [x21, #lo]),
+                // not the table's page: it is lifted in order like any statement, and this ADRP is the candidate
+                if(page!=null && address==null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30)
+                {scheduledMoves.Add(page.Value);page=i;continue;}
                 if(address==null && page!=null && i.Mnemonic==Arm64Mnemonic.ADD
                     && i.Op0Reg==page.Value.Op0Reg && i.Op1Reg==page.Value.Op0Reg
                     && i.Op2Kind==Arm64OperandKind.Immediate && i.Op2Imm is >=0 and <=4095
@@ -292,13 +306,28 @@ public static class Arm64JumpTableRecovery
             // (BDSP) clang schedules unrelated register copies into the dispatch (mov x19,x0 before br). They are
             // emitted in order (before the load: normally; after it: as scheduled instructions); proved below
             // not to write a register the dispatch reads.
+            // (gap-calls) also from the zero register (mov w0, wzr), and SIMD/FP register copies (mov v8.16b, v0.16b), which never
+            // touch a general register of the dispatch
             if(i.Mnemonic==Arm64Mnemonic.MOV && i.Op1Kind==Arm64OperandKind.Register
-                && (i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X30
-                    || i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30 && i.Op1Reg is >= Arm64Register.W0 and <= Arm64Register.W30))
+                && (i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X31
+                    || i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30 && i.Op1Reg is >= Arm64Register.W0 and <= Arm64Register.W31
+                    || i.Op0Reg is >= Arm64Register.V0 and <= Arm64Register.V31 && i.Op1Reg is >= Arm64Register.V0 and <= Arm64Register.V31))
+            {scheduledMoves.Add(i);continue;}
+            // (gap-calls) ... and a plain load into a SIMD/FP register (ldr s0, [x19, #0x34]) or scalar FP arithmetic between FP
+            // registers (fmul s0, s12, s0), fmov s11, wzr / fmov d0, d1: they write no general register
+            if((ScheduledLoad(i) || ScalarFloatingPoint(i)
+                    || i.Mnemonic==Arm64Mnemonic.FMOV && i.Op1Kind==Arm64OperandKind.Register
+                       && i.Op1Reg is Arm64Register.W31 or Arm64Register.X31 or >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31)
+                && i.Op0Reg is >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31)
+            {scheduledMoves.Add(i);continue;}
+            // (gap-calls) ... and another page address (adrp x9, page) for a later use once the table's own page is known
+            if(page!=null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30
+                && i.Op0Reg!=page.Value.Op0Reg)
             {scheduledMoves.Add(i);continue;}
             // (BDSP) ... and constant materializations (mov w0, #7 - the shared return value of several arms) and plain
             // register ALU work (and w20, w20, w9): lifted in order like any other statement
-            if((i.Mnemonic==Arm64Mnemonic.MOV && i.Op1Kind==Arm64OperandKind.Immediate || ScheduledAlu(i))
+            // (gap-calls) ... including a constant's upper half (mov w19, #0xd662; movk w19, #0x2107, lsl #16)
+            if((i.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVK && i.Op1Kind==Arm64OperandKind.Immediate || ScheduledAlu(i))
                 && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 or >= Arm64Register.W0 and <= Arm64Register.W30)
             {scheduledMoves.Add(i);continue;}
             if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")
@@ -313,14 +342,16 @@ public static class Arm64JumpTableRecovery
         var registers=new[]{page.Value.Op0Reg,target,entryReg,index};
         if(registers.Distinct().Count()!=registers.Length || selector==page.Value.Op0Reg || selector==target){if(trace)Console.Error.WriteLine(" regs");return null;}
         if(scheduledMoves.Any(m=>registers.Contains(X(m.Op0Reg)) || X(m.Op0Reg)==selector)){if(trace)Console.Error.WriteLine(" scheduled move");return null;}
-        if(copied==Arm64Register.INVALID && !ZeroExtendedSeed(body,start,cmp.Op0Reg)){if(trace)Console.Error.WriteLine(" seed");return null;}
+        var wideSelector=cmp.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30;
+        if(copied==Arm64Register.INVALID && !wideSelector && !ZeroExtendedSeed(body,start,cmp.Op0Reg)){if(trace)Console.Error.WriteLine(" seed");return null;}
         var branch=body[branchIndex];var nativeAddresses=body.Select(i=>i.Address).ToHashSet();
         // (the default may be laid out before the dispatch; it must only not land inside it)
         // (a default that branches back to the CMP itself - `b.hi <cmp>` - re-runs the whole guarded dispatch: allowed)
         if(!nativeAddresses.Contains(guard.BranchTarget)
             || guard.BranchTarget>cmp.Address && guard.BranchTarget<=branch.Address){if(trace)Console.Error.WriteLine(" guard");return null;}
-        foreach(var i in body)
+        for(var n=0;n<body.Count;n++)
         {
+            var i=body[n];
             if(rejectOtherComputedJumps && i.Mnemonic==Arm64Mnemonic.BR && i.Address!=branch.Address)return null;
             ulong? into=i.Mnemonic switch
             {
@@ -331,6 +362,14 @@ public static class Arm64JumpTableRecovery
                 _=>null
             };
             // Re-entering at the CMP (a switch inside a loop) re-runs the whole guarded dispatch.
+            // (gap-calls) So does entering right after the guard from a copy of it (clang's loop rotation: ldr w8, [x19, #0x1b4];
+            // cmp w8, #0xe; b.ls <after b.hi>): the same selector register, a bound no larger, the selector a fresh 32-bit write
+            // (or a 64-bit selector, bounded whole).
+            if(into==guard.Address+4 && n>=1 && i.Mnemonic==Arm64Mnemonic.B && i.MnemonicConditionCode==Arm64ConditionCode.LS
+                && body[n-1] is { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Immediate } copy
+                && copy.Address+4==i.Address && copy.Op0Reg==cmp.Op0Reg && copy.Op1Imm>=0 && copy.Op1Imm<=cmp.Op1Imm
+                && (wideSelector || ZeroExtendedSeed(body,n-1,cmp.Op0Reg)))
+                continue;
             // (BDSP fork) clang also duplicates the bound check into a predecessor: `cmp w8,#3; b.ls <the copy>` enters past
             // the guard with the same register proven in range by its own compare (LS: <= imm, LO: < imm + 1); the zero-
             // extending copy and everything after it run on that path too
@@ -353,6 +392,13 @@ public static class Arm64JumpTableRecovery
             targets[n]=to;
         }
         return new(loadIndex,branchIndex,index,target,targets,addIndex,start);
+    }
+
+    // (gap-calls) ldp sA, sB, [xN, #imm] (or D registers), no writeback: writes two FP registers only, never a dispatch register
+    private static bool FloatingPointLoadPair(Arm64Instruction i)
+    {
+        static bool Fp(Arm64Register r)=>r is >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31;
+        return i.Mnemonic==Arm64Mnemonic.LDP && i.MemIndexMode==Arm64MemoryIndexMode.Offset && Fp(i.Op0Reg) && Fp(i.Op1Reg);
     }
 
     // a store with an immediate offset and no writeback: it writes neither the flags nor any register
@@ -410,11 +456,17 @@ public static class Arm64JumpTableRecovery
         // straight back from index s (exclusive) along one path
         bool Back(int s,int depth)
         {
-            for(var k=s-1;k>=0 && k>=s-8;k--)
+            // (gap-calls) a callee-saved selector (x19-x28) survives calls (AAPCS64): look past them, a little further back
+            var calleeSaved=x is >= Arm64Register.X19 and <= Arm64Register.X28;
+            for(var k=s-1;k>=0 && k>=s-(calleeSaved?48:8);k--)
             {
                 var i=body[k];
                 if(i.Address+4!=body[k+1].Address)return false;
                 if(k+1<s && sources.ContainsKey(body[k+1].Address))return Into(k+1,depth+1);
+                if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR && calleeSaved)continue;
+                // (gap-calls) compares READ their first operand, and so do stores without writeback: no write of the selector
+                if(i.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST)continue;
+                if(PlainStore(i))continue;
                 if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR || Unconditional(i))return false;
                 if(i.Op0Reg==x)return false;
                 if(i.Op0Reg==w)
@@ -522,8 +574,20 @@ public static class Arm64JumpTableRecovery
     private static bool ScheduledLoad(Arm64Instruction i)
         => i.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDRSW
                or Arm64Mnemonic.LDUR or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
+               // (gap-calls) sign-extending byte/halfword loads (ldrsb x8, [x20, #0x39])
+               or Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH or Arm64Mnemonic.LDURSB or Arm64Mnemonic.LDURSH or Arm64Mnemonic.LDURSW
            && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemAddendReg==Arm64Register.INVALID
            && i.MemBase is >= Arm64Register.X0 and <= Arm64Register.X30 or Arm64Register.X31;
+
+    // (gap-calls) scalar FP arithmetic whose operands are all S/D registers
+    private static bool ScalarFloatingPoint(Arm64Instruction i)
+    {
+        static bool Fp(Arm64OperandKind kind,Arm64Register r)=>kind==Arm64OperandKind.None
+            || kind==Arm64OperandKind.Register && r is >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31;
+        return i.Mnemonic is Arm64Mnemonic.FADD or Arm64Mnemonic.FSUB or Arm64Mnemonic.FMUL or Arm64Mnemonic.FDIV
+                   or Arm64Mnemonic.FNEG or Arm64Mnemonic.FABS or Arm64Mnemonic.FCVT
+               && i.MemBase==Arm64Register.INVALID && Fp(i.Op1Kind,i.Op1Reg) && Fp(i.Op2Kind,i.Op2Reg) && i.Op3Kind==Arm64OperandKind.None;
+    }
 
     private static bool IndependentConstant(Arm64Instruction i)
         => i.Mnemonic==Arm64Mnemonic.NOP || i.Mnemonic==Arm64Mnemonic.FMOV

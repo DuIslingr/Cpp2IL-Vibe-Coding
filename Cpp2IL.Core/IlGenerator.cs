@@ -435,9 +435,14 @@ public static class IlGenerator
                 if (numericSource.FullName is "System.UInt32" or "System.UInt64"
                     && numericTarget.FullName is "System.Single" or "System.Double")
                     instructions.Add(CilOpCodes.Conv_R_Un);
-                instructions.Add(numericTarget.FullName switch
+                // (gap-calls) an enum target converts as its underlying integer
+                var numericTargetName = numericTarget.IsEnumType && numericTarget.EnumUnderlyingType is { } underlyingTarget
+                    ? underlyingTarget.FullName : numericTarget.FullName;
+                instructions.Add(numericTargetName switch
                 {
                     "System.SByte" => CilOpCodes.Conv_I1,
+                    // (gap-calls) char is an unsigned 16-bit integer
+                    "System.Char" => CilOpCodes.Conv_U2,
                     "System.Byte" => CilOpCodes.Conv_U1,
                     "System.Int16" => CilOpCodes.Conv_I2,
                     "System.UInt16" => CilOpCodes.Conv_U2,

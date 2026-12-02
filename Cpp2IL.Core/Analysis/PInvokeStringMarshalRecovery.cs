@@ -23,6 +23,11 @@ namespace Cpp2IL.Core.Analysis;
 // parameter is marshalled differently or not at all in registers we track, so such a wrapper is not taken.
 // In a caller, Run folds `p = marshal_string(s)` into `p = s` and drops `marshal_free(p)` when p is used by nothing else than
 // the call of E and those frees; otherwise the key-function calls stay and the body keeps its marker.
+// (gap-calls round 2) Also taken: float/double parameters (in their own V register, untouched or moved through callee-saved
+// V8-V15), bool parameters (passed as is or masked `and wD, wS, #1` - IL2CPP's int32 BOOL), and blittable arrays of a
+// primitive / enum element, pinned as `add xT, xA, #0x20; cmp xA, #0; csel xD, xzr, xT, eq` (null for null, else &a[0]);
+// a wrapper that only marshals arrays tail-calls N (`b N`). In a caller the inlined pinning - a phi of 0 on the a == 0 edge
+// and a + 0x20 on the other - becomes the array itself.
 public static class PInvokeStringMarshalRecovery
 {
     public sealed record Wrapper(MethodAnalysisContext Method, int[] StringParameters);
@@ -68,6 +73,18 @@ public static class PInvokeStringMarshalRecovery
         return result;
     }
 
+    // (gap-calls) a parameter: what Allowed takes, and floats, bools and blittable primitive / enum arrays
+    private static bool ParameterAllowed(TypeAnalysisContext type, ApplicationAnalysisContext app)
+        => Allowed(type, app) || type == app.SystemTypes.SystemBooleanType || BaseCallingConventionResolver.IsFloatingPoint(type)
+           || BlittableArray(type, app);
+
+    private static bool BlittableArray(TypeAnalysisContext type, ApplicationAnalysisContext app)
+        => type is SzArrayTypeAnalysisContext { ElementType: var element } && element is not ByRefTypeAnalysisContext
+           && element != app.SystemTypes.SystemStringType
+           && (BaseCallingConventionResolver.IsFloatingPoint(element) || element.IsEnumType
+               || element.FullName is "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32"
+                   or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr");
+
     private static bool Allowed(TypeAnalysisContext type, ApplicationAnalysisContext app)
     {
         var types = app.SystemTypes;
@@ -79,15 +96,28 @@ public static class PInvokeStringMarshalRecovery
             or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr";
     }
 
-    private enum Kind { Unknown, Argument, Marshalled, Result }
+    private enum Kind { Unknown, Argument, Marshalled, Result, ArrayData, Pinned, Bool }
     private readonly record struct Value(Kind Kind, int Index);
 
     private static (Wrapper?, ulong) Simulate(ApplicationAnalysisContext app, MethodAnalysisContext method, BaseKeyFunctionAddresses keys)
     {
         if (!method.IsStatic || method.Parameters.Count == 0 || method.Parameters.Count > 8) return Fail(83);
-        if (method.Parameters.Any(p => !Allowed(p.ParameterType, app))) return Fail(84);
+        if (method.Parameters.Any(p => !ParameterAllowed(p.ParameterType, app))) return Fail(84);
         var strings = method.Parameters.Where(p => p.ParameterType == app.SystemTypes.SystemStringType).Select(p => p.ParameterIndex).ToArray();
-        if (strings.Length == 0) return Fail(86);
+        var arrays = method.Parameters.Where(p => BlittableArray(p.ParameterType, app)).Select(p => p.ParameterIndex).ToArray();
+        if (strings.Length == 0 && arrays.Length == 0) return Fail(86);
+        // the argument register of each parameter: integer class in X0.., floating point in V0..
+        var slot = new (bool Vector, int Register)[method.Parameters.Count];
+        {
+            int nextX = 0, nextV = 0;
+            for (var i = 0; i < method.Parameters.Count; i++)
+            {
+                var vector = BaseCallingConventionResolver.IsFloatingPoint(method.Parameters[i].ParameterType);
+                slot[i] = (vector, vector ? nextV++ : nextX++);
+                if (nextX > 8 || nextV > 8) return Fail(87);
+            }
+        }
+        bool IsBool(int i) => method.Parameters[i].ParameterType == app.SystemTypes.SystemBooleanType;
         var returnsValue = !method.IsVoid;
         // the native result is returned as it is: an integer scalar / enum / pointer (a bool or string result is converted)
         if (returnsValue && (method.ReturnType == app.SystemTypes.SystemStringType || method.ReturnType is ByRefTypeAnalysisContext
@@ -97,7 +127,14 @@ public static class PInvokeStringMarshalRecovery
         var binary = app.Binary;
         if (!binary.TryMapVirtualAddressToRaw(method.UnderlyingPointer, out var raw) || raw < 0 || raw > binary.RawLength - 256) return Fail(94);
         var registers = new Value[31];
-        for (var i = 0; i < 8; i++) registers[i] = i < method.Parameters.Count ? new Value(Kind.Argument, i) : new Value(Kind.Unknown, -1);
+        var vectors = new Value[32];
+        for (var i = 0; i < 31; i++) registers[i] = new Value(Kind.Unknown, -1);
+        for (var i = 0; i < 32; i++) vectors[i] = new Value(Kind.Unknown, -1);
+        for (var i = 0; i < method.Parameters.Count; i++)
+            if (slot[i].Vector) vectors[slot[i].Register] = new Value(Kind.Argument, i);
+            else registers[slot[i].Register] = new Value(Kind.Argument, i);
+        var flags = new Value(Kind.Unknown, -1);   // what the last `cmp xN, #0` compared
+        Value[]? nativeVectors = null;
         var marshalled = new int[method.Parameters.Count];
         var freed = new int[method.Parameters.Count];
         ulong native = 0;
@@ -110,10 +147,27 @@ public static class PInvokeStringMarshalRecovery
             _ => -1,
         };
         static bool IsFrame(Arm64Register register) => register is Arm64Register.X29 or Arm64Register.X30 or Arm64Register.X31 or Arm64Register.W31
-            || register is >= Arm64Register.X19 and <= Arm64Register.X28;
+            || register is >= Arm64Register.X19 and <= Arm64Register.X28
+            // (gap-calls) callee-saved FP registers (str d8, [sp, #-0x40]!)
+            || register is >= Arm64Register.D8 and <= Arm64Register.D15;
+        static int VectorIndex(Arm64Register register) => register switch
+        {
+            >= Arm64Register.V0 and <= Arm64Register.V31 => register - Arm64Register.V0,
+            >= Arm64Register.D0 and <= Arm64Register.D31 => register - Arm64Register.D0,
+            >= Arm64Register.S0 and <= Arm64Register.S31 => register - Arm64Register.S0,
+            _ => -1,
+        };
         void Clobber()
         {
             for (var i = 1; i <= 18; i++) registers[i] = new Value(Kind.Unknown, -1);
+            for (var i = 0; i < 32; i++) if (i is < 8 or > 15) vectors[i] = new Value(Kind.Unknown, -1);
+            flags = new Value(Kind.Unknown, -1);
+        }
+        void NativeCall(ulong target)
+        {
+            native = target;
+            nativeArguments = registers.Take(8).ToArray();
+            nativeVectors = vectors.Take(8).ToArray();
         }
 
         // one instruction at a time: the bytes after the wrapper may not decode
@@ -150,6 +204,8 @@ public static class PInvokeStringMarshalRecovery
                 case Arm64Mnemonic.LDP or Arm64Mnemonic.LDR when instruction.MemBase is Arm64Register.X31 or Arm64Register.X29:
                     if (!IsFrame(instruction.Op0Reg) || instruction.Mnemonic == Arm64Mnemonic.LDP && !IsFrame(instruction.Op1Reg)) return Fail(125);
                     if (Index(instruction.Op0Reg) is >= 0 and var load0) registers[load0] = new Value(Kind.Unknown, -1);
+                    if (VectorIndex(instruction.Op0Reg) is >= 0 and var vload0) vectors[vload0] = new Value(Kind.Unknown, -1);
+                    if (instruction.Mnemonic == Arm64Mnemonic.LDP && VectorIndex(instruction.Op1Reg) is >= 0 and var vload1) vectors[vload1] = new Value(Kind.Unknown, -1);
                     if (instruction.Mnemonic == Arm64Mnemonic.LDP && Index(instruction.Op1Reg) is >= 0 and var load1) registers[load1] = new Value(Kind.Unknown, -1);
                     continue;
                 case Arm64Mnemonic.ADD or Arm64Mnemonic.SUB when instruction.Op0Reg is Arm64Register.X29 or Arm64Register.X31
@@ -158,6 +214,56 @@ public static class PInvokeStringMarshalRecovery
                 case Arm64Mnemonic.MOV when instruction.Op0Reg == Arm64Register.X29 && instruction.Op1Kind == Arm64OperandKind.Register
                                              && instruction.Op1Reg is Arm64Register.X31:
                     continue;   // mov x29, sp
+                // (gap-calls) a whole SIMD/FP register copy (mov v8.16b, v0.16b) or a scalar one between the same widths (fmov s0, s8)
+                case Arm64Mnemonic.MOV or Arm64Mnemonic.FMOV when instruction.Op0Kind == Arm64OperandKind.Register && instruction.Op1Kind == Arm64OperandKind.Register
+                                                               && VectorIndex(instruction.Op0Reg) >= 0 && VectorIndex(instruction.Op1Reg) >= 0:
+                {
+                    var sameWidth = instruction.Op0Reg is >= Arm64Register.V0 and <= Arm64Register.V31 && instruction.Op1Reg is >= Arm64Register.V0 and <= Arm64Register.V31
+                        || instruction.Op0Reg is >= Arm64Register.D0 and <= Arm64Register.D31 && instruction.Op1Reg is >= Arm64Register.D0 and <= Arm64Register.D31
+                        || instruction.Op0Reg is >= Arm64Register.S0 and <= Arm64Register.S31 && instruction.Op1Reg is >= Arm64Register.S0 and <= Arm64Register.S31;
+                    if (!sameWidth) return Fail(140);
+                    var movedVector = vectors[VectorIndex(instruction.Op1Reg)];
+                    // a single-precision copy keeps only a float
+                    if (instruction.Op0Reg is >= Arm64Register.S0 and <= Arm64Register.S31 && movedVector.Kind == Kind.Argument
+                        && method.Parameters[movedVector.Index].ParameterType != app.SystemTypes.SystemSingleType) return Fail(142);
+                    vectors[VectorIndex(instruction.Op0Reg)] = movedVector;
+                    continue;
+                }
+                // (gap-calls) bool marshalling: and wD, wS, #1 of a bool argument
+                case Arm64Mnemonic.AND when instruction.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
+                                            && instruction.Op1Kind == Arm64OperandKind.Register && instruction.Op2Kind == Arm64OperandKind.Immediate
+                                            && instruction.Op2Imm == 1:
+                {
+                    if (Index(instruction.Op1Reg) is not (>= 0 and var from) || registers[from] is not { Kind: Kind.Argument, Index: var b } || !IsBool(b)
+                        || Index(instruction.Op0Reg) > 28) return Fail(143);
+                    registers[Index(instruction.Op0Reg)] = new Value(Kind.Bool, b);
+                    continue;
+                }
+                // (gap-calls) array pinning: add xT, xA, #0x20 (&a[0]); cmp xA, #0; csel xD, xzr, xT, eq
+                case Arm64Mnemonic.ADD when instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X28
+                                            && instruction.Op1Kind == Arm64OperandKind.Register && instruction.Op2Kind == Arm64OperandKind.Immediate
+                                            && instruction.Op2Imm == 0x20 && instruction.Op3Kind != Arm64OperandKind.Immediate:
+                {
+                    if (Index(instruction.Op1Reg) is not (>= 0 and var from) || registers[from] is not { Kind: Kind.Argument, Index: var a } || !arrays.Contains(a))
+                        return Fail(144);
+                    registers[Index(instruction.Op0Reg)] = new Value(Kind.ArrayData, a);
+                    continue;
+                }
+                case Arm64Mnemonic.CMP when instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30
+                                            && instruction.Op1Kind == Arm64OperandKind.Immediate && instruction.Op1Imm == 0:
+                    flags = registers[Index(instruction.Op0Reg)];
+                    continue;
+                case Arm64Mnemonic.CSEL when instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X28:
+                {
+                    var zero1 = instruction.Op1Reg is Arm64Register.X31;
+                    var zero2 = instruction.Op2Reg is Arm64Register.X31;
+                    var data = zero1 ? Index(instruction.Op2Reg) : zero2 ? Index(instruction.Op1Reg) : -1;
+                    if (data < 0 || flags is not { Kind: Kind.Argument, Index: var a } || !arrays.Contains(a)
+                        || registers[data] is not { Kind: Kind.ArrayData } d || d.Index != a
+                        || instruction.FinalOpConditionCode != (zero1 ? Arm64ConditionCode.EQ : Arm64ConditionCode.NE)) return Fail(146);
+                    registers[Index(instruction.Op0Reg)] = new Value(Kind.Pinned, a);
+                    continue;
+                }
                 case Arm64Mnemonic.MOV when instruction.Op0Kind == Arm64OperandKind.Register && instruction.Op1Kind == Arm64OperandKind.Register:
                 {
                     var to = Index(instruction.Op0Reg);
@@ -168,7 +274,7 @@ public static class PInvokeStringMarshalRecovery
                     var moved = registers[from];
                     // a 32-bit move keeps only a value that is itself (at most) 32 bits: an integer argument of that width or the
                     // native result of a 32-bit return
-                    if (!wide && moved.Kind == Kind.Marshalled) return Fail(145);
+                    if (!wide && moved.Kind is Kind.Marshalled or Kind.ArrayData or Kind.Pinned) return Fail(145);
                     if (!wide && moved.Kind == Kind.Argument && TypeSizes.UnboxedSize(method.Parameters[moved.Index].ParameterType, 8) is not (1 or 2 or 4)
                         && !method.Parameters[moved.Index].ParameterType.IsEnumType) return Fail(147);
                     if (!wide && moved.Kind == Kind.Result && (!returnsValue || TypeSizes.UnboxedSize(method.ReturnType, 8) is not (1 or 2 or 4))) return Fail(148);
@@ -193,14 +299,21 @@ public static class PInvokeStringMarshalRecovery
                     else
                     {
                         if (native != 0 || keys.IsKeyFunctionAddress(target) || app.MethodsByAddress.ContainsKey(target)) return Fail(169);
-                        native = target;
-                        nativeArguments = registers.Take(8).ToArray();
+                        NativeCall(target);
                         Clobber();
                         registers[0] = new Value(Kind.Result, 0);
                     }
                     continue;
                 }
                 case Arm64Mnemonic.B when instruction.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL:
+                    // (gap-calls) tail call of the native function itself: nothing to free (arrays are pinned in place), its result is ours
+                    if (native == 0 && strings.Length == 0 && instruction.BranchTarget != keys.il2cpp_codegen_marshal_free)
+                    {
+                        if (keys.IsKeyFunctionAddress(instruction.BranchTarget) || app.MethodsByAddress.ContainsKey(instruction.BranchTarget)) return Fail(178);
+                        NativeCall(instruction.BranchTarget);
+                        registers[0] = new Value(Kind.Result, 0);
+                        return Accept();
+                    }
                     // tail call of the free: a void wrapper
                     if (returnsValue || instruction.BranchTarget != keys.il2cpp_codegen_marshal_free
                         || registers[0] is not { Kind: Kind.Marshalled, Index: var tailFreed } || freed[tailFreed]++ > 0) return Fail(180);
@@ -223,12 +336,20 @@ public static class PInvokeStringMarshalRecovery
 
         (Wrapper?, ulong) Accept()
         {
-            if (native == 0 || nativeArguments == null) return Fail(193);
+            if (native == 0 || nativeArguments == null || nativeVectors == null) return Fail(193);
             for (var i = 0; i < method.Parameters.Count; i++)
             {
-                var isString = strings.Contains(i);
-                if (isString && (marshalled[i] != 1 || freed[i] != 1 || nativeArguments[i] is not { Kind: Kind.Marshalled } m || m.Index != i)) return Fail(197);
-                if (!isString && nativeArguments[i] is not { Kind: Kind.Argument } a || !isString && nativeArguments[i].Index != i) return Fail(198);
+                var arrived = slot[i].Vector ? nativeVectors[slot[i].Register] : nativeArguments[slot[i].Register];
+                if (arrived.Index != i) return Fail(196);
+                if (strings.Contains(i))
+                {
+                    if (marshalled[i] != 1 || freed[i] != 1 || arrived.Kind != Kind.Marshalled) return Fail(197);
+                }
+                else if (arrays.Contains(i))
+                {
+                    if (arrived.Kind != Kind.Pinned) return Fail(198);
+                }
+                else if (!(arrived.Kind == Kind.Argument || arrived.Kind == Kind.Bool && IsBool(i))) return Fail(199);
             }
             return (new Wrapper(method, strings), native);
         }
@@ -263,6 +384,16 @@ public static class PInvokeStringMarshalRecovery
             var first = call.OpCode == OpCode.Call ? 2 : 1;
             foreach (var parameter in target.Parameters)
             {
+                if (BlittableArray(parameter.ParameterType, method.AppContext))
+                {
+                    if (first + parameter.ParameterIndex < call.Operands.Count
+                        && PinnedArray(graph, definitions, call.Operands[first + parameter.ParameterIndex]) is { } array)
+                    {
+                        call.SetOperand(first + parameter.ParameterIndex, array);
+                        changed++;
+                    }
+                    continue;
+                }
                 if (parameter.ParameterType != method.AppContext.SystemTypes.SystemStringType) continue;
                 if (first + parameter.ParameterIndex >= call.Operands.Count || call.Operands[first + parameter.ParameterIndex] is not LocalVariable pointer) continue;
                 // the marshalled copy, through register copies
@@ -331,5 +462,55 @@ public static class PInvokeStringMarshalRecovery
             foreach (var block in graph.Blocks)
                 block.CalculateBlockType();
         return changed;
+    }
+
+    // (gap-calls) the inlined pinning of an array argument a: `t = a + 0x20; if (a != 0) p = t else p = 0` - a phi of two inputs,
+    // each defined alone in its own arm of the null test of a (the arm's only predecessor ends with the conditional jump on
+    // a != 0 / a == 0): the zero arm reached when a == 0, the other arm a + 0x20 of that same a. Returns a, else null.
+    private static LocalVariable? PinnedArray(Graphs.ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction> definitions, IOperand operand)
+    {
+        IOperand Root(IOperand o)
+        {
+            for (var depth = 0; depth < 8 && o is LocalVariable l && definitions.TryGetValue(l, out var d)
+                 && d is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable copied] }; depth++)
+                o = copied;
+            return o;
+        }
+        if (operand is not LocalVariable pointer || !definitions.TryGetValue(pointer, out var phi) || phi.OpCode != OpCode.Phi || phi.Operands.Count != 3)
+            return null;
+        Graphs.Block? BlockOf(Instruction instruction) => graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(instruction));
+        var phiBlock = BlockOf(phi);
+        if (phiBlock == null || phiBlock.Predecessors.Count != 2) return null;
+        // the two inputs: one the constant 0 (or a local defined as 0), the other (a copy of) array + 0x20
+        Instruction? zeroDefinition = null, dataDefinition = null;
+        LocalVariable? array = null;
+        foreach (var input in phi.Operands.Skip(1))
+        {
+            if (input is not LocalVariable local || !definitions.TryGetValue(local, out var d)) return null;
+            if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) { zeroDefinition = d; continue; }
+            if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable dataCopy] }) return null;
+            if (!definitions.TryGetValue((LocalVariable)Root(dataCopy), out var add)
+                || add is not { OpCode: OpCode.Add, Operands: [_, LocalVariable arrayCopy, Immediate { Value: 0x20 }] }
+                || Root(arrayCopy) is not LocalVariable root || root.Type is not (null or SzArrayTypeAnalysisContext)) return null;
+            dataDefinition = d;
+            array = root;
+        }
+        if (zeroDefinition == null || dataDefinition == null || array == null) return null;
+        var zeroArm = BlockOf(zeroDefinition);
+        var dataArm = BlockOf(dataDefinition);
+        if (zeroArm == null || dataArm == null || zeroArm == dataArm || zeroArm.Predecessors.Count != 1 || dataArm.Predecessors.Count != 1
+            || zeroArm.Predecessors[0] != dataArm.Predecessors[0] || !phiBlock.Predecessors.Contains(zeroArm) || !phiBlock.Predecessors.Contains(dataArm))
+            return null;
+        // each arm holds only its definition (and a jump on)
+        if (zeroArm.Instructions.Any(i => i != zeroDefinition && i.OpCode is not (OpCode.Jump or OpCode.Nop))
+            || dataArm.Instructions.Any(i => i != dataDefinition && i.OpCode is not (OpCode.Jump or OpCode.Nop))) return null;
+        var test = zeroArm.Predecessors[0];
+        if (test.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Graphs.Block taken, LocalVariable condition] }
+            || !definitions.TryGetValue(condition, out var compare)
+            || compare is not { OpCode: OpCode.CheckNotEqual or OpCode.CheckEqual, Operands: [_, LocalVariable tested, Immediate { Value: 0 }] }
+            || Root(tested) != array) return null;
+        // CheckNotEqual(a, 0) jumps to the data arm; CheckEqual(a, 0) to the zero arm
+        if (compare.OpCode == OpCode.CheckNotEqual ? taken != dataArm : taken != zeroArm) return null;
+        return array;
     }
 }
