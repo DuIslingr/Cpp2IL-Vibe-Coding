@@ -55,6 +55,7 @@ public sealed class LibCpp2IlContextBuilder
         LibLogger.InfoNewline($"Initialized Metadata in {(DateTime.Now - start).TotalMilliseconds:F0}ms");
 
         LoadMetadata(metadata);
+        LibCpp2IlMain.StageHook?.Invoke("metadata read");
     }
 
     public void LoadMetadata(Il2CppMetadata metadata)
@@ -71,6 +72,7 @@ public sealed class LibCpp2IlContextBuilder
             throw new InvalidOperationException("Metadata must be loaded before the binary can be loaded.");
 
         LibCpp2IlBinaryRegistry.CreateAndInit(binaryBytes, _context);
+        LibCpp2IlMain.StageHook?.Invoke("binary read and initialised");
 
         _binaryLoaded = true;
     }
@@ -94,6 +96,7 @@ public sealed class LibCpp2IlContextBuilder
             throw new InvalidOperationException("Binary must be loaded before context can be built.");
 
         _context.ReflectionCache.Init(_context);
+        LibCpp2IlMain.StageHook?.Invoke("reflection cache");
 
         if (!_context.Settings.DisableGlobalResolving && _context.Metadata.MetadataVersion < 27)
         {

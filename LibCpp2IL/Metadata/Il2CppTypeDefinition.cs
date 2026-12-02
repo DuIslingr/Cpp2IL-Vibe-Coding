@@ -248,11 +248,22 @@ public class Il2CppTypeDefinition : ReadableClass
         .Select(t => (FieldAttributes)t.Attrs)
         .ToArray();
 
-    public object?[]? FieldDefaults => Fields?
-        .Select((f, idx) => (f.FieldIndex, FieldAttributes![idx]))
-        .Select(tuple => (tuple.Item2 & System.Reflection.FieldAttributes.HasDefault) != 0 ? OwningContext.Metadata.GetFieldDefaultValueFromIndex(tuple.FieldIndex) : null)
-        .Select(def => def == null ? null : LibCpp2ILUtils.GetDefaultValue(def.dataIndex, def.typeIndex, OwningContext))
-        .ToArray();
+    // (BDSP 2026-12-02) the attributes computed once, not once per field (FieldAttributes re-reads every field: quadratic in a
+    // type's field count - 7 GB allocated building the model of BDSP, its largest transient memory peak). Same values.
+    public object?[]? FieldDefaults
+    {
+        get
+        {
+            var fields = Fields;
+            if (fields == null) return null;
+            var attributes = FieldAttributes!;
+            return fields
+                .Select((f, idx) => (f.FieldIndex, attributes[idx]))
+                .Select(tuple => (tuple.Item2 & System.Reflection.FieldAttributes.HasDefault) != 0 ? OwningContext.Metadata.GetFieldDefaultValueFromIndex(tuple.FieldIndex) : null)
+                .Select(def => def == null ? null : LibCpp2ILUtils.GetDefaultValue(def.dataIndex, def.typeIndex, OwningContext))
+                .ToArray();
+        }
+    }
 
     public Il2CppFieldReflectionData[]? FieldInfos
     {

@@ -213,12 +213,18 @@ public class TypeAnalysisContext : HasGenericParameters, ITypeInfoProvider, ISIL
 
         if (Definition != null)
         {
+            var t0 = Utils.StageClock.Allocated();
             InitCustomAttributeData();
+            Utils.StageClock.Count("type attributes", t0); t0 = Utils.StageClock.Allocated();
 
             Methods = Definition.Methods!.Select(m => new MethodAnalysisContext(m, this)).ToList();
+            Utils.StageClock.Count("methods", t0); t0 = Utils.StageClock.Allocated();
             Properties = Definition.Properties!.Select(p => new PropertyAnalysisContext(p, this)).ToList();
+            Utils.StageClock.Count("properties", t0); t0 = Utils.StageClock.Allocated();
             Events = Definition.Events!.Select(e => new EventAnalysisContext(e, this)).ToList();
+            Utils.StageClock.Count("events", t0); t0 = Utils.StageClock.Allocated();
             Fields = Definition.FieldInfos!.ToList().Select(f => new FieldAnalysisContext(f, this)).ToList();
+            Utils.StageClock.Count("fields", t0);
         }
         else
         {

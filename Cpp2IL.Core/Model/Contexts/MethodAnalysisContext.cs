@@ -323,8 +323,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (Definition != null)
         {
+            var t0 = Utils.StageClock.Allocated();
             InitCustomAttributeData();
+            Utils.StageClock.Count("method attributes", t0); t0 = Utils.StageClock.Allocated();
 
+            var parameterData = Definition.InternalParameterData!;
+            Utils.StageClock.Count("method parameter data", t0);
             for (var i = 0; i < Definition.InternalParameterData!.Length; i++)
             {
                 var parameterDefinition = Definition.InternalParameterData![i];
@@ -740,6 +744,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ConvertedIsil = null;
         ControlFlowGraph = null;
         DominatorInfo = null;
+    }
+
+    /// <summary>(BDSP 2026-12-02) After the method's own body is generated: its locals, parameter operands and warnings are not
+    /// read again (other methods use constructor templates extracted before the method stage), and over all methods they held
+    /// ~420 MB of the live heap until the output was written.</summary>
+    public void ReleaseGeneratedMethodData()
+    {
+        ReleaseAnalysisData();
+        Locals = [];
+        ParameterOperands = [];
+        ParameterLocals = [];
+        AnalysisWarnings = [];
+        NativeTryRegions = null;
     }
 
     public ConcreteGenericMethodAnalysisContext MakeGenericInstanceMethod(params IEnumerable<TypeAnalysisContext> methodGenericParameters)
