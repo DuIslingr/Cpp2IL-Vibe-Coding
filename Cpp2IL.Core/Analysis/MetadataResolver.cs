@@ -801,12 +801,7 @@ public static class MetadataResolver
                     continue;
 
                 var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-                // (gap-calls r6) a 9..16-byte struct argument takes two registers (SharedGenericEntryProof.HiddenRegister)
-                var hiddenParamIndex = SharedGenericEntryProof.HiddenRegister(representedMethod) is { } hiddenRegister
-                    && representedMethod.Parameters.Any(p => p.ParameterType.IsValueType && !TypeSizes.IsScalarValueType(p.ParameterType)
-                        && p.ParameterType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext))
-                    ? firstArg + hiddenRegister
-                    : firstArg
+                var hiddenParamIndex = firstArg
                     + (representedMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(representedMethod) == true ? 1 : 0)
                     + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
 

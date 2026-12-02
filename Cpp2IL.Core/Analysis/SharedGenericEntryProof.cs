@@ -16,27 +16,6 @@ public static class SharedGenericEntryProof
     // reference type, no method type arguments), its arguments use integer registers only, and the target's first instructions read
     // the MethodInfo passed in the hidden slot as one (ldr xN, [x<slot>, #0x18]: method->klass, the generic context IL2CPP's
     // shared code starts from). The caller-side hidden-slot check below still applies.
-    // (gap-calls r6) the X register of the hidden MethodInfo argument when every argument goes in integer registers: one per
-    // scalar, reference or > 16-byte struct (its copy's address), two per 9..16-byte struct (X0:X1 - ScriptPlayable<T>.op_Implicit
-    // takes its PlayableHandle pair in X0:X1, the MethodInfo in X2); null for floating-point or HFA arguments or a hidden return buffer
-    public static int? HiddenRegister(MethodAnalysisContext method)
-    {
-        if (method.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(method) == true) return null;
-        var slot = method.IsStatic ? 0 : 1;
-        foreach (var parameter in method.Parameters)
-        {
-            var type = parameter.ParameterType;
-            if (BaseCallingConventionResolver.IsFloatingPoint(type) || type is GenericParameterTypeAnalysisContext) return null;
-            if (!type.IsValueType || TypeSizes.IsScalarValueType(type) || type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext) { slot++; continue; }
-            if (type.HasAnyGenericParameters() || Arm64HfaLayout.Fields(type) != null) return null;
-            if (Arm64CallingConventionResolver.PairSize(type) > 0) { slot += 2; continue; }
-            var size = TypeSizes.UnboxedSize(type, 8);
-            if (size is > 0 and <= 8 || size > 16) { slot++; continue; }
-            return null;
-        }
-        return slot;
-    }
-
     public static bool Matches(MethodAnalysisContext method, ulong entry)
     {
         var debug = Environment.GetEnvironmentVariable("CPP2IL_SHARED_GENERIC_DEBUG") == "1";
@@ -48,7 +27,11 @@ public static class SharedGenericEntryProof
                 || concrete.TypeGenericParameters.Any(t => t.IsValueType || t is GenericParameterTypeAnalysisContext)
                 || method.AppContext.Binary.PointerSizeBytes != 8
                 || method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet) return false;
-            if (HiddenRegister(method) is not { } slot || slot > 7) return false;
+            if (method.Parameters.Any(p => p.ParameterType.IsValueType && !TypeSizes.IsScalarValueType(p.ParameterType)
+                    || BaseCallingConventionResolver.IsFloatingPoint(p.ParameterType))) return false;
+            if (method.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(method) == true) return false;
+            var slot = (method.IsStatic ? 0 : 1) + method.Parameters.Count;
+            if (slot > 7) return false;
             var binary = method.AppContext.Binary;
             if (!binary.TryMapVirtualAddressToRaw(entry, out var raw) || raw < 0 || raw > binary.RawLength - 64) return false;
             var content = binary.GetRawBinaryContent();
