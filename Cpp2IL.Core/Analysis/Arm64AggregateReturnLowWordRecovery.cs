@@ -28,10 +28,13 @@ public static class Arm64AggregateReturnLowWordRecovery
         var changed = 0;
         foreach (var instruction in graph.Instructions.ToArray())
         {
-            if (instruction.NativeComparisonSize != 4 || instruction.Operands.Count != 3
-                || instruction.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual
+            // (BDSP fork 2026-12-02) a W arithmetic (`sub w8, w0, w1` of GetUgItem(id).Count - num) reads the same view
+            var arithmetic = instruction is { NativeArithmeticSize: 4, NativeFloatingPointSize: 0,
+                OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor };
+            if (instruction.Operands.Count != 3
+                || !arithmetic && (instruction.NativeComparisonSize != 4 || instruction.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual
                     or OpCode.CheckLess or OpCode.CheckLessOrEqual
-                    or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual)) continue;
+                    or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual))) continue;
             for (var index = 1; index <= 2; index++)
             {
                 if (instruction.Operands[index] is not LocalVariable value
@@ -203,6 +206,8 @@ public static class Arm64AggregateReturnLowWordRecovery
         // Relational operations must keep native signedness. Equality is the
         // same four-bit-byte comparison for either signed integral spelling.
         return compare.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
+            // modulo W arithmetic is the same bits for either signedness
+            || compare.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor
             || (compare.UnsignedComparison ? type.FullName == "System.UInt32" : type.FullName == "System.Int32");
     }
 }

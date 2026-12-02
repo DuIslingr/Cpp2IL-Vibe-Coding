@@ -86,17 +86,64 @@ public static class UnusedInstanceReceiverRecovery
         return false;
     }
 
+    // false only when the local provably holds a VALUE at times (an int result left in X0, copied into the receiver slot's
+    // local): such a body is not even valid IL. A receiver of some other class (a `this`, a loaded reference) is left alone.
+    private static bool HoldsOnly(ISILControlFlowGraph graph,LocalVariable local,TypeAnalysisContext owner)
+    {
+        if(local.IsThis)return true;
+        if(local.Type is {IsValueType:true})return false;
+        foreach(var definition in graph.Instructions.Where(i=>ReferenceEquals(i.Destination,local)))
+        {
+            var value=definition switch
+            {
+                {OpCode:OpCode.Move,Operands:[_,LocalVariable{Type:{IsValueType:true}}]}=>true,
+                {OpCode:OpCode.Move,Operands:[_,Immediate{Value:not 0}]}=>true,
+                {OpCode:OpCode.Call,Operands:[MethodAnalysisContext{ReturnType.IsValueType:true},..]}=>true,
+                _=>false,
+            };
+            if(value)return false;
+        }
+        return true;
+    }
+
+    // the value's type is the owner or derives from it (an untyped or other-typed leftover is not)
+    private static bool AssignableTo(TypeAnalysisContext? type,TypeAnalysisContext owner)
+    {
+        var seen=new HashSet<TypeAnalysisContext>();
+        for(var current=type;current!=null && seen.Add(current) && seen.Count<=32;current=current.BaseType)
+            if(TrivialConstructorRecovery.SameType(current,owner))return true;
+        return false;
+    }
+
     internal static int Recover(MethodAnalysisContext caller,Func<MethodAnalysisContext,bool> receiverUnused)
     {
-        if(caller.IsStatic || caller.ControlFlowGraph==null || caller.DeclaringType?.IsValueType!=false
-            || caller.DeclaringType.HasAnyGenericParameters())return 0;
+        if(caller.ControlFlowGraph==null || caller.DeclaringType==null)return 0;
         var selves=caller.ParameterLocals.Where(l=>l.IsThis).ToArray();
-        if(selves.Length!=1 || !TrivialConstructorRecovery.SameType(selves[0].Type,caller.DeclaringType))return 0;
-        var self=selves[0];
+        // the caller's own `this` is a substitute only for a nongeneric class caller; a dead receiver needs none
+        var selfUsable=!caller.IsStatic && !caller.DeclaringType.IsValueType && !caller.DeclaringType.HasAnyGenericParameters()
+            && selves.Length==1 && TrivialConstructorRecovery.SameType(selves[0].Type,caller.DeclaringType);
+        var self=selfUsable ? selves[0] : null;
         var count=0;
+        var deadReceivers=0;
         foreach(var call in caller.ControlFlowGraph.Instructions)
         {
-            if(!call.IsCall || call.NativeVirtualDispatch || call.Operands[0] is not MethodAnalysisContext target
+            // (BDSP fork 2026-12-02) a dead receiver the caller cannot supply as `this`: the native code passes whatever X0
+            // holds (Section_Root_Cover.sortPokeActionOrder tail-calls SortActionOrder.sort with calcActionPriority's result
+            // left in X0) to a callee proven not to read it. Pass exactly that - nothing (ldnull to a plain `call`, which
+            // does not null-check) - instead of the ill-typed leftover; no receiver is invented.
+            if(call.IsCall && !call.NativeVirtualDispatch && !call.NativeNullCheckedCall && call.Operands[0] is MethodAnalysisContext deadTarget
+                && !deadTarget.IsStatic && !deadTarget.IsVirtual && deadTarget.Name is not (".ctor" or ".cctor")
+                && deadTarget.DeclaringType is {IsValueType:false} deadOwner
+                && (call.OpCode==OpCode.Call ? 2 : 1) is var deadIndex && call.Operands.Count>deadIndex
+                && call.Operands[deadIndex] is LocalVariable leftover && !HoldsOnly(caller.ControlFlowGraph,leftover,deadOwner)
+                && !(self!=null && CompatibleOwner(caller.DeclaringType,deadOwner)) && receiverUnused(deadTarget))
+            {
+                call.SetOperand(deadIndex,new Immediate(0));
+                count++;
+                deadReceivers++;
+                continue;
+            }
+            if(self==null || !call.IsCall || call.NativeVirtualDispatch || call.Operands[0] is not MethodAnalysisContext target
                 || target.IsStatic || target.IsVirtual || target.Name is ".ctor" or ".cctor"
                 || target.DeclaringType is not {} owner || !CompatibleOwner(caller.DeclaringType,owner))continue;
             if(!TrivialConstructorRecovery.SameType(owner,caller.DeclaringType)
@@ -109,6 +156,8 @@ public static class UnusedInstanceReceiverRecovery
             if(!caller.Locals.Contains(self))caller.Locals.Add(self);
             count++;
         }
+        // the leftover the receiver slot kept alive (a coalesced copy of other values) is dead now
+        if(deadReceivers>0)DeadCodeEliminator.Run(caller);
         return count;
     }
 }
