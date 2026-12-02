@@ -55,6 +55,16 @@ public static class BitCastValueRecovery
                 move.OpCode = OpCode.Call;
                 move.SetOperands(toDouble, target, bits);
             }
+            else if (Find(app, "Int32BitsToSingle", "System.Int32") is { } toSingleBits)
+            {
+                // (gap-calls r4) BitConverter.Int32BitsToSingle: injected into the dumped corlib's BitConverter (InjectPlayerCorlibMembers),
+                // bound by graft against the player's own corlib, where it exists - no allocation
+                var bits = Temp("bits", types.SystemInt32Type);
+                block.Instructions.Insert(at, new Instruction(nextIndex++, OpCode.NumericConvert, bits, types.SystemInt32Type, types.SystemInt64Type, source)
+                    { NativeIntegerSourceView = true });
+                move.OpCode = OpCode.Call;
+                move.SetOperands(toSingleBits, target, bits);
+            }
             else
             {
                 if (Find(app, "GetBytes", "System.Int32") is not { } getBytes || Find(app, "ToSingle", "System.Byte[]") is not { } toSingle) continue;
@@ -74,6 +84,25 @@ public static class BitCastValueRecovery
             foreach (var block in graph.Blocks)
                 block.CalculateBlockType();
         return count;
+    }
+
+    // (gap-calls r4) the bit-cast members the player's corlib (modern .NET / Unity 7's class libraries) has and the dumped Mono 2019
+    // corlib lacks, injected into its System.BitConverter before the assemblies are built so the generated code can reference them;
+    // graft binds them by name against the player's corlib. Called from AsmResolverDllOutputFormatIlRecovery.BuildAssemblies.
+    public static void InjectPlayerCorlibMembers(ApplicationAnalysisContext app)
+    {
+        var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
+        if (type == null) return;
+        var types = app.SystemTypes;
+        void Inject(string name, TypeAnalysisContext result, TypeAnalysisContext parameter)
+        {
+            if (type.Methods.Any(m => m.Name == name && m.Parameters.Count == 1)) return;
+            type.Methods.Add(new InjectedMethodAnalysisContext(type, name, result,
+                System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static | System.Reflection.MethodAttributes.HideBySig,
+                [parameter], ["value"]));
+        }
+        Inject("Int32BitsToSingle", types.SystemSingleType, types.SystemInt32Type);
+        Inject("SingleToInt32Bits", types.SystemInt32Type, types.SystemSingleType);
     }
 
     private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, string name, string firstParameter)

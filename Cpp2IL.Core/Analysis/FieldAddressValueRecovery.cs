@@ -121,6 +121,10 @@ public static class FieldAddressValueRecovery
                 add.NativeArithmeticSize = 0;
             }
             foreach (var local in setMembers) local.Type = byref;
+            foreach (var access in graph.Instructions.Where(i => i.OpCode == OpCode.Move))
+                for (var slot = 0; slot < 2 && slot < access.Operands.Count; slot++)
+                    if (PrimitiveValueField(access.Operands[slot], setMembers, fieldType) && access.Operands[slot] is FieldReference viaValue)
+                        access.SetOperand(slot, new MemoryOperand(viaValue.Local));
             foreach (var box in graph.Instructions)
                 if (box is { OpCode: OpCode.Box, Operands: [_, _, LocalVariable boxedFrom] } && setMembers.Contains(boxedFrom))
                     box.SetOperand(2, new MemoryOperand(boxedFrom));
@@ -242,6 +246,16 @@ public static class FieldAddressValueRecovery
         return found == null ? null : new FieldReference(found, root, (int)offset);
     }
 
+    // `member.m_value` (the primitive's own instance field at offset 0) on a member of the set, for a field of that primitive
+    private static bool PrimitiveValueField(IOperand operand, HashSet<LocalVariable> set, TypeAnalysisContext fieldType)
+    {
+        var storage = fieldType.IsEnumType ? fieldType.EnumUnderlyingType ?? fieldType : fieldType;
+        return operand is FieldReference { Parent: null, Offset: 0 } f && set.Contains(f.Local) && !f.Field.IsStatic
+               && TypeSizes.IsScalarValueType(storage) && f.Field.DeclaringType is { } owner
+               && (TrivialConstructorRecovery.SameType(owner, storage) || TrivialConstructorRecovery.SameType(owner, fieldType))
+               && TrivialConstructorRecovery.SameType(f.Field.FieldType.IsEnumType ? f.Field.FieldType.EnumUnderlyingType ?? f.Field.FieldType : f.Field.FieldType, storage);
+    }
+
     private static bool UsesAllowed(Instruction instruction, HashSet<LocalVariable> set, long size, MethodAnalysisContext method, TypeAnalysisContext fieldType)
     {
         for (var slot = 0; slot < instruction.Operands.Count; slot++)
@@ -263,6 +277,9 @@ public static class FieldAddressValueRecovery
             // [member] full-width load or store
             if (instruction.OpCode == OpCode.Move && operand is MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }
                 && (slot == 1 ? instruction.NativeReadSize : instruction.NativeWriteSize) is var width && (width == size || width == 0 && size == 8)) continue;
+            // (gap-calls r4) a load/store through the address that typing read as the primitive's own value field (`p.m_value = 0` for
+            // `str wzr, [x20]` with p = this + 0x3C typed ref int: MainModule.setup_comm_*): the full-width access through the ref
+            if (instruction.OpCode == OpCode.Move && PrimitiveValueField(operand, set, fieldType)) continue;
             // the receiver of an instance method of the field's own value type (struct calls take `ref this`: ldflda; call),
             // or a ref/in argument of exactly that type
             // (BDSP fork) a reference-typed field passed to a `ref T` parameter too (Mem.Del<Action<T>>(ref _onUpdate))

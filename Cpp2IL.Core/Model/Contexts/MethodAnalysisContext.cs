@@ -712,6 +712,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SignedConstantDivisionRecovery.Run(this);
         FrameworkInternalStaticRecovery.Run(this);
         StaleCallArgumentTrim.Run(this);
+        // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
+        StructReturnSlotSplit.Run(this);
         ConstantAddressLocalPropagation.Run(this);
         HiddenBufferReturnRecovery.Run(this);
         LocalVariables.RemoveUnused(this);
