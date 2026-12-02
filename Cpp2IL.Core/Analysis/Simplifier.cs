@@ -281,10 +281,10 @@ public static class Simplifier
             IOperand replacement, bool stopAtJoins, int replacementReadSize = 0)
         {
             var visited = new HashSet<Block>();
-            var remaining = new Stack<(Block, int)>(_graph.Blocks.Count);
+            var remaining = new Stack<(Block, int)>(); // (BDSP 2026-12-02) not sized to the graph: these walks run per copy and mostly stop early
 
 #if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
+            // (BDSP 2026-12-02) no EnsureCapacity(blocks) per walk: O(blocks) per copy
 #endif
 
             visited.Add(startBlock);
@@ -383,10 +383,10 @@ public static class Simplifier
         private bool IsLocalUsedAfterInstruction(Block startBlock, int startIndex, LocalVariable local, out bool usedByMemory)
         {
             var visited = new HashSet<Block>();
-            var remaining = new Stack<(Block, int)>(_graph.Blocks.Count);
+            var remaining = new Stack<(Block, int)>(); // (BDSP 2026-12-02) not sized to the graph: these walks run per copy and mostly stop early
 
 #if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
+            // (BDSP 2026-12-02) no EnsureCapacity(blocks) per walk: O(blocks) per copy
 #endif
 
             visited.Add(startBlock);
