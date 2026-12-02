@@ -602,6 +602,7 @@ internal static class Program
 
     public static int Main(string[] args)
     {
+        Cpp2IL.Core.Utils.StageClock.Start();
         Console.WriteLine("===Cpp2IL by Samboy063===");
         Console.WriteLine("A Tool to Reverse Unity's \"il2cpp\" Build Process.");
         Console.WriteLine($"Version {Cpp2IlVersionString}\n");
