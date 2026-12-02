@@ -14,7 +14,21 @@ public static class InlineClassTestRecovery
     public static int Run(MethodAnalysisContext method)
         => method.AppContext.InstructionSet is NewArmV8InstructionSet
             && RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
-            && method.AppContext.Binary.PointerSizeBytes==8 ? Recover(method):0;
+            && method.AppContext.Binary.PointerSizeBytes==8 ? Rounds(method):0;
+
+    // (gap-eh round 5) a type switch's `is` test shares its class/depth loads with the `as` select in the case it enters: the
+    // outer kernel is free only once the inner one is gone (later in block order) - go again while a round recovers something
+    private static int Rounds(MethodAnalysisContext method)
+    {
+        var total=0;
+        for(var round=0;round<4;round++)
+        {
+            var count=Recover(method);
+            total+=count;
+            if(count==0)break;
+        }
+        return total;
+    }
 
     public static int Recover(MethodAnalysisContext method)
     {
@@ -50,7 +64,7 @@ public static class InlineClassTestRecovery
             var instructions=slice.Concat(match.Ancestor.Instructions).ToArray();
             if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernelOf(instructions,shared:true)
                 || match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi)
-                || match.Failure.Instructions.Any(i=>i.OpCode==OpCode.Phi)){Trace(method,depth,"impure kernel or phi");continue;}
+                || match.Failure.Instructions.Any(i=>i.OpCode==OpCode.Phi)){Trace(method,depth,"impure kernel or phi: "+string.Join("; ",instructions.Where(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.ShiftLeft or OpCode.CheckLess or OpCode.CheckGreaterOrEqual or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.Not or OpCode.ConditionalJump)).Take(2))+" loads "+string.Join(",",instructions.Where(i=>i.OpCode==OpCode.Move && i.Operands.Count==2 && i.Operands[1] is MemoryOperand).Select(i=>((MemoryOperand)i.Operands[1]).Addend.ToString("X")+"/"+i.NativeReadSize))+" succphi "+match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi));continue;}
             var defined=instructions.Select(i=>i.Destination).OfType<LocalVariable>().ToArray();
             // (BDSP fork) the object's klass pointer (k = [source], 8 bytes) may be shared with a later sealed-type test
             // (k == typeof(X)): that one load stays in place for it; the rest of the kernel goes
@@ -204,9 +218,11 @@ public static class InlineClassTestRecovery
     internal static bool PureKernelOf(Instruction[] instructions,bool shared=false)
     {
         if(instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add
-                or OpCode.ShiftLeft or OpCode.CheckLess or OpCode.CheckGreaterOrEqual
+                or OpCode.ShiftLeft or OpCode.CheckLess or OpCode.CheckGreaterOrEqual or OpCode.NumericConvert
                 or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.Not or OpCode.ConditionalJump)
-                || i.Destination is MemoryOperand or FieldReference)
+                || i.Destination is MemoryOperand or FieldReference
+                || i is {OpCode:OpCode.NumericConvert} && !(i.Operands is [LocalVariable,TypeAnalysisContext to,TypeAnalysisContext from,LocalVariable]
+                    && InlineClassCastRecovery.IntegerWidth(to)>=4 && InlineClassCastRecovery.IntegerWidth(from)>=4))
             || instructions.Any(i=>i.Operands.Any(o=>o is not
                 (LocalVariable or Immediate or TypeAnalysisContext or MemoryOperand or Block)
                 || o is MemoryOperand && i.OpCode!=OpCode.Move)))return false;
@@ -215,7 +231,7 @@ public static class InlineClassTestRecovery
         var klassLoads=loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0 && i.NativeReadSize==8);
         var depthLoads=loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==RuntimeMetadataLayout.HierarchyDepth && i.NativeReadSize==1);
         return loads.All(i=>i.Operands[1] is MemoryOperand {Index:null,Scale:0})
-            && (shared ? klassLoads<=1 && depthLoads>=1 && depthLoads<=2 && depthLoads>=klassLoads && loads.Length==klassLoads+depthLoads+2
+            && (shared ? klassLoads<=1 && depthLoads<=2 && depthLoads>=klassLoads && loads.Length==klassLoads+depthLoads+2
                 : loads.Length==5 && klassLoads==1 && depthLoads==2)
             && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0xC8 && i.NativeReadSize==8)==1
             && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==-8 && i.NativeReadSize==8)==1;

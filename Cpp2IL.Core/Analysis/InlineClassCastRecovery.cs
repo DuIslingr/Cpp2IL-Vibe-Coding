@@ -348,6 +348,13 @@ public static class InlineClassCastRecovery
         return ret is [{ OpCode: OpCode.Return, Operands: [LocalVariable returned] }] && ReferenceEquals(returned, r) ? c.Value : null;
     }
 
+    internal static int IntegerWidth(TypeAnalysisContext type) => type.FullName switch
+    {
+        "System.Int32" or "System.UInt32" => 4,
+        "System.Int64" or "System.UInt64" => 8,
+        _ => 0
+    };
+
     [System.ThreadStatic] internal static int MissLine;
     [System.ThreadStatic] internal static string? MissDetail;
     public static Match? TryMatch(Block depth, IReadOnlyDictionary<LocalVariable, Instruction> defs)
@@ -372,6 +379,16 @@ public static class InlineClassCastRecovery
                 return definition;
             }
             { MissLine = 355; return null; }
+        }
+        // (gap-eh round 5) `add x8, x8, w11, uxtw #3`: the byte depth reaches the shift through integer narrowing/widening
+        // copies (NumericConvert); a value 0..255 is the same in every integer width
+        IOperand Widened(IOperand value)
+        {
+            for (var n = 0; n < 4 && value is LocalVariable local && defs.TryGetValue(local, out var convert)
+                 && convert is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, var source] }
+                 && IntegerWidth(to) >= 4 && IntegerWidth(from) >= 4; n++)
+                value = source;
+            return value;
         }
         TypeAnalysisContext? Class(IOperand value) => value switch
         {
@@ -425,11 +442,11 @@ public static class InlineClassCastRecovery
             || !ReferenceEquals(Resolve(tableClass),Resolve(sourceClass))) { MissLine = 398; return null; }
         if (!defs.TryGetValue(index,out var shift)
             || shift is not { OpCode: OpCode.ShiftLeft, Operands: [_, var targetDepth, Immediate { Value: 3 }] }
-            || Resolve(targetDepth) is not MemoryOperand { Addend: var shiftedDepth, Index: null, Scale: 0, Base: { } shiftedClass }
+            || Resolve(Widened(targetDepth)) is not MemoryOperand { Addend: var shiftedDepth, Index: null, Scale: 0, Base: { } shiftedClass }
             || shiftedDepth != RuntimeMetadataLayout.HierarchyDepth
             || !ReferenceEquals(Class(shiftedClass) ?? Class(Resolve(shiftedClass)),target)) { MissLine = 403; return null; }
         // Never classify a lookup with calls/stores/custom effects as an inline type test.
-        if (ancestor.Instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.Subtract
+        if (ancestor.Instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.NumericConvert
             or OpCode.ShiftLeft or OpCode.Xor or OpCode.And or OpCode.Or or OpCode.Not
             or OpCode.CheckEqual or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckNotEqual
             or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual or OpCode.ConditionalJump))) { MissLine = 408; return null; }

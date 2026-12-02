@@ -182,8 +182,11 @@ public static class SelectClassTestRecovery
         // (gap-eh round 4) or the depth failure runs a copy of what follows the join, with null in place of R
         // (NullSelectTailEquivalence): then it may as well go through the null arm and the join
         var duplicate = NullSelectTailEquivalence.Same(cfg, fail, join, result, [ancestor, nullArm, valueArm]);
-        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } filter && method.FullName.Contains(filter))
-            System.Console.Error.WriteLine($"selecttest {method.FullName} b{depth.ID}: duplicate={duplicate} miss L{NullSelectTailEquivalence.MissLine}");
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } filter && method.FullName.Contains(filter);
+        void Trace(string why)
+        {
+            if (trace) System.Console.Error.WriteLine($"selecttest {method.FullName} b{depth.ID}: duplicate={duplicate} miss L{NullSelectTailEquivalence.MissLine}: {why}");
+        }
         var writes = cfg.Instructions.Count(i => ReferenceEquals(i.Destination, result));
         if (duplicate) writes -= fail.Instructions.Count(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable d, Immediate { Value: 0 }] }
             && ReferenceEquals(d, result));
@@ -196,7 +199,12 @@ public static class SelectClassTestRecovery
             && !depth.Instructions.Concat(ancestor.Instructions).Any(i => i.Operands.Skip(1).Any(o => Uses(o, result)))
             && DominatingReferenceGuardProof.NonNullEdge(cfg, source, guard, depth, Defs(cfg)))
         { guardCopy = copy; writes--; }
-        if (writes != 2) return false;
+        if (writes != 2)
+        {
+            Trace($"writes {writes}: " + string.Join("; ", cfg.Blocks.SelectMany(b => b.Instructions.Where(i => ReferenceEquals(i.Destination, result))
+                .Select(i => "b" + b.ID + " " + i)).Take(6)));
+            return false;
+        }
 
         // tentatively: the depth failure to the null arm, then the ordinary kernel must match with that arm as its failure
         Retarget(depth, fail, nullArm);
@@ -206,7 +214,12 @@ public static class SelectClassTestRecovery
                  && ReferenceEquals(match.Success, valueArm)
                  && ReferenceEquals(Resolve(val.value, defs), Resolve(match.Object, defs))
                  && (duplicate ? Retype(cfg, result, match.Target, guardCopy) : Commit(method, cfg, defs, match, depth, ancestor, fail, join, result));
-        if (!ok) Retarget(depth, nullArm, fail);
+        if (!ok)
+        {
+            Retarget(depth, nullArm, fail);
+            Trace(match == null ? "no kernel L" + InlineClassCastRecovery.MissLine : $"match failure b{match.Failure.ID} ancestor b{match.Ancestor.ID} success b{match.Success.ID} object {match.Object}");
+        }
+        else Trace("ok");
         return ok;
     }
 
