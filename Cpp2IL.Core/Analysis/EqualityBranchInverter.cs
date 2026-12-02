@@ -41,15 +41,17 @@ public static class EqualityBranchInverter
                 || taken == cfg.ExitBlock || fallenThrough == cfg.ExitBlock)
                 continue;
 
-            if (!ShouldFlip(taken, fallenThrough, block))
-                continue;
-
             // must be 2 appearances (definition, and this branch we're looking at), so we don't change anything which has side effects
             if (Appearances(appearances, condition) != 2
                 || !definitions.TryGetValue(condition, out var definition)
                 || !definition.IsCall
                 || definition.Operands[0] is not MethodAnalysisContext called
                 || InverseOperator(called) is not { } inverse)
+                continue;
+
+            // (BDSP 2026-12-02) after the cheap operator test (both are pure): two reachability walks per conditional branch
+            // were quadratic on methods with a thousand bounds checks
+            if (!ShouldFlip(taken, fallenThrough, block))
                 continue;
 
             definition.SetOperand(0, inverse);

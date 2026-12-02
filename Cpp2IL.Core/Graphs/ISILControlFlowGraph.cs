@@ -357,7 +357,7 @@ public class ISILControlFlowGraph
                 case OpCode.Jump:
                 case OpCode.ConditionalJump:
                 case OpCode.IndirectJump:
-                    currentBlock.AddInstruction(instructions[i]);
+                    Place(currentBlock, instructions[i]);
 
                     if (!isLast)
                     {
@@ -395,7 +395,7 @@ public class ISILControlFlowGraph
                 case OpCode.Return:
                     var isReturn = instructions[i].OpCode == OpCode.Return;
 
-                    currentBlock.AddInstruction(instructions[i]);
+                    Place(currentBlock, instructions[i]);
 
                     if (!isLast)
                     {
@@ -414,7 +414,7 @@ public class ISILControlFlowGraph
                     break;
 
                 default:
-                    currentBlock.AddInstruction(instructions[i]);
+                    Place(currentBlock, instructions[i]);
                     if (isLast)
                     {
                         AddDirectedEdge(currentBlock, ExitBlock);
@@ -442,8 +442,26 @@ public class ISILControlFlowGraph
         foreach (var instruction in Blocks.SelectMany(block => block.Instructions))
         {
             if (instruction.Operands.Count > 0 && instruction.Operands[0] is Instruction target)
-                instruction.SetOperand(0, FindBlockByInstruction(target)!);
+                instruction.SetOperand(0, HomeOf(target)!);
         }
+        _homes = null;
+    }
+
+    // (BDSP 2026-12-02) Build's own instruction -> block index: FindBlockByInstruction scans every instruction, once per jump
+    // and once per branch target, which is quadratic on methods with thousands of blocks. Kept exact through block splits;
+    // if the input lists an instruction twice, Build falls back to the scan (FindBlockByInstruction's first match).
+    private Dictionary<Instruction, Block>? _homes = new(ReferenceEqualityComparer.Instance);
+
+    private void Place(Block block, Instruction instruction)
+    {
+        block.AddInstruction(instruction);
+        if (_homes != null && !_homes.TryAdd(instruction, block)) _homes = null;
+    }
+
+    private Block? HomeOf(Instruction? instruction)
+    {
+        if (_homes == null) return FindBlockByInstruction(instruction);
+        return instruction != null && _homes.TryGetValue(instruction, out var block) ? block : null;
     }
 
     private void FixBlock(Block block, bool removeJmp = false)
@@ -455,7 +473,7 @@ public class ISILControlFlowGraph
 
         var targetInstruction = jump.Operands[0] as Instruction;
 
-        var destination = FindBlockByInstruction(targetInstruction);
+        var destination = HomeOf(targetInstruction);
 
         if (destination == null)
         {
@@ -473,7 +491,10 @@ public class ISILControlFlowGraph
         block.Dirty = false;
 
         if (removeJmp)
+        {
             block.Instructions.Remove(jump);
+            if (_homes != null && !block.Instructions.Contains(jump)) _homes.Remove(jump);
+        }
     }
 
     public Block? FindBlockByInstruction(Instruction? instruction)
@@ -517,6 +538,8 @@ public class ISILControlFlowGraph
 
         // Add those to the newNode
         newBlock.Instructions.AddRange(instructions);
+        if (_homes != null)
+            foreach (var moved in instructions) _homes[moved] = newBlock;
         // Transfer control flow
         newBlock.BlockType = target.BlockType;
         target.BlockType = BlockType.Fall;
