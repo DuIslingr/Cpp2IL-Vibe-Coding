@@ -292,8 +292,11 @@ public static class MetadataResolver
                 if (local.Type is CheckedUnboxRecovery.UnboxedReference && TypeSizes.IsScalarValueType(owner)) continue;
                 var nativeWidth=i==0 ? instruction.NativeWriteSize : i==1 ? instruction.NativeReadSize : 0;
                 // (BDSP fork) the full width at offset 0 through a ref is the whole referent (ldobj), not its first field
-                if (staticOwner == null && local.Type is ByRefTypeAnalysisContext && memory.Addend == 0 && nativeWidth > 16
-                    && owner.IsValueType && !owner.IsEnumType && TypeSizes.UnboxedSize(owner, 8) == nativeWidth) continue;
+                // (also a small struct of several fields read whole: `ldr w0, [x8]` of a Color32 through a select of two static
+                // field addresses, BoxItem.SetSearch)
+                if (staticOwner == null && local.Type is ByRefTypeAnalysisContext && memory.Addend == 0 && nativeWidth > 0
+                    && owner.IsValueType && !owner.IsEnumType && !TypeSizes.IsScalarValueType(owner) && TypeSizes.UnboxedSize(owner, 8) == nativeWidth
+                    && (nativeWidth > 16 || owner.Fields.Count(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0) > 1)) continue;
                 if (staticOwner == null && owner is GenericParameterTypeAnalysisContext parameter)
                 {
                     if (instruction.OpCode == OpCode.Move
