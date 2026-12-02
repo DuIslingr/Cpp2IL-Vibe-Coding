@@ -404,6 +404,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
         SelectedStackAddressMerge.Run(this); _prof?.Mark();
+        HeapFieldStackCopy.Run(this); _prof?.Mark();
         InlineBoxedHfaRecovery.Run(this); _prof?.Mark();
         NativeNullableConstructorRecovery.PrepareStackReceivers(this); _prof?.Mark();
         NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
