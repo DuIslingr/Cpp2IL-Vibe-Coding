@@ -655,6 +655,9 @@ public static class IlGenerator
                 // (DOTweenAnimationExtensions.IsSameOrSubclassOf<T>, UnmanagedMemoryManager.ReadObject<T>). Refuse.
                 if (testedType is GenericParameterTypeAnalysisContext possiblyValue
                     && (possiblyValue.Attributes & System.Reflection.GenericParameterAttributes.ReferenceTypeConstraint) == 0
+                    // `where T : SomeClass` makes T a reference type too
+                    && !possiblyValue.ConstraintTypes.Any(c => c is { IsValueType: false, IsInterface: false }
+                        && c.FullName is not ("System.ValueType" or "System.Enum" or "System.Object"))
                     && instruction.Operands[0] is LocalVariable { Type: { } isInstResult }
                     && TrivialConstructorRecovery.SameType(isInstResult, testedType))
                     throw new DecompilerException("isinst of a generic parameter that may be a struct, kept as that parameter");

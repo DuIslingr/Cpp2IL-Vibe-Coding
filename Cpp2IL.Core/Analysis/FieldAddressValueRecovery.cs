@@ -125,22 +125,70 @@ public static class FieldAddressValueRecovery
             && (x is LocalVariable a && ReferenceEquals(a, root) && y is Immediate { Value: 0 }
                 || y is LocalVariable b && ReferenceEquals(b, root) && x is Immediate { Value: 0 }));
 
+    // (BDSP fork) the root cannot be null at the add: it is `this` or a new object (through single-definition copies), or an
+    // instruction that dereferences it (a field/memory access, Length, an instance call on it) runs before the add on every
+    // path - earlier in the add's block or in a block dominating it
     private static bool NonNullAt(LocalVariable root, Instruction add, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph,
         Dictionary<LocalVariable, List<Instruction>> defs)
     {
-        if (root.IsThis) return true;
-        if (defs.TryGetValue(root, out var rootDefs) && rootDefs is [{ OpCode: OpCode.Newobj }]) return true;
+        var aliases = new HashSet<LocalVariable> { root };
+        for (var origin = root; ;)
+        {
+            if (origin.IsThis) return true;
+            if (!defs.TryGetValue(origin, out var originDefs) || originDefs.Count != 1) break;
+            if (originDefs[0].OpCode == OpCode.Newobj) return true;
+            if (originDefs[0] is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] } || !aliases.Add(source)) break;
+            origin = source;
+        }
         var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(add));
         if (home == null) return false;
-        static bool Dereferences(IOperand o, LocalVariable r) => o is FieldReference { Parent: null } f && ReferenceEquals(f.Local, r)
-            || o is MemoryOperand { Base: LocalVariable b } && ReferenceEquals(b, r) || o is ArrayLength l && ReferenceEquals(l.Array, r);
+        bool Dereferences(IOperand o) => o is FieldReference { Parent: null } f && aliases.Contains(f.Local)
+            || o is MemoryOperand { Base: LocalVariable b } && aliases.Contains(b) || o is ArrayLength l && l.Array is LocalVariable a && aliases.Contains(a);
+        bool DereferencingInstruction(Instruction instruction) => instruction.Operands.Any(Dereferences)
+            || instruction is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { IsStatic: false }, ..] } call
+                && call.Operands.Skip(call.OpCode == OpCode.CallVoid ? 1 : 2).FirstOrDefault() is LocalVariable receiver && aliases.Contains(receiver);
         foreach (var instruction in home.Instructions)
         {
-            if (ReferenceEquals(instruction, add)) return false;
-            if (instruction.Operands.Any(o => Dereferences(o, root))
-                || instruction is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { IsStatic: false }, ..] } call
-                    && call.Operands.Skip(call.OpCode == OpCode.CallVoid ? 1 : 2).FirstOrDefault() is LocalVariable receiver && ReferenceEquals(receiver, root))
-                return true;
+            if (ReferenceEquals(instruction, add)) break;
+            if (DereferencingInstruction(instruction)) return true;
+        }
+        var dominance = new Cpp2IL.Core.Graphs.DominatorInfo(graph);
+        if (graph.Blocks.Any(b => !ReferenceEquals(b, home) && dominance.Dominates(b, home) && b.Instructions.Any(DereferencingInstruction)))
+            return true;
+        // or the add sits behind the non-null edge of the method's own test (`if (r == null) goto out; p = r + 0x18`)
+        foreach (var test in graph.Blocks)
+        {
+            if (test.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [var targetOperand, LocalVariable condition] }
+                || test.Successors.Count != 2) continue;
+            var target = targetOperand as Cpp2IL.Core.Graphs.Block
+                ?? test.Successors.FirstOrDefault(b => targetOperand is Instruction t && b.Instructions.FirstOrDefault() == t);
+            if (target == null || !test.Successors.Contains(target)) continue;
+            var fallthrough = test.Successors.First(b => !ReferenceEquals(b, target));
+            // takenMeansNull: the jump is taken exactly when the root is null
+            bool? takenMeansNull = null;
+            var current = condition;
+            for (var depth = 0; depth < 4 && takenMeansNull == null; depth++)
+            {
+                var definition = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, current));
+                if (definition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var x, var y] }
+                    && (x is LocalVariable xl && aliases.Contains(xl) && y is Immediate { Value: 0 } || y is LocalVariable yl && aliases.Contains(yl) && x is Immediate { Value: 0 }))
+                    takenMeansNull = definition.OpCode == OpCode.CheckEqual;
+                else if (definition is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] })
+                {
+                    var innerAnswer = (bool?)null;
+                    current = inner;
+                    var innerDefinition = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, current));
+                    if (innerDefinition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var c] }
+                        && (a is LocalVariable al && aliases.Contains(al) && c is Immediate { Value: 0 } || c is LocalVariable cl && aliases.Contains(cl) && a is Immediate { Value: 0 }))
+                        innerAnswer = innerDefinition.OpCode != OpCode.CheckEqual;
+                    takenMeansNull = innerAnswer;
+                    break;
+                }
+                else break;
+            }
+            if (takenMeansNull == null) continue;
+            var nonNull = takenMeansNull.Value ? fallthrough : target;
+            if (nonNull.Predecessors.Count == 1 && (ReferenceEquals(nonNull, home) || dominance.Dominates(nonNull, home))) return true;
         }
         return false;
     }
