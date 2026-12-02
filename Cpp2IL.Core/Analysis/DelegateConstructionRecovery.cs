@@ -16,7 +16,7 @@ public static class DelegateConstructionRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
-        var count = 0;
+        var count = 0; var virtualSlots = 0;
         foreach (var block in graph.Blocks.ToList())
         foreach (var allocation in block.Instructions.ToArray())
         {
@@ -27,7 +27,7 @@ public static class DelegateConstructionRecovery
             if (constructor == null) continue;
             // the straight path after the allocation: this block, then single-successor / single-predecessor blocks
             var stores = new List<(Block Block, Instruction Store, string Field)>();
-            IOperand? target = null; RuntimeMethodInfoAnalysisContext? function = null;
+            IOperand? target = null; RuntimeMethodInfoAnalysisContext? function = null; LocalVariable? slotMethod = null;
             var current = block; var index = block.Instructions.IndexOf(allocation) + 1; var ok = true; var done = false;
             for (var hops = 0; hops < 4 && !done && ok; hops++)
             {
@@ -38,7 +38,7 @@ public static class DelegateConstructionRecovery
                         && name is "method" or "method_ptr" or "m_target")
                     {
                         stores.Add((current, i, name));
-                        if (name == "method") function = value as RuntimeMethodInfoAnalysisContext;
+                        if (name == "method") { function = value as RuntimeMethodInfoAnalysisContext; slotMethod = value as LocalVariable; }
                         if (name == "m_target") target = value;
                         if (stores.Count == 3) { done = true; break; }
                         continue;
@@ -49,7 +49,13 @@ public static class DelegateConstructionRecovery
                 if (current.Successors is not [var next] || next.Predecessors.Count != 1) { ok = false; break; }
                 current = next; index = 0;
             }
-            if (!ok || !done || function == null || target == null || stores.Select(s => s.Field).Distinct().Count() != 3) continue;
+            // (BDSP gap-classmeta) the MethodInfo read from a vtable slot of the target's class (a virtual method: `new D(obj.M)`
+            // with M virtual): the (object, IntPtr) constructor call with that pointer, which VirtualDelegateRecovery (run again
+            // below) turns into ldvirtftn when it proves the slot - otherwise the raw class read stays and the body is refused
+            var slotPointer = function == null && slotMethod is { Type.FullName: "System.IntPtr" }
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, slotMethod)).ToList() is [{ OpCode: OpCode.Move, NativeReadSize: 8,
+                    Operands: [_, MemoryOperand { Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext }, Index: null }] }];
+            if (!ok || !done || function == null && !slotPointer || target == null || stores.Select(s => s.Field).Distinct().Count() != 3) continue;
             // the target must exist at the allocation
             if (target is LocalVariable t && !t.IsThis && !method.ParameterLocals.Contains(t))
             {
@@ -59,12 +65,14 @@ public static class DelegateConstructionRecovery
             }
             else if (target is not (LocalVariable or Immediate { Value: 0 })) continue;
             var last = stores[^1];
-            var call = new Instruction(last.Store.Index, OpCode.CallVoid, constructor, created, target, function);
+            var call = new Instruction(last.Store.Index, OpCode.CallVoid, constructor, created, target, (IOperand?)function ?? slotMethod!);
+            if (function == null) virtualSlots++;
             last.Block.Instructions.Insert(last.Block.Instructions.IndexOf(last.Store) + 1, call);
             foreach (var (_, store, _) in stores) { store.OpCode = OpCode.Nop; store.SetOperands(); }
             count++;
         }
         if (count > 0) DeadCodeEliminator.Run(method);
+        if (virtualSlots > 0) VirtualDelegateRecovery.Run(method);
         return count;
     }
 

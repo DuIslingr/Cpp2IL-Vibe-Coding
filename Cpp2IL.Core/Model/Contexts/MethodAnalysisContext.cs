@@ -658,6 +658,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             MetadataResolver.ResolveFieldOffsets(this); _prof?.Mark();
             DeadCodeEliminator.Run(this); _prof?.Mark();
         }
+        // (BDSP gap-classmeta) static struct fields zeroed piecewise, static field addresses returned by ref
+        StaticFieldStorageRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();

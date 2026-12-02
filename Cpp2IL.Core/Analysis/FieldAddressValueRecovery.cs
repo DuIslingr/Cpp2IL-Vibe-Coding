@@ -40,6 +40,15 @@ public static class FieldAddressValueRecovery
         var cands = new Dictionary<Instruction, (FieldReference Field, FieldReference? Leaf)>();
         foreach (var add in graph.Instructions)
         {
+            // (BDSP gap-classmeta) an address inside Il2CppClass::static_fields: the static field starting exactly there (ldsflda).
+            // The storage pointer is one constant per class, so how often the local holding it is (re)loaded does not matter.
+            if (add is { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageType } storageLocal,
+                    Immediate { Value: >= 0 and <= int.MaxValue } staticOffset] })
+            {
+                if (StaticFieldStorageRecovery.FieldAt(storageType.OwnerType, storageLocal, staticOffset.Value) is { } staticField)
+                    cands[add] = (staticField, null);
+                continue;
+            }
             if (add is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable local, LocalVariable root, Immediate { Value: > 0 and <= int.MaxValue } offset] }
                 || root.Type is not { IsValueType: false } owner || owner is SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
                     or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext

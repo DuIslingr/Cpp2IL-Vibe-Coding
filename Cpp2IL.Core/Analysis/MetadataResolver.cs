@@ -962,8 +962,11 @@ public static class MetadataResolver
                 if (!method.IsVoid && (resolved.IsVoid || !TrivialConstructorRecovery.SameType(method.ReturnType, resolved.ReturnType))
                     || resolver == null
                     || resolver.ResolveForManaged(resolved).Any(o=>o is StackOffset)
-                    || resolved.Parameters.Any(p=>Arm64HfaLayout.Fields(p.ParameterType)!=null))
+                    || !FreshFloatLanes(method, instruction, resolved))
                     continue; // These ABI shapes require separate proven recovery.
+                // (BDSP gap-classmeta) HFA parameters (Image.set_color(Color) as `ldp s0, s1 ... br x2`): the br's operands are the
+                // same raw X0-X7/V0-V7 snapshot as a blr's, so RemapRawArguments assembles the struct from V lanes exactly as it does
+                // for the non-tail call - when FreshFloatLanes proves those lanes were written for it (see there)
                 var operands = new List<IOperand>{resolved};
                 if (!resolved.IsVoid)
                 {
@@ -1014,6 +1017,49 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    // (BDSP gap-classmeta) The raw V0-V7 operands of a call snapshot are SSA uses of the last WRITES of those registers, but a
+    // call before it clobbers them without defining them (only X0 is its result): after `c = img.get_color(); c.a = x;
+    // img.set_color(c)` (blr; mov v3, v8; br) V0-V2 would name values from before get_color. So the float lanes a tail call's
+    // HFA/float parameters take must each be written in the branch's own block after its last call; otherwise refuse.
+    private static bool FreshFloatLanes(MethodAnalysisContext method, Instruction jump, MethodAnalysisContext target)
+    {
+        var lanes = 0;
+        var hfa = false;
+        foreach (var parameter in target.Parameters)
+        {
+            if (Arm64HfaLayout.Fields(parameter.ParameterType) is { } fields) { lanes += fields.Length; hfa = true; }
+            else if (BaseCallingConventionResolver.IsFloatingPoint(parameter.ParameterType)) lanes++;
+        }
+        if (!hfa) return true;
+        if (lanes > 8 || jump.Operands.Count != 2 + 8 + 8) return false;
+        var block = method.ControlFlowGraph!.Blocks.FirstOrDefault(b => b.Instructions.Contains(jump));
+        if (block == null) return false;
+        for (var lane = 0; lane < lanes; lane++)
+        {
+            if (jump.Operands[2 + 8 + lane] is not LocalVariable value) return false;
+            // backwards from the branch through straight-line predecessors (a call ends its block until MergeCallBlocks): the
+            // lane's definition must come before any call does
+            var current = block;
+            var at = block.Instructions.IndexOf(jump);
+            var found = false;
+            for (var hops = 0; hops < 8 && !found; hops++)
+            {
+                for (var n = at - 1; n >= 0; n--)
+                {
+                    var i = current.Instructions[n];
+                    if (ReferenceEquals(i.Destination, value)) { found = true; break; }
+                    if (i.IsCall || i.OpCode is OpCode.IndirectCall) return false;
+                }
+                if (found) break;
+                if (current.Predecessors is not [var previous] || previous.Successors.Count != 1) return false;
+                current = previous;
+                at = current.Instructions.Count;
+            }
+            if (!found) return false;
+        }
+        return true;
     }
 
     internal sealed record LateFieldVirtualWitness(LocalVariable Receiver, LocalVariable Klass,

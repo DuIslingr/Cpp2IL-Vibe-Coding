@@ -25,7 +25,25 @@ public static class ClassInitFlagConstants
                     (uses.TryGetValue(l, out var list) ? list : uses[l] = []).Add(instruction);
         var loads = graph.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext }, Index: null }] })
             .ToDictionary(i => (LocalVariable)i.Operands[0], i => (((MemoryOperand)i.Operands[1]).Addend, i.NativeReadSize));
-        (long, int)? Origin(LocalVariable local) => loads.TryGetValue(local, out var o) ? o : null;
+        // (BDSP gap-classmeta) a phi of such loads has their origin too, through nested phis (a rotated loop re-reads the flag
+        // at its head and latch: phi(phi(load1, load2), load3)); operands that lead back into the web being checked are neutral
+        var phis = graph.Instructions.Where(i => i is { OpCode: OpCode.Phi, Operands: [LocalVariable, ..] })
+            .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        (long, int)? Origin(LocalVariable local) => OriginIn(local, new HashSet<LocalVariable>());
+        (long, int)? OriginIn(LocalVariable local, HashSet<LocalVariable> visiting)
+        {
+            if (loads.TryGetValue(local, out var o)) return o;
+            if (visiting.Count > 16 || !visiting.Add(local) || !phis.TryGetValue(local, out var phi)) return null;
+            (long, int)? found = null;
+            foreach (var operand in phi.Operands.Skip(1))
+            {
+                if (operand is not LocalVariable source) return null;
+                if (visiting.Contains(source)) continue;
+                if (OriginIn(source, visiting) is not { } inner || found != null && found != inner) return null;
+                found = inner;
+            }
+            return found;
+        }
         bool OnlyBits(LocalVariable value, long allowed, int depth)
         {
             if (depth > 8 || !uses.TryGetValue(value, out var list)) return true;   // unused
