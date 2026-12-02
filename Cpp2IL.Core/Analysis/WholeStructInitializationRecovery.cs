@@ -29,6 +29,7 @@ public static class WholeStructInitializationRecovery
         }
         var targets=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();
         var byValue=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();
+        var mergedByValue=new List<(Register Pointer,TypeAnalysisContext Type,Block Block,Instruction Call,List<(Block Predecessor,Register Slot)> Copies)>();
         foreach(var block in graph.Blocks)
         foreach(var call in block.Instructions)
         {
@@ -63,6 +64,10 @@ public static class WholeStructInitializationRecovery
                     if(value) byValue.Add((slot,type,block,call));
                     else targets.Add((slot,type,block,call));
                 }
+                // (gap-calls r6) a by-value copy whose paths were tail-merged into the call: each predecessor made its own
+                // copy and left its address in the register (X1 = &copy_a on one path, &copy_b on the other)
+                else if(value && operand is Register merged && TailMergedCopies(block,call,merged) is { } copies)
+                    mergedByValue.Add((merged,type,block,call,copies));
             }
             if(!callee.IsStatic && callee.DeclaringType is {IsValueType:true} receiver) AddTarget(0,receiver);
             for(var p=0;p<callee.Parameters.Count;p++)
@@ -128,7 +133,48 @@ public static class WholeStructInitializationRecovery
             changed |= ArgumentAggregateAssembly.Run(method,target.Block,target.Call,target.Storage,target.Type);
             changed |= TypeArgumentCopy(method,target.Block,target.Call,target.Storage,target.Type);
         }
+        // a tail-merged copy: proven (or assembled) at the end of every predecessor, then one value handed to the call
+        foreach(var (pointer,type,block,call,copies) in mergedByValue)
+        {
+            if(trace)System.Console.Error.WriteLine("Tail-merged by-value copy: "+call+" "+pointer+" <- "+string.Join(", ",copies.Select(c=>c.Predecessor.ID+":"+c.Slot)));
+            var position=-1;
+            for(var k=call.OpCode==OpCode.CallVoid?1:2;k<call.Operands.Count;k++)
+                if(call.Operands[k] is Register {Name:var operandName} && operandName==pointer.Name) {position=k;break;}
+            if(position<0 || !copies.All(c=>ArgumentAggregateAssembly.AssembleAtEnd(method,c.Predecessor,c.Slot,type))) continue;
+            var value=new Register(null,"merged_argument_"+method.UnderlyingPointer.ToString("X")+"_"+block.Instructions.IndexOf(call)+"_"+pointer.Name);
+            foreach(var (predecessor,slot) in copies)
+            {
+                var end=predecessor.Instructions.Count;
+                while(end>0 && predecessor.Instructions[end-1].OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) end--;
+                predecessor.Instructions.Insert(end,new Instruction(-1,OpCode.Move,value,slot));
+            }
+            call.SetOperand(position,value);
+            changed=true;
+        }
         return changed;
+    }
+
+    // the predecessors' own copies behind a call's by-value argument register: the call's block does not write the register,
+    // the stack or anything else before the call, and each of 2-4 predecessors leaves the address of a stack slot in it
+    private static List<(Block Predecessor,Register Slot)>? TailMergedCopies(Block block,Instruction call,Register pointer)
+    {
+        if(block.Predecessors.Count is < 2 or > 4) return null;
+        var index=block.Instructions.IndexOf(call);
+        for(var i=0;i<index;i++)
+        {
+            var instruction=block.Instructions[i];
+            if(instruction.IsCall || instruction.OpCode is OpCode.IndirectCall or OpCode.NotImplemented or OpCode.Invalid or OpCode.Interrupt) return null;
+            if(instruction.Destination is MemoryOperand || instruction.Destination is Register {Name:var written}
+                && (written==pointer.Name || written.StartsWith("stack_",System.StringComparison.Ordinal))) return null;
+        }
+        var copies=new List<(Block,Register)>();
+        foreach(var predecessor in block.Predecessors)
+        {
+            if(predecessor.Successors.Count!=1 || HiddenStructReturnRecovery.ResolveStackAddress(predecessor,predecessor.Instructions.Count,pointer) is not { } slot
+                || !Offset(slot,out _)) return null;
+            copies.Add((predecessor,slot));
+        }
+        return copies.Select(c=>c.Item2.Name).Distinct().Count()==copies.Count ? copies : null;
     }
 
     private static int LowerBound(List<(int Offset,int Order,Block Block,int Start)> positions,int offset)
