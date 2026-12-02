@@ -566,6 +566,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
         ArrayRecovery.Run(this);
+        // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
+        ArrayElementAddressValueRecovery.Run(this);
 
         LocalVariables.TypeAddressedLocals(this);
 
