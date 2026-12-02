@@ -364,10 +364,33 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
         PositionShiftLock.Exit();
     }
 
+    /// <summary>(BDSP 2026-12-02) Whether ReadNUint reads this reader's own stream (Il2CppBinary: when Reader is itself).</summary>
+    protected virtual bool NUintReadsOwnStream => true;
+
+    // (BDSP 2026-12-02) After the initial read, a pointer read straight from the in-memory buffer, without the position lock:
+    // the parallel method stage took that spin lock 14 million times (2 million waits). Same bytes, same endianness; only the
+    // stream position is left where it was (nothing reads relative to it once loading is done).
+    private bool TryReadNUintDirect(long offset, out ulong value)
+    {
+        value = 0;
+        if (!_hasFinishedInitialRead || _memoryStream == null || EnableReadableSizeInformation || !NUintReadsOwnStream
+            || !_memoryStream.TryGetBuffer(out var buffer)) return false;
+        var size = is32Bit ? 4 : 8;
+        if (offset < 0 || offset + size > buffer.Count) return false;
+        var bytes = buffer.AsSpan((int)offset, size);
+        value = is32Bit
+            ? IsBigEndian ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes) : System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes)
+            : IsBigEndian ? System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bytes) : System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+        return true;
+    }
+
     public ulong ReadNUintAtRawAddress(long offset)
     {
         if (offset > Length)
             throw new EndOfStreamException($"ReadNUintAtRawAddress: Offset 0x{offset:X} is beyond the end of the stream (length 0x{Length:X})");
+
+        if (TryReadNUintDirect(offset, out var direct))
+            return direct;
 
         GetLockOrThrow();
 
