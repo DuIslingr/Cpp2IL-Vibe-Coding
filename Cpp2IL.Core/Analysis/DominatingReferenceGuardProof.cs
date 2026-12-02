@@ -40,6 +40,60 @@ internal static class DominatingReferenceGuardProof
                 break;
             }
         }
+        return EveryPath(graph,source,consumer,defs);
+    }
+
+    // (BDSP gap-eh round 4) no single dominating guard, but every way in passes one: clang threads the non-null outcome of
+    // one test (`a = x as A`) straight into the next one's kernel (`b = x as B`) and keeps the null check only on the other
+    // way in. Greatest fixed point over the blocks reaching the consumer: a block is non-null on entry when each incoming
+    // edge is the non-null edge of a null test of source, or comes from a block that is non-null on entry (and does not write
+    // source); the entry block never is.
+    private static bool EveryPath(ISILControlFlowGraph graph,LocalVariable source,Block consumer,Dictionary<LocalVariable,Instruction> defs)
+    {
+        var writer=defs.TryGetValue(source,out var write)?graph.Blocks.FirstOrDefault(b=>b.Instructions.Contains(write)):null;
+        var region=new HashSet<Block>();var pending=new Queue<Block>();pending.Enqueue(consumer);
+        while(pending.TryDequeue(out var block))
+        {
+            if(!region.Add(block))continue;
+            if(region.Count>64 || ReferenceEquals(block,graph.EntryBlock))return false;
+            foreach(var p in block.Predecessors)
+                if(!NonNullEdge(graph,source,p,block,defs) && !ReferenceEquals(p,writer))pending.Enqueue(p);
+        }
+        var nonNull=region.ToDictionary(b=>b,b=>b.Predecessors.Count>0);
+        for(var changed=true;changed;)
+        {
+            changed=false;
+            foreach(var block in region)
+            {
+                if(!nonNull[block])continue;
+                if(block.Predecessors.All(p=>NonNullEdge(graph,source,p,block,defs)
+                       || !ReferenceEquals(p,writer) && nonNull.TryGetValue(p,out var known) && known))continue;
+                nonNull[block]=false;changed=true;
+            }
+        }
+        return nonNull[consumer];
+    }
+
+    private static bool NonNullEdge(ISILControlFlowGraph graph,LocalVariable source,Block guard,Block to,Dictionary<LocalVariable,Instruction> defs)
+    {
+        if(guard.Successors.Count!=2||guard.Successors.Distinct().Count()!=2
+            || guard.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump,Operands:[Block target,LocalVariable flag]}
+            || !guard.Successors.Contains(target))return false;
+        var inverted=false;var seen=new HashSet<LocalVariable>();var condition=flag;
+        while(seen.Count<8 && seen.Add(condition) && condition.Type?.FullName=="System.Boolean"
+              && defs.TryGetValue(condition,out var predicate) && guard.Instructions.Contains(predicate))
+        {
+            if(predicate is {OpCode:OpCode.Not,Operands:[_,LocalVariable previous]}){inverted=!inverted;condition=previous;continue;}
+            if(predicate is not {OpCode:OpCode.CheckEqual or OpCode.CheckNotEqual,Operands:[_,var a,var b]})return false;
+            if(!((ReferenceEquals(a,source)&&b is Immediate {Value:0})||(ReferenceEquals(b,source)&&a is Immediate {Value:0})))return false;
+            if(defs.TryGetValue(source,out var sourceWrite) && !ForwardNullCheckRecovery.DefinitionDominates(graph,sourceWrite,predicate))return false;
+            // nothing after the test writes source
+            var at=guard.Instructions.IndexOf(predicate);
+            if(guard.Instructions.Skip(at+1).Any(i=>ReferenceEquals(i.Destination,source)))return false;
+            var jumpsOnNull=(predicate.OpCode==OpCode.CheckEqual)!=inverted;
+            var nonnull=jumpsOnNull?guard.Successors.Single(b=>!ReferenceEquals(b,target)):target;
+            return ReferenceEquals(nonnull,to);
+        }
         return false;
     }
 }
