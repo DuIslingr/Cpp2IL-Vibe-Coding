@@ -48,7 +48,7 @@ public static class InlineClassTestRecovery
             var slice=Slice(depth,match.Ancestor,out var extras);
             if(slice==null){Trace(method,depth,"extras depend on the kernel");continue;}
             var instructions=slice.Concat(match.Ancestor.Instructions).ToArray();
-            if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernelOf(instructions)
+            if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernelOf(instructions,shared:true)
                 || match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi)
                 || match.Failure.Instructions.Any(i=>i.OpCode==OpCode.Phi)){Trace(method,depth,"impure kernel or phi");continue;}
             var defined=instructions.Select(i=>i.Destination).OfType<LocalVariable>().ToArray();
@@ -56,11 +56,23 @@ public static class InlineClassTestRecovery
             // (k == typeof(X)): that one load stays in place for it; the rest of the kernel goes
             var klassLoad=slice.FirstOrDefault(i=>i is {OpCode:OpCode.Move,NativeReadSize:8,
                 Operands:[LocalVariable,MemoryOperand {Addend:0,Index:null,Scale:0,Base:var klassBase}]} && ReferenceEquals(klassBase,source));
-            if(klassLoad!=null && cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions)
-                    .Any(i=>i.Operands.Any(o=>Contains(o,(LocalVariable)klassLoad.Destination!))))
+            // (gap-eh round 4) a type switch (`if (o is A) ... else if (o is B) ...`) loads o's class and its depth once for all
+            // the tests: that depth load stays too (with the class load) when a later test reads it
+            var depthLoad=klassLoad==null?null:slice.FirstOrDefault(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,
+                Operands:[LocalVariable,MemoryOperand {Addend:var depthAddend,Index:null,Scale:0,Base:var depthBase}]}
+                && depthAddend==RuntimeMetadataLayout.HierarchyDepth && ReferenceEquals(depthBase,klassLoad.Destination));
+            var keepDepth=depthLoad!=null && cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions)
+                .Any(i=>i.Operands.Any(o=>Contains(o,(LocalVariable)depthLoad.Destination!)));
+            if(klassLoad!=null && (keepDepth || cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions)
+                    .Any(i=>i.Operands.Any(o=>Contains(o,(LocalVariable)klassLoad.Destination!)))))
             {
                 defined=defined.Where(l=>!ReferenceEquals(l,klassLoad.Destination)).ToArray();
                 extras.Insert(0,klassLoad);
+                if(keepDepth)
+                {
+                    defined=defined.Where(l=>!ReferenceEquals(l,depthLoad!.Destination)).ToArray();
+                    extras.Insert(1,depthLoad!);
+                }
             }
             if(cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).Concat(extras).SelectMany(i=>i.Operands)
                 .Any(o=>defined.Any(l=>Contains(o,l))))
@@ -189,7 +201,7 @@ public static class InlineClassTestRecovery
     internal static bool PureKernel(InlineClassCastRecovery.Match match)
         => PureKernelOf(match.Depth.Instructions.Concat(match.Ancestor.Instructions).ToArray());
 
-    internal static bool PureKernelOf(Instruction[] instructions)
+    internal static bool PureKernelOf(Instruction[] instructions,bool shared=false)
     {
         if(instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add
                 or OpCode.ShiftLeft or OpCode.CheckLess or OpCode.CheckGreaterOrEqual
@@ -199,9 +211,12 @@ public static class InlineClassTestRecovery
                 (LocalVariable or Immediate or TypeAnalysisContext or MemoryOperand or Block)
                 || o is MemoryOperand && i.OpCode!=OpCode.Move)))return false;
         var loads=instructions.Where(i=>i.OpCode==OpCode.Move && i.Operands.Count==2 && i.Operands[1] is MemoryOperand).ToArray();
-        return loads.Length==5 && loads.All(i=>i.Operands[1] is MemoryOperand {Index:null,Scale:0})
-            && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0 && i.NativeReadSize==8)==1
-            && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==RuntimeMetadataLayout.HierarchyDepth && i.NativeReadSize==1)==2
+        // shared (a type switch): the object's class and depth may come from the first test's block (TryMatch resolved them)
+        var klassLoads=loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0 && i.NativeReadSize==8);
+        var depthLoads=loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==RuntimeMetadataLayout.HierarchyDepth && i.NativeReadSize==1);
+        return loads.All(i=>i.Operands[1] is MemoryOperand {Index:null,Scale:0})
+            && (shared ? klassLoads<=1 && depthLoads>=1 && depthLoads<=2 && depthLoads>=klassLoads && loads.Length==klassLoads+depthLoads+2
+                : loads.Length==5 && klassLoads==1 && depthLoads==2)
             && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0xC8 && i.NativeReadSize==8)==1
             && loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==-8 && i.NativeReadSize==8)==1;
     }

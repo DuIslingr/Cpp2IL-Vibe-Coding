@@ -209,6 +209,19 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         StageClock.Mark("prepare method bodies");
         FillAllMethodBodies(context);
         StageClock.Mark("method bodies");
+        // (diagnostic, CPP2IL_STAGE_DROP_ANALYSIS=1) how much of the live heap is per-method analysis leftovers
+        if (Environment.GetEnvironmentVariable("CPP2IL_STAGE_DROP_ANALYSIS") == "1")
+        {
+            foreach (var method in context.AllTypes.SelectMany(t => t.Methods))
+            {
+                method.Locals = [];
+                method.ParameterOperands = [];
+                method.ParameterLocals = [];
+                method.AnalysisWarnings = [];
+                method.NativeTryRegions = null;
+            }
+            StageClock.Mark("(diagnostic) analysis leftovers dropped");
+        }
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 

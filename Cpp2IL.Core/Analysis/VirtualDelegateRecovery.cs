@@ -185,10 +185,9 @@ public static class VirtualDelegateRecovery
     private static bool AddressEscapes(IOperand operand, params LocalVariable[] values)
         => operand switch
         {
-            // (BDSP gap-classmeta) the address of a field of the object a reference-typed local points to (ldflda for an
-            // Interlocked event accessor) does not alias the local itself
-            AddressOf { Target: FieldReference { Parent: null, Local: { Type: { IsValueType: false } } owner } field }
-                when values.Contains(owner) && !values.Any(v => !ReferenceEquals(v, owner) && Uses(field, v)) => false,
+            // (BDSP fork) &obj.field of a class instance does not expose the local holding obj (ref this.m_attrEffParam passed
+            // to a struct method: the receiver local itself cannot be rebound through it)
+            AddressOf { Target: FieldReference { Local: { Type.IsValueType: false } } } => false,
             AddressOf address => values.Any(v => Uses(address.Target, v)),
             MemoryOperand memory => memory.Base != null && AddressEscapes(memory.Base, values)
                 || memory.Index != null && AddressEscapes(memory.Index, values),
