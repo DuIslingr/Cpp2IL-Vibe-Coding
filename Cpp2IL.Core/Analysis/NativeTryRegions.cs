@@ -34,6 +34,11 @@ public static class NativeTryRegions
         public ulong Entry { get; init; }
         // where the exceptional edge lands: the catch block, or the representative pad when the pads rebuild handler state first
         public ulong HandlerEntry { get; init; }
+        // (2026-12-02) a handler of its own at one pad when separate regions share the catch code: the instruction that
+        // becomes [caught, jump CONT] (0: the catch block's begin_catch does)
+        public ulong HandlerVia { get; init; }
+        // the region this one is nested in (its try and handler inside that region's try), -1 for none
+        public int Parent { get; init; } = -1;
         // (2026-12-02) the protected instructions as [start, end) intervals when the region is a block set; null: [Start, End)
         public IReadOnlyList<(ulong Start, ulong End)>? Members { get; init; }
         public bool Contains(ulong address)
@@ -57,9 +62,29 @@ public static class NativeTryRegions
             => (catchAt, register, cont, begin) = (Catch, Register, Cont, Begin);
     }
 
+    // il2cpp's raise helpers: a call to one never returns (what follows it in the code is another block, often a pad)
+    private static HashSet<ulong> Raises(MethodAnalysisContext method)
+    {
+        var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        var raises = new HashSet<ulong> { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise, keys.il2cpp_codegen_raise_exception };
+        raises.Remove(0);
+        return raises;
+    }
+
     private static int? Gpr(Arm64Register r)
         => r is >= Arm64Register.X0 and <= Arm64Register.X30 ? r - Arm64Register.X0
             : r is >= Arm64Register.W0 and <= Arm64Register.W30 ? r - Arm64Register.W0 : null;
+
+    // straight-line work whose only effect is a caller-saved register (or the flags): no call, branch, store
+    private static bool Scratch(Arm64Instruction n)
+    {
+        if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+            or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ || n.MemIsPreIndexed
+            || n.Mnemonic.ToString().StartsWith("ST") || n.Mnemonic.ToString().StartsWith("LDP"))
+            return false;
+        if (n.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST or Arm64Mnemonic.FCMP) return true;
+        return Gpr(n.Op0Reg) is >= 0 and <= 17;
+    }
 
     // an instruction's text with pc-relative addresses made absolute (the same fix-up at two pads reads the same)
     private static string Canonical(Arm64Instruction n) => n.Mnemonic switch
@@ -196,43 +221,144 @@ public static class NativeTryRegions
 
         // regions: the call sites whose pads reach the same catch block. First as one contiguous native span (the original
         // shape); when that span mixes in other call sites or is entered at several points, as the dominator-closed block set
-        // (SpanRegion / DominatorRegion below)
-        var graph = new Lazy<NativeGraph>(() => new NativeGraph(insns, at, switches));
+        // (SpanRegion / DominatorRegion below), which may hold other regions nested whole (a try inside a try, the inner
+        // handler included), or split into separately entered clusters that share the catch code (clang merges identical
+        // handlers: two foreach loops disposing the same enumerator slot). Regions are formed in rounds: one whose nested
+        // regions are not formed yet waits for them, and every formed region adds its exceptional edge (try entry -> handler
+        // path -> continuation) to the native graph the next round works on.
         bool Throws(Arm64Instruction n) => n.Mnemonic == Arm64Mnemonic.BLR
             || n.Mnemonic == Arm64Mnemonic.BL && !quiet.Contains(n.BranchTarget) && n.BranchTarget != begin && n.BranchTarget != end
             || n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL && !at.ContainsKey(n.BranchTarget);
+        var raises = Raises(method);
         var regions = new List<Region>();
-        foreach (var group in sites.Where(s => s.LandingPad != 0).GroupBy(s => pads[s.LandingPad].Catch).OrderBy(g => g.Min(s => s.Start)))
+        var paths = new Dictionary<int, HashSet<int>>();          // region id -> its handler path's instructions (before CONT)
+        var memberSets = new Dictionary<int, HashSet<int>>();     // region id -> its protected instructions
+        var drafts = sites.Where(s => s.LandingPad != 0).GroupBy(s => pads[s.LandingPad].Catch).OrderBy(g => g.Min(s => s.Start))
+            .Select(g => g.ToList()).ToList();
+        NativeGraph Graph()
+        {
+            var extra = new List<(int, int)>();
+            var overrides = new Dictionary<int, int>();
+            foreach (var r in regions)
+            {
+                extra.Add((at[r.Entry], at[r.HandlerEntry]));
+                if (r.HandlerVia != 0) overrides[at[r.HandlerVia]] = at[r.Continuation];
+                else if (r.HandlerEntry != r.Catch && pads.Values.FirstOrDefault(p => p.Body == r.HandlerEntry) is { } rep)
+                    overrides[at[rep.Branch]] = at[r.Catch];
+            }
+            return new NativeGraph(insns, at, switches, extra, overrides, raises);
+        }
+        var failures = new Dictionary<int, string>();
+        for (var round = 0; round < 4 && drafts.Count > 0; round++)
+        {
+            var graph = Graph();
+            var waiting = new List<List<NativeExceptionHandlers.CallSite>>();
+            foreach (var group in drafts)
+            {
+                var problem = Form(group, graph, perPad: false);
+                if (problem != null) { waiting.Add(group); failures[drafts.IndexOf(group)] = problem; }
+            }
+            if (waiting.Count == drafts.Count) break;
+            drafts = waiting;
+        }
+        if (drafts.Count > 0)
+        {
+            // the last try: each waiting group's throwing calls as clusters entered separately, every cluster its own handler
+            var graph = Graph();
+            foreach (var group in drafts.ToList())
+                if (Clusters(group, graph) is { Count: > 1 } clusters)
+                {
+                    var before = regions.Count;
+                    if (clusters.All(c => Form(c, graph, perPad: true) == null)) drafts.Remove(group);
+                    else { foreach (var r in regions.Skip(before).ToList()) { regions.Remove(r); paths.Remove(r.Id); memberSets.Remove(r.Id); } }
+                }
+        }
+        if (drafts.Count > 0)
+            throw new DecompilerException(failures.Values.LastOrDefault() is { } why ? why : "Native exception handlers: regions not formed");
+
+        // the finished graph (every exceptional edge): each region still entered only at its entry, regions nested or disjoint
+        {
+            var g = Graph();
+            foreach (var r in regions)
+            {
+                var members = memberSets[r.Id];
+                foreach (var m in members)
+                    if (m != at[r.Entry])
+                        foreach (var p in g.Predecessors[m])
+                            if (g.Reachable[p] && !members.Contains(p))
+                                throw new DecompilerException($"Native exception handlers: span 0x{r.Start:X} entered at 0x{insns[m].Address:X} from 0x{insns[p].Address:X}");
+            }
+            for (var i = 0; i < regions.Count; i++)
+            {
+                var parent = -1;
+                for (var j = 0; j < regions.Count; j++)
+                {
+                    if (i == j) continue;
+                    var (inner, outer) = (memberSets[regions[i].Id], memberSets[regions[j].Id]);
+                    if (!inner.Overlaps(outer)) continue;
+                    if (inner.IsProperSubsetOf(outer) && paths[regions[i].Id].IsSubsetOf(outer))
+                    {
+                        if (parent < 0 || memberSets[regions[parent].Id].Count > outer.Count) parent = j;
+                    }
+                    else if (!outer.IsProperSubsetOf(inner))
+                        throw new DecompilerException("Native exception handlers: overlapping spans");
+                }
+                regions[i] = regions[i] with { Parent = parent < 0 ? -1 : regions[parent].Id };
+            }
+        }
+        foreach (var catchGroup in regions.GroupBy(r => r.Catch))
+            if (catchGroup.Count(r => r.HandlerVia == 0) > 1)
+                throw new DecompilerException("Native exception handlers: one catch block for several spans");
+
+        // one region from a group of call sites (all of one catch); null when formed (added to regions)
+        string? Form(List<NativeExceptionHandlers.CallSite> group, NativeGraph graph, bool perPad)
         {
             var start = group.Min(s => s.Start);
             var stop = group.Max(s => s.Start + s.Length);
-            var (catchAt, exception, cont, beginAt) = pads[group.First().LandingPad];
+            var first = pads[group.First().LandingPad];
+            var (catchAt, exception, cont, beginAt) = first;
             // every pad of the region must rebuild the same handler state (no fix-ups, or the same ones): the handler path then
             // runs one representative pad's fix-ups, exactly what every pad runs
             var restores = group.Select(s => pads[s.LandingPad].Restore).Distinct().ToList();
             if (restores.Count > 1)
-                throw new DecompilerException($"Native exception handlers: the pads of catch 0x{catchAt:X} restore its state in {restores.Count} ways ({string.Join(" | ", restores.Select(r => r == "" ? "none" : r))})");
-            var representative = pads[group.First().LandingPad];
+                return $"Native exception handlers: the pads of catch 0x{catchAt:X} restore its state in {restores.Count} ways ({string.Join(" | ", restores.Select(r => r == "" ? "none" : r))})";
             var region = new Region(regions.Count, start, stop, catchAt, cont, exception, beginAt)
-                { HandlerEntry = representative.Restore == "" ? catchAt : representative.Body };
-            var problem = SpanRegion(ref region);
+                { HandlerEntry = first.Restore == "" ? catchAt : first.Body };
+            var path = new HashSet<int>();
+            if (perPad)
+            {
+                // a handler of its own, at the representative pad: [fix-ups], caught, jump CONT - the shared catch block's
+                // begin_catch/load/end_catch, without any scheduled frame address it may also compute (then refused)
+                if (catchAt != beginAt) return $"Native exception handlers: catch 0x{catchAt:X} shared by separate regions computes frame addresses";
+                var padAt = group.First().LandingPad;
+                var via = first.Restore == "" ? padAt : first.Branch;
+                if (regions.Any(r => r.HandlerVia == via || r.HandlerEntry == (first.Restore == "" ? padAt : first.Body)))
+                    return $"Native exception handlers: catch 0x{catchAt:X} regions share their pad";
+                region = region with { HandlerEntry = first.Restore == "" ? padAt : first.Body, HandlerVia = via };
+                for (var a = region.HandlerEntry; a <= via; a += 4) path.Add(at[a]);
+            }
+            else
+            {
+                if (region.HandlerEntry != catchAt)
+                    for (var a = first.Body; a <= first.Branch; a += 4) path.Add(at[a]);
+                for (var a = catchAt; a <= beginAt + 8; a += 4) path.Add(at[a]);
+            }
+            var members = new HashSet<int>();
+            var problem = perPad ? "clusters" : SpanRegion(ref region, members);
             if (problem != null)
             {
-                var fallback = DominatorRegion(ref region, group.ToList());
+                var fallback = DominatorRegion(ref region, group, graph, members);
                 if (fallback != null)
-                    throw new DecompilerException($"Native exception handlers: span 0x{start:X}-0x{stop:X} {problem}; as a block set: {fallback}");
+                    return $"Native exception handlers: span 0x{start:X}-0x{stop:X} {problem}; as a block set: {fallback}";
             }
             regions.Add(region);
+            paths[region.Id] = path;
+            memberSets[region.Id] = members;
+            return null;
         }
-        foreach (var a in regions)
-            foreach (var b in regions)
-                if (a.Id < b.Id && insns.Any(n => a.Contains(n.Address) && b.Contains(n.Address)))
-                    throw new DecompilerException("Native exception handlers: overlapping spans");
-        if (regions.Select(r => r.Catch).Distinct().Count() != regions.Count)
-            throw new DecompilerException("Native exception handlers: one catch block for several spans");
 
         // the span [Start, End): nothing else may unwind from inside it, and one entry point
-        string? SpanRegion(ref Region region)
+        string? SpanRegion(ref Region region, HashSet<int> members)
         {
             var (start, stop, catchAt, cont) = (region.Start, region.End, region.Catch, region.Continuation);
             // nothing else may unwind from inside the span: a call site with another pad (nesting) or none (propagates)
@@ -265,7 +391,8 @@ public static class NativeTryRegions
                 region = region with { Start = join };
                 entries = [join];
             }
-            region = region with { Entry = entries.Count == 1 ? entries.First() : start };
+            region = region with { Entry = entries.Count == 1 ? entries.First() : region.Start };
+            for (var a = region.Start; a < region.End; a += 4) members.Add(at[a]);
             return null;
         }
 
@@ -275,22 +402,25 @@ public static class NativeTryRegions
         // middle of an inlined lookup loop). Exact equivalent: E = the nearest common dominator of the region's throwing calls,
         // the region = E plus every instruction on a path from E to one of those calls that does not pass E again. That set is
         // entered only at E (any outside predecessor of a member other than E would give a path to a call that avoids E). It
-        // must hold no other throwing call (another pad, or none: those propagate) and no landing-pad or catch code; the
-        // instructions in it that are not calls cannot throw, so whether they are inside the try does not change what is caught.
-        string? DominatorRegion(ref Region region, List<NativeExceptionHandlers.CallSite> group)
+        // must hold no other throwing call (another pad, or none: those propagate) and no landing-pad or catch code, except a
+        // formed region nested whole (its try, entered inside this set, and its handler path); the instructions in it that are
+        // not calls cannot throw, so whether they are inside the try does not change what is caught.
+        string? DominatorRegion(ref Region region, List<NativeExceptionHandlers.CallSite> group, NativeGraph g, HashSet<int> members)
         {
-            var g = graph.Value;
+            members.Clear();
             bool Covered(ulong address) => group.Any(s => address >= s.Start && address < s.Start + s.Length);
             var calls = Enumerable.Range(0, insns.Count).Where(i => Throws(insns[i]) && Covered(insns[i].Address)).ToList();
             if (calls.Count == 0) return "no throwing call";
             if (calls.Any(c => !g.Reachable[c])) return "a protected call is unreachable";
             var e = calls.Aggregate(g.CommonDominator);
-            // pull E back to the start of its straight-line block (no call on the way): the try then never begins inside an
-            // idiom the lifter recognises as a whole (an inlined interface lookup `ldr x8, [obj]; ldrh w9, [x8, #0x126]; cbz x9`)
-            while (e > 0 && insns[e - 1].Mnemonic is not (Arm64Mnemonic.BL or Arm64Mnemonic.BLR) && g.Reachable[e - 1]
+            // pull E back over the straight-line scratch work before it (loads into caller-saved registers, compares): the try
+            // then never begins inside an idiom the lifter recognises as a whole (an inlined interface lookup `ldr x8, [obj];
+            // ldr x1, [iface]; ldrh w9, [x8, #0x126]; cbz x9`). Nothing that survives a call (callee-saved registers, memory) is
+            // taken in: the handler may read it, and it must see it as defined before the try
+            while (e > 0 && Scratch(insns[e - 1]) && g.Reachable[e - 1]
                    && g.Successors[e - 1] is [var only] && only == e && g.Predecessors[e] is [var single] && single == e - 1)
                 e--;
-            var members = new HashSet<int> { e };
+            members.Add(e);
             var work = new Stack<int>(calls);
             while (work.Count > 0)
             {
@@ -300,14 +430,31 @@ public static class NativeTryRegions
                 foreach (var p in g.Predecessors[x])
                     if (g.Reachable[p] && !members.Contains(p)) { members.Add(p); work.Push(p); }
             }
+            // formed regions inside: taken in whole, their handler paths too
+            var nested = new List<Region>();
+            for (var grown = true; grown;)
+            {
+                grown = false;
+                foreach (var r in regions)
+                    if (!nested.Contains(r) && memberSets[r.Id].Overlaps(members))
+                    {
+                        if (!members.Contains(at[r.Entry]) || !g.Dominates(e, at[r.Entry]))
+                            return $"overlaps the region at 0x{r.Entry:X}";
+                        nested.Add(r);
+                        members.UnionWith(memberSets[r.Id]);
+                        members.UnionWith(paths[r.Id]);
+                        grown = true;
+                    }
+            }
+            bool InNested(int m) => nested.Any(r => memberSets[r.Id].Contains(m) || paths[r.Id].Contains(m));
             foreach (var m in members)
             {
                 var n = insns[m];
-                if (Throws(n) && !Covered(n.Address))
+                if (Throws(n) && !Covered(n.Address) && !InNested(m))
                     return $"mixes handlers (call 0x{n.Address:X} not protected by this catch)";
                 if (n.Mnemonic == Arm64Mnemonic.BR && !(switches?.ContainsKey(m) ?? false)) return $"indirect jump 0x{n.Address:X}";
-                if (pads.Any(p => p.Key == n.Address || p.Value.Catch <= n.Address && n.Address <= p.Value.Begin + 8
-                                  || p.Value.Body <= n.Address && n.Address <= p.Value.Branch))
+                if (!InNested(m) && pads.Any(p => p.Key == n.Address || p.Value.Catch <= n.Address && n.Address <= p.Value.Begin + 8
+                                                  || p.Value.Body <= n.Address && n.Address <= p.Value.Branch))
                     return $"holds handler code 0x{n.Address:X}";
             }
             var intervals = new List<(ulong Start, ulong End)>();
@@ -315,36 +462,67 @@ public static class NativeTryRegions
                 if (intervals.Count > 0 && intervals[^1].End == insns[m].Address) intervals[^1] = (intervals[^1].Start, insns[m].Address + 4);
                 else intervals.Add((insns[m].Address, insns[m].Address + 4));
             region = region with { Members = intervals, Entry = insns[e].Address };
-            if (region.Contains(region.Catch) || region.Contains(region.Continuation))
+            if (region.Contains(region.Catch) || region.Contains(region.Continuation) || region.Contains(region.HandlerEntry))
                 return $"holds its own catch 0x{region.Catch:X}";
             return null;
         }
 
+        // a group's throwing calls split where only other throwing calls connect them (each cluster's call sites)
+        List<List<NativeExceptionHandlers.CallSite>>? Clusters(List<NativeExceptionHandlers.CallSite> group, NativeGraph g)
+        {
+            bool Covered(ulong address) => group.Any(s => address >= s.Start && address < s.Start + s.Length);
+            var calls = Enumerable.Range(0, insns.Count).Where(i => Throws(insns[i]) && Covered(insns[i].Address)).ToList();
+            if (calls.Count < 2 || calls.Any(c => !g.Reachable[c])) return null;
+            bool Blocked(int i) => Throws(insns[i]) && !Covered(insns[i].Address) && !regions.Any(r => memberSets[r.Id].Contains(i));
+            var cluster = calls.ToDictionary(c => c, c => c);
+            int Find(int c) => cluster[c] == c ? c : cluster[c] = Find(cluster[c]);
+            foreach (var c in calls)
+            {
+                var seen = new HashSet<int> { c };
+                var work = new Stack<int>(g.Successors[c]);
+                while (work.Count > 0)
+                {
+                    var x = work.Pop();
+                    if (!seen.Add(x) || Blocked(x)) continue;
+                    if (cluster.ContainsKey(x)) cluster[Find(x)] = Find(c);
+                    foreach (var s in g.Successors[x]) work.Push(s);
+                }
+            }
+            return calls.GroupBy(Find).Select(k => group.Where(s => k.Any(c => insns[c].Address >= s.Start && insns[c].Address < s.Start + s.Length)).ToList())
+                .Where(l => l.Count > 0).ToList();
+        }
+
         var plan = new Plan();
         plan.Regions.AddRange(regions);
-        foreach (var region in regions)
+        // markers at one entry: the enclosing region's first
+        int Depth(Region r) { var d = 0; for (var p = r.Parent; p >= 0; p = regions.First(x => x.Id == p).Parent) d++; return d; }
+        foreach (var region in regions.OrderBy(Depth))
         {
-            var entryAt = region.Entry;
             var flag = new Register(null, "EHT" + region.Id);
-            plan.Prefix[entryAt] =
-            [
-                new Instruction(0, OpCode.Call, new StringLiteral(TryMarker), flag, new Immediate(region.Id)),
-                new Instruction(0, OpCode.ConditionalJump, new Immediate(unchecked((long)region.HandlerEntry)), flag),
-            ];
-            if (region.HandlerEntry != region.Catch)
+            if (!plan.Prefix.TryGetValue(region.Entry, out var prefix)) plan.Prefix[region.Entry] = prefix = [];
+            prefix.Add(new Instruction(0, OpCode.Call, new StringLiteral(TryMarker), flag, new Immediate(region.Id)));
+            prefix.Add(new Instruction(0, OpCode.ConditionalJump, new Immediate(unchecked((long)region.HandlerEntry)), flag));
+            var caught = new List<Instruction>
             {
-                // the handler path enters at the representative pad: its fix-ups stay, its unwinder moves and selector test go,
-                // and its selector branch becomes the jump into the catch block
-                var representative = pads.Values.First(p => p.Body == region.HandlerEntry);
+                new(0, OpCode.Call, new StringLiteral(CaughtMarker), new Register(null, region.ExceptionRegister), new Immediate(region.Id)),
+                new(0, OpCode.Jump, new Immediate(unchecked((long)region.Continuation))),
+            };
+            var representative = pads.Values.FirstOrDefault(p => p.Body == region.HandlerEntry && p.Restore != "");
+            // the handler path enters at the representative pad: its fix-ups stay, its unwinder moves and selector test go
+            if (representative != null)
                 foreach (var address in representative.Erase) plan.Replace[address] = [new Instruction(0, OpCode.Nop)];
-                plan.Replace[representative.Branch] = [new Instruction(0, OpCode.Jump, new Immediate(unchecked((long)region.Catch)))];
+            if (region.HandlerVia != 0)
+            {
+                // a handler of its own at the pad (one catch block, several regions): caught + jump CONT replace the selector
+                // branch (after fix-ups) or the pad's first instruction
+                plan.Replace[region.HandlerVia] = caught;
+                continue;
             }
+            // its selector branch becomes the jump into the catch block
+            if (representative != null)
+                plan.Replace[representative.Branch] = [new Instruction(0, OpCode.Jump, new Immediate(unchecked((long)region.Catch)))];
             var beginCall = region.Begin != 0 ? region.Begin : region.Catch;
-            plan.Replace[beginCall] =
-            [
-                new Instruction(0, OpCode.Call, new StringLiteral(CaughtMarker), new Register(null, region.ExceptionRegister), new Immediate(region.Id)),
-                new Instruction(0, OpCode.Jump, new Immediate(unchecked((long)region.Continuation))),
-            ];
+            plan.Replace[beginCall] = caught;
             plan.Replace[beginCall + 4] = [new Instruction(0, OpCode.Nop)];
             plan.Replace[beginCall + 8] = [new Instruction(0, OpCode.Nop)];
         }
@@ -417,6 +595,11 @@ public static class NativeTryRegions
             }
             use[block] = u; def[block] = d;
         }
+        // a block ending in a call to il2cpp's raise helper has no real successor (the fall-through is the next block of code,
+        // often a pad: its reads are not the handler's)
+        var raises = Raises(method);
+        bool Raising(Graphs.Block b) => b.Instructions.LastOrDefault(i => i.OpCode != OpCode.Nop) is { OpCode: OpCode.Call or OpCode.CallVoid } call
+            && call.Operands.FirstOrDefault() is Immediate { Value: var target } && raises.Contains(unchecked((ulong)target));
         var liveIn = cfg.Blocks.ToDictionary(b => b, b => new HashSet<string>(use[b]));
         for (var changed = true; changed;)
         {
@@ -424,7 +607,8 @@ public static class NativeTryRegions
             foreach (var block in cfg.Blocks)
             {
                 var outSet = new HashSet<string>();
-                foreach (var next in block.Successors) outSet.UnionWith(liveIn[next]);
+                if (!Raising(block))
+                    foreach (var next in block.Successors) outSet.UnionWith(liveIn[next]);
                 outSet.ExceptWith(def[block]);
                 outSet.UnionWith(use[block]);
                 if (!outSet.SetEquals(liveIn[block])) { liveIn[block] = outSet; changed = true; }
@@ -436,8 +620,17 @@ public static class NativeTryRegions
                 ?? throw new DecompilerException($"Native exception handlers: catch block of span 0x{region.Start:X} not in the CFG");
             // the handler path starts at the representative pad when the pads rebuild state first: its fix-ups read too
             if (region.HandlerEntry != region.Catch)
-                handler = cfg.Blocks.FirstOrDefault(b => b.Instructions.Count > 0 && b.Instructions[0].NativeAddress == region.HandlerEntry)
-                    ?? throw new DecompilerException($"Native exception handlers: handler path of span 0x{region.Start:X} not in the CFG");
+            {
+                // the try marker's branch target (planned instructions carry no native address)
+                var jump = cfg.Blocks.SelectMany(b => b.Instructions).FirstOrDefault(i => i.OpCode == OpCode.ConditionalJump
+                    && i.Operands.Count >= 2 && i.Operands[1] is Register { Name: var flag } && flag == "EHT" + region.Id);
+                handler = jump?.Operands[0] switch
+                {
+                    Instruction target => cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(target)),
+                    Graphs.Block block => block,
+                    _ => null,
+                } ?? throw new DecompilerException($"Native exception handlers: handler path of span 0x{region.Start:X} not in the CFG");
+            }
             var redefined = new HashSet<string>();
             foreach (var i in cfg.Blocks.SelectMany(b => b.Instructions).Where(i => region.Contains(i.NativeAddress)))
             {
@@ -453,7 +646,21 @@ public static class NativeTryRegions
             // registers: the handler would see a stale value - refuse
             var conflict = liveIn[handler].Where(v => !v.StartsWith("S+") && redefined.Contains(v) && v != region.ExceptionRegister && Survives(v)).ToList();
             if (conflict.Count > 0)
-                throw new DecompilerException($"Native exception handlers: span 0x{region.Start:X} redefines {string.Join(",", conflict)}, which its handler reads");
+            {
+                // where the handler path reads it (the first reachable block that uses it before defining it)
+                var seen = new HashSet<Graphs.Block> { handler };
+                var queue = new Queue<Graphs.Block>(seen);
+                var reader = "";
+                while (queue.Count > 0 && reader == "")
+                {
+                    var b = queue.Dequeue();
+                    if (use[b].Contains(conflict[0]))
+                        reader = b.Instructions.Select(i => i.NativeAddress).FirstOrDefault(a => a != 0).ToString("X");
+                    else if (!def[b].Contains(conflict[0]) && !Raising(b))
+                        foreach (var next in b.Successors) if (seen.Add(next)) queue.Enqueue(next);
+                }
+                throw new DecompilerException($"Native exception handlers: span 0x{region.Start:X} redefines {string.Join(",", conflict)}, which its handler reads (at 0x{reader})");
+            }
             // frame slots the handler reads that the span writes (directly, or through an escaped address - lockTaken given to
             // Monitor.Enter by ref): pass their addresses to the try marker, so no pass carries a value across it - the handler
             // re-reads the slot itself (an IL local: its real value at the throw)
@@ -507,7 +714,8 @@ public static class NativeTryRegions
             => !(n.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.BR
                  || n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL);
 
-        public NativeGraph(List<Arm64Instruction> insns, Dictionary<ulong, int> at, IReadOnlyDictionary<int, ulong[]>? switches)
+        public NativeGraph(List<Arm64Instruction> insns, Dictionary<ulong, int> at, IReadOnlyDictionary<int, ulong[]>? switches,
+            List<(int From, int To)>? extra = null, Dictionary<int, int>? overrides = null, HashSet<ulong>? raises = null)
         {
             var n = insns.Count;
             Successors = new List<int>[n]; Predecessors = new List<int>[n];
@@ -515,13 +723,22 @@ public static class NativeTryRegions
             for (var i = 0; i < n; i++)
             {
                 if (Target(insns[i]) is { } t && at.TryGetValue(t, out var ti)) Successors[i].Add(ti);
-                if (FallsThrough(insns[i]) && i + 1 < n && !Successors[i].Contains(i + 1)) Successors[i].Add(i + 1);
+                if (FallsThrough(insns[i]) && i + 1 < n && !Successors[i].Contains(i + 1)
+                    && !(insns[i].Mnemonic == Arm64Mnemonic.BL && raises != null && raises.Contains(insns[i].BranchTarget)))
+                    Successors[i].Add(i + 1);
                 // a recovered jump table's targets (any other indirect jump keeps no successor: a region holding it is refused)
                 if (insns[i].Mnemonic == Arm64Mnemonic.BR && switches != null && switches.TryGetValue(i, out var cases))
                     foreach (var c in cases.Distinct())
                         if (at.TryGetValue(c, out var ci) && !Successors[i].Contains(ci)) Successors[i].Add(ci);
-                foreach (var s in Successors[i]) Predecessors[s].Add(i);
+                // a handler path's rewritten instruction (selector branch / pad -> catch block or continuation)
+                if (overrides != null && overrides.TryGetValue(i, out var to)) Successors[i] = [to];
             }
+            // the exceptional edges: try entry -> handler path
+            if (extra != null)
+                foreach (var (from, to) in extra)
+                    if (!Successors[from].Contains(to)) Successors[from].Add(to);
+            for (var i = 0; i < n; i++)
+                foreach (var s in Successors[i]) Predecessors[s].Add(i);
             // reverse postorder from the function entry (iterative DFS)
             Reachable = new bool[n];
             var post = new List<int>();
@@ -568,6 +785,16 @@ public static class NativeTryRegions
         }
 
         public int CommonDominator(int a, int b) => Intersect(a, b);
+
+        public bool Dominates(int a, int b)
+        {
+            if (!Reachable[a] || !Reachable[b]) return false;
+            for (var x = b; ; x = _idom[x])
+            {
+                if (x == a) return true;
+                if (x == _idom[x]) return false;
+            }
+        }
     }
 
     public static bool IsMarker(Instruction instruction, string marker)
