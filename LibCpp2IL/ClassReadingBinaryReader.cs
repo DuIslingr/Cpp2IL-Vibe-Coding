@@ -341,7 +341,19 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
     protected internal void GetLockOrThrow()
     {
         var obtained = false;
-        PositionShiftLock.Enter(ref obtained);
+        if (LockProfiler.Enabled)
+        {
+            PositionShiftLock.TryEnter(ref obtained);
+            if (obtained) LockProfiler.Record("ClassReadingBinaryReader.PositionShiftLock (spin)", false, 0);
+            else
+            {
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                PositionShiftLock.Enter(ref obtained);
+                LockProfiler.Record("ClassReadingBinaryReader.PositionShiftLock (spin)", true, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+            }
+        }
+        else
+            PositionShiftLock.Enter(ref obtained);
 
         if (!obtained)
             throw new Exception("Failed to obtain lock");

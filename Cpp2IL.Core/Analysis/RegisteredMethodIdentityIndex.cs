@@ -17,7 +17,8 @@ internal static class RegisteredMethodIdentityIndex
         private Dictionary<MethodAnalysisContext,ConcreteGenericMethodAnalysisContext[]> groups=new(ReferenceEqualityComparer.Instance);
         internal ConcreteGenericMethodAnalysisContext[] Get(ApplicationAnalysisContext app,MethodAnalysisContext definition)
         {
-            lock(this)
+            LibCpp2IL.LockProfiler.Enter(this, "RegisteredMethodIdentityIndex");
+            try
             {
                 var table=app.ConcreteGenericMethodsByRef;
                 bool Live(ConcreteGenericMethodAnalysisContext method)=>method.MethodRef!=null
@@ -38,6 +39,7 @@ internal static class RegisteredMethodIdentityIndex
                 }
                 return groups.TryGetValue(definition,out var rows)?rows.Where(Live).ToArray():[];
             }
+            finally { System.Threading.Monitor.Exit(this); }
         }
     }
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext,Index> Indices=new();

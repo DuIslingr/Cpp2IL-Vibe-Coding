@@ -37,8 +37,10 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             return;
         }
 
-        lock (_stubLocks.GetOrAdd(module, _ => new object()))
-            methodDefinition.ReplaceMethodBodyWithMinimalImplementation();
+        var gate = _stubLocks.GetOrAdd(module, _ => new object());
+        LibCpp2IL.LockProfiler.Enter(gate, "StubBody(module)");
+        try { methodDefinition.ReplaceMethodBodyWithMinimalImplementation(); }
+        finally { System.Threading.Monitor.Exit(gate); }
     }
 
     // (BDSP fork) the #GUID heap's first entry is the module's Mvid (the Module table's only row points at index 1)
@@ -165,8 +167,10 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 #else
         Logger.Verbose($"Building stub assemblies...", "DllOutput");
 #endif
+        StageClock.Mark("before stubs");
         List<AssemblyDefinition> ret = BuildStubAssemblies(context);
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
+        StageClock.Mark("stub assemblies");
 
         start = DateTime.Now;
         Logger.Verbose("Configuring inheritance and generics...", "DllOutput");
@@ -193,6 +197,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         start = DateTime.Now;
         Logger.Verbose("Adding custom attributes to all of the above...", "DllOutput");
         MiscUtils.ExecuteParallel(context.Assemblies, AsmResolverAssemblyPopulator.PopulateCustomAttributes);
+        StageClock.Mark("hierarchy, members, attributes");
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
@@ -200,7 +205,9 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         start = DateTime.Now;
         Logger.Verbose($"Filling method bodies (in parallel)...", "DllOutput");
         PrepareMethodBodies(context);
+        StageClock.Mark("prepare method bodies");
         FillAllMethodBodies(context);
+        StageClock.Mark("method bodies");
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 

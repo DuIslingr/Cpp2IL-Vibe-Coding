@@ -711,6 +711,7 @@ internal static class Program
                 Logger.InfoNewline($"Outputting as {format.OutputFormatName} to {runtimeArgs.OutputRootDirectory}...");
                 format.DoOutput(Cpp2IlApi.CurrentAppContext, runtimeArgs.OutputRootDirectory);
                 Logger.InfoNewline($"Finished outputting in {(DateTime.Now - outputStart).TotalMilliseconds}ms");
+                Cpp2IL.Core.Utils.StageClock.Mark("write output");
             }
         }
         else
