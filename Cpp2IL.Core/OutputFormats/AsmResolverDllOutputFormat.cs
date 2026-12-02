@@ -256,7 +256,44 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         }
 #endif
 
-        Parallel.ForEach(Partitioner.Create(work, true), FillOne);
+        // (BDSP fork) CPP2IL_WORKERS caps the workers; budget mode (CPP2IL_METHOD_MEMORY_BUDGET_MB) takes the big methods out of
+        // the parallel stage and runs them one at a time, each alone in the heap and under the budget (Analysis.MethodBudget)
+        var alone = new List<(TypeAnalysisContext Type, MethodAnalysisContext Method)>();
+        if (Analysis.MethodBudget.Enabled)
+        {
+            var threshold = Analysis.MethodBudget.AloneBytes;
+            alone = work.Where(p => p.Method.RawBytes.Length > threshold).ToList();
+            if (alone.Count > 0)
+                work = work.Where(p => p.Method.RawBytes.Length <= threshold).ToList();
+        }
+
+        void FillMeasured((TypeAnalysisContext Type, MethodAnalysisContext Method) pair, bool runAlone)
+        {
+            if (!runAlone && !Analysis.MethodBudget.Reporting)
+            {
+                FillOne(pair);
+                return;
+            }
+            var allocated = GC.GetAllocatedBytesForCurrentThread();
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            long peak = 0;
+            if (runAlone) peak = Analysis.MethodBudget.RunAlone(() => FillOne(pair));
+            else FillOne(pair);
+            if (Analysis.MethodBudget.Reporting)
+                Analysis.MethodBudget.Record(pair.Method, GC.GetAllocatedBytesForCurrentThread() - allocated, timer.Elapsed.TotalMilliseconds, peak);
+        }
+
+        var workers = Analysis.MethodBudget.Workers;
+        Logger.VerboseNewline($"Method stage: {work.Count} methods on {(workers > 0 ? workers : Environment.ProcessorCount)} workers, {alone.Count} alone", "DllOutput");
+        Parallel.ForEach(Partitioner.Create(work, true), new ParallelOptions { MaxDegreeOfParallelism = workers }, pair => FillMeasured(pair, false));
+        foreach (var pair in alone.OrderBy(p => p.Method.RawBytes.Length))
+            FillMeasured(pair, true);
+        if (alone.Count > 0)
+        {
+            GC.Collect();
+            Logger.InfoNewline($"Budget mode: {alone.Count} methods over {Analysis.MethodBudget.AloneBytes} bytes ran alone (budget {Analysis.MethodBudget.BudgetMb} MB)", "DllOutput");
+        }
+        Analysis.MethodBudget.WriteReport();
     }
 
     private List<AssemblyDefinition> BuildStubAssemblies(ApplicationAnalysisContext context)
