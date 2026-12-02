@@ -802,8 +802,26 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         {
             if (context.IsVoid)
                 Add(address, OpCode.Return);
+            else if (SmallStructUpperHalf())
+                Add(address, OpCode.Return, CallingConventions.ReturnRegister(context), new Register(null, "X1"));
             else
                 Add(address, OpCode.Return, CallingConventions.ReturnRegister(context));
+        }
+
+        // (BDSP 2026-12-02) a struct of 9..16 bytes returned in X0/X1 that this code builds itself (the last write of X0 before
+        // the return, in straight-line code, is no call's result): X1 holds its upper bytes (Arm64SmallStructReturn)
+        bool SmallStructUpperHalf()
+        {
+            if (Arm64SmallStructReturn.Leaves(context) == null || Arm64SmallStructReturn.Size(context) <= 8) return false;
+            for (var k = instructions.Count - 1; k >= 0; k--)
+            {
+                var previous = instructions[k];
+                if (previous.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Return or OpCode.Call
+                        or OpCode.CallVoid or OpCode.IndirectCall)
+                    return false;
+                if (previous.Operands.Count > 0 && previous.Operands[0] is Register { Name: "X0" }) return true;
+            }
+            return false;
         }
 
         // (BDSP fork) a pre-indexed access through an ordinary base - `str x19, [x0, #0x18]!` before a write barrier - is lifted
