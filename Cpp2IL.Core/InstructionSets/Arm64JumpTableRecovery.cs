@@ -249,8 +249,11 @@ public static class Arm64JumpTableRecovery
         // (gap-calls) ... and plain loads (ldr s4, [x9, #0x90]) that do not write the selector: flag-neutral too. They are lifted
         // in order; the scheduled-work check below proves they write no register the dispatch reads.
         var guardAt=start+1;
-        while(guardAt<body.Count && guardAt<=start+6
-              && (PlainStore(body[guardAt]) || ScheduledLoad(body[guardAt]) && X(body[guardAt].Op0Reg)!=selector))guardAt++;
+        // (up to 64: a struct copied field by field between them - ldp s15, s4, [x9, #0x30]; ldr s4, [x9, #0x78];
+        // stur s4, [x29, #-0x98]; ...)
+        while(guardAt<body.Count && guardAt<=start+64
+              && (PlainStore(body[guardAt]) || ScheduledLoad(body[guardAt]) && X(body[guardAt].Op0Reg)!=selector
+                  || FloatingPointLoadPair(body[guardAt])))guardAt++;
         if(guardAt>=body.Count)return null;
         var guard=body[guardAt];
         if(Enumerable.Range(start+1,guardAt-start).Any(n=>body[n].Address!=cmp.Address+(ulong)(4*(n-start)))
@@ -323,7 +326,8 @@ public static class Arm64JumpTableRecovery
             {scheduledMoves.Add(i);continue;}
             // (BDSP) ... and constant materializations (mov w0, #7 - the shared return value of several arms) and plain
             // register ALU work (and w20, w20, w9): lifted in order like any other statement
-            if((i.Mnemonic==Arm64Mnemonic.MOV && i.Op1Kind==Arm64OperandKind.Immediate || ScheduledAlu(i))
+            // (gap-calls) ... including a constant's upper half (mov w19, #0xd662; movk w19, #0x2107, lsl #16)
+            if((i.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVK && i.Op1Kind==Arm64OperandKind.Immediate || ScheduledAlu(i))
                 && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 or >= Arm64Register.W0 and <= Arm64Register.W30)
             {scheduledMoves.Add(i);continue;}
             if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")
@@ -388,6 +392,13 @@ public static class Arm64JumpTableRecovery
             targets[n]=to;
         }
         return new(loadIndex,branchIndex,index,target,targets,addIndex,start);
+    }
+
+    // (gap-calls) ldp sA, sB, [xN, #imm] (or D registers), no writeback: writes two FP registers only, never a dispatch register
+    private static bool FloatingPointLoadPair(Arm64Instruction i)
+    {
+        static bool Fp(Arm64Register r)=>r is >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31;
+        return i.Mnemonic==Arm64Mnemonic.LDP && i.MemIndexMode==Arm64MemoryIndexMode.Offset && Fp(i.Op0Reg) && Fp(i.Op1Reg);
     }
 
     // a store with an immediate offset and no writeback: it writes neither the flags nor any register
