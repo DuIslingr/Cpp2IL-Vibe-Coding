@@ -614,6 +614,66 @@ public static class NativeTryRegions
                 if (!outSet.SetEquals(liveIn[block])) { liveIn[block] = outSet; changed = true; }
             }
         }
+        // (2026-12-02) What the handler path reads before writing, on its feasible paths only: the caught exception object is
+        // never null, so a test of its register for null (cbz/cbnz on it, as the shared finally code does to choose between
+        // rethrow and the normal exit) takes one way only until that register is written again. Liveness over (block, the
+        // register still holds the caught object) pairs reached from the handler.
+        HashSet<string> HandlerReads(Graphs.Block handler, string exception)
+        {
+            List<Graphs.Block> Next(Graphs.Block b, bool caught)
+            {
+                if (Raising(b)) return [];
+                if (!caught) return b.Successors;
+                var real = b.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList();
+                if (real.Count < 2 || real[^1] is not { OpCode: OpCode.ConditionalJump } jump || jump.Operands.Count < 2) return b.Successors;
+                var negated = real[^2] is { OpCode: OpCode.Not } not && Equals(not.Operands[0], jump.Operands[1]) && Equals(not.Operands[1], jump.Operands[1]);
+                var testAt = real.Count - (negated ? 3 : 2);
+                if (testAt < 0 || real[testAt] is not { OpCode: OpCode.CheckEqual, Operands: [var flag, Register { Name: var tested }, Immediate { Value: 0 }] }
+                    || !Equals(flag, jump.Operands[1]) || tested != exception)
+                    return b.Successors;
+                var target = jump.Operands[0] switch
+                {
+                    Instruction t => b.Successors.FirstOrDefault(x => x.Instructions.Contains(t)),
+                    Graphs.Block t => t,
+                    _ => null,
+                };
+                if (target == null || b.Successors.Count != 2) return b.Successors;
+                // cbz: the jump needs the object to be null; cbnz (negated): it is always taken
+                return negated ? [target] : b.Successors.Where(x => !ReferenceEquals(x, target)).ToList();
+            }
+            var states = new List<(Graphs.Block Block, bool Caught)>();
+            var index = new Dictionary<(Graphs.Block, bool), int>();
+            var edges = new List<List<int>>();
+            int Visit(Graphs.Block b, bool caught)
+            {
+                if (index.TryGetValue((b, caught), out var i)) return i;
+                i = states.Count; index[(b, caught)] = i; states.Add((b, caught)); edges.Add([]);
+                return i;
+            }
+            Visit(handler, true);
+            for (var i = 0; i < states.Count; i++)
+            {
+                var (b, caught) = states[i];
+                // the handler block itself defines the register (the caught marker); any other write ends the knowledge
+                var after = caught && (ReferenceEquals(b, handler) || !def[b].Contains(exception));
+                foreach (var next in Next(b, after)) edges[i].Add(Visit(next, after));
+            }
+            var live = states.Select(st => new HashSet<string>(use[st.Block])).ToList();
+            for (var changed = true; changed;)
+            {
+                changed = false;
+                for (var i = states.Count - 1; i >= 0; i--)
+                {
+                    var outSet = new HashSet<string>();
+                    foreach (var j in edges[i]) outSet.UnionWith(live[j]);
+                    outSet.ExceptWith(def[states[i].Block]);
+                    outSet.UnionWith(use[states[i].Block]);
+                    if (!outSet.SetEquals(live[i])) { live[i] = outSet; changed = true; }
+                }
+            }
+            return live[0];
+        }
+
         foreach (var region in regions)
         {
             var handler = cfg.Blocks.FirstOrDefault(b => b.Instructions.Any(i => IsMarker(i, CaughtMarker) && MarkerId(i) == region.Id))
@@ -643,8 +703,9 @@ public static class NativeTryRegions
             static bool Survives(string v) => v.StartsWith("S+")
                 || v is "X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28" or "X29"
                 || v.Length >= 2 && (v[0] is 'D' or 'V' or 'S' or 'Q') && int.TryParse(v[1..], out var n) && n is >= 8 and <= 15;
+            var reads = HandlerReads(handler, region.ExceptionRegister);
             // registers: the handler would see a stale value - refuse
-            var conflict = liveIn[handler].Where(v => !v.StartsWith("S+") && redefined.Contains(v) && v != region.ExceptionRegister && Survives(v)).ToList();
+            var conflict = reads.Where(v => !v.StartsWith("S+") && redefined.Contains(v) && v != region.ExceptionRegister && Survives(v)).ToList();
             if (conflict.Count > 0)
             {
                 // where the handler path reads it (the first reachable block that uses it before defining it)
@@ -664,7 +725,7 @@ public static class NativeTryRegions
             // frame slots the handler reads that the span writes (directly, or through an escaped address - lockTaken given to
             // Monitor.Enter by ref): pass their addresses to the try marker, so no pass carries a value across it - the handler
             // re-reads the slot itself (an IL local: its real value at the throw)
-            var slots = liveIn[handler].Where(v => v.StartsWith("S+") && (redefined.Contains(v) || escaped.Contains(v))).OrderBy(v => v).ToList();
+            var slots = reads.Where(v => v.StartsWith("S+") && (redefined.Contains(v) || escaped.Contains(v))).OrderBy(v => v).ToList();
             if (slots.Count > 0)
             {
                 var entry = cfg.Blocks.First(b => b.Instructions.Any(i => IsMarker(i, TryMarker) && MarkerId(i) == region.Id));
