@@ -264,7 +264,9 @@ public static class AsmResolverAssemblyPopulator
                 if (IsTypeContextModule(type))
                     continue;
 
-                CopyCustomAttributes(type, type.GetExtraData<TypeDefinition>("AsmResolverType")!.CustomAttributes);
+                var typeDefinition = type.GetExtraData<TypeDefinition>("AsmResolverType")!;
+                CopyCustomAttributes(type, typeDefinition.CustomAttributes);
+                AddDefaultMember(typeDefinition, asmContext);
 
                 foreach (var method in type.Methods)
                 {
@@ -294,6 +296,20 @@ public static class AsmResolverAssemblyPopulator
             throw new($"Failed to populate custom attributes in {asmContext}", e);
         }
 #endif
+    }
+
+    // (BDSP fork 2026-12-02) C# reads an indexer (this[...]) only on a type with [DefaultMember("Item")]; the C# compiler emits
+    // it, IL2CPP's metadata drops it (CS0021 against the generated assembly)
+    private static void AddDefaultMember(TypeDefinition type, AssemblyAnalysisContext asmContext)
+    {
+        if (!type.Properties.Any(p => p.Name == "Item" && p.Signature?.ParameterTypes.Count > 0)
+            || type.CustomAttributes.Any(a => a.Constructor?.DeclaringType?.Name == "DefaultMemberAttribute")
+            || type.DeclaringModule is not { } module) return;
+        var attributeType = asmContext.AppContext.SystemTypes.SystemObjectType.DeclaringAssembly
+            .GetTypeByFullName("System.Reflection.DefaultMemberAttribute")?.GetExtraData<TypeDefinition>("AsmResolverType");
+        if (attributeType?.Methods.FirstOrDefault(m => m.IsConstructor && m.Signature?.ParameterTypes.Count == 1) is not { } constructor) return;
+        type.CustomAttributes.Add(new CustomAttribute(constructor,
+            new CustomAttributeSignature(new CustomAttributeArgument(module.CorLibTypeFactory.String, "Item"))));
     }
 
     public static void CopyDataFromIl2CppToManaged(AssemblyAnalysisContext asmContext)
@@ -372,7 +388,7 @@ public static class AsmResolverAssemblyPopulator
             foreach (var parameterAnalysisContext in methodCtx.Parameters)
             {
                 var i = parameterAnalysisContext.ParameterIndex;
-                parameterTypes[i] = parameterAnalysisContext.ParameterType.ToTypeSignature();
+                parameterTypes[i] = parameterAnalysisContext.ToTypeSignature();
 
                 var sequence = (ushort)(i + 1); //Add one because sequence 0 is the return type
                 parameterDefinitions[i] = new(sequence, parameterAnalysisContext.Name, (ParameterAttributes)parameterAnalysisContext.Attributes);

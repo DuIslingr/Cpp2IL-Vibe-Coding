@@ -650,6 +650,14 @@ public static class IlGenerator
             case OpCode.IsInst:
                 if (instruction.Operands is not [_, TypeAnalysisContext testedType, var testedValue])
                     throw new DecompilerException("Unresolved IsInst operands");
+                // (BDSP fork) isinst !!0 yields an object reference (a box when T is a struct): kept in a T-typed local it was
+                // compared with default(T) by ceq and stored by stobj !!0 - CoreCLR's JIT crashed compiling such bodies
+                // (DOTweenAnimationExtensions.IsSameOrSubclassOf<T>, UnmanagedMemoryManager.ReadObject<T>). Refuse.
+                if (testedType is GenericParameterTypeAnalysisContext possiblyValue
+                    && (possiblyValue.Attributes & System.Reflection.GenericParameterAttributes.ReferenceTypeConstraint) == 0
+                    && instruction.Operands[0] is LocalVariable { Type: { } isInstResult }
+                    && TrivialConstructorRecovery.SameType(isInstResult, testedType))
+                    throw new DecompilerException("isinst of a generic parameter that may be a struct, kept as that parameter");
                 LoadOperand(testedValue, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
                 instructions.Add(CilOpCodes.Isinst, testedType.ToTypeSignature().ToTypeDefOrRef());
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);

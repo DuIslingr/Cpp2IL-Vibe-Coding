@@ -99,8 +99,22 @@ public static class ContextToTypeSignature
 
     public static TypeSignature ToTypeSignature(this ParameterAnalysisContext context)
     {
-        return context.ParameterType.ToTypeSignature();
+        var signature = context.ParameterType.ToTypeSignature();
+        // (BDSP fork 2026-12-02) an `in` parameter ([In], byref, not [Out]) of a virtual/abstract method or a delegate carries
+        // modreq(InAttribute) in C#'s metadata; IL2CPP's drops it. Without it C# cannot call or override the member (CS0570,
+        // CS1503 against the generated assembly). Definitions and references are both built here, so they keep matching.
+        if (context.ParameterType is ByRefTypeAnalysisContext
+            && (context.Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out)) == System.Reflection.ParameterAttributes.In
+            && context.DeclaringMethod is var method
+            && (method.IsVirtual || (method.Attributes & System.Reflection.MethodAttributes.Abstract) != 0
+                || method.DeclaringType?.BaseType?.FullName == "System.MulticastDelegate")
+            && InAttribute(context.AppContext) is { } inAttribute)
+            return signature.MakeModifierType(inAttribute.ToTypeSignature().ToTypeDefOrRef(), true);
+        return signature;
     }
+
+    private static TypeAnalysisContext? InAttribute(ApplicationAnalysisContext app)
+        => app.SystemTypes.SystemObjectType.DeclaringAssembly.GetTypeByFullName("System.Runtime.InteropServices.InAttribute");
 
     public static TypeSignature ToTypeSignature(this FieldAnalysisContext context)
     {
