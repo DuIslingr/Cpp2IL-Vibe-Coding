@@ -37,6 +37,11 @@ public static class NativeTryRegions
         // (2026-12-02) a handler of its own at one pad when separate regions share the catch code: the instruction that
         // becomes [caught, jump CONT] (0: the catch block's begin_catch does)
         public ulong HandlerVia { get; init; }
+        // (2026-12-02) pads that rebuild handler state differently per call site: each location they write has a shadow
+        // frame slot, stored before every protected call with the value that call's pad would give it, and copied back by the
+        // handler (Shadows: location, shadow slot; ShadowStores: call address -> its stores)
+        public List<(IOperand Location, int Slot)>? Shadows { get; init; }
+        public Dictionary<ulong, List<(int Slot, IOperand Value)>>? ShadowStores { get; init; }
         // the region this one is nested in (its try and handler inside that region's try), -1 for none
         public int Parent { get; init; } = -1;
         // (2026-12-02) the protected instructions as [start, end) intervals when the region is a block set; null: [Start, End)
@@ -60,6 +65,8 @@ public static class NativeTryRegions
     {
         // a typed catch with its test inside the C++ catch scope: the lifting of that test and rethrow (TypedCatch)
         public Dictionary<ulong, List<Instruction>>? Typed { get; init; }
+        // the fix-ups themselves (Restore is their text)
+        public List<Arm64Instruction> RestoreInstructions { get; init; } = [];
         public void Deconstruct(out ulong catchAt, out string register, out ulong cont, out ulong begin)
             => (catchAt, register, cont, begin) = (Catch, Register, Cont, Begin);
     }
@@ -338,7 +345,7 @@ public static class NativeTryRegions
             if (restore.Any(r => Gpr(r.Op0Reg) == Gpr(exceptionRegister)))
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} fix-ups write the exception register");
             pads[pad] = new Pad(catchAt, register(exceptionRegister), continuation, beginAt, body, erase, branchAt,
-                string.Join("; ", restore.Select(Canonical))) { Typed = typed };
+                string.Join("; ", restore.Select(Canonical))) { Typed = typed, RestoreInstructions = restore };
         }
 
         // regions: the call sites whose pads reach the same catch block. First as one contiguous native span (the original
@@ -352,6 +359,7 @@ public static class NativeTryRegions
             || n.Mnemonic == Arm64Mnemonic.BL && !quiet.Contains(n.BranchTarget) && n.BranchTarget != begin && n.BranchTarget != end
             || n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL && !at.ContainsKey(n.BranchTarget);
         var raises = Raises(method);
+        var shadowCount = 0;
         var regions = new List<Region>();
         var paths = new Dictionary<int, HashSet<int>>();          // region id -> its handler path's instructions (before CONT)
         var memberSets = new Dictionary<int, HashSet<int>>();     // region id -> its protected instructions
@@ -432,6 +440,179 @@ public static class NativeTryRegions
             if (catchGroup.Count(r => r.HandlerVia == 0) > 1)
                 throw new DecompilerException("Native exception handlers: one catch block for several spans");
 
+        // (2026-12-02) The pads of one region rebuild the handler's state in different ways (clang's register allocation: a
+        // variable lives in w28 at some calls and is moved to w22 by their pads; a constant rematerialised; a spill). Exact
+        // model: what the handler sees is, per call site, the state at the throw passed through that site's fix-ups. Each
+        // callee-saved register or frame slot some fix-up writes gets a shadow frame slot; before every protected throwing call
+        // the value its pad would leave there is stored to the shadow (the location itself where the pad leaves it alone),
+        // and the handler copies the shadows back. The shadows are redefined inside the try, so CheckEntryState hands their
+        // addresses to the try marker and the handler reads them as they were at the throw. Fix-ups this cannot evaluate
+        // (other instructions, caller-saved sources, frame slots whose address is taken - the call could change them) are
+        // refused.
+        string? ShadowFixUps(List<NativeExceptionHandlers.CallSite> group, out List<(IOperand, int)>? shadows,
+            out Dictionary<ulong, List<(int, IOperand)>>? stores)
+        {
+            shadows = null; stores = null;
+            // frame addresses the function computes: slots at or just above them may be written through them
+            var addressed = insns.Where(n => n.Mnemonic is Arm64Mnemonic.ADD or Arm64Mnemonic.SUB && n.Op2Kind == Arm64OperandKind.Immediate
+                                             && n.Op1Reg is Arm64Register.X31 or Arm64Register.X29)
+                .Select(n => (n.Op1Reg, n.Mnemonic == Arm64Mnemonic.ADD ? n.Op2Imm : -n.Op2Imm)).ToList();
+            // the prologue's sp moves and frame pointer: x29 = (final sp) + k
+            long? k = null;
+            {
+                long delta = 0, fp = 0; var seen = false;
+                foreach (var n in insns.Take(24))
+                {
+                    if (n.MemIndexMode == Arm64MemoryIndexMode.PreIndex && n.MemBase == Arm64Register.X31) delta += n.MemOffset;
+                    else if (n is { Mnemonic: Arm64Mnemonic.SUB, Op0Reg: Arm64Register.X31, Op1Reg: Arm64Register.X31, Op2Kind: Arm64OperandKind.Immediate }) delta -= n.Op2Imm;
+                    else if (n is { Mnemonic: Arm64Mnemonic.ADD, Op0Reg: Arm64Register.X29, Op1Reg: Arm64Register.X31, Op2Kind: Arm64OperandKind.Immediate })
+                    { fp = delta + n.Op2Imm; seen = true; }
+                }
+                if (seen) k = fp - delta;
+            }
+            bool Escapes(Arm64Register frame, long offset)
+            {
+                long? Sp(Arm64Register r, long o) => r == Arm64Register.X31 ? o : k is { } kk ? o + kk : null;
+                if (Sp(frame, offset) is not { } slot) return true;
+                return addressed.Any(a => Sp(a.Op1Reg, a.Item2) is not { } b || slot >= b && slot < b + 0x100);
+            }
+            // sp must not move inside the function body (the shadow slots and sp-relative sources keep one meaning)
+            static bool MovesSp(Arm64Instruction n) => n.MemIsPreIndexed && n.MemBase == Arm64Register.X31
+                                                         || n.Mnemonic == Arm64Mnemonic.SUB && n.Op0Reg == Arm64Register.X31 && n.Op1Reg == Arm64Register.X31;
+            // the prologue: up to its last sp move or frame-pointer set-up among the first instructions
+            var prologue = Enumerable.Range(0, Math.Min(24, insns.Count))
+                .LastOrDefault(i => MovesSp(insns[i]) || insns[i] is { Mnemonic: Arm64Mnemonic.ADD, Op0Reg: Arm64Register.X29, Op1Reg: Arm64Register.X31 }, -1);
+            if (insns.Skip(prologue + 1).Any(MovesSp))
+                return "the stack pointer moves";
+            static bool CalleeSaved(int? g) => g is >= 19 and <= 28;
+            string Key(IOperand o) => o switch
+            {
+                Register r => "R:" + r.Name,
+                StackOffset so => "S:" + so.Offset,
+                MemoryOperand { Base: Register { Name: var b } } m => "M:" + b + (m.Addend >= 0 ? "+" : "") + m.Addend,
+                _ => o.ToString() ?? "?",
+            };
+            // one pad's fix-ups as location -> value (in terms of the state at the throw); null: not evaluable
+            Dictionary<string, (IOperand Location, IOperand Value)>? Evaluate(Pad pad, out string? why)
+            {
+                why = null;
+                var written = new Dictionary<string, (IOperand, IOperand)>();
+                var scratch = new Dictionary<int, object>();   // caller-saved register -> long constant or (frame reg, offset)
+                IOperand? Read(Arm64Register r)
+                {
+                    // a 32-bit move from register 31 is from wzr (mov w22, wzr); a 64-bit one may be sp: not a value
+                    if (r == Arm64Register.W31) return new Immediate(0);
+                    if (r == Arm64Register.X31) return null;
+                    var g = Gpr(r);
+                    if (g is { } gi && scratch.TryGetValue(gi, out var v)) return v is long c ? new Immediate(c) : null;
+                    var reg = new Register(null, register(r));
+                    if (written.TryGetValue(Key(reg), out var w)) return w.Item2;
+                    if (g is { } gg && !CalleeSaved(gg)) return null;
+                    if (g == null && !(r is >= Arm64Register.S8 and <= Arm64Register.S15 || r is >= Arm64Register.D8 and <= Arm64Register.D15)) return null;
+                    return reg;
+                }
+                IOperand? Memory(Arm64Instruction n)
+                {
+                    if (n.MemIndexMode != Arm64MemoryIndexMode.Offset || n.MemAddendReg != Arm64Register.INVALID) return null;
+                    var baseReg = n.MemBase;
+                    long offset = n.MemOffset;
+                    if (Gpr(baseReg) is { } gb && scratch.TryGetValue(gb, out var v))
+                    {
+                        if (v is long page) return new MemoryOperand(addend: page + offset);
+                        var (frame, o) = ((Arm64Register, long))v;
+                        baseReg = frame; offset += o;
+                    }
+                    if (baseReg == Arm64Register.X31) return Escapes(baseReg, offset) ? null : new StackOffset((int)offset);
+                    if (baseReg == Arm64Register.X29) return Escapes(baseReg, offset) ? null : new MemoryOperand(new Register(null, "X29"), addend: offset);
+                    return null;
+                }
+                void Write(IOperand location, IOperand value) => written[Key(location)] = (location, value);
+                foreach (var n in pad.RestoreInstructions)
+                {
+                    var dst = Gpr(n.Op0Reg);
+                    switch (n.Mnemonic)
+                    {
+                        case Arm64Mnemonic.MOV when n.Op1Kind == Arm64OperandKind.Register:
+                        case Arm64Mnemonic.FMOV when n.Op1Kind == Arm64OperandKind.Register:
+                        {
+                            if (Read(n.Op1Reg) is not { } value) { why = "a fix-up reads a scratch register"; return null; }
+                            if (dst is { } d && !CalleeSaved(d))
+                            {
+                                if (value is Immediate im) scratch[d] = im.Value; else { why = "a fix-up moves into a scratch register"; return null; }
+                                break;
+                            }
+                            Write(new Register(null, register(n.Op0Reg)), value);
+                            break;
+                        }
+                        case Arm64Mnemonic.MOV when n.Op1Kind == Arm64OperandKind.Immediate:
+                        case Arm64Mnemonic.MOVZ when n.Op1Kind == Arm64OperandKind.Immediate:
+                            if (dst is { } md && !CalleeSaved(md)) scratch[md] = n.Op1Imm;
+                            else Write(new Register(null, register(n.Op0Reg)), new Immediate(n.Op1Imm));
+                            break;
+                        case Arm64Mnemonic.MOVK:
+                        {
+                            var imm = n.Op1Imm;
+                            var shift = imm == 0 ? -1 : Enumerable.Range(0, 4).First(i => (imm & ~(0xFFFFL << (16 * i))) == 0 || i == 3) * 16;
+                            if (shift < 0 || (imm & ~(0xFFFFL << shift)) != 0) { why = "movk"; return null; }
+                            var previous = Read(n.Op0Reg);
+                            if (previous is not Immediate p) { why = "movk on an unknown value"; return null; }
+                            var combined = (p.Value & ~(0xFFFFL << shift)) | imm;
+                            if (n.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30) combined &= 0xFFFFFFFF;
+                            if (dst is { } kd && !CalleeSaved(kd)) scratch[kd] = combined;
+                            else Write(new Register(null, register(n.Op0Reg)), new Immediate(combined));
+                            break;
+                        }
+                        case Arm64Mnemonic.ADRP when dst is { } ad:
+                        {
+                            var page = (long)(n.Address & ~0xFFFUL) + n.Op1Imm;
+                            if (!CalleeSaved(ad)) scratch[ad] = page; else Write(new Register(null, register(n.Op0Reg)), new Immediate(page));
+                            break;
+                        }
+                        case Arm64Mnemonic.ADD or Arm64Mnemonic.SUB when n.Op2Kind == Arm64OperandKind.Immediate && dst is { } sd && !CalleeSaved(sd)
+                                                                       && n.Op1Reg is Arm64Register.X29 or Arm64Register.X31:
+                            scratch[sd] = (n.Op1Reg, n.Mnemonic == Arm64Mnemonic.ADD ? n.Op2Imm : -n.Op2Imm);
+                            break;
+                        case Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR when n.Op1Kind == Arm64OperandKind.Memory:
+                        {
+                            // a register's own adrp page + offset: a constant (GOT) slot
+                            IOperand? source = Gpr(n.MemBase) is { } mb && CalleeSaved(mb) && written.TryGetValue(Key(new Register(null, register(n.MemBase))), out var basePage)
+                                               && basePage.Item2 is Immediate bp && !n.MemIsPreIndexed
+                                ? new MemoryOperand(addend: bp.Value + n.MemOffset) : Memory(n);
+                            if (source == null) { why = "a fix-up loads through an unknown or escaping address"; return null; }
+                            if (dst is { } ld && !CalleeSaved(ld)) { why = "a fix-up loads into a scratch register"; return null; }
+                            Write(new Register(null, register(n.Op0Reg)), source);
+                            break;
+                        }
+                        case Arm64Mnemonic.STR or Arm64Mnemonic.STUR when n.Op1Kind == Arm64OperandKind.Memory:
+                        {
+                            if (Memory(n) is not { } slot || Read(n.Op0Reg) is not { } value) { why = "a fix-up stores to an unknown slot"; return null; }
+                            Write(slot, value);
+                            break;
+                        }
+                        default:
+                            why = $"fix-up {Canonical(n)}"; return null;
+                    }
+                }
+                return written;
+            }
+            var maps = new Dictionary<ulong, Dictionary<string, (IOperand Location, IOperand Value)>>();
+            foreach (var pad in group.Select(s => s.LandingPad).Distinct())
+            {
+                if (Evaluate(pads[pad], out var why) is not { } map) return why;
+                maps[pad] = map;
+            }
+            var locations = maps.Values.SelectMany(m => m.Values.Select(v => v.Location)).GroupBy(Key).Select(g => g.First()).ToList();
+            if (locations.Count == 0) return "no location";
+            shadows = [];
+            foreach (var location in locations) shadows.Add((location, -0x100000 - 0x10 * shadowCount++));
+            stores = [];
+            foreach (var site in group)
+                for (var a = site.Start; a < site.Start + site.Length; a += 4)
+                    if (Ins(a) is { } n && Throws(n))
+                        stores[a] = shadows.Select(sh => (sh.Item2, maps[site.LandingPad].TryGetValue(Key(sh.Item1), out var w) ? w.Value : sh.Item1)).ToList();
+            return null;
+        }
+
         // one region from a group of call sites (all of one catch); null when formed (added to regions)
         string? Form(List<NativeExceptionHandlers.CallSite> group, NativeGraph graph, bool perPad)
         {
@@ -442,10 +623,18 @@ public static class NativeTryRegions
             // every pad of the region must rebuild the same handler state (no fix-ups, or the same ones): the handler path then
             // runs one representative pad's fix-ups, exactly what every pad runs
             var restores = group.Select(s => pads[s.LandingPad].Restore).Distinct().ToList();
+            List<(IOperand, int)>? shadows = null;
+            Dictionary<ulong, List<(int, IOperand)>>? stores = null;
             if (restores.Count > 1)
-                return $"Native exception handlers: the pads of catch 0x{catchAt:X} restore its state in {restores.Count} ways ({string.Join(" | ", restores.Select(r => r == "" ? "none" : r))})";
+            {
+                // the handler state at the throw, per call site: shadow slots (ShadowFixUps)
+                var why = ShadowFixUps(group, out shadows, out stores);
+                if (why != null)
+                    return $"Native exception handlers: the pads of catch 0x{catchAt:X} restore its state in {restores.Count} ways ({string.Join(" | ", restores.Select(r => r == "" ? "none" : r))}); {why}";
+                first = first with { Restore = "" };
+            }
             var region = new Region(regions.Count, start, stop, catchAt, cont, exception, beginAt)
-                { HandlerEntry = first.Restore == "" ? catchAt : first.Body };
+                { HandlerEntry = first.Restore == "" ? catchAt : first.Body, Shadows = shadows, ShadowStores = stores };
             var path = new HashSet<int>();
             if (perPad)
             {
@@ -629,6 +818,32 @@ public static class NativeTryRegions
                 new(0, OpCode.Call, new StringLiteral(CaughtMarker), new Register(null, region.ExceptionRegister), new Immediate(region.Id)),
                 new(0, OpCode.Jump, new Immediate(unchecked((long)region.Continuation))),
             };
+            if (region.Shadows is { } shadows)
+            {
+                // shadows: set at the entry (before the markers), stored before each protected call, copied back by the handler
+                var temp = new Register(null, "EHS" + region.Id);
+                List<Instruction> Store(int slot, IOperand value) => value is Register or Immediate
+                    ? [new Instruction(0, OpCode.Move, new StackOffset(slot), value)]
+                    : [new Instruction(0, OpCode.Move, temp, value), new Instruction(0, OpCode.Move, new StackOffset(slot), temp)];
+                // the entry value is never seen (every protected throwing call stores first); 0 keeps a location that holds
+                // nothing yet at the try (a callee-saved register first written inside it) from becoming an unassigned read
+                prefix.InsertRange(0, shadows.SelectMany(sh => Store(sh.Slot, new Immediate(0))));
+                foreach (var (call, list) in region.ShadowStores!)
+                {
+                    if (!plan.Prefix.TryGetValue(call, out var before)) plan.Prefix[call] = before = [];
+                    before.AddRange(list.SelectMany(st => Store(st.Slot, st.Value)));
+                }
+                var back = new List<Instruction>();
+                foreach (var (location, slot) in shadows)
+                    if (location is Register)
+                        back.Add(new Instruction(0, OpCode.Move, location, new StackOffset(slot)));
+                    else
+                    {
+                        back.Add(new Instruction(0, OpCode.Move, temp, new StackOffset(slot)));
+                        back.Add(new Instruction(0, OpCode.Move, location, temp));
+                    }
+                caught.InsertRange(1, back);
+            }
             var representative = pads.Values.FirstOrDefault(p => p.Body == region.HandlerEntry && p.Restore != "");
             // the handler path enters at the representative pad: its fix-ups stay, its unwinder moves and selector test go
             if (representative != null)
@@ -702,7 +917,8 @@ public static class NativeTryRegions
         // per block: upward-exposed uses and definitions
         var use = new Dictionary<Graphs.Block, HashSet<string>>();
         var def = new Dictionary<Graphs.Block, HashSet<string>>();
-        foreach (var block in cfg.Blocks)
+        foreach (var block in cfg.Blocks) UseDef(block);
+        void UseDef(Graphs.Block block)
         {
             var u = new HashSet<string>(); var d = new HashSet<string>();
             foreach (var i in block.Instructions)
@@ -803,8 +1019,9 @@ public static class NativeTryRegions
             return live[0];
         }
 
-        foreach (var region in regions)
+        for (var regionIndex = 0; regionIndex < regions.Count; regionIndex++)
         {
+            var region = regions[regionIndex];
             var handler = cfg.Blocks.FirstOrDefault(b => b.Instructions.Any(i => IsMarker(i, CaughtMarker) && MarkerId(i) == region.Id))
                 ?? throw new DecompilerException($"Native exception handlers: catch block of span 0x{region.Start:X} not in the CFG");
             // the handler path starts at the representative pad when the pads rebuild state first: its fix-ups read too
@@ -832,6 +1049,44 @@ public static class NativeTryRegions
             static bool Survives(string v) => v.StartsWith("S+")
                 || v is "X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28" or "X29"
                 || v.Length >= 2 && (v[0] is 'D' or 'V' or 'S' or 'Q') && int.TryParse(v[1..], out var n) && n is >= 8 and <= 15;
+            // (2026-12-02) shadows the handler path never reads after copying them back: their stores and copies go (a constant-
+            // slot load stored to a shadow would only hide the metadata it names)
+            // the handler's own blocks end at its jump to the continuation (the caught marker, a call, ends a block first)
+            var handlerEnd = handler;
+            for (var hops = 0; hops < 4 && handlerEnd.Instructions.LastOrDefault(x => x.OpCode != OpCode.Nop)?.OpCode != OpCode.Jump
+                                && handlerEnd.Successors is [var onward]; hops++) handlerEnd = onward;
+            if (region.Shadows is { } shadowed && handlerEnd.Successors is [var continuation]
+                && handlerEnd.Instructions.LastOrDefault(x => x.OpCode != OpCode.Nop)?.OpCode == OpCode.Jump)
+            {
+                var after = HandlerReads(continuation, region.ExceptionRegister);
+                var dead = shadowed.Where(sh => Var(sh.Location) is not { } v || !after.Contains(v)).ToList();
+                if (dead.Count > 0)
+                {
+                    var deadSlots = dead.Select(sh => sh.Slot).ToHashSet();
+                    var temp = "EHS" + region.Id;
+                    foreach (var block in cfg.Blocks)
+                    {
+                        var changed = false;
+                        for (var k = 0; k < block.Instructions.Count; k++)
+                        {
+                            var i = block.Instructions[k];
+                            if (i.OpCode != OpCode.Move || !i.Operands.Any(o => o is StackOffset so && deadSlots.Contains(so.Offset))) continue;
+                            // the store's temporary (Move EHSn, source) right before it; the copy-back's (Move location, EHSn) right after
+                            if (i.Operands[0] is StackOffset && k > 0 && block.Instructions[k - 1] is { OpCode: OpCode.Move, Operands: [Register { Name: var t1 }, ..] } before && t1 == temp
+                                && i.Operands[1] is Register { Name: var t2 } && t2 == temp)
+                            { before.OpCode = OpCode.Nop; before.SetOperands(); }
+                            if (i.Operands[0] is Register { Name: var t3 } && t3 == temp && k + 1 < block.Instructions.Count
+                                && block.Instructions[k + 1] is { OpCode: OpCode.Move, Operands: [_, Register { Name: var t4 }] } next && t4 == temp)
+                            { next.OpCode = OpCode.Nop; next.SetOperands(); }
+                            i.OpCode = OpCode.Nop; i.SetOperands();
+                            changed = true;
+                        }
+                        if (changed) UseDef(block);
+                    }
+                    region = region with { Shadows = shadowed.Except(dead).ToList() is { Count: > 0 } live ? live : null };
+                    regions[regionIndex] = region;
+                }
+            }
             var reads = HandlerReads(handler, region.ExceptionRegister);
             // registers: the handler would see a stale value - refuse
             var conflict = reads.Where(v => !v.StartsWith("S+") && redefined.Contains(v) && v != region.ExceptionRegister && Survives(v)).ToList();
@@ -854,7 +1109,9 @@ public static class NativeTryRegions
             // frame slots the handler reads that the span writes (directly, or through an escaped address - lockTaken given to
             // Monitor.Enter by ref): pass their addresses to the try marker, so no pass carries a value across it - the handler
             // re-reads the slot itself (an IL local: its real value at the throw)
-            var slots = reads.Where(v => v.StartsWith("S+") && (redefined.Contains(v) || escaped.Contains(v))).OrderBy(v => v).ToList();
+            var slots = reads.Where(v => v.StartsWith("S+") && (redefined.Contains(v) || escaped.Contains(v)))
+                // the shadow slots: stored before each protected call (planned instructions carry no native address)
+                .Concat(region.Shadows?.Select(sh => "S+" + sh.Slot) ?? []).Distinct().OrderBy(v => v).ToList();
             if (slots.Count > 0)
             {
                 var entry = cfg.Blocks.First(b => b.Instructions.Any(i => IsMarker(i, TryMarker) && MarkerId(i) == region.Id));

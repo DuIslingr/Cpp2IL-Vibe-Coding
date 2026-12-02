@@ -186,6 +186,10 @@ public static class Simplifier
         private void InlineLocals()
         {
             var definitionCounts = CountDefinitions();
+            // (BDSP 2026-12-02) locals whose address is taken anywhere: storage that is read through that address too (an EH
+            // shadow slot handed to the try marker, whose handler reads it; a ref argument)
+            var addressTaken = _graph.Blocks.SelectMany(b => b.Instructions).SelectMany(i => i.Operands)
+                .OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>().ToHashSet();
 
             var visited = new HashSet<Block>();
             var queue = new Queue<Block>(_method.ControlFlowGraph!.Blocks.Count);
@@ -220,6 +224,9 @@ public static class Simplifier
                         // If the replacement stopped at a join merging another definition, the local is
                         // still live there - keep its defining move rather than dropping the value on this path.
                         if (IsLocalUsedAfterInstruction(block, i + 1, local, out _))
+                            continue;
+                        // no direct read follows, but one through its address may: the store stays
+                        if (addressTaken.Contains(local))
                             continue;
 
                         if (!_method.ParameterLocals.Contains(local))

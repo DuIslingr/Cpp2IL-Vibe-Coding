@@ -622,6 +622,11 @@ public static class IlGenerator
                     throw new DecompilerException("Unresolved IsInst operands");
                 LoadOperand(testedValue, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
                 instructions.Add(CilOpCodes.Isinst, testedType.ToTypeSignature().ToTypeDefOrRef());
+                // (BDSP 2026-12-02) into a local of a generic parameter T that may be a value type: isinst leaves an object
+                // (a boxed T), not a T - unbox.any T, which for the reference-type instance IL2CPP's shared code is (__Canon)
+                // keeps the reference, null included (ReadObject<T>'s `isinst !!0; stloc T` crashed CoreCLR's JIT)
+                if (DestinationType(instruction.Operands[0]) is GenericParameterTypeAnalysisContext isinstTarget && !IsReferenceTypeParameter(isinstTarget))
+                    instructions.Add(CilOpCodes.Unbox_Any, isinstTarget.ToTypeSignature().ToTypeDefOrRef());
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -841,6 +846,35 @@ public static class IlGenerator
                     && instruction.Operands.Skip(1).Any(o => DestinationType(o) is { IsValueType: true } t
                         && !TypeSizes.IsScalarValueType(t) && !t.HasAnyGenericParameters()))
                     throw new DecompilerException("Unresolved native aggregate comparison; scalar payload/getter proof required");
+
+                // (BDSP 2026-12-02) equality on a value of a generic parameter T that may be a value type: IL2CPP's shared body is
+                // the reference-type (__Canon) instance, so the native test compares object pointers (`obj is T` result == null,
+                // two T references). ceq on two T values is invalid CIL for a struct T (UnmanagedMemoryManager.ReadObject<T>
+                // crashed CoreCLR's JIT): compare them boxed - the same pointer test for a reference T, and for a struct T a box
+                // is never null, as `is T` never yields null there.
+                if (instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual && instruction.Operands.Count == 3
+                    && (instruction.Operands.Skip(1).Any(o => DestinationType(o) is GenericParameterTypeAnalysisContext g && !IsReferenceTypeParameter(g))
+                        || ComparisonStackType(instruction) is GenericParameterTypeAnalysisContext c && !IsReferenceTypeParameter(c)))
+                {
+                    foreach (var compared in instruction.Operands.Skip(1))
+                    {
+                        if (IsZeroConstant(compared)) { instructions.Add(CilOpCodes.Ldnull); continue; }
+                        var comparedType = DestinationType(compared);
+                        if (comparedType is { IsValueType: true } and not GenericParameterTypeAnalysisContext)
+                            throw new DecompilerException("Equality of a generic-parameter value with a value-type operand");
+                        LoadOperandCore(compared, method, locals, writeLine, comparedType, coerceIntegral: false);
+                        if (comparedType is GenericParameterTypeAnalysisContext boxed)
+                            instructions.Add(CilOpCodes.Box, boxed.ToTypeSignature().ToTypeDefOrRef());
+                    }
+                    instructions.Add(CilOpCodes.Ceq);
+                    if (instruction.OpCode == OpCode.CheckNotEqual)
+                    {
+                        instructions.Add(CilOpCodes.Ldc_I4_0);
+                        instructions.Add(CilOpCodes.Ceq);
+                    }
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
 
                 // (BDSP fork) a native integer division (SDIV/UDIV, marked by the lift): ARM never traps - x / 0 is 0 and, signed,
                 // MIN / -1 is MIN - and IL2CPP adds no divide-by-zero checks by default, so the game never throws here; CIL div does.
