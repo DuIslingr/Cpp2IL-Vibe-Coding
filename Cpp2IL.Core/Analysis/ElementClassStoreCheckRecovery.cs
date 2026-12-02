@@ -38,6 +38,7 @@ public static class ElementClassStoreCheckRecovery
             if (block.Instructions.Any(IsTypeCheck)) (guards ??= []).Add(block);
         if (guards == null) return 0;
         var uses = Uses(cfg);
+        TraceName = method.FullName;
         var changes = 0;
         foreach (var guard in guards)
             if (TryRecover(cfg, guard, uses)) changes++;
@@ -90,68 +91,97 @@ public static class ElementClassStoreCheckRecovery
         var instructions = guard.Instructions;
         var calls = instructions.Where(i => i.IsCall || i.OpCode == OpCode.IndirectCall).ToArray();
         if (calls is not [{ Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable result,
-                LocalVariable value, LocalVariable handle, ..] } call]) return false;
+                var valueOperand, LocalVariable handle, ..] } call]
+            || valueOperand is not (LocalVariable or StringLiteral)) return Fail(93);
+        var value = valueOperand as LocalVariable;
+        var literal = valueOperand as StringLiteral?;
         var callAt = instructions.IndexOf(call);
         // handle = [klass + 0x40] (element_class) and klass = [array + 0] (the object's class), both read in this block
         // before the call
         var handleAt = LastDefinition(instructions, handle, callAt);
         if (handleAt < 0 || instructions[handleAt] is not { OpCode: OpCode.Move, NativeReadSize: 8,
-                Operands: [_, MemoryOperand { Base: LocalVariable klass, Index: null, Addend: 0x40 }] }) return false;
+                Operands: [_, MemoryOperand { Base: LocalVariable klass, Index: null, Addend: 0x40 }] }) return Fail(99);
         var klassAt = LastDefinition(instructions, klass, handleAt);
         if (klassAt < 0 || instructions[klassAt] is not { OpCode: OpCode.Move, NativeReadSize: 8,
-                Operands: [_, MemoryOperand { Base: LocalVariable array, Index: null, Addend: 0 }] }) return false;
+                Operands: [_, MemoryOperand { Base: LocalVariable array, Index: null, Addend: 0 }] }) return Fail(102);
         if (array.Type is not SzArrayTypeAnalysisContext arrayType || arrayType.ElementType.IsValueType
             || arrayType.ElementType is ByRefTypeAnalysisContext
-            || value.Type is { IsValueType: true } or ByRefTypeAnalysisContext
+            || value?.Type is { IsValueType: true } or ByRefTypeAnalysisContext
             || klass.Type != null && (klass.Type is not RuntimeClassTypeAnalysisContext known
-                || !TrivialConstructorRecovery.SameType(known.RepresentedType, arrayType))) return false;
+                || !TrivialConstructorRecovery.SameType(known.RepresentedType, arrayType))) return Fail(107);
         // nothing between the class read and the block's end may redefine the array, and nothing after the call the value
         for (var n = klassAt + 1; n < instructions.Count; n++)
             if (ReferenceEquals(instructions[n].Destination, array)
-                || n > callAt && ReferenceEquals(instructions[n].Destination, value)
-                || n < callAt && n != handleAt && ReferenceEquals(instructions[n].Destination, handle)) return false;
-        // the block is the check alone: local copies and flags besides the call; the result feeds only its branch
-        if (instructions.Any(i => !ReferenceEquals(i, call) && i.OpCode != OpCode.Nop && i.OpCode != OpCode.ConditionalJump
-                && !(i.Destination is LocalVariable && i.OpCode is OpCode.Move or OpCode.Not
-                    or >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual))) return false;
+                || n > callAt && value != null && ReferenceEquals(instructions[n].Destination, value)
+                || n < callAt && n != handleAt && ReferenceEquals(instructions[n].Destination, handle)) return Fail(112);
+        // the rest of the block stays as it is (it runs before the branch either way); only the result must not reach it
         if (instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, LocalVariable condition] } jump
-            || guard.Successors.Count != 2 || !guard.Successors.Contains(target)) return false;
+            || guard.Successors.Count != 2 || !guard.Successors.Contains(target)) return Fail(118);
         var dependent = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance) { result };
         Instruction? test = null;
         for (var n = callAt + 1; n < instructions.Count - 1; n++)
         {
             var i = instructions[n];
-            if (!i.Sources.Any(o => o is LocalVariable l && dependent.Contains(l))) continue;
-            if (i.Destination is not LocalVariable d) return false;
+            var read = new List<LocalVariable>();
+            foreach (var operand in i.Operands)
+                if (!(operand is LocalVariable && ReferenceEquals(operand, i.Destination))) Locals(operand, read);
+            if (!read.Any(dependent.Contains)) continue;
+            if (i.Destination is not LocalVariable d) return Fail(125);
             if (i is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable left, Immediate { Value: 0 }] }
                 && ReferenceEquals(left, result) && test == null) test = i;
-            else if (i is not { OpCode: OpCode.Not, Operands: [_, LocalVariable] }) return false;
+            else if (i is not { OpCode: OpCode.Not, Operands: [_, LocalVariable] }) return Fail(128);
             dependent.Add(d);
         }
-        if (test == null || !dependent.Contains(condition)) return false;
+        if (test == null || !dependent.Contains(condition)) return Fail(131);
         foreach (var local in dependent)
-            if (uses.TryGetValue(local, out var readers) && readers.Any(r => !instructions.Contains(r))) return false;
+            if (uses.TryGetValue(local, out var readers) && readers.Any(r => !instructions.Contains(r))) return Fail(133);
         // which way is "is an instance": the condition is the test, negated by each Not in its chain
         var invert = false;
         IOperand cursor = condition;
         for (var depth = 0; depth < 8 && !ReferenceEquals(cursor, test.Destination); depth++)
         {
             var definition = instructions.Take(instructions.Count - 1).LastOrDefault(i => ReferenceEquals(i.Destination, cursor));
-            if (definition is not { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) return false;
+            if (definition is not { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) return Fail(140);
             invert = !invert; cursor = inner;
         }
-        if (!ReferenceEquals(cursor, test.Destination)) return false;
+        if (!ReferenceEquals(cursor, test.Destination)) return Fail(143);
         var jumpsWhenInstance = (test.OpCode == OpCode.CheckNotEqual) != invert;
         var success = jumpsWhenInstance ? target : guard.Successors.Single(b => !ReferenceEquals(b, target));
         var failure = guard.Successors.Single(b => !ReferenceEquals(b, success));
-        if (ReferenceEquals(success, failure) || !PlainThrow(cfg, failure, "System.ArrayTypeMismatchException")) return false;
-        if (!StoreFollows(cfg, success, array, value)) return false;
+        if (ReferenceEquals(success, failure) || !PlainThrow(cfg, failure, "System.ArrayTypeMismatchException")) return Fail(147);
+        // copies of the array (after its class was read) or of the value (after the call) made in the guard block itself
+        var arrays = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance) { array };
+        var values = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
+        if (value != null) values.Add(value);
+        for (var n = klassAt + 1; n < instructions.Count; n++)
+        {
+            if (instructions[n].Destination is not LocalVariable written) continue;
+            arrays.Remove(written); values.Remove(written);
+            if (instructions[n] is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] })
+            {
+                if (arrays.Contains(copied)) arrays.Add(written);
+                else if (n > callAt && values.Contains(copied)) values.Add(written);
+            }
+            else if (n > callAt && literal != null && instructions[n] is { OpCode: OpCode.Move, Operands: [_, StringLiteral same] }
+                && same.Value == literal.Value.Value) values.Add(written);
+        }
+        if (!arrays.Contains(array) || value != null && !values.Contains(value)) return Fail(148);
+        if (!StoreFollows(cfg, success, arrays, values, literal)) return Fail(148);
 
         call.OpCode = OpCode.Nop; call.SetOperands();
         jump.OpCode = OpCode.Jump; jump.SetOperands(success);
         cfg.RemoveEdge(guard, failure);
         guard.CalculateBlockType();
         return true;
+    }
+
+    [System.ThreadStatic] internal static string? TraceName;
+    // CPP2IL_TRACE_ELEMENT_CHECK=<substring of the method's full name>: the line of each refusal
+    private static bool Fail(int line)
+    {
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_ELEMENT_CHECK") is { } filter && TraceName?.Contains(filter) == true)
+            System.Console.Error.WriteLine("element check refused L" + line + " " + TraceName);
+        return false;
     }
 
     private static int LastDefinition(List<Instruction> instructions, LocalVariable local, int before)
@@ -162,23 +192,31 @@ public static class ElementClassStoreCheckRecovery
     }
 
     // From the guard's success edge: pure local computation and exits to plain IndexOutOfRange throws until a store of the
-    // value (or a copy made on the way) into the array (or a copy) - on the one path that does not throw.
-    private static bool StoreFollows(ISILControlFlowGraph cfg, Block success, LocalVariable array, LocalVariable value)
+    // value (or a copy made on the way) into the array (or a copy) - on every path that does not throw (clang may branch on
+    // an unrelated pure test, e.g. the next store's null check, before this store; each way on must reach it).
+    private static bool StoreFollows(ISILControlFlowGraph cfg, Block success, HashSet<LocalVariable> arrays, HashSet<LocalVariable> values,
+        StringLiteral? literal)
     {
-        var arrays = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance) { array };
-        var values = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance) { value };
-        var visited = new HashSet<Block>();
-        Block? current = success;
-        while (current != null && visited.Add(current) && visited.Count <= MaxPathBlocks)
+        var budget = MaxPathBlocks;
+        return Reaches(success, arrays, values, []);
+
+        bool Reaches(Block current, HashSet<LocalVariable> arrays, HashSet<LocalVariable> values, HashSet<Block> onPath)
         {
-            if (current.Instructions.Any(i => i.OpCode == OpCode.Phi)) return false;
+            if (--budget < 0 || !onPath.Add(current) || ReferenceEquals(current, cfg.ExitBlock)) return Fail(201);
+            if (current.Instructions.Any(i => i.OpCode == OpCode.Phi)) return Fail(202);
             foreach (var instruction in current.Instructions)
             {
                 if (instruction is { OpCode: OpCode.Move, Operands: [ArrayAccess access, var stored] })
-                    return arrays.Contains(access.Array) && stored is LocalVariable s && values.Contains(s)
-                        && PureOperand(access.Index, arrays);
+                    return arrays.Contains(access.Array)
+                        && (stored is LocalVariable s && values.Contains(s) || stored is StringLiteral l && l.Value == literal?.Value)
+                        && PureOperand(access.Index, arrays) || Fail(206);
                 if (instruction.OpCode is OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump) continue;
-                if (!Pure(instruction, arrays)) return false;
+                if (!Pure(instruction, arrays))
+                {
+                    if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_ELEMENT_CHECK") is { } f && TraceName?.Contains(f) == true)
+                        System.Console.Error.WriteLine("  impure: " + instruction);
+                    return Fail(213);
+                }
                 var destination = (LocalVariable)instruction.Destination!;
                 if (instruction is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }
                     && !arrays.Contains(destination) && !values.Contains(destination))
@@ -186,15 +224,21 @@ public static class ElementClassStoreCheckRecovery
                     if (arrays.Contains(copied)) { arrays.Add(destination); continue; }
                     if (values.Contains(copied)) { values.Add(destination); continue; }
                 }
+                if (instruction is { OpCode: OpCode.Move, Operands: [_, StringLiteral copiedLiteral] } && literal != null
+                    && copiedLiteral.Value == literal.Value.Value && !arrays.Contains(destination) && !values.Contains(destination))
+                { values.Add(destination); continue; }
                 // a redefinition of the array or the value (or a copy of either) ends the proof
-                if (arrays.Contains(destination) || values.Contains(destination)) return false;
+                if (arrays.Contains(destination) || values.Contains(destination)) return Fail(228);
             }
+            if (current.Successors.Count > 1 && current.Instructions.LastOrDefault()?.OpCode != OpCode.ConditionalJump) return Fail(230);
             var next = current.Successors.Where(b => !PlainThrow(cfg, b, "System.IndexOutOfRangeException")).ToArray();
-            if (next.Length != 1 || ReferenceEquals(next[0], cfg.ExitBlock)) return false;
-            if (current.Successors.Count > 1 && current.Instructions.LastOrDefault()?.OpCode != OpCode.ConditionalJump) return false;
-            current = next[0];
+            if (next.Length == 0) return Fail(232);
+            foreach (var block in next)
+                if (!Reaches(block, next.Length == 1 ? arrays : new(arrays, ReferenceEqualityComparer.Instance),
+                        next.Length == 1 ? values : new(values, ReferenceEqualityComparer.Instance),
+                        next.Length == 1 ? onPath : new(onPath))) return false;
+            return true;
         }
-        return false;
     }
 
     // a local computation that cannot fault and has no effect but its own destination
