@@ -738,6 +738,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         DominatorInfo = null;
     }
 
+    /// <summary>(BDSP 2026-12-02) After the method's own body is generated: its locals, parameter operands and warnings are not
+    /// read again (other methods use constructor templates extracted before the method stage), and over all methods they held
+    /// ~420 MB of the live heap until the output was written.</summary>
+    public void ReleaseGeneratedMethodData()
+    {
+        ReleaseAnalysisData();
+        Locals = [];
+        ParameterOperands = [];
+        ParameterLocals = [];
+        AnalysisWarnings = [];
+        NativeTryRegions = null;
+    }
+
     public ConcreteGenericMethodAnalysisContext MakeGenericInstanceMethod(params IEnumerable<TypeAnalysisContext> methodGenericParameters)
     {
         if (this is ConcreteGenericMethodAnalysisContext methodOnGenericInstanceType)
