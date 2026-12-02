@@ -379,6 +379,7 @@ public static class NativeTryRegions
             return new NativeGraph(insns, at, switches, extra, overrides, raises);
         }
         var failures = new Dictionary<int, string>();
+        var reasons = new Dictionary<List<NativeExceptionHandlers.CallSite>, string>();
         for (var round = 0; round < 4 && drafts.Count > 0; round++)
         {
             var graph = Graph();
@@ -386,7 +387,7 @@ public static class NativeTryRegions
             foreach (var group in drafts)
             {
                 var problem = Form(group, graph, perPad: false);
-                if (problem != null) { waiting.Add(group); failures[drafts.IndexOf(group)] = problem; }
+                if (problem != null) { waiting.Add(group); failures[drafts.IndexOf(group)] = problem; reasons[group] = problem; }
             }
             if (waiting.Count == drafts.Count) break;
             drafts = waiting;
@@ -404,7 +405,16 @@ public static class NativeTryRegions
                 }
         }
         if (drafts.Count > 0)
-            throw new DecompilerException(failures.Values.LastOrDefault() is { } why ? why : "Native exception handlers: regions not formed");
+        {
+            // CPP2IL_TRACE_EH=1: every group's reason (the exception names the last one only)
+            if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_EH") == "1")
+                foreach (var group in drafts)
+                    Console.Error.WriteLine($"EH {method.FullName} catch 0x{pads[group[0].LandingPad].Catch:X} sites {string.Join(",", group.Select(s => $"0x{s.Start:X}"))}: "
+                                            + reasons.GetValueOrDefault(group, "?"));
+            // the reason of a group still waiting (a reason recorded for a group formed in a later round would mislead)
+            throw new DecompilerException(drafts.Select(g => reasons.GetValueOrDefault(g)).LastOrDefault(r => r != null)
+                                          ?? failures.Values.LastOrDefault() ?? "Native exception handlers: regions not formed");
+        }
 
         // the finished graph (every exceptional edge): each region still entered only at its entry, regions nested or disjoint
         {
@@ -454,9 +464,13 @@ public static class NativeTryRegions
         {
             shadows = null; stores = null;
             // frame addresses the function computes: slots at or just above them may be written through them
+            // (not sp or the frame pointer themselves: stack moves and the frame set-up). An address below sp (sub xN, sp, #size)
+            // is a dynamic allocation of that size (alloca: il2cpp's leave-target stack), the only memory it reaches.
             var addressed = insns.Where(n => n.Mnemonic is Arm64Mnemonic.ADD or Arm64Mnemonic.SUB && n.Op2Kind == Arm64OperandKind.Immediate
-                                             && n.Op1Reg is Arm64Register.X31 or Arm64Register.X29)
-                .Select(n => (n.Op1Reg, n.Mnemonic == Arm64Mnemonic.ADD ? n.Op2Imm : -n.Op2Imm)).ToList();
+                                             && n.Op1Reg is Arm64Register.X31 or Arm64Register.X29
+                                             && n.Op0Reg is not (Arm64Register.X31 or Arm64Register.X29))
+                .Select(n => (n.Op1Reg, Offset: n.Mnemonic == Arm64Mnemonic.ADD ? n.Op2Imm : -n.Op2Imm,
+                    Size: n is { Mnemonic: Arm64Mnemonic.SUB, Op1Reg: Arm64Register.X31 } ? n.Op2Imm : 0x100L)).ToList();
             // the prologue's sp moves and frame pointer: x29 = (final sp) + k
             long? k = null;
             {
@@ -474,16 +488,40 @@ public static class NativeTryRegions
             {
                 long? Sp(Arm64Register r, long o) => r == Arm64Register.X31 ? o : k is { } kk ? o + kk : null;
                 if (Sp(frame, offset) is not { } slot) return true;
-                return addressed.Any(a => Sp(a.Op1Reg, a.Item2) is not { } b || slot >= b && slot < b + 0x100);
+                return addressed.Any(a => Sp(a.Op1Reg, a.Offset) is not { } b || slot >= b && slot < b + a.Size);
             }
-            // sp must not move inside the function body (the shadow slots and sp-relative sources keep one meaning)
-            static bool MovesSp(Arm64Instruction n) => n.MemIsPreIndexed && n.MemBase == Arm64Register.X31
-                                                         || n.Mnemonic == Arm64Mnemonic.SUB && n.Op0Reg == Arm64Register.X31 && n.Op1Reg == Arm64Register.X31;
+            // sp moves inside the body (a push for a stack argument: str xzr, [sp, #-0x10]! ... add sp, sp, #0x10): the lift's
+            // stack depth (ShiftStack: sp-based pre/post-indexed accesses, add/sub sp, sp, #imm) at each instruction, by a scan in
+            // address order that restarts after ret / b / br; exact when the depth is the body's at every branch and branch
+            // target (a push and its pop in one block, clang's call sequence) - else refused. A shadow store at a pushed depth
+            // names its slot relative to that depth; sp-relative fix-ups there are refused (which sp the pad sees).
+            static long? SpMove(Arm64Instruction n)
+            {
+                if (n.MemIndexMode is Arm64MemoryIndexMode.PreIndex or Arm64MemoryIndexMode.PostIndex && n.MemBase == Arm64Register.X31) return n.MemOffset;
+                if (n.Mnemonic is Arm64Mnemonic.ADD or Arm64Mnemonic.SUB && n.Op0Reg == Arm64Register.X31 && n.Op1Reg == Arm64Register.X31
+                    && n.Op2Kind == Arm64OperandKind.Immediate) return n.Mnemonic == Arm64Mnemonic.ADD ? n.Op2Imm : -n.Op2Imm;
+                return null;
+            }
             // the prologue: up to its last sp move or frame-pointer set-up among the first instructions
             var prologue = Enumerable.Range(0, Math.Min(24, insns.Count))
-                .LastOrDefault(i => MovesSp(insns[i]) || insns[i] is { Mnemonic: Arm64Mnemonic.ADD, Op0Reg: Arm64Register.X29, Op1Reg: Arm64Register.X31 }, -1);
-            if (insns.Skip(prologue + 1).Any(MovesSp))
-                return "the stack pointer moves";
+                .LastOrDefault(i => SpMove(insns[i]) != null || insns[i] is { Mnemonic: Arm64Mnemonic.ADD, Op0Reg: Arm64Register.X29, Op1Reg: Arm64Register.X31 }, -1);
+            var depth = new Dictionary<ulong, long>();
+            {
+                var targets = insns.Select(NativeGraph.Target).OfType<ulong>().Where(at.ContainsKey).ToHashSet();
+                long d = 0;
+                for (var i = prologue + 1; i < insns.Count; i++)
+                {
+                    var n = insns[i];
+                    if (targets.Contains(n.Address) && d != 0) return "the stack pointer moves across a branch";
+                    depth[n.Address] = d;
+                    if (SpMove(n) is { } move) d += move;
+                    var unconditional = n.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.BR
+                                        || n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+                    // a branch inside the function with a pushed depth (an epilogue's tail call leaves it: not inside)
+                    if (d != 0 && NativeGraph.Target(n) is { } t && at.ContainsKey(t)) return "the stack pointer moves across a branch";
+                    if (unconditional) d = 0;
+                }
+            }
             static bool CalleeSaved(int? g) => g is >= 19 and <= 28;
             string Key(IOperand o) => o switch
             {
@@ -609,7 +647,18 @@ public static class NativeTryRegions
             foreach (var site in group)
                 for (var a = site.Start; a < site.Start + site.Length; a += 4)
                     if (Ins(a) is { } n && Throws(n))
-                        stores[a] = shadows.Select(sh => (sh.Item2, maps[site.LandingPad].TryGetValue(Key(sh.Item1), out var w) ? w.Value : sh.Item1)).ToList();
+                    {
+                        var list = shadows.Select(sh => (sh.Item2, maps[site.LandingPad].TryGetValue(Key(sh.Item1), out var w) ? w.Value : sh.Item1)).ToList();
+                        var pushed = depth.GetValueOrDefault(a);
+                        if (pushed != 0)
+                        {
+                            if (list.Any(st => st.Item2 is StackOffset) || shadows.Any(sh => sh.Item1 is StackOffset))
+                                return "an sp-relative fix-up at a call with pushed stack arguments";
+                            // the lift names sp-relative slots from the current depth: the same shadow slot from a pushed one
+                            list = list.Select(st => (unchecked((int)(st.Item1 - pushed)), st.Item2)).ToList();
+                        }
+                        stores[a] = list;
+                    }
             return null;
         }
 
@@ -825,9 +874,27 @@ public static class NativeTryRegions
                 List<Instruction> Store(int slot, IOperand value) => value is Register or Immediate
                     ? [new Instruction(0, OpCode.Move, new StackOffset(slot), value)]
                     : [new Instruction(0, OpCode.Move, temp, value), new Instruction(0, OpCode.Move, new StackOffset(slot), temp)];
-                // the entry value is never seen (every protected throwing call stores first); 0 keeps a location that holds
-                // nothing yet at the try (a callee-saved register first written inside it) from becoming an unassigned read
-                prefix.InsertRange(0, shadows.SelectMany(sh => Store(sh.Slot, new Immediate(0))));
+                // the entry value is never seen (every protected throwing call stores first): the location itself when the code
+                // before the try writes it, else 0 (a callee-saved register first written inside the try would be an unassigned
+                // read; a 0 into a byref or struct local would not be one of its values)
+                bool WrittenBefore(IOperand location) => location switch
+                {
+                    Register { Name: var name } => RegisterWrittenBefore(name),
+                    // a frame slot: a store to it (str/stur/stp at its sp- or x29-relative offset)
+                    StackOffset so => SlotWrittenBefore(Arm64Register.X31, so.Offset),
+                    MemoryOperand { Base: Register { Name: "X29" } } m => SlotWrittenBefore(Arm64Register.X29, m.Addend),
+                    _ => false,
+                };
+                bool SlotWrittenBefore(Arm64Register frame, long offset) => insns.Any(n => n.Address < region.Entry
+                    && n.Mnemonic.ToString().StartsWith("ST") && n.MemBase == frame && n.MemIndexMode == Arm64MemoryIndexMode.Offset
+                    && (n.MemOffset == offset || n.Mnemonic.ToString().StartsWith("STP") && n.MemOffset + (n.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 ? 8 : 4) == offset));
+                bool RegisterWrittenBefore(string name) => insns.Any(n => n.Address < region.Entry
+                    && !n.Mnemonic.ToString().StartsWith("ST") && n.Mnemonic is not (Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST
+                        or Arm64Mnemonic.FCMP or Arm64Mnemonic.B or Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
+                        or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ or Arm64Mnemonic.RET)
+                    && (n.Op0Reg != Arm64Register.INVALID && register(n.Op0Reg) == name
+                        || n.Mnemonic.ToString().StartsWith("LDP") && n.Op1Reg != Arm64Register.INVALID && register(n.Op1Reg) == name));
+                prefix.InsertRange(0, shadows.SelectMany(sh => Store(sh.Slot, WrittenBefore(sh.Location) ? sh.Location : new Immediate(0))));
                 foreach (var (call, list) in region.ShadowStores!)
                 {
                     if (!plan.Prefix.TryGetValue(call, out var before)) plan.Prefix[call] = before = [];
