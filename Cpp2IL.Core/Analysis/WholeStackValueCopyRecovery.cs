@@ -15,7 +15,6 @@ namespace Cpp2IL.Core.Analysis;
 // A single vector load is NOT an assignment of the entire returned struct.
 public static class WholeStackValueCopyRecovery
 {
-    private sealed record Chunk(Register Temporary, int Source, int Width, Instruction Load);
 
     public static int Run(MethodAnalysisContext method)
     {
@@ -34,8 +33,10 @@ public static class WholeStackValueCopyRecovery
             if (size is <= 16 or > 4096 || call.NativeReturnStorageSize<=0 && targets.Any(t => !resolver.ReturnsViaHiddenBuffer(t)
                     || resolver.HiddenReturnBufferRegister(t)?.Name != "X8"
                     || resolver.ReturnStorageSize(t) != size)) continue;
+            // (BDSP fork) the returned type, for the fields a piecewise copy changes on the way (one type for folded callees)
+            var returned = targets.All(t => TrivialConstructorRecovery.SameType(t.ReturnType, targets[0].ReturnType)) ? targets[0].ReturnType : null;
             if (Recover(graph, block, block.Instructions.IndexOf(call) + 1, storage, (int)size,
-                slot=>method.AppContext.Binary is ElfFile elf&&elf.IsGlobalOffsetTableEntry(slot))) changed++;
+                slot=>method.AppContext.Binary is ElfFile elf&&elf.IsGlobalOffsetTableEntry(slot), returned)) changed++;
         }
         return changed;
     }
@@ -43,93 +44,213 @@ public static class WholeStackValueCopyRecovery
     public static bool Recover(ISILControlFlowGraph graph, Block firstBlock, int start, Register storage, int size)
         =>Recover(graph,firstBlock,start,storage,size,null);
 
+    // One byte of a register or of stack memory, as far as the copy proof can tell: a byte of the source struct (its offset
+    // inside it), a constant byte, or anything else.
+    private readonly record struct ByteValue(byte Kind, int Value)
+    {
+        public static readonly ByteValue Unknown = new(0, 0);
+        public static ByteValue Source(int offset) => new(1, offset);
+        public static ByteValue Constant(int value) => new(2, value & 0xff);
+    }
+
+    // (BDSP fork) A byte-level model of the copy: registers hold bytes of the source struct (any width, any alignment: clang
+    // copies SYSTEMDATA with ldur/stur x8 at +0x34, +0x3c, ...), constants, or shifted/zero-extended forms of them (a field set on
+    // the way: `data.PenaltyTime.saveCount = 0` became `ldr w10, [src+0x1c]; lsl x10, x10, #32; str x10, [dst+0x18]`). When
+    // every destination byte is written, the destination is the source struct with the bytes that differ forming whole scalar
+    // fields of constant value: `dst = src; dst.f = c; ...`. Anything else - unknown bytes, a field half changed, a value moved
+    // from elsewhere, a read of the destination while it is built - is not proven and stays as it was.
     public static bool Recover(ISILControlFlowGraph graph, Block firstBlock, int start, Register storage, int size,
-        Func<ulong,bool>? readableGot)
+        Func<ulong,bool>? readableGot, TypeAnalysisContext? type = null)
     {
         if (size is <= 0 or > 4096 || !Offset(storage, out var basis)) return false;
-        var chunks = new Dictionary<string, Chunk>();
-        var loads = new HashSet<Instruction>();
+        var registers = new Dictionary<string, ByteValue[]>();
+        var memory = new Dictionary<int, ByteValue>();
         var stores = new List<Instruction>();
-        var independent = new HashSet<Instruction>();
-        var covered = new HashSet<int>();
+        var reads = new List<(int Offset, int Width, Instruction At)>();
+        var producers = new List<Instruction>();
         var visited = new HashSet<Block>();
         int? destination = null;
         var block = firstBlock;
         var scanned = 0;
+        ByteValue[]? Bytes(IOperand operand) => operand switch
+        {
+            Register r when registers.TryGetValue(r.Name, out var held) => held,
+            Immediate i => Enumerable.Range(0, 8).Select(k => ByteValue.Constant((int)(i.UnsignedValue >> (8 * k)))).ToArray(),
+            _ => null
+        };
         while (visited.Add(block))
         {
-            for (var index = start; index < block.Instructions.Count && ++scanned <= 96; index++)
+            for (var index = start; index < block.Instructions.Count && ++scanned <= 128; index++)
             {
                 var instruction = block.Instructions[index];
                 if (instruction.OpCode is OpCode.Nop or OpCode.Jump) continue;
-                if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) return false;
-                var isStore = instruction.Operands[0] is Register writtenSlot && Offset(writtenSlot, out _);
-                if (isStore)
+                if (instruction.IsCall || instruction.Destination is not { } written) return false;
+                if (written is Register slot && Offset(slot, out var target))
                 {
-                    if (instruction.Operands[1] is not Register temporary || !chunks.TryGetValue(temporary.Name, out var chunk)
-                        || instruction.NativeWriteSize != chunk.Width) return false;
-                    Offset((Register)instruction.Operands[0], out var target);
-                    var relative = chunk.Source - basis;
-                    var proposed = (long)target - relative;
-                    if (proposed is < int.MinValue or > int.MaxValue) return false;
-                    destination ??= (int)proposed;
-                    if (destination != proposed || (long)destination < (long)basis + size
-                        && (long)basis < (long)destination + size) return false;
-                    for (var b = relative; b < relative + chunk.Width; b++)
-                        if (!covered.Add(b)) return false;
-                    stores.Add(instruction); loads.Add(chunk.Load);
-                    if (covered.Count != size) continue;
-                    // Only disjoint source reads and proved independent register/
-                    // mapped-GOT moves may interleave. No intervening operation
-                    // can observe a partially changed destination or alter source.
-                    var firstStore = block.Instructions.IndexOf(stores[0]);
-                    if (firstStore < 0 || block.Instructions.Skip(firstStore).Take(index - firstStore + 1)
-                        .Any(i => i.OpCode != OpCode.Nop && !stores.Contains(i)
-                            && !loads.Contains(i) && !independent.Contains(i))) return false;
-                    var destinationRegister = (Register)stores[0].Operands[0];
-                    // The first physical store may be the last chunk (ARM64
-                    // commonly stores +32 before +0). Use the proven base.
-                    destinationRegister = new Register(null, SlotName(destination.Value));
-                    stores[0].SetOperands(destinationRegister, storage);
-                    stores[0].NativeReadSize = stores[0].NativeWriteSize = 0;
-                    // Keep the physical loads: their register values may also
-                    // feed another consumer. Only the proven destination stores
-                    // are represented by this logical assignment. Ordinary DCE
-                    // may later remove loads once their users truly disappear.
-                    foreach (var obsolete in stores.Skip(1))
-                    { obsolete.OpCode = OpCode.Nop; obsolete.SetOperands(); obsolete.NativeReadSize = obsolete.NativeWriteSize = 0; }
+                    // a store into stack memory
+                    if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2
+                        || instruction.NativeWriteSize is not (1 or 2 or 4 or 8 or 16) || Bytes(instruction.Operands[1]) is not { } value
+                        || value.Length < instruction.NativeWriteSize) return false;
+                    var width = instruction.NativeWriteSize;
+                    if ((long)target < (long)basis + size && (long)basis < (long)target + width) return false;   // the source changes
+                    for (var k = 0; k < width; k++)
+                    {
+                        if (value[k].Kind == 0) return false;
+                        if (value[k].Kind != 1) continue;
+                        var proposed = target + k - value[k].Value;
+                        destination ??= proposed;
+                        if (destination != proposed) return false;
+                    }
+                    if (destination is not { } d || target < d || target + width > d + size) return false;
+                    for (var k = 0; k < width; k++) memory[target + k] = value[k];
+                    stores.Add(instruction);
+                    if (memory.Count != size) continue;
+                    // the destination is complete; nothing in the window may have read it while it was being built
+                    if (reads.Any(r => r.Offset < d + size && d < r.Offset + r.Width
+                            && block.Instructions.IndexOf(r.At) is var at && (at < 0 || at > block.Instructions.IndexOf(stores[0])))) return false;
+                    if (!Rewrite(graph, block, index, storage, size, d, memory, stores, type)) return false;
+                    // the arithmetic that only fed the replaced stores (lsl of a loaded field) goes too: DCE keeps conversions
+                    for (var k = producers.Count - 1; k >= 0; k--)
+                        if (producers[k].Destination is Register r && !LiveAfter(graph, producers[k], r.Name))
+                        { producers[k].OpCode = OpCode.Nop; producers[k].SetOperands(); producers[k].NativeReadSize = 0; }
                     return true;
                 }
-                if (instruction.Destination is not Register destinationRegisterRead) return false;
-                // A chunk value cannot have any consumer other than its exact
-                // matched store, and unknown writes cannot alias the source.
-                if (chunks.Keys.Any(name => Reads(instruction, name))) return false;
-                chunks.Remove(destinationRegisterRead.Name);
-                if (instruction.Operands[1] is Register source && Offset(source, out var offset)
-                    && instruction.NativeReadSize is 1 or 2 or 4 or 8 or 16)
+                if (written is not Register register) return false;          // a store through a pointer: may alias anything
+                var name = register.Name;
+                registers.Remove(name);
+                switch (instruction)
                 {
-                    var delta = (long)offset - basis;
-                    if (delta < 0 || delta + instruction.NativeReadSize > size) return false;
-                    chunks[destinationRegisterRead.Name] = new(destinationRegisterRead, offset,
-                        instruction.NativeReadSize, instruction);
-                }
-                else if (stores.Count != 0)
-                {
-                    var interleavedValue=instruction.Operands[1];
-                    var pure=instruction.NativeReadSize==0&&instruction.NativeWriteSize==0
-                        &&(interleavedValue is Immediate || interleavedValue is Register value&&!Offset(value,out _));
-                    var got=instruction.NativeReadSize==8&&instruction.NativeWriteSize==0
-                        &&interleavedValue is MemoryOperand{Base:null,Index:null,Scale:0} cell
-                        &&readableGot?.Invoke(unchecked((ulong)cell.Addend))==true;
-                    if(!pure&&!got)return false;
-                    independent.Add(instruction);
+                    case { OpCode: OpCode.Move, Operands: [_, Register source] } when Offset(source, out var offset):
+                        if (instruction.NativeReadSize is not (1 or 2 or 4 or 8 or 16)) break;
+                        reads.Add((offset, instruction.NativeReadSize, instruction));
+                        var delta = (long)offset - basis;
+                        if (delta < 0 || delta + instruction.NativeReadSize > size) break;
+                        var loaded = new ByteValue[Math.Max(8, instruction.NativeReadSize)];
+                        for (var k = 0; k < loaded.Length; k++)
+                            loaded[k] = k < instruction.NativeReadSize ? ByteValue.Source((int)delta + k) : ByteValue.Unknown;
+                        registers[name] = loaded;
+                        break;
+                    case { OpCode: OpCode.Move, Operands: [_, Register or Immediate] }:
+                        if (Bytes(instruction.Operands[1]) is { } copied && instruction.NativeReadSize == 0) registers[name] = copied;
+                        break;
+                    case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, var value] }
+                        when to.FullName is "System.UInt64" or "System.Int64" && from.FullName is "System.UInt64" or "System.Int64":
+                        if (Bytes(value) is { } converted) { registers[name] = converted; producers.Add(instruction); }
+                        break;
+                    case { OpCode: OpCode.ShiftLeft, Operands: [_, var value, Immediate { Value: var shift }] } when shift is > 0 and < 64 && shift % 8 == 0:
+                        if (Bytes(value) is { Length: 8 } shifted)
+                        {
+                            registers[name] = Enumerable.Range(0, 8).Select(k => k < shift / 8 ? ByteValue.Constant(0) : shifted[k - (int)shift / 8]).ToArray();
+                            producers.Add(instruction);
+                        }
+                        break;
+                    case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: null, Index: null, Scale: 0 } cell] }
+                        when instruction.NativeReadSize == 8 && readableGot?.Invoke(unchecked((ulong)cell.Addend)) == true:
+                        break;
+                    default:
+                        // any other register computation: its result is unknown; reading memory other than the stack might
+                        // still be fine, but a load through a register base could read the destination - refuse those
+                        if (stores.Count != 0 && instruction.Sources.Any(o => o is MemoryOperand)) return false;
+                        break;
                 }
             }
-            if (scanned > 96 || stores.Count != 0 || block.Successors.Count != 1
+            if (scanned > 128 || stores.Count != 0 || block.Successors.Count != 1
                 || block.Successors[0].Predecessors.Count != 1) return false;
             block = block.Successors[0]; start = 0;
         }
         return false;
+    }
+
+    // whether the register's value at this instruction can still be read: a read on some path before it is written again
+    private static bool LiveAfter(ISILControlFlowGraph graph, Instruction at, string name)
+    {
+        Block? home = null; var position = -1;
+        foreach (var candidate in graph.Blocks) { position = candidate.Instructions.IndexOf(at); if (position >= 0) { home = candidate; break; } }
+        if (home == null) return true;
+        var seen = new HashSet<Block>();
+        var work = new Stack<(Block Block, int From)>();
+        work.Push((home, position + 1));
+        while (work.Count > 0)
+        {
+            var (block, from) = work.Pop();
+            var killed = false;
+            for (var k = from; k < block.Instructions.Count; k++)
+            {
+                var instruction = block.Instructions[k];
+                if (Reads(instruction, name) || instruction.OpCode == OpCode.Return && instruction.Operands.Count == 0 && name is "X0" or "V0") return true;
+                if (instruction.Destination is Register w && w.Name == name) { killed = true; break; }
+            }
+            if (killed) continue;
+            if (block.Successors.Count == 0) continue;
+            foreach (var next in block.Successors) if (seen.Add(next)) work.Push((next, 0));
+        }
+        return false;
+    }
+
+    private static bool Rewrite(ISILControlFlowGraph graph, Block block, int completing, Register storage, int size, int destination,
+        Dictionary<int, ByteValue> memory, List<Instruction> stores, TypeAnalysisContext? type)
+    {
+        var fields = new List<(long Offset, int Width, IOperand Value)>();
+        for (var b = 0; b < size;)
+        {
+            var value = memory[destination + b];
+            if (value.Kind == 1 && value.Value == b) { b++; continue; }
+            // a changed byte starts a whole scalar field of the struct, every byte of it a constant
+            if (type is not { IsValueType: true } || type.HasAnyGenericParameters()
+                || (type.Attributes & System.Reflection.TypeAttributes.LayoutMask) == System.Reflection.TypeAttributes.ExplicitLayout) return false;
+            var proof = new LocalVariable("layout-proof", storage, type);
+            (FieldAnalysisContext Field, int Width)? leaf = null;
+            foreach (var width in new[] { 8, 4, 2, 1 })
+                if (b + width <= size && NestedFieldAccess.Find(type, proof, b, width) is { } access && ChainOffset(access) == b
+                    && TypeSizes.IsScalarValueType(access.Field.FieldType) && TypeSizes.UnboxedSize(access.Field.FieldType, 8) == width)
+                { leaf = (access.Field, width); break; }
+            if (leaf is not { } f) return false;
+            ulong bits = 0;
+            for (var k = 0; k < f.Width; k++)
+            {
+                var piece = memory[destination + b + k];
+                if (piece.Kind != 2) return false;
+                bits |= (ulong)piece.Value << (8 * k);
+            }
+            if (Decode(bits, f.Width, f.Field.FieldType) is not { } constant) return false;
+            fields.Add((b, f.Width, constant));
+            b += f.Width;
+        }
+        var whole = block.Instructions[completing];
+        var destinationRegister = new Register(null, SlotName(destination));
+        whole.SetOperands(destinationRegister, storage);
+        whole.NativeReadSize = whole.NativeWriteSize = 0;
+        foreach (var obsolete in stores.Where(s => !ReferenceEquals(s, whole)))
+        { obsolete.OpCode = OpCode.Nop; obsolete.SetOperands(); obsolete.NativeReadSize = obsolete.NativeWriteSize = 0; }
+        var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        block.Instructions.InsertRange(completing + 1, fields.Select(f => new Instruction(serial++, OpCode.Move,
+            new MemoryOperand(destinationRegister, addend: f.Offset), f.Value) { NativeWriteSize = f.Width }));
+        return true;
+    }
+
+    private static long ChainOffset(FieldReference access)
+    {
+        long total = 0;
+        for (var link = access; link != null; link = link.Parent) total += link.Offset;
+        return total;
+    }
+
+    private static IOperand? Decode(ulong bits, int width, TypeAnalysisContext fieldType)
+    {
+        var type = fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType;
+        if (type == null) return null;
+        return type.FullName switch
+        {
+            "System.Boolean" when bits <= 1 => new Immediate((long)bits),
+            "System.SByte" => new Immediate(unchecked((sbyte)bits)),
+            "System.Int16" => new Immediate(unchecked((short)bits)),
+            "System.Int32" => new Immediate(unchecked((int)bits)),
+            "System.Byte" or "System.Char" or "System.UInt16" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                or "System.IntPtr" or "System.UIntPtr" => new Immediate(unchecked((long)bits)),
+            "System.Single" when bits == 0 => new FloatLiteral(0),
+            "System.Double" when bits == 0 => new DoubleLiteral(0),
+            _ => null
+        };
     }
 
     private static bool Reads(Instruction instruction, string name) => instruction.Sources.Any(operand => operand switch

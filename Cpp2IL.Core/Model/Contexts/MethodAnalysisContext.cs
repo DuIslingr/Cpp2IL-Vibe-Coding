@@ -402,6 +402,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         Arm64IntegerReturnCopyRecovery.Run(this);
         HiddenStructReturnRecovery.Run(this);
         WholeStackValueCopyRecovery.Run(this);
+        ByRefReturnCopyRecovery.Run(this);
         WholeStructInitializationRecovery.Run(this);
         AddressedStackFieldStoreRecovery.Run(this);
         BoxAddressRecovery.Run(this);

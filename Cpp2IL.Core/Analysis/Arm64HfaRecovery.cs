@@ -81,6 +81,8 @@ public static class Arm64HfaRecovery
                         prefix.Add(new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16});
                     else if(first==0 && PairFromCallResult(method,block,index,storage.Name) is { } x0)
                         prefix.Add(new Instruction(-1,OpCode.Move,storage,x0));   // the previous call's struct result, still in X0:X1
+                    else if(PairFromIncoming(method,incoming,block,index,first) is { } parameter)
+                        prefix.Add(new Instruction(-1,OpCode.Move,storage,parameter));   // the method's own pair parameter, passed on
                 if(prefix.Count>0 || renamed)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
@@ -285,6 +287,51 @@ public static class Arm64HfaRecovery
         }
         return null;
     }
+
+    // (BDSP fork) an unlaned pair argument whose halves X[first], X[first+1] are, on every path from the entry, unmodified copies
+    // of the two registers that brought in one of this method's own unlaned pair parameters (CheckForFadeOut(Playable playable,
+    // ..): mov x21, x1; mov x20, x2; .. mov x0, x21; mov x1, x20; bl GetDuration<Playable>): the argument is that parameter.
+    // Before the per-call renaming the argument took the parameter's name only when both indices happened to match.
+    private static Register? PairFromIncoming(MethodAnalysisContext method, IOperand[] incoming, Block block, int callIndex, int first)
+    {
+        var low = EntryCopyOf(block, callIndex, "X" + first, []);
+        var high = EntryCopyOf(block, callIndex, "X" + (first + 1), []);
+        if (low is not { } l || high is not { } h || l == "" || h == "") return null;
+        foreach (var (storage, register) in UnlanedPairs(method, incoming))
+            if (l == "X" + register && h == "X" + (register + 1)) return storage;
+        return null;
+    }
+
+    // the entry register whose value `name` holds at (block, index), following register-to-register moves back through every
+    // predecessor; "" for a path that only loops back; null when any path writes it otherwise, or a call clobbers it (X0-X18)
+    private static string? EntryCopyOf(Block block, int index, string name, HashSet<(Block, string)> visiting)
+    {
+        for (var k = index - 1; k >= 0; k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall && CallerSaved(name)) return null;
+            if (i.Destination is Register { Name: var written } && written == name)
+            {
+                if (i is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } || !source.StartsWith('X')) return null;
+                name = source;
+            }
+            else if (i.IsCall && i.Destination is Register { Name: var d } && d == name) return null;
+        }
+        if (block.Predecessors.Count == 0) return name;
+        if (!visiting.Add((block, name))) return "";
+        string? found = "";
+        foreach (var predecessor in block.Predecessors)
+        {
+            var r = EntryCopyOf(predecessor, predecessor.Instructions.Count, name, visiting);
+            if (r == null) return null;
+            if (r == "") continue;
+            if (found != "" && found != r) return null;
+            found = r;
+        }
+        return found;
+    }
+
+    private static bool CallerSaved(string name) => name.Length > 1 && name[0] == 'X' && int.TryParse(name.Substring(1), out var n) && n <= 18;
 
     // X[first] and X[first+1] last written, in this block before the call, by 8-byte loads [B + off] and [B + off + 8] of one
     // base register B (not SP/FP), with no call and no write of B between those loads and the call: [B + off]
