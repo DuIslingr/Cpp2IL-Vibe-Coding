@@ -829,7 +829,8 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Ldloca, built);
                     instructions.Add(CilOpCodes.Initobj, structType.ToTypeDefOrRef());
                     var u64 = context.AppContext.SystemTypes.SystemUInt64Type;
-                    foreach (var leaf in leaves)
+                    // all zero: the default value (initobj alone)
+                    foreach (var leaf in instruction.Operands.All(IsZeroConstant) ? [] : leaves)
                     {
                         instructions.Add(CilOpCodes.Ldloca, built);
                         foreach (var outer in leaf.Path.Take(leaf.Path.Length - 1))
@@ -849,7 +850,7 @@ public static class IlGenerator
                         }
                         var leafType = leaf.Type.IsEnumType ? leaf.Type.EnumUnderlyingType ?? leaf.Type : leaf.Type;
                         var signed = leafType.FullName is "System.SByte" or "System.Int16" or "System.Int32" or "System.Int64";
-                        instructions.Add(leaf.Size switch
+                        instructions.Add(leafType.FullName is "System.IntPtr" ? CilOpCodes.Conv_I : leafType.FullName is "System.UIntPtr" ? CilOpCodes.Conv_U : leaf.Size switch
                         {
                             1 => signed ? CilOpCodes.Conv_I1 : CilOpCodes.Conv_U1,
                             2 => signed ? CilOpCodes.Conv_I2 : CilOpCodes.Conv_U2,
@@ -864,7 +865,8 @@ public static class IlGenerator
                 }
                 if (!context.IsVoid)
                 {
-                    if (instruction.Operands.Count == 1)
+                    // (a second operand is a small struct's X1, used only by the rebuild above)
+                    if (instruction.Operands.Count is 1 or 2)
                         LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType);
                     else
                         instructions.Add(CilOpCodes.Ldnull); // ret still pops a value even if we lost track of it

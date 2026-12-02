@@ -808,20 +808,28 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 Add(address, OpCode.Return, CallingConventions.ReturnRegister(context));
         }
 
-        // (BDSP 2026-12-02) a struct of 9..16 bytes returned in X0/X1 that this code builds itself (the last write of X0 before
-        // the return, in straight-line code, is no call's result): X1 holds its upper bytes (Arm64SmallStructReturn)
+        // (BDSP 2026-12-02) a struct of 9..16 bytes returned in X0/X1 that this code builds from constants (the last writes of X0
+        // and X1 before the return, in straight-line code, are immediate moves - `mov x0, #0x80; movk x0, #0x8, lsl #32;
+        // mov x1, xzr`): X1 holds its upper bytes (Arm64SmallStructReturn). A struct loaded from memory (ldp x0, x1, [..]) or a
+        // call's result keeps its own recovery.
         bool SmallStructUpperHalf()
         {
             if (Arm64SmallStructReturn.Leaves(context) == null || Arm64SmallStructReturn.Size(context) <= 8) return false;
-            for (var k = instructions.Count - 1; k >= 0; k--)
+            bool? x0 = null, x1 = null;
+            for (var k = instructions.Count - 1; k >= 0 && (x0 == null || x1 == null); k--)
             {
                 var previous = instructions[k];
                 if (previous.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Return or OpCode.Call
                         or OpCode.CallVoid or OpCode.IndirectCall)
                     return false;
-                if (previous.Operands.Count > 0 && previous.Operands[0] is Register { Name: "X0" }) return true;
+                if (previous.Operands.Count == 0 || previous.Operands[0] is not Register { Name: var written and ("X0" or "X1") }) continue;
+                // immediates, and movk-style combinations of the register with immediates
+                var constant = previous.OpCode is OpCode.Move or OpCode.Or or OpCode.And or OpCode.ShiftLeft
+                               && previous.Operands.Skip(1).All(o => o is Immediate || o is Register { Name: var r } && r == written);
+                if (written == "X0") x0 ??= constant; else x1 ??= constant;
+                if (written == "X0" && !constant || written == "X1" && !constant) return false;
             }
-            return false;
+            return x0 == true && x1 == true;
         }
 
         // (BDSP fork) a pre-indexed access through an ordinary base - `str x19, [x0, #0x18]!` before a write barrier - is lifted
