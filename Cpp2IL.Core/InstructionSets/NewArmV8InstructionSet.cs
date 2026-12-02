@@ -707,8 +707,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             ? Cpp2IL.Core.Analysis.NativeTryRegions.Build(context, insns, NormalizeRegister,
                 tables.Values.ToDictionary(t => t.BranchIndex, t => t.Targets)) : null;
         context.NativeTryRegions = tryPlan?.Regions;
+        // (gap-typetail) ADRP page registers known at each block's entry (dataflow, not layout order)
+        var flowKeys = context.AppContext.GetOrCreateKeyFunctionAddresses();
+        var raisesForFlow = new HashSet<ulong> { flowKeys.il2cpp_raise_exception, flowKeys.il2cpp_vm_exception_raise, flowKeys.il2cpp_codegen_raise_exception };
+        raisesForFlow.Remove(0);
+        var pageEntries = Arm64PageRegisterFlow.EntryStates(insns, tables.Values.Select(t => t.Targets), raisesForFlow, NormalizeRegister);
         for (var i = 0; i < insns.Count; i++)
         {
+            if (pageEntries.TryGetValue(insns[i].Address, out var pageEntry))
+            {
+                adrpOffsets.Clear();
+                foreach (var (register, page) in pageEntry) adrpOffsets[register] = page;
+            }
             if (tryPlan != null)
             {
                 if (tryPlan.Prefix.TryGetValue(insns[i].Address, out var prefix)) EmitPlanned(prefix, insns[i].Address);
@@ -2045,11 +2055,9 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 break;
         }
 
-        // any register write invalidates a tracked ADRP page address (ADRP itself just set one)
-        if (instruction.Mnemonic != Arm64Mnemonic.ADRP && instruction.Op0Kind == Arm64OperandKind.Register)
-            adrpOffsets!.Remove(NormalizeRegister(instruction.Op0Reg));
-        if (instruction.MemIndexMode != Arm64MemoryIndexMode.Offset && instruction.MemBase != Arm64Register.INVALID)
-            adrpOffsets!.Remove(NormalizeRegister(instruction.MemBase));
+        // any register write invalidates a tracked ADRP page address (ADRP itself just set one); (gap-typetail) also a load
+        // pair's second register and the registers a call clobbers
+        Arm64PageRegisterFlow.Invalidate(instruction, adrpOffsets!, NormalizeRegister);
     }
 
     private IOperand ConvertOperand(Arm64Instruction instruction, int operand)
