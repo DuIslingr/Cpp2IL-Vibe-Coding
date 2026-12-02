@@ -153,6 +153,7 @@ public static class IlGenerator
 
         // Map ISIL locals to IL
         Dictionary<LocalVariable, CilLocalVariable> locals = [];
+        AnalysisProfiler.Here();
         foreach (var local in context.Locals)
         {
             TypeSignature ilType;
@@ -201,6 +202,7 @@ public static class IlGenerator
         // (2026-12-02) nested regions: TryRegionLayout.Order gives the blocks with try open/close and handler-start steps
         var order = tryLayout.Order(context.ControlFlowGraph!);
         _homes = (context.ControlFlowGraph!, Homes(context.ControlFlowGraph!));
+        AnalysisProfiler.Here();
         var tryStartIndex = new Dictionary<TryRegionLayout.Item, int>();
         var handlerStartIndex = new Dictionary<TryRegionLayout.Item, int>();
 
@@ -277,6 +279,7 @@ public static class IlGenerator
         foreach (var (item, index) in tryStartIndex) item.TryStart = definition.CilMethodBody!.Instructions[index];
         foreach (var (item, index) in handlerStartIndex) item.HandlerStart = definition.CilMethodBody!.Instructions[index];
         foreach (var item in tryEndAtHandler) item.TryEndMarker = item.HandlerStart;
+        AnalysisProfiler.Here();
 
         // Set IL branch targets
         foreach (var kvp in instructionMap)
@@ -330,6 +333,7 @@ public static class IlGenerator
             emitted.RemoveAt(0);
 
         tryLayout.Finish(context, definition, module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Exception"));
+        AnalysisProfiler.Here();
 
         // Add analysis warnings
         var instructions = body.Instructions;
@@ -342,6 +346,7 @@ public static class IlGenerator
         // DLL_IL_RECOVERY must emit a valid header for balanced recovered CIL.
         // Keep incomplete bodies diagnostic rather than suppressing their error
         // or preventing unrelated methods from being recovered.
+        AnalysisProfiler.Here();
         if (!TryFinalizeMaxStack(body))
         {
             const string warning = "CIL evaluation stack is unbalanced; body is not compile-verified.";
@@ -406,7 +411,12 @@ public static class IlGenerator
             return targetBlock;
 
         if (jumpInstruction.Operands[0] is Instruction targetInstruction)
+        {
+            // (BDSP 2026-12-02) the first block holding it, from the homes map (FindBlockByInstruction's answer, not its scan)
+            if (_homes is var (homesGraph, homes) && ReferenceEquals(homesGraph, cfg))
+                return homes.TryGetValue(targetInstruction, out var home) ? home.Block : null;
             return cfg.FindBlockByInstruction(targetInstruction);
+        }
 
         return null;
     }

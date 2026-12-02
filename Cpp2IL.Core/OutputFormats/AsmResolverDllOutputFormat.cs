@@ -327,7 +327,11 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         }
         foreach (var thread in bigThreads) thread.Join();
         if (_bigFailures is { IsEmpty: false } bigFailures) throw new AggregateException(bigFailures);
-        if (budgetMode && big.Count > 0) GC.Collect();
+        if (budgetMode && big.Count > 0)
+        {
+            GC.Collect();
+            Logger.InfoNewline($"Budget mode: {Analysis.MethodBudget.ValveCollections} collections forced past half the budget", "DllOutput");
+        }
         Analysis.MethodBudget.WriteReport();
     }
 
