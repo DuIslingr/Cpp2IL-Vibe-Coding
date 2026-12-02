@@ -41,11 +41,13 @@ public static class CovariantArrayStoreRecovery
         // HoistedLength's; the pointer's add is then dead unless something else uses it)
         var cfgForLengths = method.ControlFlowGraph!;
         var lengths = 0;
+        // (BDSP 2026-12-02) every definition of each local, built once: HoistedLength asked the whole graph per 4/8-byte load
+        var definitionsOf = DefinitionsByDestination(cfgForLengths);
         foreach (var block in cfgForLengths.Blocks)
         foreach (var load in block.Instructions.ToArray())
         {
             if (load is { OpCode: OpCode.Move, NativeReadSize: 4, Operands: [LocalVariable lengthTarget, MemoryOperand lengthSource] }
-                && HoistedLength(cfgForLengths, lengthSource) is { } hoistedLength)
+                && HoistedLength(cfgForLengths, lengthSource, definitionsOf) is { } hoistedLength)
             {
                 load.SetOperand(1, hoistedLength);
                 lengthTarget.Type ??= app.SystemTypes.SystemInt32Type;
@@ -55,12 +57,14 @@ public static class CovariantArrayStoreRecovery
             // length widened - (long)array.Length (never negative, so either extension)
             else if (load is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [LocalVariable wideTarget, MemoryOperand wideSource] }
                 && wideTarget.Type?.FullName is null or "System.Int64" or "System.UInt64"
-                && HoistedLength(cfgForLengths, wideSource) is { } wideLength)
+                && HoistedLength(cfgForLengths, wideSource, definitionsOf) is { } wideLength)
             {
                 var name = "hoisted_length_" + load.Index;
                 var narrow = new LocalVariable(name, new Register(null, name), app.SystemTypes.SystemInt32Type);
                 method.Locals.Add(narrow);
-                block.Instructions.Insert(block.Instructions.IndexOf(load), new Instruction(load.Index, OpCode.Move, narrow, wideLength));
+                var narrowMove = new Instruction(load.Index, OpCode.Move, narrow, wideLength);
+                block.Instructions.Insert(block.Instructions.IndexOf(load), narrowMove);
+                definitionsOf[narrow] = [narrowMove];
                 wideTarget.Type ??= app.SystemTypes.SystemInt64Type;
                 load.OpCode = OpCode.NumericConvert;
                 load.SetOperands(wideTarget, wideTarget.Type, app.SystemTypes.SystemInt32Type, narrow);
@@ -84,10 +88,14 @@ public static class CovariantArrayStoreRecovery
     public static bool TryRecover(MethodAnalysisContext method, Block guard)
     {
         var cfg = method.ControlFlowGraph!;
+        var calls = guard.Instructions.Where(i => i.IsCall).ToArray();
+        // (BDSP 2026-12-02) the whole-graph definition map only for a block that holds the helper call (it was built for every
+        // block: quadratic on 100 KB static constructors); the same refusal otherwise
+        if (calls.Length != 1 || calls[0] is not { OpCode: OpCode.Call,
+            Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable, _, _, ..] }) return Fail(72);
         var defs = cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
             .ToDictionary(g => g.Key, g => g.Single());
-        var calls = guard.Instructions.Where(i => i.IsCall).ToArray();
         if (calls.Length != 1 || calls[0] is not { OpCode: OpCode.Call,
             Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable result, var value,
                 var elementClass, ..] } call
@@ -245,10 +253,25 @@ public static class CovariantArrayStoreRecovery
     // through it: [p] is array.Length when every definition of p is `p = array + k` (one array local, one k,
     // k + addend = 24) and every redefinition of the array is followed in its block by p's re-derivation with no
     // read of p in between (so p always points into the CURRENT array).
-    private static ArrayLength? HoistedLength(ISILControlFlowGraph cfg,IOperand source)
+    private static Dictionary<LocalVariable,List<Instruction>> DefinitionsByDestination(ISILControlFlowGraph cfg)
+    {
+        var map=new Dictionary<LocalVariable,List<Instruction>>(ReferenceEqualityComparer.Instance);
+        foreach(var instruction in cfg.Instructions)
+            if(instruction.Destination is LocalVariable local)
+            {
+                if(!map.TryGetValue(local,out var list))map[local]=list=[];
+                list.Add(instruction);
+            }
+        return map;
+    }
+
+    private static ArrayLength? HoistedLength(ISILControlFlowGraph cfg,IOperand source,
+        Dictionary<LocalVariable,List<Instruction>>? definitionsOf=null)
     {
         if(source is not MemoryOperand { Base: LocalVariable pointer, Index: null, Scale: 0, Addend: var addend })return null;
-        var definitions=cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,pointer)).ToArray();
+        var definitions=definitionsOf!=null
+            ? (definitionsOf.TryGetValue(pointer,out var known)?known.ToArray():[])
+            : cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,pointer)).ToArray();
         LocalVariable? array=null;
         foreach(var definition in definitions)
         {

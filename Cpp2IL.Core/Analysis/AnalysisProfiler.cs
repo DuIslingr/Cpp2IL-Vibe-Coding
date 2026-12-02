@@ -25,11 +25,19 @@ public sealed class AnalysisProfiler
     private long _last;
     private readonly System.Collections.Generic.List<(string line, long ticks)> _marks = new();
 
+    [ThreadStatic] private static AnalysisProfiler? _current;
+    private AnalysisProfiler? _outer;
+
     private AnalysisProfiler(MethodAnalysisContext method)
     {
         _method = method;
         _start = _last = Stopwatch.GetTimestamp();
+        _outer = _current;
+        _current = this;
     }
+
+    /// <summary>A mark inside a pass (attributed to the caller's line), on the profiler of the method this thread analyses.</summary>
+    public static void Here([CallerLineNumber] int lineNumber = 0, [CallerFilePath] string file = "") => _current?.Mark(lineNumber, file);
 
     public static AnalysisProfiler? Start(MethodAnalysisContext method, string? label = null)
     {
@@ -59,6 +67,7 @@ public sealed class AnalysisProfiler
 
     public void Finish()
     {
+        _current = _outer;
         if (_budgetOnly) return;
         var total = Stopwatch.GetTimestamp() - _start;
         if (Ms(total) < ThresholdMs) return;

@@ -14,9 +14,12 @@ public static class MetadataInitForkRecovery
     public static int Run(ISILControlFlowGraph graph)
     {
         var changed=0;
+        // (BDSP 2026-12-02) the single-definition map depends only on the graph, which changes only when a fork is removed:
+        // build it once and again after each removal, not once per block (quadratic on 100 KB static constructors)
+        Dictionary<LocalVariable,Instruction>? definitions=null;
         foreach(var guard in graph.Blocks.ToArray())
         {
-            var definitions=graph.Blocks.SelectMany(b=>b.Instructions)
+            definitions??=graph.Blocks.SelectMany(b=>b.Instructions)
                 .Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!)
                 .Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.Single());
             if(guard.Successors.Count!=2 || guard.Instructions.LastOrDefault() is not
@@ -24,7 +27,7 @@ public static class MetadataInitForkRecovery
             if(!FlagAddress(condition,definitions,out var address))continue;
             var a=guard.Successors[0];var b=guard.Successors[1];
             if(TryRemove(graph,guard,a,b,address,definitions)
-                || TryRemove(graph,guard,b,a,address,definitions))changed++;
+                || TryRemove(graph,guard,b,a,address,definitions)){changed++;definitions=null;}
         }
         if(changed>0)DeadCodeEliminator.Run(graph);
         return changed;
