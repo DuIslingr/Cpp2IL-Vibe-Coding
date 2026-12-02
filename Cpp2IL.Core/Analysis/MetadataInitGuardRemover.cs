@@ -180,7 +180,11 @@ public static class MetadataInitGuardRemover
 
         // Retry only after dead init arguments have been collected. A live
         // branch-defined value (including a merge phi input) must not be lost.
-        if (removedClassInits != null)
+        // (BDSP fork 2026-12-02) On the first pass too: a "region" found from a two-way block that is not the guard can take in
+        // business code that only writes registers (no call, no store) between the init blocks and the merge - clang sinks the
+        // method-init check into a loop body. BTL_PARTY.GetAliveMemberCount: from the IsEgg test the region ran through the init
+        // check, the HP test and the CINC of the counter to the loop step; excised, the count stayed 0 and every battle was lost.
+        // Region values used outside it are effects: refuse (the real guard's region, the init call and the flag store, has none).
         {
             var definitions = region.SelectMany(b => b.Instructions)
                 .Select(i => i.Destination).OfType<LocalVariable>().ToHashSet();

@@ -419,7 +419,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Fold the explicit per-comparison flag arithmetic back into single relational comparisons,
         // then eliminate the now-dead flag computations. Both run in SSA form, where each
         // flag/temporary has a single, version-stable definition.
-        FlagConditionRecovery.Run(this);
+        FlagConditionRecovery.Run(this); TraceAnalysis("flag-conditions");
         DeadCodeEliminator.Run(this);
         // (BDSP fork) a null-tested register's phi input on its zero edge is the constant 0 (before typing)
         NullEdgePhiConstant.Run(this);
@@ -427,20 +427,20 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Resolve call targets, strings and getters, then run the combined type-propagation and
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
-        MetadataResolver.ResolveAll(this);
+        MetadataResolver.ResolveAll(this); TraceAnalysis("metadata-resolved");
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
-        KeyFunctionRecovery.Run(this);
+        KeyFunctionRecovery.Run(this); TraceAnalysis("key-functions");
         DeadCodeEliminator.Run(this);
 
         // Delete any il2cpp_codegen_initialize_runtime_metadata/il2cpp_codegen_initialize_method
-        MetadataInitGuardRemover.Run(this);
-        MetadataInitForkRecovery.Run(ControlFlowGraph!);
+        MetadataInitGuardRemover.Run(this); TraceAnalysis("init-guards");
+        MetadataInitForkRecovery.Run(ControlFlowGraph!); TraceAnalysis("init-forks");
 
         // Delete inlined GC write barriers
         WriteBarrierRecovery.Run(this);
 
-        InjectedCheckRemover.Run(this);
+        InjectedCheckRemover.Run(this); TraceAnalysis("injected-checks");
 
         ArrayRecovery.RecoverAllocationsOnly(this);
         InterfaceInvokerThunkRecovery.Run(this);
