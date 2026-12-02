@@ -51,7 +51,7 @@ public static class MethodInfoTailRecovery
             // Exact return identity makes the tail result ABI identical, including open T.
             // Never invent a conversion, discarded return value, or hidden-buffer remapping.
             if (tail && !TrivialConstructorRecovery.SameType(method.ReturnType, target.ReturnType) || resolver.ReturnsViaHiddenBuffer(target)
-                || target.Parameters.Any(p => p.ParameterType is GenericParameterTypeAnalysisContext
+                || target.Parameters.Any(p => p.ParameterType is GenericParameterTypeAnalysisContext && !PassThroughGeneric(p)
                     || p.ParameterType.IsValueType && !BaseCallingConventionResolver.IsFloatingPoint(p.ParameterType)
                     && !IsSupportedWordValue(p.ParameterType)))
                 continue;
@@ -86,6 +86,26 @@ public static class MethodInfoTailRecovery
                     args.Add(operand);
                 else { valid = false; break; }
             }
+            // (gap-calls) an open-T parameter is taken only when the caller passes its OWN parameter of that very type in that
+            // very register (VectorHash<TKey,..>.DeleteVector(key) => _elements.Remove(key)): the value is whatever the caller
+            // received, so the call is exact for every instantiation, whatever T's ABI
+            if (valid)
+                foreach (var parameter in target.Parameters)
+                {
+                    if (parameter.ParameterType is not GenericParameterTypeAnalysisContext) continue;
+                    var at = parameter.ParameterIndex + (target.IsStatic ? 0 : 1);
+                    if (at >= args.Count || args[at] is not LocalVariable passed
+                        || slots[at] is not Register { Name: var slotName } || passed.Register.Name != slotName)
+                    { valid = false; break; }
+                    // through register copies (first -> x21 across the base constructor call -> x1)
+                    var origin = passed;
+                    for (var hop = 0; hop < 8 && !method.ParameterLocals.Contains(origin)
+                         && definitions.TryGetValue(origin, out var copy) && copy.Operands is [_, LocalVariable source]; hop++)
+                        origin = source;
+                    if (!method.ParameterLocals.Contains(origin) || origin.Type == null
+                        || !TrivialConstructorRecovery.SameType(origin.Type, parameter.ParameterType))
+                    { valid = false; break; }
+                }
             if (!valid || args.Count == 0 || Info(args.Last()) is not { } passedInfo
                 || !ReferenceEquals(passedInfo.RepresentedMethod, info.RepresentedMethod)) continue;
             LocalVariable? result = null;
@@ -112,6 +132,11 @@ public static class MethodInfoTailRecovery
         }
         return changed;
     }
+
+    // an open-T parameter not constrained to a value type: checked against the caller's own parameter in Recover
+    private static bool PassThroughGeneric(ParameterAnalysisContext parameter)
+        => parameter.ParameterType is GenericParameterTypeAnalysisContext generic
+           && (generic.Attributes & System.Reflection.GenericParameterAttributes.NotNullableValueTypeConstraint) == 0;
 
     internal static bool IsSupportedWordValue(TypeAnalysisContext type)
     {

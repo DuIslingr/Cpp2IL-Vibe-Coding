@@ -430,7 +430,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MetadataResolver.ResolveAll(this); TraceAnalysis("metadata-resolved");
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
-        KeyFunctionRecovery.Run(this); TraceAnalysis("key-functions");
+        KeyFunctionRecovery.Run(this);
+        PInvokeStringMarshalRecovery.Run(this); TraceAnalysis("key-functions");
         DeadCodeEliminator.Run(this);
 
         // Delete any il2cpp_codegen_initialize_runtime_metadata/il2cpp_codegen_initialize_method

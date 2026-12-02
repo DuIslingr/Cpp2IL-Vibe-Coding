@@ -51,9 +51,10 @@ public static class Arm64HfaRecovery
         {
             var instruction=block.Instructions[index];
             if(instruction.IsCall && instruction.Operands[0] is Immediate address
-                && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets) && targets.Count==1)
+                && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets) && targets.Count>=1)
             {
-                var target=targets[0];var arguments=resolver.ResolveForManaged(target);
+                // (BDSP fork) folded bodies: the representative the call was lifted with (one ABI for all of them)
+                var target=Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet.RepresentativeCallee(targets);var arguments=resolver.ResolveForManaged(target);
                 // (BDSP fork) one name per call site: ResolveForManaged names a pair argument "pair_arg_<parameter index>" for EVERY
                 // call, so a pair this pass cannot define silently took the previous call's definition in SSA (AnimationPlayer
                 // .get_currentPlayable: op_Explicit received GetInput's argument, the mixer, instead of GetInput's result)
@@ -245,8 +246,8 @@ public static class Arm64HfaRecovery
     {
         var call = block.Instructions[callIndex];
         if (call.Operands[0] is not Immediate address || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var callees)
-            || callees.Count != 1) return null;
-        var callee = callees[0];
+            || callees.Count == 0) return null;
+        var callee = Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet.RepresentativeCallee(callees);
         var resolver = method.AppContext.InstructionSet.CallingConventionResolver!;
         var args = resolver.ResolveForManaged(callee);
         var ordinal = -1;
@@ -266,8 +267,9 @@ public static class Arm64HfaRecovery
                 if (i.IsCall)
                 {
                     if (i.Destination is not Register { Name: "X0" } || i.Operands[0] is not Immediate producerAddress
-                        || !method.AppContext.MethodsByAddress.TryGetValue(producerAddress.UnsignedValue, out var producers) || producers.Count != 1
-                        || !TrivialConstructorRecovery.SameType(producers[0].ReturnType, wanted)) return null;
+                        || !method.AppContext.MethodsByAddress.TryGetValue(producerAddress.UnsignedValue, out var producers) || producers.Count == 0
+                        // (BDSP fork) folded bodies (GetInput<AnimationMixerPlayable> / GetInput<...>): every one returns that type
+                        || !producers.All(producer => TrivialConstructorRecovery.SameType(producer.ReturnType, wanted))) return null;
                     // X1 written only in the projection block after this call (hop 1 = the block right after it)
                     return x1Writers == 0 || hop >= 1 ? new Register(null, "X0") : null;
                 }

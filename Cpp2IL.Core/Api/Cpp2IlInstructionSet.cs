@@ -85,6 +85,13 @@ public abstract class Cpp2IlInstructionSet
     public virtual ulong GetInternalCallTarget(MethodAnalysisContext method) => 0;
 
     /// <summary>
+    /// (BDSP fork) For a P/Invoke method whose compiled wrapper only forwards to its native function (no argument marshalling:
+    /// a tail jump, or a call whose result is merely normalised to the managed return type), returns that native function's
+    /// address - callers into which IL2CPP/clang inlined the wrapper call the native function directly. 0 if not proven.
+    /// </summary>
+    public virtual ulong GetPInvokeForwardTarget(MethodAnalysisContext method) => 0;
+
+    /// <summary>
     /// Create a string containing the raw native disassembly of the given method. You should print one instruction per line, alongside its address if applicable and available.
     /// </summary>
     /// <param name="context">The method context to disassemble.</param>
