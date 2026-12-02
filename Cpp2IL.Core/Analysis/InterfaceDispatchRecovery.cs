@@ -323,6 +323,10 @@ public static class InterfaceDispatchRecovery
             var definition = Definition(definitions, local);
             if (definition is { OpCode: OpCode.Move, Operands: [_, var source] })
                 operand = source;
+            // (BDSP 2026-12-02) a merge of the same metadata on every path (a rotated loop reloads the interface class before
+            // each lookup: phi(typeof(IEnumerator), typeof(IEnumerator))): that value, whichever way control came
+            else if (definition is { OpCode: OpCode.Phi } && SamePhiTerminal(local, definitions) is { } merged)
+                operand = merged;
             // ARM64 MOV-immediate is also encoded as ORR with the zero register.
             // This pass runs before ConstantFolder; recognize only that exact
             // constant materialization, never infer metadata from arithmetic.
@@ -333,6 +337,43 @@ public static class InterfaceDispatchRecovery
             else return null;
         }
         return operand is TypeAnalysisContext or Immediate ? operand : null;
+    }
+
+    // every input of a phi closure (phis of phis, copies) ends in the one same metadata / immediate terminal
+    private static IOperand? SamePhiTerminal(LocalVariable phiLocal, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        IOperand? terminal = null;
+        var seen = new HashSet<LocalVariable>();
+        var work = new Stack<LocalVariable>();
+        work.Push(phiLocal);
+        while (work.Count > 0)
+        {
+            var current = work.Pop();
+            if (!seen.Add(current)) continue;
+            switch (Definition(definitions, current))
+            {
+                case { OpCode: OpCode.Phi } phi:
+                    foreach (var input in phi.Operands.Skip(1))
+                        if (input is LocalVariable l) work.Push(l); else return null;
+                    break;
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }:
+                    work.Push(copied);
+                    break;
+                case { OpCode: OpCode.Move, Operands: [_, var source] } when source is TypeAnalysisContext or Immediate:
+                    if (terminal == null) terminal = source;
+                    else if (!SameTerminal(terminal, source)) return null;
+                    break;
+                default:
+                    return null;
+            }
+        }
+        return terminal;
+        static bool SameTerminal(IOperand a, IOperand b) => a switch
+        {
+            Immediate ia => b is Immediate ib && ia.Value == ib.Value,
+            TypeAnalysisContext ta => b is TypeAnalysisContext tb && ReferenceEquals(ta, tb),
+            _ => false,
+        };
     }
 
     // A later resolved interface lookup can leave its exact slow-path SLOT
@@ -703,6 +744,14 @@ public static class InterfaceDispatchRecovery
 
         var removedLoads = removable.Where(i => i is { OpCode: OpCode.Move, Destination: LocalVariable, Operands: [_, MemoryOperand] })
             .ToDictionary(i => (LocalVariable)i.Destination!, i => ((MemoryOperand)i.Operands[1]).Addend);
+        // the removed merge phis' values left as stale raw argument registers in later calls: zero
+        var removedPhis = removable.Where(i => i is { OpCode: OpCode.Phi, Destination: LocalVariable }).Select(i => (LocalVariable)i.Destination!).ToHashSet();
+        foreach (var consumer in cfg.Blocks.Where(b => !region.Contains(b)).SelectMany(b => b.Instructions))
+            if (consumer.OpCode != OpCode.Phi)
+                for (var i = 1; i < consumer.Operands.Count; i++)
+                    if (consumer.Operands[i] is LocalVariable stale && removedPhis.Contains(stale) && StaleArgument(consumer, stale))
+                        // a constant on every path (the slot clang may reuse as a later argument): that constant; else 0
+                        consumer.SetOperand(i, SamePhiTerminal(stale, definitions) is Immediate same ? same : new Immediate(0));
         if (removedLoads.Count > 0)
         {
             var assembly = match.Resolved.DeclaringType?.DeclaringAssembly;
@@ -930,6 +979,10 @@ public static class InterfaceDispatchRecovery
                 // Phi-only use chains and cycles are pure. Traverse ALL their
                 // consumers; any real use aborts before anything is modified.
                 if (use.OpCode==OpCode.Phi) { queue.Enqueue(use); continue; }
+                // (BDSP 2026-12-02) a later call listing the merged value only as a stale raw argument register (the slot or
+                // interface class left in x1/x2 by the lookup, carried in the next call's register list): not observable -
+                // the excision zeroes it there
+                if (argumentUse != null && argumentUse(use, phiDest)) continue;
                 if (use is not { OpCode: OpCode.Move, Operands: [LocalVariable loaded, MemoryOperand] }
                     || definitions.GetValueOrDefault(loaded)!=1
                     || (useSites.TryGetValue(loaded, out var loadUses)

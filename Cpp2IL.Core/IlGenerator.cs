@@ -650,7 +650,7 @@ public static class IlGenerator
 
             case OpCode.Newobj:
                 // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
-                // If we can't, just fall back to an Ldnull.
+                // If we can't, refuse (below).
                 if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext inlinedBase, _, ..] }
                     && instruction.Operands is [_, TypeAnalysisContext inlinedType]
                     && Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(inlinedBase, inlinedType) == null
@@ -700,8 +700,12 @@ public static class IlGenerator
                 }
                 else
                 {
-                    instructions.Add(CilOpCodes.Ldnull);
-                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    // (BDSP gap-triage 2026-12-02) never a null object: an allocation with no constructor call to fuse and no
+                    // inlined-constructor proof was emitted as ldnull, and the code after it (the inlined constructor body) ran on
+                    // null. SequenceFile.Cast(Macro) (spliced from bd102, the 256 KB cap): two switch cases share one native
+                    // constructor tail, the second case's `new SpecialDynamicResolution` became ldnull -> NRE at every battle
+                    // sequence load (rethrown by the native-EH emulation in AssetManager.Update). Refuse.
+                    throw new DecompilerException("Allocation without a constructor call to fuse (would be a null object)");
                 }
                 break;
 

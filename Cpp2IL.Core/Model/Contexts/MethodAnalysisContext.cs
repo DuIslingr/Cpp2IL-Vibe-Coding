@@ -408,6 +408,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
         SelectedStackAddressMerge.Run(this); _prof?.Mark();
+        HeapFieldStackCopy.Run(this); _prof?.Mark();
         InlineBoxedHfaRecovery.Run(this); _prof?.Mark();
         NativeNullableConstructorRecovery.PrepareStackReceivers(this); _prof?.Mark();
         NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
@@ -645,6 +646,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SealedClassCastRecovery.Run(this); _prof?.Mark();
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
+        UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();
         SharedClassTestRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("class-tests"); _prof?.Mark();
         NullEdgeValueRecovery.Run(this); _prof?.Mark();
