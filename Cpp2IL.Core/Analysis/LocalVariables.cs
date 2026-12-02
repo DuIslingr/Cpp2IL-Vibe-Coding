@@ -282,6 +282,7 @@ public static class LocalVariables
             changed |= PropagateFromCallParameters(method); AnalysisProfiler.Here();
             changed |= ArrayRecovery.RecoverSplitAccesses(method); AnalysisProfiler.Here();
             changed |= ArrayRecovery.RecoverStructComponents(method); AnalysisProfiler.Here();
+            changed |= TypeTailRecovery.DerefWrappedReferences(method); AnalysisProfiler.Here();
             changed |= CheckedUnboxRecovery.Run(method); AnalysisProfiler.Here();
             changed |= MetadataResolver.ResolveFieldOffsets(method); AnalysisProfiler.Here();
             changed |= StackFieldRecovery.Run(method); AnalysisProfiler.Here();
@@ -299,6 +300,7 @@ public static class LocalVariables
             // proven integral induction cycle used as a managed array index.
             if (!changed) changed = ArrayIndexInductionRecovery.Run(method); AnalysisProfiler.Here();
             if (!changed) changed = BooleanConstantPhiRecovery.Run(method) > 0; AnalysisProfiler.Here();
+            if (!changed) changed = ArrayRecovery.RecoverStructComponents(method, soleFieldOfUntyped: true); AnalysisProfiler.Here();
         }
     }
 

@@ -15,10 +15,22 @@ public static class ArrayIndexInductionRecovery
             if (instruction.Destination is LocalVariable local)
                 definitions[local] = definitions.ContainsKey(local) ? null : instruction;
         var changed = false;
-        foreach (var access in instructions.SelectMany(i => i.Operands).OfType<ArrayAccess>())
+        // (gap-typetail) also an index still inside a split element address: add x8, arr, x20, lsl #2 over a loop counter
+        // (Add t, arr, (i << k)): the access cannot form until the counter has a type
+        var candidates = instructions.SelectMany(i => i.Operands).OfType<ArrayAccess>()
+            .Where(a => a.Array.Type is SzArrayTypeAnalysisContext).Select(a => a.Index).ToList();
+        foreach (var add in instructions)
         {
-            if (access.Array.Type is not SzArrayTypeAnalysisContext
-                || access.Index is not LocalVariable { Type: null } index) continue;
+            if (add is not { OpCode: OpCode.Add, Operands: [_, var left, var right] }) continue;
+            var scaled = left is LocalVariable { Type: SzArrayTypeAnalysisContext } ? right
+                : right is LocalVariable { Type: SzArrayTypeAnalysisContext } ? left : null;
+            if (scaled is LocalVariable { Type: null } shiftedLocal && definitions.TryGetValue(shiftedLocal, out var shift)
+                && shift is { OpCode: OpCode.ShiftLeft or OpCode.Multiply, Operands: [_, LocalVariable { Type: null } counter, Immediate] })
+                candidates.Add(counter);
+        }
+        foreach (var candidate in candidates)
+        {
+            if (candidate is not LocalVariable { Type: null } index) continue;
             var visiting = new HashSet<LocalVariable>();
             var proved = new HashSet<LocalVariable>();
             var sawSeed = false; var sawPhi = false; var sawUpdate = false;

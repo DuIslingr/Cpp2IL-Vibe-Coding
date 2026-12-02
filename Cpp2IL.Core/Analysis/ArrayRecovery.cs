@@ -255,7 +255,9 @@ public static class ArrayRecovery
         return false;
     }
 
-    public static bool RecoverStructComponents(MethodAnalysisContext method)
+    public static bool RecoverStructComponents(MethodAnalysisContext method) => RecoverStructComponents(method, false);
+
+    public static bool RecoverStructComponents(MethodAnalysisContext method, bool soleFieldOfUntyped)
     {
         var cfg = method.ControlFlowGraph!;
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
@@ -342,8 +344,25 @@ public static class ArrayRecovery
                     if (element.IsValueType && !element.HasAnyGenericParameters()
                         && ElementSize(element.IsEnumType ? element.EnumUnderlyingType ?? element : element, pointerSize) is var scalarSize and > 0)
                     {
-                        if (width != scalarSize || offset - ElementsOffset(pointerSize) is var scalarDelta && scalarDelta < 0) continue;
+                        if (offset - ElementsOffset(pointerSize) is var scalarDelta && scalarDelta < 0) continue;
                         var scalarIndices = terms.Where(t => t.Value != 0 && !ReferenceEquals(t.Key, array)).ToArray();
+                        // (gap-typetail) a narrower zero-extending load inside an element: (byte)arr[i], (byte)(arr[i] >> 8)
+                        if (width < scalarSize)
+                        {
+                            if (slot != 1 || !FullWidthAddressStable(memory.Base, instruction)) continue;
+                            IOperand narrowIndex; long narrowInner;
+                            if (scalarIndices.Length == 0) { narrowIndex = new Immediate(scalarDelta / scalarSize); narrowInner = scalarDelta % scalarSize; }
+                            else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta < scalarSize
+                                && StableFullWidthTerm(scalarIndices[0].Key, instruction)) { narrowIndex = scalarIndices[0].Key; narrowInner = scalarDelta; }
+                            else continue;
+                            if (TypeTailRecovery.NarrowElementLoad(method, instruction, array, element, narrowIndex, narrowInner, width,
+                                    ref nextIndex, out var narrowPart, out var narrowPartType) is not { } narrowPrefix) continue;
+                            prefixes.AddRange(narrowPrefix);
+                            TypeTailRecovery.ConvertLoad(method, instruction, narrowPart!, narrowPartType!);
+                            changed = true;
+                            continue;
+                        }
+                        if (width != scalarSize) continue;
                         IOperand scalarIndex;
                         if (scalarIndices.Length == 0 && scalarDelta % scalarSize == 0) scalarIndex = new Immediate(scalarDelta / scalarSize);
                         else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta == 0
@@ -375,6 +394,52 @@ public static class ArrayRecovery
                     }
                     else continue;
                     if (width > stride || component > stride - width) continue;
+                    // (gap-typetail) an access inside one element that no single field resolves (a narrow read of a wider field,
+                    // a constant over several fields + padding, a zero store of a whole wrapper element): address the element
+                    // (ref S e = ref arr[i]) and leave [e + component] to the struct-pointer passes (sub-field loads, constant lanes)
+                    bool ElementBase()
+                    {
+                        // only what the later passes model exactly: a constant store (byte lanes), or a zero-extending load
+                        // inside ONE integral leaf (sub-field load); never a packed multi-field register value
+                        var constantStore = slot == 0 && instruction.Operands[1] is Immediate;
+                        (long Offset, long Size) leafRange = default;
+                        if (!constantStore)
+                        {
+                            if (slot != 1 || ConstantStoreLaneRecovery.LeafRanges(element) is not { } leafRanges
+                                || leafRanges.Where(r => r.Offset < component + width && component < r.Offset + r.Size).ToList()
+                                    is not [var only] || only.Offset > component || component + width > only.Offset + only.Size
+                                || width >= only.Size || !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
+                            leafRange = only;
+                        }
+                        if (index is LocalVariable { Type: null }
+                            || terms.Where(t => t.Value != 0).Any(t => !StableFullWidthTerm(t.Key, instruction))
+                            || !FullWidthAddressStable(memory.Base, instruction) || !FullWidthAddressStable(memory.Index, instruction)) return false;
+                        var elementName = "arrayElementAddress" + nextIndex;
+                        var elementAddress = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
+                        var addressOf = new Instruction(nextIndex++, OpCode.Move, elementAddress, new AddressOf(new ArrayAccess(array, index)));
+                        method.Locals.Add(elementAddress);
+                        if (constantStore)
+                        {
+                            prefixes.Add(addressOf);
+                            instruction.SetOperand(slot, new MemoryOperand(elementAddress, null, component, 0));
+                            changed = true;
+                            return true;
+                        }
+                        // the narrow read here and now: field resolution would take the whole wider field at its start
+                        if (NestedFieldAccess.Find(element, elementAddress, leafRange.Offset, (int)leafRange.Size, method) is not { } leaf
+                            || TypeTailRecovery.NarrowFieldLoad(method, instruction, leaf, component - leafRange.Offset, width, ref nextIndex,
+                                out var narrowPart, out var narrowPartType) is not { } narrowPrefix) { method.Locals.Remove(elementAddress); return false; }
+                        prefixes.Add(addressOf);
+                        prefixes.AddRange(narrowPrefix);
+                        TypeTailRecovery.ConvertLoad(method, instruction, narrowPart!, narrowPartType!);
+                        changed = true;
+                        return true;
+                    }
+                    if(width==stride && slot==0 && instruction.Operands[1] is Immediate)
+                    {
+                        ElementBase();
+                        continue;
+                    }
                     if(width==stride)
                     {
                         // A real native whole-width scalar/vector transfer can
@@ -387,6 +452,13 @@ public static class ArrayRecovery
                         var value=instruction.Operands[slot==0?1:0];
                         if(slot==1 && value is not LocalVariable)continue;
                         var fullValueType=MaterializedType(value);
+                        // (gap-typetail) once the fixpoint settled with the loaded value still untyped: a single-scalar-field
+                        // element (CounterDesc { ulong max }) loaded into an integer register is its field
+                        if(fullValueType==null && soleFieldOfUntyped && slot==1 && value is LocalVariable {Type:null}
+                            && element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray()
+                                is [{Offset:0} soleField] && TypeSizes.IsScalarValueType(soleField.FieldType)
+                            && soleField.FieldType.FullName is not ("System.Single" or "System.Double"))
+                            fullValueType=soleField.FieldType;
                         if(fullValueType==null)continue;
                         if(TrivialConstructorRecovery.SameType(fullValueType,element))
                         {
@@ -439,7 +511,7 @@ public static class ArrayRecovery
                     var name = "arrayElementAddress" + nextIndex;
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
                     var field = NestedFieldAccess.Find(element, address, component, width);
-                    if (field == null) continue;
+                    if (field == null) { ElementBase(); continue; }
                     // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
                     static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
                     if (slot == 1 && instruction.Operands[0] is FieldReference targetField
