@@ -55,7 +55,8 @@ public static class LateScalarTypeRecovery
             && i.Operands.Any(o => o is LocalVariable local && Integral(local.Type)
                 || o is FieldReference field && Copyable(field.Field.FieldType)
                 || o is LocalVariable copied && Copyable(copied.Type)
-                || o is ArrayLength))) return 0;
+                || o is ArrayLength
+                || o is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } && Copyable(element)))) return 0;
         var definitions = instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToArray());
         var homes = graph.Blocks.SelectMany(b => b.Instructions.Select((i, n) => (i, b, n)))
@@ -135,6 +136,12 @@ public static class LateScalarTypeRecovery
                     && Copyable(field.Field.FieldType) && instruction.NativeWriteSize == 0
                     && instruction.NativeReadSize == TypeSizes.UnboxedSize(field.Field.FieldType, method.AppContext.Binary.PointerSizeBytes))
                     type = field.Field.FieldType;
+                // (BDSP fork) an element load of exact width: `b = bytes[i]` after the late array/induction recovery
+                else if (instruction is {OpCode: OpCode.Move, NativeWriteSize: 0,
+                        Operands: [_, ArrayAccess {Array.Type: SzArrayTypeAnalysisContext {ElementType: var element}}]}
+                    && Copyable(element) && (instruction.NativeReadSize == 0
+                        || instruction.NativeReadSize == TypeSizes.UnboxedSize(element, method.AppContext.Binary.PointerSizeBytes)))
+                    type = element;
                 if (type == null) continue;
                 if (!safeResults.TryGetValue(result, out var safe))
                     safeResults[result] = safe = SafeResult(result, instruction);
@@ -145,6 +152,80 @@ public static class LateScalarTypeRecovery
                 changed = true;
                 changes++;
             }
+        }
+        return changes + RunMerged(method, instructions, definitions, Clobbered, StableAt);
+    }
+
+    // (BDSP fork) A value with SEVERAL definitions (a loop counter `n += cond`, a select `x = c ? len - 4 : 0`, a loaded
+    // element on two paths) is typed when every definition that carries a type agrees on it and the others are constants
+    // or the value itself: `Move v, 0; Add v, v, flag(bool)`, `Subtract v, 4, 4; Subtract v, len(Int64), 4`. Each definition
+    // must be one of the single-definition forms above (arithmetic over stable integral/Boolean operands, a copy, an
+    // element/field/length load of exact width); its uses must not take it as an address.
+    private static int RunMerged(MethodAnalysisContext method, Instruction[] instructions,
+        Dictionary<LocalVariable, Instruction[]> definitions, System.Func<LocalVariable, bool> clobbered,
+        System.Func<LocalVariable, Instruction, bool> stableAt)
+    {
+        var system = method.AppContext.SystemTypes;
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var changes = 0;
+        for (var round = 0; round < 4; round++)
+        {
+            var grew = false;
+            foreach (var (local, writes) in definitions)
+            {
+                if (local.Type != null || writes.Length < 2 || method.ParameterLocals.Contains(local) || clobbered(local)) continue;
+                TypeAnalysisContext? agreed = null;
+                var ok = true;
+                foreach (var write in writes)
+                {
+                    if (!ReferenceEquals(write.Destination, local)) { ok = false; break; }
+                    TypeAnalysisContext? type = null;
+                    var neutral = false;
+                    bool Self(IOperand operand) => operand is LocalVariable self && ReferenceEquals(self, local);
+                    bool Known(IOperand operand) => operand is LocalVariable known && !Self(operand)
+                        && (Integral(known.Type) || known.Type?.FullName == "System.Boolean"
+                            || known.Type is { IsEnumType: true, EnumUnderlyingType: var u } && Integral(u))
+                        && stableAt(known, write);
+                    if (write.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor
+                            or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                        && write.NativeArithmeticSize is 4 or 8 && write.NativeFloatingPointSize == 0
+                        && write.Operands is [_, var left, var right])
+                    {
+                        if (!(Known(left) || Self(left) || left is Immediate) || !(Known(right) || Self(right) || right is Immediate)) { ok = false; break; }
+                        if (Known(left) || Known(right))
+                            type = write.NativeArithmeticSize == 4 ? system.SystemUInt32Type : system.SystemInt64Type;
+                        else neutral = true;
+                    }
+                    else if (write is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [_, Immediate] }) neutral = true;
+                    else if (write is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable source] }
+                        && Copyable(source.Type) && stableAt(source, write)
+                        && (write.NativeRegisterCopySize == TypeSizes.UnboxedSize(source.Type!, pointerSize) || write.NativeRegisterCopySize == 0))
+                        type = source.Type;
+                    else if (write is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [_, ArrayLength] } && write.NativeReadSize is 0 or 4 or 8)
+                        type = system.SystemInt32Type;
+                    else if (write is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [_, FieldReference field] }
+                        && Copyable(field.Field.FieldType) && write.NativeReadSize == TypeSizes.UnboxedSize(field.Field.FieldType, pointerSize))
+                        type = field.Field.FieldType;
+                    else if (write is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [_, ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } }] }
+                        && Copyable(element) && write.NativeReadSize is var width && (width == 0 || width == TypeSizes.UnboxedSize(element, pointerSize)))
+                        type = element;
+                    else { ok = false; break; }
+                    if (neutral) continue;
+                    if (agreed == null) agreed = type;
+                    else if (agreed.FullName != type!.FullName) { ok = false; break; }
+                }
+                if (!ok || agreed == null) continue;
+                // no use may take it as an address (a field base, an element array, &local)
+                if (instructions.Any(i => i.Operands.Select((o, n) => (o, n)).Any(p =>
+                        !(p.n == (i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0) && ReferenceEquals(p.o, i.Destination))
+                        && EscapesAsAddress(p.o, local)))) continue;
+                if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LATE_SCALAR") == method.UnderlyingPointer.ToString("X"))
+                    System.Console.Error.WriteLine($"late-scalar merged {local} -> {agreed.FullName} defs={writes.Length}");
+                local.Type = agreed;
+                grew = true;
+                changes++;
+            }
+            if (!grew) break;
         }
         return changes;
     }
