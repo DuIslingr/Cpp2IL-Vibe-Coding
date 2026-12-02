@@ -87,6 +87,9 @@ public static class IlGenerator
                 .CreateTypeReference("System", "Console")
                 .CreateMemberReference("WriteLine", MethodSignature.CreateStatic(factory.Void, [factory.String]));
 
+        // (BDSP fork) copies into locals nothing reads (a coalesced register that only receives) are not emitted
+        UnreadCopyRemoval.Run(context);
+
         // Change branch targets to instructions
         foreach (var instruction in context.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
         {

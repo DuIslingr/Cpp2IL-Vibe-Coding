@@ -51,7 +51,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                 if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false,
                         Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
                     || !ReferenceEquals(returned, root) || root.Register.Name != "X0"
-                    || target.Definition == null || target.UnderlyingPointer == 0
+                    || !HasMetadata(target) || target.UnderlyingPointer == 0
                     || origin.NativeDirectCallTarget != target.UnderlyingPointer
                     || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
                     || !ProveReturnAliases(method, target, aliases)
@@ -89,13 +89,22 @@ public static class Arm64AggregateReturnLowWordRecovery
         var changed = 0;
         foreach (var not in graph.Instructions.ToArray())
         {
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LOWWORD") == method.UnderlyingPointer.ToString("X") && not.OpCode == OpCode.Not)
+            {
+                var resolved = not.Operands is [_, LocalVariable v] && TryResolveRegisterView(graph, definitions, not, v, out var r, out var o, out var off);
+                System.Console.Error.WriteLine($"lowword not {not} resolved={resolved}");
+                if (resolved && not.Operands[1] is LocalVariable v2 && TryResolveRegisterView(graph, definitions, not, v2, out var r2, out var o2, out var off2))
+                    System.Console.Error.WriteLine($"  root={r2} type={r2.Type} origin={o2} off={off2} target={(o2?.Operands.FirstOrDefault() as MethodAnalysisContext)?.GetType().Name} aliases="
+                        + (o2?.Operands.FirstOrDefault() is MethodAnalysisContext t && method.AppContext.MethodsByAddress.TryGetValue(t.UnderlyingPointer, out var al)
+                            ? string.Join(";", al.Select(a => a + "/" + a.ReturnType + "/" + HasMetadata(a))) + " prove=" + ProveReturnAliases(method, t, al) + " direct=" + (o2!.NativeDirectCallTarget == t.UnderlyingPointer) : "none"));
+            }
             if (not is not { OpCode: OpCode.Not, Operands: [LocalVariable result, LocalVariable value] }
                 || !TryResolveRegisterView(graph, definitions, not, value, out var root, out var origin, out var offset) || offset != 0
                 || root.Type is not { IsValueType: true } type || TypeSizes.IsScalarValueType(type) || type.IsGenericInstance
                 || type.HasAnyGenericParameters() || type.Definition?.RawSizes == null || TypeSizes.UnboxedSize(type, 8) is <= 1 or > 16
                 || Arm64HfaLayout.Fields(type) != null) continue;
             if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false, Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
-                || !ReferenceEquals(returned, root) || root.Register.Name != "X0" || target.Definition == null || target.UnderlyingPointer == 0
+                || !ReferenceEquals(returned, root) || root.Register.Name != "X0" || !HasMetadata(target) || target.UnderlyingPointer == 0
                 || origin.NativeDirectCallTarget != target.UnderlyingPointer
                 || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
                 || !ProveReturnAliases(method, target, aliases) || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
@@ -147,7 +156,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                 if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false,
                         Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
                     || !ReferenceEquals(returned, root) || root.Register.Name != "X0"
-                    || target.Definition == null || target.UnderlyingPointer == 0
+                    || !HasMetadata(target) || target.UnderlyingPointer == 0
                     || origin.NativeDirectCallTarget != target.UnderlyingPointer
                     || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
                     || !ProveReturnAliases(method, target, aliases)
@@ -238,12 +247,21 @@ public static class Arm64AggregateReturnLowWordRecovery
         if (resolver == null || aliases.Count == 0 || !aliases.Any(a => ReferenceEquals(a, target))
             || target.UnderlyingPointer == 0 || target.ReturnType.Definition == null
             || target.ReturnType.HasAnyGenericParameters()) return false;
-        return aliases.All(alias => alias.Definition != null && !alias.IsVoid
+        // (BDSP fork 2026-12-02) a generic instance (Array.Find<PoffinData>) is registered at its code's address beside the
+        // open definition (Find<T> returning !!0): the definition of a concrete alias proves nothing either way - skip it
+        static MethodAnalysisContext Base(MethodAnalysisContext m) => m is ConcreteGenericMethodAnalysisContext c ? c.BaseMethodContext : m;
+        var concrete = aliases.Where(alias => !(alias.ReturnType.HasAnyGenericParameters()
+            && aliases.Any(other => !ReferenceEquals(other, alias) && ReferenceEquals(Base(other), Base(alias)) && !other.ReturnType.HasAnyGenericParameters()))).ToList();
+        return concrete.All(alias => HasMetadata(alias) && !alias.IsVoid
             && alias.UnderlyingPointer == target.UnderlyingPointer
             && TrivialConstructorRecovery.SameType(alias.ReturnType, target.ReturnType)
             && !resolver.ReturnsViaHiddenBuffer(alias)
             && resolver.ReturnRegister(alias).Name == "X0");
     }
+
+    // metadata behind a method: its own, or a generic instance's definition
+    private static bool HasMetadata(MethodAnalysisContext method)
+        => method.Definition != null || method is ConcreteGenericMethodAnalysisContext { BaseMethodContext.Definition: not null };
 
     internal static bool ProveField(FieldAnalysisContext field, MethodAnalysisContext caller, Instruction compare, int offset = 0)
     {
