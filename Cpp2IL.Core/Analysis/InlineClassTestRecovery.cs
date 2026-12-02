@@ -98,7 +98,14 @@ public static class InlineClassTestRecovery
                             instruction.SetOperand(n,InlineClassCastRecovery.Replace(instruction.Operands[n],source,result));
             depth.CalculateBlockType();count++;
         }
-        if(count>0)DeadCodeEliminator.Run(cfg);
+        if(count>0)
+        {
+            // (BDSP fork) as InlineClassCastRecovery / SelectClassTestRecovery do: the tested result's member accesses
+            // ([isinst + 0x30]) resolve against the tested type only now; their loaded values take the field types
+            MetadataResolver.ResolveFieldOffsets(method);
+            LateFieldLoadTyping.Run(method);
+            DeadCodeEliminator.Run(cfg);
+        }
         return count;
     }
 

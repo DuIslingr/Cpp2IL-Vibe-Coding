@@ -461,13 +461,32 @@ public static class MetadataResolver
 
             // Duplicated/Shared method bodies are resolved later in ResolveCallsViaMethodInfo/ResolveAmbiguousCalls.
             if (targetMethods is not [{ } singleTargetMethod])
-                continue;
+            {
+                if (SoleConcreteInstance(targetMethods) is not { } sole)
+                    continue;
+                singleTargetMethod = sole;
+            }
 
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
         }
 
         method.ControlFlowGraph.MergeCallBlocks();
+    }
+
+    // (BDSP fork) A generic method definition has no code of its own: LibCpp2IL gives it the pointer of the first instance the
+    // generic method table lists (Il2CppBinary.GetMethodPointer via _genericMethodDictionary), so that address holds the open
+    // definition next to the real instance(s). When the only other candidates are that instance's own open definition, the one
+    // concrete instance IS the code there (SetSpeed<AnimationClipPlayable>, Nullable<HONEY_DATA>..ctor). Two or more concrete
+    // instances (folded or shared code) stay ambiguous for the MethodInfo / receiver passes.
+    internal static MethodAnalysisContext? SoleConcreteInstance(List<MethodAnalysisContext> candidates)
+    {
+        if (candidates.OfType<ConcreteGenericMethodAnalysisContext>().ToList() is not [{ IsPartialInstantiation: false } concrete])
+            return null;
+        foreach (var candidate in candidates)
+            if (!ReferenceEquals(candidate, concrete) && !ReferenceEquals(candidate, concrete.BaseMethodContext))
+                return null;
+        return concrete;
     }
 
     /// <summary>
@@ -694,6 +713,7 @@ public static class MetadataResolver
     public static bool ResolveCallsViaMethodInfo(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext>? merged = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -729,7 +749,9 @@ public static class MetadataResolver
                 continue;
             }
 
-            if (GetMethodInfoArgument(instruction) is not { RepresentedMethod: { } representedMethod })
+            if ((GetMethodInfoArgument(instruction) is { RepresentedMethod: not null } direct ? direct
+                    : GetMergedMethodInfoArgument(instruction, merged ??= MergedMethodInfos(method)))
+                is not { RepresentedMethod: { } representedMethod })
                 //No MethodInfo to work with
                 continue;
 
@@ -1161,6 +1183,59 @@ public static class MetadataResolver
 
     private static MethodAnalysisContext BaseMethodOf(MethodAnalysisContext method) =>
         method is ConcreteGenericMethodAnalysisContext { BaseMethodContext: { } baseMethod } ? baseMethod : method;
+
+    // (BDSP fork) a MethodInfo argument merged from several paths that each load the SAME MethodInfo (a switch whose arms all
+    // construct the same ValueTuple<PeriodOfDay, float, float>, then one shared constructor call): the phi is that MethodInfo
+    private static Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext> MergedMethodInfos(MethodAnalysisContext method)
+    {
+        var result = new Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext>();
+        // a local whose single definition is a move of the MethodInfo itself
+        foreach (var definition in method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Move && i.Operands is [LocalVariable, RuntimeMethodInfoAnalysisContext])
+                     .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1))
+            result[definition.Key] = (RuntimeMethodInfoAnalysisContext)definition.Single().Operands[1];
+        if (method.ControlFlowGraph.Instructions.Any(i => i.OpCode != OpCode.Move && i.Destination is LocalVariable d && result.ContainsKey(d)))
+            result.Clear();   // (not single-assignment after all)
+        var phis = method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Operands.Count > 1 && i.Operands[0] is LocalVariable).ToList();
+        for (var round = 0; round < 4; round++)
+        {
+            var grown = false;
+            foreach (var phi in phis)
+            {
+                var target = (LocalVariable)phi.Operands[0];
+                if (result.ContainsKey(target)) continue;
+                RuntimeMethodInfoAnalysisContext? same = null;
+                var all = true;
+                foreach (var source in phi.Operands.Skip(1))
+                {
+                    var info = source is LocalVariable l && result.TryGetValue(l, out var known) ? known : AsMethodInfo(source);
+                    // (each metadata usage builds its own context object: compare the method's identity, not the reference)
+                    if (info?.RepresentedMethod == null || same != null && !ReferenceEquals(same.RepresentedMethod, info.RepresentedMethod)
+                        && MethodIdentity(same.RepresentedMethod) != MethodIdentity(info.RepresentedMethod)) { all = false; break; }
+                    same ??= info;
+                }
+                if (all && same != null) { result[target] = same; grown = true; }
+            }
+            if (!grown) break;
+        }
+        return result;
+    }
+
+    private static string MethodIdentity(MethodAnalysisContext method)
+        => method.DeclaringType?.FullName + "::" + method.Name
+           + (method is ConcreteGenericMethodAnalysisContext { MethodGenericParameters: { Count: > 0 } arguments } ? "<" + string.Join(",", arguments.Select(a => a.FullName)) + ">" : "")
+           + "(" + string.Join(",", method.Parameters.Select(p => p.ParameterType.FullName)) + ")";
+
+    private static RuntimeMethodInfoAnalysisContext? GetMergedMethodInfoArgument(Instruction call, Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext> merged)
+    {
+        if (merged.Count == 0) return null;
+        var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        for (var i = call.Operands.Count - 1; i >= firstArg; i--)
+            if (call.Operands[i] is LocalVariable local && merged.TryGetValue(local, out var info))
+                return info;
+            else if (call.Operands[i] is LocalVariable { Type: RuntimeMethodInfoAnalysisContext { RepresentedMethod: not null } })
+                return null;   // the nearest MethodInfo argument is a different, known one
+        return null;
+    }
 
     private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(Instruction call)
     {

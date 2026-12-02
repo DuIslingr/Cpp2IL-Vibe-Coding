@@ -54,6 +54,13 @@ public abstract class BaseKeyFunctionAddresses
 
     public ulong AddrPInvokeLookup; //TODO Re-find this and fix name
 
+    // (BDSP fork) P/Invoke string marshalling, inlined into callers of a P/Invoke along with its wrapper. Never exported; named via
+    // CPP2IL_KEY_FUNCTIONS. il2cpp_codegen_marshal_string(String*) -> char* = PlatformInvoke::MarshalCSharpStringToCppString
+    // (null -> null, UTF-16 -> UTF-8, MarshalAlloc::Allocate(len + 1), strcpy); il2cpp_codegen_marshal_free(void*) = if (p)
+    // MarshalAlloc::Free(p). PInvokeStringMarshalRecovery folds both away around a call of the P/Invoke itself.
+    public ulong il2cpp_codegen_marshal_string;
+    public ulong il2cpp_codegen_marshal_free;
+
     public IEnumerable<KeyValuePair<string, ulong>> Pairs => resolvedAddressMap;
 
     protected ApplicationAnalysisContext _appContext = null!; //Always initialized before used
@@ -437,6 +444,9 @@ public abstract class BaseKeyFunctionAddresses
         AddResolved(il2cpp_codegen_write_barrier);
 
         AddResolved(AddrPInvokeLookup);
+
+        AddResolved(il2cpp_codegen_marshal_string);
+        AddResolved(il2cpp_codegen_marshal_free);
 
         void AddResolved(ulong address, [CallerArgumentExpression(nameof(address))] string name = "")
         {

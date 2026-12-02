@@ -28,7 +28,22 @@ public static class NativeTryRegions
 
     // Catch: where the handler path enters (the catch block); Begin: its begin_catch call (Catch, or after scheduled frame-address
     // computations the handler keeps: add x21, sp, #0x30)
-    public sealed record Region(int Id, ulong Start, ulong End, ulong Catch, ulong Continuation, string ExceptionRegister, ulong Begin = 0);
+    public sealed record Region(int Id, ulong Start, ulong End, ulong Catch, ulong Continuation, string ExceptionRegister, ulong Begin = 0)
+    {
+        // where control enters the try (the try marker goes before this instruction)
+        public ulong Entry { get; init; }
+        // where the exceptional edge lands: the catch block, or the representative pad when the pads rebuild handler state first
+        public ulong HandlerEntry { get; init; }
+        // (2026-12-02) a handler of its own at one pad when separate regions share the catch code: the instruction that
+        // becomes [caught, jump CONT] (0: the catch block's begin_catch does)
+        public ulong HandlerVia { get; init; }
+        // the region this one is nested in (its try and handler inside that region's try), -1 for none
+        public int Parent { get; init; } = -1;
+        // (2026-12-02) the protected instructions as [start, end) intervals when the region is a block set; null: [Start, End)
+        public IReadOnlyList<(ulong Start, ulong End)>? Members { get; init; }
+        public bool Contains(ulong address)
+            => Members == null ? address >= Start && address < End : Members.Any(m => address >= m.Start && address < m.End);
+    }
 
     public sealed class Plan
     {
@@ -37,6 +52,50 @@ public static class NativeTryRegions
         public readonly Dictionary<ulong, List<Instruction>> Replace = [];
         public readonly Dictionary<ulong, List<Instruction>> Prefix = [];
     }
+
+    // a landing pad: its catch block (Catch, Begin: the begin_catch call, Cont: after end_catch), where its own code starts
+    // after `b` hops (Body), the unwinder moves and selector test that the handler path drops (Erase), the selector branch
+    // (Branch) and the state fix-ups before the test, canonical text (Restore, "" for none)
+    private sealed record Pad(ulong Catch, string Register, ulong Cont, ulong Begin, ulong Body, List<ulong> Erase, ulong Branch, string Restore)
+    {
+        // a typed catch with its test inside the C++ catch scope: the lifting of that test and rethrow (TypedCatch)
+        public Dictionary<ulong, List<Instruction>>? Typed { get; init; }
+        public void Deconstruct(out ulong catchAt, out string register, out ulong cont, out ulong begin)
+            => (catchAt, register, cont, begin) = (Catch, Register, Cont, Begin);
+    }
+
+    // il2cpp's raise helpers: a call to one never returns (what follows it in the code is another block, often a pad)
+    private static HashSet<ulong> Raises(MethodAnalysisContext method)
+    {
+        var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        var raises = new HashSet<ulong> { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise, keys.il2cpp_codegen_raise_exception };
+        raises.Remove(0);
+        return raises;
+    }
+
+    private static int? Gpr(Arm64Register r)
+        => r is >= Arm64Register.X0 and <= Arm64Register.X30 ? r - Arm64Register.X0
+            : r is >= Arm64Register.W0 and <= Arm64Register.W30 ? r - Arm64Register.W0 : null;
+
+    // straight-line work whose only effect is a caller-saved register (or the flags): no call, branch, store
+    private static bool Scratch(Arm64Instruction n)
+    {
+        if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+            or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ || n.MemIsPreIndexed
+            || n.Mnemonic.ToString().StartsWith("ST") || n.Mnemonic.ToString().StartsWith("LDP"))
+            return false;
+        if (n.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST or Arm64Mnemonic.FCMP) return true;
+        return Gpr(n.Op0Reg) is >= 0 and <= 17;
+    }
+
+    // an instruction's text with pc-relative addresses made absolute (the same fix-up at two pads reads the same)
+    private static string Canonical(Arm64Instruction n) => n.Mnemonic switch
+    {
+        Arm64Mnemonic.ADRP => $"adrp {n.Op0Reg}, 0x{(long)(n.Address & ~0xFFFUL) + n.Op1Imm:X}",
+        Arm64Mnemonic.ADR => $"adr {n.Op0Reg}, 0x{(long)n.Address + n.Op1Imm:X}",
+        // Disarm's text starts with the instruction's own address
+        _ => n.ToString() is var text && text.StartsWith("0x") && text.IndexOf(' ') is > 0 and var space ? text[(space + 1)..] : n.ToString(),
+    };
 
     // __cxa_begin_catch, __cxa_end_catch, _Unwind_Resume of this binary, then any runtime helpers that never throw a managed
     // exception (il2cpp_codegen_initialize_method): CPP2IL_EH_HELPERS="0xBEGIN,0xEND,0xRESUME[,0xQUIET...]"
@@ -55,7 +114,8 @@ public static class NativeTryRegions
     public static bool Enabled => Helpers() != null;
 
     // null: the method has no landing pads. Throws DecompilerException for a shape this recovery does not prove.
-    public static Plan? Build(MethodAnalysisContext method, List<Arm64Instruction> insns, Func<Arm64Register, string> register)
+    public static Plan? Build(MethodAnalysisContext method, List<Arm64Instruction> insns, Func<Arm64Register, string> register,
+        IReadOnlyDictionary<int, ulong[]>? switches = null)
     {
         if (NativeExceptionHandlers.CallSites(method) is not { } sites) return null;
         if (Helpers() is not var (begin, end, resume)) throw new DecompilerException("Native exception handlers: helper addresses unknown");
@@ -68,43 +128,192 @@ public static class NativeTryRegions
         {
             var calls = insns.Where(n => n.Address >= site.Start && n.Address < site.Start + site.Length
                                          && n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR).ToList();
-            return calls.Count > 0 && calls.All(n => n.Mnemonic == Arm64Mnemonic.BL && quiet.Contains(n.BranchTarget));
+            // (2026-12-02) also the C++ runtime's own begin/end_catch inside a handler (clang protects end_catch with a pad that
+            // only terminates): they never raise a managed exception
+            return calls.Count > 0 && calls.All(n => n.Mnemonic == Arm64Mnemonic.BL
+                                                     && (quiet.Contains(n.BranchTarget) || n.BranchTarget == begin || n.BranchTarget == end));
         }
         sites = sites.Where(s => !Silent(s)).ToList();
 
-        // pad -> (catch block, exception register, continuation)
-        var pads = new Dictionary<ulong, (ulong Catch, string Register, ulong Cont, ulong Begin)>();
+        // (2026-12-02) A typed catch (catch (T e)) whose type test clang kept inside the C++ catch scope:
+        //   bl begin_catch ; {ldr xE, [x0] ; mov xW, x0 ; ldr x0, [class] ; ldr x1, [xE] ; adrp/ldr of the class slot}
+        //   bl is_assignable_from(class, xE->klass) ; tbz w0, #0, MISMATCH ; (bl end_catch | epilogue ; b end_catch) ; ...
+        //   MISMATCH: mov w0, #8 ; bl alloc ; ldr x8, [xW] ; str x8, [x0] ; adrp x1, ti ; ldr x1, [x1, #o] ; mov x2, xzr ; bl throw
+        // = catch (Exception) { xE = e; } then ordinary code: if (!(xE is T)) rethrow xE (a C++ throw of the same managed
+        // object), else continue after end_catch. Lifted as: the caught marker defines xE, the test becomes
+        // il2cpp_vm_object_is_inst(xE, class) != null (exact for the never-null caught object), the copy into a new C++
+        // exception and its throw become il2cpp's raise of xW (which now holds xE), and end_catch disappears (a tail-called
+        // end_catch in a void method becomes the return). Anything else is refused.
+        var keyFunctions = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        (Arm64Register Exception, Dictionary<ulong, List<Instruction>> Replace)? TypedCatch(ulong beginAt)
+        {
+            var isInst = keyFunctions.il2cpp_vm_object_is_inst;
+            var raise = keyFunctions.il2cpp_codegen_raise_exception;
+            if (isInst == 0 || raise == 0) return null;
+            Arm64Register? xE = null, xW = null;
+            bool classLoaded = false, klassLoaded = false;
+            var replace = new Dictionary<ulong, List<Instruction>>();
+            var cursor = beginAt + 4;
+            for (var k = 0; k < 10; k++, cursor += 4)
+            {
+                if (Ins(cursor) is not { } n) return null;
+                if (n.Mnemonic == Arm64Mnemonic.BL) break;
+                if (n is { Mnemonic: Arm64Mnemonic.LDR, Op1Kind: Arm64OperandKind.Memory, MemBase: Arm64Register.X0, MemOffset: 0 }
+                    && !n.MemIsPreIndexed && xE == null && !classLoaded && Gpr(n.Op0Reg) is >= 2 and <= 28)
+                { xE = n.Op0Reg; replace[cursor] = [new Instruction(0, OpCode.Nop)]; continue; }
+                if (n is { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register, Op1Reg: Arm64Register.X0 }
+                    && xW == null && !classLoaded && Gpr(n.Op0Reg) is >= 19 and <= 28)
+                { xW = n.Op0Reg; continue; }
+                if (n is { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X1, Op1Kind: Arm64OperandKind.Memory, MemOffset: 0 }
+                    && xE != null && n.MemBase == xE && !n.MemIsPreIndexed && !klassLoaded)
+                { klassLoaded = true; replace[cursor] = [new Instruction(0, OpCode.Nop)]; continue; }
+                if (n is { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X0, Op1Kind: Arm64OperandKind.Memory }
+                    && xE != null && xW != null && !classLoaded && n.MemBase != Arm64Register.X0 && n.MemBase != xE && !n.MemIsPreIndexed)
+                { classLoaded = true; continue; }
+                // the class slot's address: adrp + ldr into a scratch register that is none of the above
+                if (n.Mnemonic is Arm64Mnemonic.ADRP or Arm64Mnemonic.LDR && Gpr(n.Op0Reg) is >= 2 and <= 17 && n.Op0Reg != xE
+                    && (n.Mnemonic == Arm64Mnemonic.ADRP || n is { Op1Kind: Arm64OperandKind.Memory } m && m.MemBase == m.Op0Reg && !m.MemIsPreIndexed))
+                    continue;
+                return null;
+            }
+            if (xE is not { } exception || xW is not { } wrapper || !classLoaded || !klassLoaded) return null;
+            var test = cursor;
+            if (Ins(test) is not { Mnemonic: Arm64Mnemonic.BL } assignable
+                || assignable.BranchTarget == begin || assignable.BranchTarget == end || quiet.Contains(assignable.BranchTarget)
+                || Ins(test + 4) is not { Mnemonic: Arm64Mnemonic.TBZ, Op0Reg: Arm64Register.W0, Op1Imm: 0 } branch)
+                return null;
+            var mismatch = unchecked((ulong)((long)branch.Address + branch.Op2Imm));
+            Register X(int i) => new(null, "X" + i);
+            Register R(Arm64Register r) => new(null, register(r));
+            Instruction Call(ulong target)
+            {
+                var operands = new List<IOperand> { new Immediate(unchecked((long)target)), X(0) };
+                for (var i = 0; i < 8; i++) operands.Add(X(i));
+                for (var i = 0; i < 8; i++) operands.Add(new Register(null, "V" + i));
+                var call = new Instruction(0, OpCode.Call, operands) { NativeDirectCallTarget = target };
+                call.MarkArm64DirectArgumentSnapshot();
+                return call;
+            }
+            replace[test] = [new Instruction(0, OpCode.Move, X(1), X(0)), new Instruction(0, OpCode.Move, X(0), R(exception)), Call(isInst)];
+            var flag = new Register(null, "TEMP");
+            replace[test + 4] = [new Instruction(0, OpCode.CheckEqual, flag, X(0), new Immediate(0)),
+                new Instruction(0, OpCode.ConditionalJump, new Immediate(unchecked((long)mismatch)), flag)];
+            // xW: the wrapper pointer, used only to copy the exception for the rethrow - now the exception itself
+            for (var a = beginAt + 4; a < test; a += 4)
+                if (Ins(a) is { Mnemonic: Arm64Mnemonic.MOV, Op1Reg: Arm64Register.X0 } w && w.Op0Reg == wrapper)
+                    replace[a] = [new Instruction(0, OpCode.Move, R(wrapper), R(exception))];
+            // the match path: end_catch, or an epilogue tail-calling it from a void method
+            if (Ins(test + 8) is { Mnemonic: Arm64Mnemonic.BL } endCall && endCall.BranchTarget == end)
+                replace[test + 8] = [new Instruction(0, OpCode.Nop)];
+            else
+            {
+                var tail = test + 8;
+                for (var k = 0; k < 8 && Ins(tail) is { Mnemonic: Arm64Mnemonic.LDP or Arm64Mnemonic.LDR or Arm64Mnemonic.ADD } epilogue
+                     && (epilogue.Mnemonic != Arm64Mnemonic.ADD || epilogue.Op0Reg == Arm64Register.X31); k++) tail += 4;
+                if (!method.IsVoid || Ins(tail) is not { Mnemonic: Arm64Mnemonic.B } tailCall || tailCall.BranchTarget != end) return null;
+                replace[tail] = [new Instruction(0, OpCode.Return)];
+            }
+            // the mismatch path: the rethrow
+            if (Ins(mismatch) is not { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.W0, Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 8 }
+                || Ins(mismatch + 4) is not { Mnemonic: Arm64Mnemonic.BL } alloc || alloc.BranchTarget == assignable.BranchTarget
+                || Ins(mismatch + 8) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X8, Op1Kind: Arm64OperandKind.Memory, MemOffset: 0 } copy
+                || copy.MemBase != wrapper || copy.MemIsPreIndexed
+                || Ins(mismatch + 12) is not { Mnemonic: Arm64Mnemonic.STR, Op0Reg: Arm64Register.X8, MemBase: Arm64Register.X0, MemOffset: 0 }
+                || Ins(mismatch + 16) is not { Mnemonic: Arm64Mnemonic.ADRP, Op0Reg: Arm64Register.X1 }
+                || Ins(mismatch + 20) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X1, MemBase: Arm64Register.X1 }
+                || Ins(mismatch + 24) is not { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.X2 }
+                || Ins(mismatch + 28) is not { Mnemonic: Arm64Mnemonic.BL } cxaThrow || cxaThrow.BranchTarget == alloc.BranchTarget)
+                return null;
+            replace[mismatch + 4] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 8] = [new Instruction(0, OpCode.Move, X(8), R(wrapper))];
+            replace[mismatch + 12] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 16] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 20] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 28] = [new Instruction(0, OpCode.Move, X(0), X(8)), new Instruction(0, OpCode.Move, X(1), new Immediate(0)), Call(raise)];
+            return (exception, replace);
+        }
+
+        // (2026-12-02) call sites whose pad only ends a C++ catch and resumes unwinding (the calls inside a typed catch's own
+        // test and rethrow): the exception leaves this function, exactly as from a call site without a pad
+        bool Propagates(ulong pad)
+        {
+            var cursor = pad;
+            for (var k = 0; k < 6 && Ins(cursor) is { } n; k++, cursor += 4)
+            {
+                if (n is { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register }) continue;
+                if (n is { Mnemonic: Arm64Mnemonic.BL } c && c.BranchTarget == end) continue;
+                return n is { Mnemonic: Arm64Mnemonic.BL } r && r.BranchTarget == resume;
+            }
+            return false;
+        }
+        sites = sites.Select(s => s.LandingPad != 0 && Propagates(s.LandingPad) ? s with { LandingPad = 0 } : s).ToList();
+
+        // pad -> (catch block, exception register, continuation, ...)
+        var pads = new Dictionary<ulong, Pad>();
         foreach (var pad in sites.Where(s => s.LandingPad != 0).Select(s => s.LandingPad).Distinct())
         {
             // (BDSP fork) the pad may first save the unwind pointer (mov xS, x0) or copy the selector (mov x8, x1; cmp w8, #1), with
             // such moves also scheduled between the compare and its branch. The pad itself is never emitted (the handler path
             // enters at the catch block), and these registers hold only the unwind pointer / selector, which the managed handler
-            // never reads. Frame reloads or other work before the compare are still refused (the handler would see other values).
+            // never reads.
+            // (2026-12-02) clang also gives each call site its own pad that only branches to a shared one (`b PAD`), copies the
+            // saved unwind pointer back (mov x0, x2), and puts register-allocation fix-ups before the compare: the state the shared
+            // catch code expects, rebuilt from where this call site left it (ldur x24, [x29, #-0xe8] / mov w25, w22 / a constant).
+            // Those fix-ups run on the handler path; they are kept as its first instructions (Pad.Restore) - exact only when every
+            // pad of one region restores the same way, which the region check below demands.
             var selector = Arm64Register.W1;
             var saved = new HashSet<Arm64Register> { Arm64Register.X0 };
             var cursor = pad;
+            for (var hops = 0; hops < 4 && Ins(cursor) is { Mnemonic: Arm64Mnemonic.B, MnemonicConditionCode: Arm64ConditionCode.NONE or Arm64ConditionCode.AL } hop
+                 && at.ContainsKey(hop.BranchTarget); hops++) cursor = hop.BranchTarget;
+            var body = cursor;
+            var erase = new List<ulong>();
+            var restore = new List<Arm64Instruction>();
             bool SaveOrCopy(Arm64Instruction? n)
             {
                 if (n is not { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register } m
-                    || m.Op0Reg is < Arm64Register.X2 or > Arm64Register.X28) return false;
-                if (m.Op1Reg == Arm64Register.X0) { saved.Add(m.Op0Reg); return true; }
-                if (m.Op1Reg == Arm64Register.X1 && selector == Arm64Register.W1) { selector = Arm64Register.W0 + (m.Op0Reg - Arm64Register.X0); return true; }
+                    || m.Op0Reg is < Arm64Register.X0 or > Arm64Register.X28) return false;
+                if (saved.Contains(m.Op1Reg)) { saved.Add(m.Op0Reg); return true; }
+                if (m.Op1Reg == Arm64Register.X1 && selector == Arm64Register.W1 && m.Op0Reg >= Arm64Register.X2)
+                { selector = Arm64Register.W0 + (m.Op0Reg - Arm64Register.X0); return true; }
                 return false;
             }
-            for (var skipped = 0; skipped < 3 && SaveOrCopy(Ins(cursor)); skipped++) cursor += 4;
+            // a fix-up: straight-line, not pc-relative except adrp/adr, and touching none of the unwinder's registers
+            bool Restore(Arm64Instruction? n)
+            {
+                if (n is not { } r || r.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR
+                        or Arm64Mnemonic.RET or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ
+                        or Arm64Mnemonic.CMP or Arm64Mnemonic.NOP
+                    || r.Mnemonic.ToString().StartsWith("LD") && r.Op1Kind != Arm64OperandKind.Memory && r.Op2Kind != Arm64OperandKind.Memory)
+                    return false;
+                var unwinder = saved.Select(Gpr).Append(1).Append(Gpr(selector)).ToHashSet();
+                foreach (var reg in new[] { r.Op0Reg, r.Op1Reg, r.Op2Reg, r.Op3Reg, r.MemBase, r.MemAddendReg })
+                    if (Gpr(reg) is { } g && unwinder.Contains(g)) return false;
+                return true;
+            }
+            for (var k = 0; k < 12; k++, cursor += 4)
+            {
+                var n = Ins(cursor);
+                if (n is { Mnemonic: Arm64Mnemonic.CMP } || n == null) break;
+                if (SaveOrCopy(n)) erase.Add(cursor);
+                else if (Restore(n)) restore.Add(n.Value);
+                else break;
+            }
             if (Ins(cursor) is not { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 1 } compare || compare.Op0Reg != selector)
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} is not a managed catch (cleanup or unknown shape)");
+            erase.Add(cursor);
             cursor += 4;
-            for (var skipped = 0; skipped < 2 && SaveOrCopy(Ins(cursor)); skipped++) cursor += 4;
+            for (var skipped = 0; skipped < 2 && SaveOrCopy(Ins(cursor)); skipped++) { erase.Add(cursor); cursor += 4; }
             if (Ins(cursor) is not { Mnemonic: Arm64Mnemonic.B } branch)
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} is not a managed catch (cleanup or unknown shape)");
+            var branchAt = cursor;
             ulong catchAt;
             if (branch.MnemonicConditionCode == Arm64ConditionCode.EQ) catchAt = branch.BranchTarget;
             else if (branch.MnemonicConditionCode == Arm64ConditionCode.NE) catchAt = cursor + 4;
             else throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} selector branch");
             // the catch block may restore the unwind pointer first (mov x0, xS): the handler enters at the begin_catch call
-            if (Ins(catchAt) is { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.X0, Op1Kind: Arm64OperandKind.Register } restore
-                && saved.Contains(restore.Op1Reg) && restore.Op1Reg != Arm64Register.X0) catchAt += 4;
+            if (Ins(catchAt) is { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.X0, Op1Kind: Arm64OperandKind.Register } unsave
+                && saved.Contains(unsave.Op1Reg) && unsave.Op1Reg != Arm64Register.X0) catchAt += 4;
             // (BDSP fork) up to two frame-address computations scheduled before begin_catch (add x21, sp, #0x30 - used by the
             // handler's cleanup later): they stay in the handler, which still enters at catchAt
             var beginAt = catchAt;
@@ -112,92 +321,340 @@ public static class NativeTryRegions
                      Op1Kind: Arm64OperandKind.Register, Op2Kind: Arm64OperandKind.Immediate } frameAddress
                  && frameAddress.Op1Reg is Arm64Register.X31 or Arm64Register.X29
                  && frameAddress.Op0Reg is >= Arm64Register.X2 and <= Arm64Register.X28; scheduled++) beginAt += 4;
-            if (Ins(beginAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin
-                || Ins(beginAt + 4) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Kind: Arm64OperandKind.Register, Op1Kind: Arm64OperandKind.Memory,
-                    MemBase: Arm64Register.X0, MemOffset: 0 } load
-                || load.Op0Reg is < Arm64Register.X0 or > Arm64Register.X28 || load.MemIsPreIndexed
-                || Ins(beginAt + 8) is not { Mnemonic: Arm64Mnemonic.BL } e || e.BranchTarget != end
-                || Ins(beginAt + 12) == null)
+            if (Ins(beginAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin)
                 throw new DecompilerException($"Native exception handlers: catch block 0x{catchAt:X} is not begin_catch/load/end_catch");
-            pads[pad] = (catchAt, register(load.Op0Reg), beginAt + 12, beginAt);
+            Arm64Register exceptionRegister;
+            ulong continuation;
+            Dictionary<ulong, List<Instruction>>? typed = null;
+            if (Ins(beginAt + 4) is { Mnemonic: Arm64Mnemonic.LDR, Op0Kind: Arm64OperandKind.Register, Op1Kind: Arm64OperandKind.Memory,
+                    MemBase: Arm64Register.X0, MemOffset: 0 } load
+                && load.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X28 && !load.MemIsPreIndexed
+                && Ins(beginAt + 8) is { Mnemonic: Arm64Mnemonic.BL } e && e.BranchTarget == end && Ins(beginAt + 12) != null)
+                (exceptionRegister, continuation) = (load.Op0Reg, beginAt + 12);
+            else if (TypedCatch(beginAt) is var (typedRegister, typedReplace))
+                (exceptionRegister, continuation, typed) = (typedRegister, beginAt + 4, typedReplace);
+            else
+                throw new DecompilerException($"Native exception handlers: catch block 0x{catchAt:X} is not begin_catch/load/end_catch");
+            if (restore.Any(r => Gpr(r.Op0Reg) == Gpr(exceptionRegister)))
+                throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} fix-ups write the exception register");
+            pads[pad] = new Pad(catchAt, register(exceptionRegister), continuation, beginAt, body, erase, branchAt,
+                string.Join("; ", restore.Select(Canonical))) { Typed = typed };
         }
 
-        // regions: the call sites whose pads reach the same catch block, as one contiguous native span
+        // regions: the call sites whose pads reach the same catch block. First as one contiguous native span (the original
+        // shape); when that span mixes in other call sites or is entered at several points, as the dominator-closed block set
+        // (SpanRegion / DominatorRegion below), which may hold other regions nested whole (a try inside a try, the inner
+        // handler included), or split into separately entered clusters that share the catch code (clang merges identical
+        // handlers: two foreach loops disposing the same enumerator slot). Regions are formed in rounds: one whose nested
+        // regions are not formed yet waits for them, and every formed region adds its exceptional edge (try entry -> handler
+        // path -> continuation) to the native graph the next round works on.
+        bool Throws(Arm64Instruction n) => n.Mnemonic == Arm64Mnemonic.BLR
+            || n.Mnemonic == Arm64Mnemonic.BL && !quiet.Contains(n.BranchTarget) && n.BranchTarget != begin && n.BranchTarget != end
+            || n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL && !at.ContainsKey(n.BranchTarget);
+        var raises = Raises(method);
         var regions = new List<Region>();
-        foreach (var group in sites.Where(s => s.LandingPad != 0).GroupBy(s => pads[s.LandingPad].Catch).OrderBy(g => g.Min(s => s.Start)))
+        var paths = new Dictionary<int, HashSet<int>>();          // region id -> its handler path's instructions (before CONT)
+        var memberSets = new Dictionary<int, HashSet<int>>();     // region id -> its protected instructions
+        var drafts = sites.Where(s => s.LandingPad != 0).GroupBy(s => pads[s.LandingPad].Catch).OrderBy(g => g.Min(s => s.Start))
+            .Select(g => g.ToList()).ToList();
+        NativeGraph Graph()
+        {
+            var extra = new List<(int, int)>();
+            var overrides = new Dictionary<int, int>();
+            foreach (var r in regions)
+            {
+                extra.Add((at[r.Entry], at[r.HandlerEntry]));
+                if (r.HandlerVia != 0) overrides[at[r.HandlerVia]] = at[r.Continuation];
+                else if (r.HandlerEntry != r.Catch && pads.Values.FirstOrDefault(p => p.Body == r.HandlerEntry) is { } rep)
+                    overrides[at[rep.Branch]] = at[r.Catch];
+            }
+            return new NativeGraph(insns, at, switches, extra, overrides, raises);
+        }
+        var failures = new Dictionary<int, string>();
+        for (var round = 0; round < 4 && drafts.Count > 0; round++)
+        {
+            var graph = Graph();
+            var waiting = new List<List<NativeExceptionHandlers.CallSite>>();
+            foreach (var group in drafts)
+            {
+                var problem = Form(group, graph, perPad: false);
+                if (problem != null) { waiting.Add(group); failures[drafts.IndexOf(group)] = problem; }
+            }
+            if (waiting.Count == drafts.Count) break;
+            drafts = waiting;
+        }
+        if (drafts.Count > 0)
+        {
+            // the last try: each waiting group's throwing calls as clusters entered separately, every cluster its own handler
+            var graph = Graph();
+            foreach (var group in drafts.ToList())
+                if (Clusters(group, graph) is { Count: > 1 } clusters)
+                {
+                    var before = regions.Count;
+                    if (clusters.All(c => Form(c, graph, perPad: true) == null)) drafts.Remove(group);
+                    else { foreach (var r in regions.Skip(before).ToList()) { regions.Remove(r); paths.Remove(r.Id); memberSets.Remove(r.Id); } }
+                }
+        }
+        if (drafts.Count > 0)
+            throw new DecompilerException(failures.Values.LastOrDefault() is { } why ? why : "Native exception handlers: regions not formed");
+
+        // the finished graph (every exceptional edge): each region still entered only at its entry, regions nested or disjoint
+        {
+            var g = Graph();
+            foreach (var r in regions)
+            {
+                var members = memberSets[r.Id];
+                foreach (var m in members)
+                    if (m != at[r.Entry])
+                        foreach (var p in g.Predecessors[m])
+                            if (g.Reachable[p] && !members.Contains(p))
+                                throw new DecompilerException($"Native exception handlers: span 0x{r.Start:X} entered at 0x{insns[m].Address:X} from 0x{insns[p].Address:X}");
+            }
+            for (var i = 0; i < regions.Count; i++)
+            {
+                var parent = -1;
+                for (var j = 0; j < regions.Count; j++)
+                {
+                    if (i == j) continue;
+                    var (inner, outer) = (memberSets[regions[i].Id], memberSets[regions[j].Id]);
+                    if (!inner.Overlaps(outer)) continue;
+                    if (inner.IsProperSubsetOf(outer) && paths[regions[i].Id].IsSubsetOf(outer))
+                    {
+                        if (parent < 0 || memberSets[regions[parent].Id].Count > outer.Count) parent = j;
+                    }
+                    else if (!outer.IsProperSubsetOf(inner))
+                        throw new DecompilerException("Native exception handlers: overlapping spans");
+                }
+                regions[i] = regions[i] with { Parent = parent < 0 ? -1 : regions[parent].Id };
+            }
+        }
+        foreach (var catchGroup in regions.GroupBy(r => r.Catch))
+            if (catchGroup.Count(r => r.HandlerVia == 0) > 1)
+                throw new DecompilerException("Native exception handlers: one catch block for several spans");
+
+        // one region from a group of call sites (all of one catch); null when formed (added to regions)
+        string? Form(List<NativeExceptionHandlers.CallSite> group, NativeGraph graph, bool perPad)
         {
             var start = group.Min(s => s.Start);
             var stop = group.Max(s => s.Start + s.Length);
-            var (catchAt, exception, cont, beginAt) = pads[group.First().LandingPad];
+            var first = pads[group.First().LandingPad];
+            var (catchAt, exception, cont, beginAt) = first;
+            // every pad of the region must rebuild the same handler state (no fix-ups, or the same ones): the handler path then
+            // runs one representative pad's fix-ups, exactly what every pad runs
+            var restores = group.Select(s => pads[s.LandingPad].Restore).Distinct().ToList();
+            if (restores.Count > 1)
+                return $"Native exception handlers: the pads of catch 0x{catchAt:X} restore its state in {restores.Count} ways ({string.Join(" | ", restores.Select(r => r == "" ? "none" : r))})";
+            var region = new Region(regions.Count, start, stop, catchAt, cont, exception, beginAt)
+                { HandlerEntry = first.Restore == "" ? catchAt : first.Body };
+            var path = new HashSet<int>();
+            if (perPad)
+            {
+                // a handler of its own, at the representative pad: [fix-ups], caught, jump CONT - the shared catch block's
+                // begin_catch/load/end_catch, without any scheduled frame address it may also compute (then refused)
+                if (catchAt != beginAt) return $"Native exception handlers: catch 0x{catchAt:X} shared by separate regions computes frame addresses";
+                var padAt = group.First().LandingPad;
+                var via = first.Restore == "" ? padAt : first.Branch;
+                if (regions.Any(r => r.HandlerVia == via || r.HandlerEntry == (first.Restore == "" ? padAt : first.Body)))
+                    return $"Native exception handlers: catch 0x{catchAt:X} regions share their pad";
+                region = region with { HandlerEntry = first.Restore == "" ? padAt : first.Body, HandlerVia = via };
+                for (var a = region.HandlerEntry; a <= via; a += 4) path.Add(at[a]);
+            }
+            else
+            {
+                if (region.HandlerEntry != catchAt)
+                    for (var a = first.Body; a <= first.Branch; a += 4) path.Add(at[a]);
+                for (var a = catchAt; a <= beginAt + 8; a += 4) path.Add(at[a]);
+            }
+            var members = new HashSet<int>();
+            var problem = perPad ? "clusters" : SpanRegion(ref region, members);
+            if (problem != null)
+            {
+                var fallback = DominatorRegion(ref region, group, graph, members);
+                if (fallback != null)
+                    return $"Native exception handlers: span 0x{start:X}-0x{stop:X} {problem}; as a block set: {fallback}";
+            }
+            regions.Add(region);
+            paths[region.Id] = path;
+            memberSets[region.Id] = members;
+            return null;
+        }
+
+        // the span [Start, End): nothing else may unwind from inside it, and one entry point
+        string? SpanRegion(ref Region region, HashSet<int> members)
+        {
+            var (start, stop, catchAt, cont) = (region.Start, region.End, region.Catch, region.Continuation);
             // nothing else may unwind from inside the span: a call site with another pad (nesting) or none (propagates)
             if (sites.Any(s => s.Start < stop && s.Start + s.Length > start
                                && (s.LandingPad == 0 || pads[s.LandingPad].Catch != catchAt)))
-                throw new DecompilerException($"Native exception handlers: span 0x{start:X}-0x{stop:X} mixes handlers (nested or partly unprotected)");
+                return "mixes handlers (nested or partly unprotected)";
             if (!at.ContainsKey(start) || !at.ContainsKey(stop))
-                throw new DecompilerException($"Native exception handlers: span 0x{start:X}-0x{stop:X} does not start/end on an instruction");
+                return "does not start/end on an instruction";
             if (catchAt >= start && catchAt < stop || cont >= start && cont < stop)
-                throw new DecompilerException($"Native exception handlers: catch 0x{catchAt:X} inside its own span");
-            regions.Add(new Region(regions.Count, start, stop, catchAt, cont, exception, beginAt));
-        }
-        for (var i = 1; i < regions.Count; i++)
-            if (regions[i].Start < regions[i - 1].End)
-                throw new DecompilerException("Native exception handlers: overlapping spans");
-        if (regions.Select(r => r.Catch).Distinct().Count() != regions.Count)
-            throw new DecompilerException("Native exception handlers: one catch block for several spans");
-
-        var plan = new Plan();
-        plan.Regions.AddRange(regions);
-        foreach (var region in regions)
-        {
+                return $"holds its own catch 0x{catchAt:X}";
             // where control ENTERS the span: a rotated loop (foreach) jumps into its MoveNext test near the end, not to the span's
             // first instruction. One entry point only (CIL enters a try at its first instruction; the layout puts this block first).
             var entries = new HashSet<ulong>();
             foreach (var n in insns)
             {
-                if (n.Address >= region.Start && n.Address < region.End) continue;
-                // (Disarm's BranchTarget is only defined for B/BL: CBZ/CBNZ carry the offset in Op1Imm, TBZ/TBNZ in Op2Imm)
-                ulong? target = n.Mnemonic switch
-                {
-                    Arm64Mnemonic.B => n.BranchTarget,
-                    Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ => unchecked((ulong)((long)n.Address + n.Op1Imm)),
-                    Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ => unchecked((ulong)((long)n.Address + n.Op2Imm)),
-                    _ => null,
-                };
-                if (target is { } t && t >= region.Start && t < region.End) entries.Add(t);
+                if (n.Address >= start && n.Address < stop) continue;
+                if (NativeGraph.Target(n) is { } t && t >= start && t < stop) entries.Add(t);
             }
-            if (Ins(region.Start - 4) is { } before
-                && !(before.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.BR
-                     || before.Mnemonic == Arm64Mnemonic.B && before.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL))
-                entries.Add(region.Start);
+            if (Ins(start - 4) is { } before && NativeGraph.FallsThrough(before))
+                entries.Add(start);
             if (entries.Count > 1)
             {
                 // the C++ try often encloses the method's own metadata-init guard (`tbnz flag, BODY; bl init; ...; BODY:`), so control
                 // enters both at the guard and at BODY. If nothing before the last entry can throw (only quiet calls), the try starts
                 // at that join: the guard runs outside it, exactly as nothing in it could have unwound.
                 var join = entries.Max();
-                var prefix = insns.Where(n => n.Address >= region.Start && n.Address < join).ToList();
+                var prefix = insns.Where(n => n.Address >= start && n.Address < join).ToList();
                 if (prefix.Any(n => n.Mnemonic == Arm64Mnemonic.BLR || n.Mnemonic == Arm64Mnemonic.BL && !quiet.Contains(n.BranchTarget)))
-                    throw new DecompilerException($"Native exception handlers: span 0x{region.Start:X}-0x{region.End:X} has {entries.Count} entry points ({string.Join(",", entries.Select(e => "0x" + e.ToString("X")))})");
-                var moved = region with { Start = join };
-                plan.Regions[plan.Regions.IndexOf(region)] = moved;
+                    return $"has {entries.Count} entry points ({string.Join(",", entries.Select(e => "0x" + e.ToString("X")))})";
+                region = region with { Start = join };
                 entries = [join];
             }
-            var entryAt = entries.Count == 1 ? entries.First() : region.Start;
-            var flag = new Register(null, "EHT" + region.Id);
-            plan.Prefix[entryAt] =
-            [
-                new Instruction(0, OpCode.Call, new StringLiteral(TryMarker), flag, new Immediate(region.Id)),
-                new Instruction(0, OpCode.ConditionalJump, new Immediate(unchecked((long)region.Catch)), flag),
-            ];
-            var beginCall = region.Begin != 0 ? region.Begin : region.Catch;
-            plan.Replace[beginCall] =
-            [
-                new Instruction(0, OpCode.Call, new StringLiteral(CaughtMarker), new Register(null, region.ExceptionRegister), new Immediate(region.Id)),
-                new Instruction(0, OpCode.Jump, new Immediate(unchecked((long)region.Continuation))),
-            ];
-            plan.Replace[beginCall + 4] = [new Instruction(0, OpCode.Nop)];
-            plan.Replace[beginCall + 8] = [new Instruction(0, OpCode.Nop)];
+            region = region with { Entry = entries.Count == 1 ? entries.First() : region.Start };
+            for (var a = region.Start; a < region.End; a += 4) members.Add(at[a]);
+            return null;
         }
+
+        // (BDSP 2026-12-02) The C++ try as a block set: clang lays out a protected region's blocks freely, so its call sites need
+        // not be one contiguous span (a cast-failure throw placed after the epilogue, the finally body between loop blocks), and
+        // the span's first call site need not be where control enters (a foreach's MoveNext interface dispatch starts in the
+        // middle of an inlined lookup loop). Exact equivalent: E = the nearest common dominator of the region's throwing calls,
+        // the region = E plus every instruction on a path from E to one of those calls that does not pass E again. That set is
+        // entered only at E (any outside predecessor of a member other than E would give a path to a call that avoids E). It
+        // must hold no other throwing call (another pad, or none: those propagate) and no landing-pad or catch code, except a
+        // formed region nested whole (its try, entered inside this set, and its handler path); the instructions in it that are
+        // not calls cannot throw, so whether they are inside the try does not change what is caught.
+        string? DominatorRegion(ref Region region, List<NativeExceptionHandlers.CallSite> group, NativeGraph g, HashSet<int> members)
+        {
+            members.Clear();
+            bool Covered(ulong address) => group.Any(s => address >= s.Start && address < s.Start + s.Length);
+            var calls = Enumerable.Range(0, insns.Count).Where(i => Throws(insns[i]) && Covered(insns[i].Address)).ToList();
+            if (calls.Count == 0) return "no throwing call";
+            if (calls.Any(c => !g.Reachable[c])) return "a protected call is unreachable";
+            var e = calls.Aggregate(g.CommonDominator);
+            // pull E back over the straight-line scratch work before it (loads into caller-saved registers, compares): the try
+            // then never begins inside an idiom the lifter recognises as a whole (an inlined interface lookup `ldr x8, [obj];
+            // ldr x1, [iface]; ldrh w9, [x8, #0x126]; cbz x9`). Nothing that survives a call (callee-saved registers, memory) is
+            // taken in: the handler may read it, and it must see it as defined before the try
+            while (e > 0 && Scratch(insns[e - 1]) && g.Reachable[e - 1]
+                   && g.Successors[e - 1] is [var only] && only == e && g.Predecessors[e] is [var single] && single == e - 1)
+                e--;
+            members.Add(e);
+            var work = new Stack<int>(calls);
+            while (work.Count > 0)
+            {
+                var x = work.Pop();
+                members.Add(x);
+                if (x == e) continue;
+                foreach (var p in g.Predecessors[x])
+                    if (g.Reachable[p] && !members.Contains(p)) { members.Add(p); work.Push(p); }
+            }
+            // formed regions inside: taken in whole, their handler paths too
+            var nested = new List<Region>();
+            for (var grown = true; grown;)
+            {
+                grown = false;
+                foreach (var r in regions)
+                    if (!nested.Contains(r) && memberSets[r.Id].Overlaps(members))
+                    {
+                        if (!members.Contains(at[r.Entry]) || !g.Dominates(e, at[r.Entry]))
+                            return $"overlaps the region at 0x{r.Entry:X}";
+                        nested.Add(r);
+                        members.UnionWith(memberSets[r.Id]);
+                        members.UnionWith(paths[r.Id]);
+                        grown = true;
+                    }
+            }
+            bool InNested(int m) => nested.Any(r => memberSets[r.Id].Contains(m) || paths[r.Id].Contains(m));
+            foreach (var m in members)
+            {
+                var n = insns[m];
+                if (Throws(n) && !Covered(n.Address) && !InNested(m))
+                    return $"mixes handlers (call 0x{n.Address:X} not protected by this catch)";
+                if (n.Mnemonic == Arm64Mnemonic.BR && !(switches?.ContainsKey(m) ?? false)) return $"indirect jump 0x{n.Address:X}";
+                if (!InNested(m) && pads.Any(p => p.Key == n.Address || p.Value.Catch <= n.Address && n.Address <= p.Value.Begin + 8
+                                                  || p.Value.Body <= n.Address && n.Address <= p.Value.Branch))
+                    return $"holds handler code 0x{n.Address:X}";
+            }
+            var intervals = new List<(ulong Start, ulong End)>();
+            foreach (var m in members.OrderBy(m => m))
+                if (intervals.Count > 0 && intervals[^1].End == insns[m].Address) intervals[^1] = (intervals[^1].Start, insns[m].Address + 4);
+                else intervals.Add((insns[m].Address, insns[m].Address + 4));
+            region = region with { Members = intervals, Entry = insns[e].Address };
+            if (region.Contains(region.Catch) || region.Contains(region.Continuation) || region.Contains(region.HandlerEntry))
+                return $"holds its own catch 0x{region.Catch:X}";
+            return null;
+        }
+
+        // a group's throwing calls split where only other throwing calls connect them (each cluster's call sites)
+        List<List<NativeExceptionHandlers.CallSite>>? Clusters(List<NativeExceptionHandlers.CallSite> group, NativeGraph g)
+        {
+            bool Covered(ulong address) => group.Any(s => address >= s.Start && address < s.Start + s.Length);
+            var calls = Enumerable.Range(0, insns.Count).Where(i => Throws(insns[i]) && Covered(insns[i].Address)).ToList();
+            if (calls.Count < 2 || calls.Any(c => !g.Reachable[c])) return null;
+            bool Blocked(int i) => Throws(insns[i]) && !Covered(insns[i].Address) && !regions.Any(r => memberSets[r.Id].Contains(i));
+            var cluster = calls.ToDictionary(c => c, c => c);
+            int Find(int c) => cluster[c] == c ? c : cluster[c] = Find(cluster[c]);
+            foreach (var c in calls)
+            {
+                var seen = new HashSet<int> { c };
+                var work = new Stack<int>(g.Successors[c]);
+                while (work.Count > 0)
+                {
+                    var x = work.Pop();
+                    if (!seen.Add(x) || Blocked(x)) continue;
+                    if (cluster.ContainsKey(x)) cluster[Find(x)] = Find(c);
+                    foreach (var s in g.Successors[x]) work.Push(s);
+                }
+            }
+            return calls.GroupBy(Find).Select(k => group.Where(s => k.Any(c => insns[c].Address >= s.Start && insns[c].Address < s.Start + s.Length)).ToList())
+                .Where(l => l.Count > 0).ToList();
+        }
+
+        var plan = new Plan();
+        plan.Regions.AddRange(regions);
+        // markers at one entry: the enclosing region's first
+        int Depth(Region r) { var d = 0; for (var p = r.Parent; p >= 0; p = regions.First(x => x.Id == p).Parent) d++; return d; }
+        foreach (var region in regions.OrderBy(Depth))
+        {
+            var flag = new Register(null, "EHT" + region.Id);
+            if (!plan.Prefix.TryGetValue(region.Entry, out var prefix)) plan.Prefix[region.Entry] = prefix = [];
+            prefix.Add(new Instruction(0, OpCode.Call, new StringLiteral(TryMarker), flag, new Immediate(region.Id)));
+            prefix.Add(new Instruction(0, OpCode.ConditionalJump, new Immediate(unchecked((long)region.HandlerEntry)), flag));
+            var caught = new List<Instruction>
+            {
+                new(0, OpCode.Call, new StringLiteral(CaughtMarker), new Register(null, region.ExceptionRegister), new Immediate(region.Id)),
+                new(0, OpCode.Jump, new Immediate(unchecked((long)region.Continuation))),
+            };
+            var representative = pads.Values.FirstOrDefault(p => p.Body == region.HandlerEntry && p.Restore != "");
+            // the handler path enters at the representative pad: its fix-ups stay, its unwinder moves and selector test go
+            if (representative != null)
+                foreach (var address in representative.Erase) plan.Replace[address] = [new Instruction(0, OpCode.Nop)];
+            if (region.HandlerVia != 0)
+            {
+                // a handler of its own at the pad (one catch block, several regions): caught + jump CONT replace the selector
+                // branch (after fix-ups) or the pad's first instruction
+                plan.Replace[region.HandlerVia] = caught;
+                continue;
+            }
+            // its selector branch becomes the jump into the catch block
+            if (representative != null)
+                plan.Replace[representative.Branch] = [new Instruction(0, OpCode.Jump, new Immediate(unchecked((long)region.Catch)))];
+            var beginCall = region.Begin != 0 ? region.Begin : region.Catch;
+            plan.Replace[beginCall] = caught;
+            if (pads.Values.FirstOrDefault(p => p.Catch == region.Catch && p.Typed != null) == null)
+            {
+                plan.Replace[beginCall + 4] = [new Instruction(0, OpCode.Nop)];
+                plan.Replace[beginCall + 8] = [new Instruction(0, OpCode.Nop)];
+            }
+        }
+        // typed catches: their test and rethrow, once per catch block
+        foreach (var typed in pads.Values.Where(p => p.Typed != null && regions.Any(r => r.Catch == p.Catch)).GroupBy(p => p.Catch).Select(g => g.First().Typed!))
+            foreach (var (address, replacement) in typed)
+                plan.Replace[address] = replacement;
         return plan;
     }
 
@@ -267,6 +724,11 @@ public static class NativeTryRegions
             }
             use[block] = u; def[block] = d;
         }
+        // a block ending in a call to il2cpp's raise helper has no real successor (the fall-through is the next block of code,
+        // often a pad: its reads are not the handler's)
+        var raises = Raises(method);
+        bool Raising(Graphs.Block b) => b.Instructions.LastOrDefault(i => i.OpCode != OpCode.Nop) is { OpCode: OpCode.Call or OpCode.CallVoid } call
+            && call.Operands.FirstOrDefault() is Immediate { Value: var target } && raises.Contains(unchecked((ulong)target));
         var liveIn = cfg.Blocks.ToDictionary(b => b, b => new HashSet<string>(use[b]));
         for (var changed = true; changed;)
         {
@@ -274,18 +736,92 @@ public static class NativeTryRegions
             foreach (var block in cfg.Blocks)
             {
                 var outSet = new HashSet<string>();
-                foreach (var next in block.Successors) outSet.UnionWith(liveIn[next]);
+                if (!Raising(block))
+                    foreach (var next in block.Successors) outSet.UnionWith(liveIn[next]);
                 outSet.ExceptWith(def[block]);
                 outSet.UnionWith(use[block]);
                 if (!outSet.SetEquals(liveIn[block])) { liveIn[block] = outSet; changed = true; }
             }
         }
+        // (2026-12-02) What the handler path reads before writing, on its feasible paths only: the caught exception object is
+        // never null, so a test of its register for null (cbz/cbnz on it, as the shared finally code does to choose between
+        // rethrow and the normal exit) takes one way only until that register is written again. Liveness over (block, the
+        // register still holds the caught object) pairs reached from the handler.
+        HashSet<string> HandlerReads(Graphs.Block handler, string exception)
+        {
+            List<Graphs.Block> Next(Graphs.Block b, bool caught)
+            {
+                if (Raising(b)) return [];
+                if (!caught) return b.Successors;
+                var real = b.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList();
+                if (real.Count < 2 || real[^1] is not { OpCode: OpCode.ConditionalJump } jump || jump.Operands.Count < 2) return b.Successors;
+                var negated = real[^2] is { OpCode: OpCode.Not } not && Equals(not.Operands[0], jump.Operands[1]) && Equals(not.Operands[1], jump.Operands[1]);
+                var testAt = real.Count - (negated ? 3 : 2);
+                if (testAt < 0 || real[testAt] is not { OpCode: OpCode.CheckEqual, Operands: [var flag, Register { Name: var tested }, Immediate { Value: 0 }] }
+                    || !Equals(flag, jump.Operands[1]) || tested != exception)
+                    return b.Successors;
+                var target = jump.Operands[0] switch
+                {
+                    Instruction t => b.Successors.FirstOrDefault(x => x.Instructions.Contains(t)),
+                    Graphs.Block t => t,
+                    _ => null,
+                };
+                if (target == null || b.Successors.Count != 2) return b.Successors;
+                // cbz: the jump needs the object to be null; cbnz (negated): it is always taken
+                return negated ? [target] : b.Successors.Where(x => !ReferenceEquals(x, target)).ToList();
+            }
+            var states = new List<(Graphs.Block Block, bool Caught)>();
+            var index = new Dictionary<(Graphs.Block, bool), int>();
+            var edges = new List<List<int>>();
+            int Visit(Graphs.Block b, bool caught)
+            {
+                if (index.TryGetValue((b, caught), out var i)) return i;
+                i = states.Count; index[(b, caught)] = i; states.Add((b, caught)); edges.Add([]);
+                return i;
+            }
+            Visit(handler, true);
+            for (var i = 0; i < states.Count; i++)
+            {
+                var (b, caught) = states[i];
+                // the handler block itself defines the register (the caught marker); any other write ends the knowledge
+                var after = caught && (ReferenceEquals(b, handler) || !def[b].Contains(exception));
+                foreach (var next in Next(b, after)) edges[i].Add(Visit(next, after));
+            }
+            var live = states.Select(st => new HashSet<string>(use[st.Block])).ToList();
+            for (var changed = true; changed;)
+            {
+                changed = false;
+                for (var i = states.Count - 1; i >= 0; i--)
+                {
+                    var outSet = new HashSet<string>();
+                    foreach (var j in edges[i]) outSet.UnionWith(live[j]);
+                    outSet.ExceptWith(def[states[i].Block]);
+                    outSet.UnionWith(use[states[i].Block]);
+                    if (!outSet.SetEquals(live[i])) { live[i] = outSet; changed = true; }
+                }
+            }
+            return live[0];
+        }
+
         foreach (var region in regions)
         {
             var handler = cfg.Blocks.FirstOrDefault(b => b.Instructions.Any(i => IsMarker(i, CaughtMarker) && MarkerId(i) == region.Id))
                 ?? throw new DecompilerException($"Native exception handlers: catch block of span 0x{region.Start:X} not in the CFG");
+            // the handler path starts at the representative pad when the pads rebuild state first: its fix-ups read too
+            if (region.HandlerEntry != region.Catch)
+            {
+                // the try marker's branch target (planned instructions carry no native address)
+                var jump = cfg.Blocks.SelectMany(b => b.Instructions).FirstOrDefault(i => i.OpCode == OpCode.ConditionalJump
+                    && i.Operands.Count >= 2 && i.Operands[1] is Register { Name: var flag } && flag == "EHT" + region.Id);
+                handler = jump?.Operands[0] switch
+                {
+                    Instruction target => cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(target)),
+                    Graphs.Block block => block,
+                    _ => null,
+                } ?? throw new DecompilerException($"Native exception handlers: handler path of span 0x{region.Start:X} not in the CFG");
+            }
             var redefined = new HashSet<string>();
-            foreach (var i in cfg.Blocks.SelectMany(b => b.Instructions).Where(i => i.NativeAddress >= region.Start && i.NativeAddress < region.End))
+            foreach (var i in cfg.Blocks.SelectMany(b => b.Instructions).Where(i => region.Contains(i.NativeAddress)))
             {
                 var dest = DestinationIndex(i);
                 if (dest >= 0 && Var(i.Operands[dest]) is { } w) redefined.Add(w);
@@ -296,14 +832,29 @@ public static class NativeTryRegions
             static bool Survives(string v) => v.StartsWith("S+")
                 || v is "X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28" or "X29"
                 || v.Length >= 2 && (v[0] is 'D' or 'V' or 'S' or 'Q') && int.TryParse(v[1..], out var n) && n is >= 8 and <= 15;
+            var reads = HandlerReads(handler, region.ExceptionRegister);
             // registers: the handler would see a stale value - refuse
-            var conflict = liveIn[handler].Where(v => !v.StartsWith("S+") && redefined.Contains(v) && v != region.ExceptionRegister && Survives(v)).ToList();
+            var conflict = reads.Where(v => !v.StartsWith("S+") && redefined.Contains(v) && v != region.ExceptionRegister && Survives(v)).ToList();
             if (conflict.Count > 0)
-                throw new DecompilerException($"Native exception handlers: span 0x{region.Start:X} redefines {string.Join(",", conflict)}, which its handler reads");
+            {
+                // where the handler path reads it (the first reachable block that uses it before defining it)
+                var seen = new HashSet<Graphs.Block> { handler };
+                var queue = new Queue<Graphs.Block>(seen);
+                var reader = "";
+                while (queue.Count > 0 && reader == "")
+                {
+                    var b = queue.Dequeue();
+                    if (use[b].Contains(conflict[0]))
+                        reader = b.Instructions.Select(i => i.NativeAddress).FirstOrDefault(a => a != 0).ToString("X");
+                    else if (!def[b].Contains(conflict[0]) && !Raising(b))
+                        foreach (var next in b.Successors) if (seen.Add(next)) queue.Enqueue(next);
+                }
+                throw new DecompilerException($"Native exception handlers: span 0x{region.Start:X} redefines {string.Join(",", conflict)}, which its handler reads (at 0x{reader})");
+            }
             // frame slots the handler reads that the span writes (directly, or through an escaped address - lockTaken given to
             // Monitor.Enter by ref): pass their addresses to the try marker, so no pass carries a value across it - the handler
             // re-reads the slot itself (an IL local: its real value at the throw)
-            var slots = liveIn[handler].Where(v => v.StartsWith("S+") && (redefined.Contains(v) || escaped.Contains(v))).OrderBy(v => v).ToList();
+            var slots = reads.Where(v => v.StartsWith("S+") && (redefined.Contains(v) || escaped.Contains(v))).OrderBy(v => v).ToList();
             if (slots.Count > 0)
             {
                 var entry = cfg.Blocks.First(b => b.Instructions.Any(i => IsMarker(i, TryMarker) && MarkerId(i) == region.Id));
@@ -330,6 +881,110 @@ public static class NativeTryRegions
             if (IsMarker(i, CaughtMarker) && i.Operands.Count >= 2 && i.Operands[1] is LocalVariable caught
                 && (caught.Type == null || caught.Type.FullName is "System.Object" or "System.IntPtr" or "System.Int64" or "System.UInt64"))
                 caught.Type = method.AppContext.SystemTypes.SystemExceptionType;
+    }
+
+    // the function's native control flow per instruction (calls fall through; landing pads are unreachable: only unwinding
+    // enters them) and its dominators (Cooper-Harvey-Kennedy over the reverse postorder)
+    private sealed class NativeGraph
+    {
+        public readonly List<int>[] Successors, Predecessors;
+        public readonly bool[] Reachable;
+        private readonly int[] _idom, _order;
+
+        // (Disarm's BranchTarget is only defined for B/BL: CBZ/CBNZ carry the offset in Op1Imm, TBZ/TBNZ in Op2Imm)
+        public static ulong? Target(Arm64Instruction n) => n.Mnemonic switch
+        {
+            Arm64Mnemonic.B => n.BranchTarget,
+            Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ => unchecked((ulong)((long)n.Address + n.Op1Imm)),
+            Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ => unchecked((ulong)((long)n.Address + n.Op2Imm)),
+            _ => null,
+        };
+
+        public static bool FallsThrough(Arm64Instruction n)
+            => !(n.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.BR
+                 || n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL);
+
+        public NativeGraph(List<Arm64Instruction> insns, Dictionary<ulong, int> at, IReadOnlyDictionary<int, ulong[]>? switches,
+            List<(int From, int To)>? extra = null, Dictionary<int, int>? overrides = null, HashSet<ulong>? raises = null)
+        {
+            var n = insns.Count;
+            Successors = new List<int>[n]; Predecessors = new List<int>[n];
+            for (var i = 0; i < n; i++) { Successors[i] = []; Predecessors[i] = []; }
+            for (var i = 0; i < n; i++)
+            {
+                if (Target(insns[i]) is { } t && at.TryGetValue(t, out var ti)) Successors[i].Add(ti);
+                if (FallsThrough(insns[i]) && i + 1 < n && !Successors[i].Contains(i + 1)
+                    && !(insns[i].Mnemonic == Arm64Mnemonic.BL && raises != null && raises.Contains(insns[i].BranchTarget)))
+                    Successors[i].Add(i + 1);
+                // a recovered jump table's targets (any other indirect jump keeps no successor: a region holding it is refused)
+                if (insns[i].Mnemonic == Arm64Mnemonic.BR && switches != null && switches.TryGetValue(i, out var cases))
+                    foreach (var c in cases.Distinct())
+                        if (at.TryGetValue(c, out var ci) && !Successors[i].Contains(ci)) Successors[i].Add(ci);
+                // a handler path's rewritten instruction (selector branch / pad -> catch block or continuation)
+                if (overrides != null && overrides.TryGetValue(i, out var to)) Successors[i] = [to];
+            }
+            // the exceptional edges: try entry -> handler path
+            if (extra != null)
+                foreach (var (from, to) in extra)
+                    if (!Successors[from].Contains(to)) Successors[from].Add(to);
+            for (var i = 0; i < n; i++)
+                foreach (var s in Successors[i]) Predecessors[s].Add(i);
+            // reverse postorder from the function entry (iterative DFS)
+            Reachable = new bool[n];
+            var post = new List<int>();
+            var stack = new Stack<(int Node, int Next)>();
+            if (n > 0) { Reachable[0] = true; stack.Push((0, 0)); }
+            while (stack.Count > 0)
+            {
+                var (node, next) = stack.Pop();
+                if (next < Successors[node].Count)
+                {
+                    stack.Push((node, next + 1));
+                    var s = Successors[node][next];
+                    if (!Reachable[s]) { Reachable[s] = true; stack.Push((s, 0)); }
+                }
+                else post.Add(node);
+            }
+            post.Reverse();
+            _order = new int[n];
+            for (var i = 0; i < post.Count; i++) _order[post[i]] = i;
+            _idom = Enumerable.Repeat(-1, n).ToArray();
+            if (n == 0) return;
+            _idom[0] = 0;
+            for (var changed = true; changed;)
+            {
+                changed = false;
+                foreach (var b in post.Skip(1))
+                {
+                    var best = -1;
+                    foreach (var p in Predecessors[b])
+                        if (Reachable[p] && _idom[p] >= 0) best = best < 0 ? p : Intersect(p, best);
+                    if (best >= 0 && _idom[b] != best) { _idom[b] = best; changed = true; }
+                }
+            }
+        }
+
+        private int Intersect(int a, int b)
+        {
+            while (a != b)
+            {
+                while (_order[a] > _order[b]) a = _idom[a];
+                while (_order[b] > _order[a]) b = _idom[b];
+            }
+            return a;
+        }
+
+        public int CommonDominator(int a, int b) => Intersect(a, b);
+
+        public bool Dominates(int a, int b)
+        {
+            if (!Reachable[a] || !Reachable[b]) return false;
+            for (var x = b; ; x = _idom[x])
+            {
+                if (x == a) return true;
+                if (x == _idom[x]) return false;
+            }
+        }
     }
 
     public static bool IsMarker(Instruction instruction, string marker)
