@@ -85,9 +85,28 @@ public static class NativeInlineCopyRecovery
         List<Arm64Instruction> list = [];
         foreach (var instruction in Disassembler.Disassemble(content.Slice(rawStart, size), start, new Disassembler.Options(true, true, false)))
             list.Add(instruction);
+        // (an unknown target has no known next start: stop after a ret / tail branch that nothing earlier branches past)
+        var reach = start;
+        for (var n = 0; n < list.Count; n++)
+        {
+            var i = list[n];
+            if (Target(i) is { } t && t > reach && t < end) reach = t;
+            var terminal = i.Mnemonic == Arm64Mnemonic.RET
+                || i.Mnemonic == Arm64Mnemonic.B && i.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL
+                   && !(i.BranchTarget >= start && i.BranchTarget <= i.Address);
+            if (terminal && i.Address >= reach) { list.RemoveRange(n + 1, list.Count - n - 1); break; }
+        }
         while (list.Count > 0 && list[^1].Mnemonic == Arm64Mnemonic.NOP) list.RemoveAt(list.Count - 1);
         return list;
     }
+
+    private static ulong? Target(Arm64Instruction i) => i.Mnemonic switch
+    {
+        Arm64Mnemonic.B => i.BranchTarget,
+        Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ => unchecked((ulong)((long)i.Address + i.Op1Imm)),
+        Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ => unchecked((ulong)((long)i.Address + i.Op2Imm)),
+        _ => null,
+    };
 
     private static List<ulong> Calls(List<Arm64Instruction> body, ulong initMethod)
         => body.Where(i => i.Mnemonic is Arm64Mnemonic.BL || i.Mnemonic == Arm64Mnemonic.B && i.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL

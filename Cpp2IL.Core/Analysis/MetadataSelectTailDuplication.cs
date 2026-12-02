@@ -60,15 +60,18 @@ public static class MetadataSelectTailDuplication
             if (instruction.Destination is Register destination) written.Add(destination.Name);
         }
         // one of them selected per edge: a MethodInfo GOT slot load, different slots
+        var objectNew = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_object_new;
         var selector = readFirst.FirstOrDefault(name =>
         {
-            var slots = new HashSet<ulong>();
+            var origins = new HashSet<string>();
             foreach (var predecessor in head.Predecessors)
             {
-                if (LastWrite(graph, predecessor, name) is not { } slot || !IsMethodUsageSlot(method, slot)) return false;
-                slots.Add(slot);
+                if (Origin(graph, predecessor, predecessor.Instructions.Count, name, method, objectNew) is not { } origin) return false;
+                origins.Add(origin);
             }
-            return slots.Count >= 2;
+            // allocations only when the tail's first call takes that very register (the merged object's constructor)
+            if (origins.Any(o => o.StartsWith("new:")) && !FirstCallTakes(chain, name)) return false;
+            return origins.Count >= 2;
         });
         if (selector == null) return false;
         // every predecessor reaches the head by a plain jump, a conditional jump or falling through
@@ -146,6 +149,16 @@ public static class MetadataSelectTailDuplication
         return trampoline;
     }
 
+    private static bool FirstCallTakes(List<Block> chain, string name)
+    {
+        foreach (var instruction in chain.SelectMany(b => b.Instructions))
+        {
+            if (instruction.IsCall) return instruction.Operands.Skip(instruction.OpCode == OpCode.Call ? 2 : 1).OfType<Register>().Any(r => r.Name == name);
+            if (instruction.Destination is Register written && written.Name == name) return false;
+        }
+        return false;
+    }
+
     private static void RetargetJumps(Block block, Block from, Block to)
     {
         foreach (var instruction in block.Instructions)
@@ -173,6 +186,39 @@ public static class MetadataSelectTailDuplication
                 if (memory.Index is Register x) yield return x.Name;
                 break;
         }
+    }
+
+    // (gap-calls r4) what the last write of `name` reaching position `at` of `block` is, through register copies and back through
+    // single-predecessor blocks: a MethodInfo GOT slot ("slot:A") or an allocation (a call of il2cpp_codegen_object_new: "new:I" -
+    // `new RectOffset(a, b, c, d)` in both arms of an if, one shared constructor call after them: UIScrollView.SetLayoutGroupPadding)
+    private static string? Origin(ISILControlFlowGraph graph, Block block, int at, string name, MethodAnalysisContext method, ulong objectNew)
+    {
+        for (var depth = 0; depth < 1024 && block != graph.EntryBlock; depth++)
+        {
+            for (var k = at - 1; k >= 0; k--)
+            {
+                var instruction = block.Instructions[k];
+                if (instruction.Destination is Register destination && destination.Name == name)
+                {
+                    if (instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: null, Index: null, Scale: 0 } slot] })
+                        return IsMethodUsageSlot(method, unchecked((ulong)slot.Addend)) ? "slot:" + slot.Addend : null;
+                    if (instruction is { OpCode: OpCode.Move, Operands: [_, Register copied] })
+                    {
+                        name = copied.Name;
+                        continue;
+                    }
+                    if (instruction is { OpCode: OpCode.Call, Operands: [Immediate target, ..] } && objectNew != 0 && target.UnsignedValue == objectNew)
+                        return "new:" + instruction.Index;
+                    return null;
+                }
+                if (instruction.IsCall && name is not ("X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28"))
+                    return null;   // a call may clobber a caller-saved register
+            }
+            if (block.Predecessors is not [var single]) return null;
+            block = single;
+            at = block.Instructions.Count;
+        }
+        return null;
     }
 
     // the GOT slot address of the last write of `name` reaching the end of `block` (back through single-predecessor blocks), when

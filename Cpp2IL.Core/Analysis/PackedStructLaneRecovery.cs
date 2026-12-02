@@ -44,6 +44,18 @@ public static class PackedStructLaneRecovery
             }
             return null;
         }
+        // a constant that does not fit 32 bits, directly or through single-definition copies (mov x8, #-0x100000001; cmp x20, x8)
+        Immediate? Wide(IOperand operand)
+        {
+            for (var depth = 0; depth < 6; depth++)
+            {
+                if (operand is Immediate { Value: < int.MinValue or > uint.MaxValue } immediate) return immediate;
+                if (operand is not LocalVariable local || !definitions.TryGetValue(local, out var d)
+                    || d is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var inner] }) return null;
+                operand = inner;
+            }
+            return null;
+        }
         var count = 0;
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
@@ -64,6 +76,24 @@ public static class PackedStructLaneRecovery
                         || instruction.Operands[3 - slot] is LocalVariable other && StructOf(other) != null
                         || Lane(value.Type, 0, 4) is not { } lane) continue;
                     instruction.SetOperand(slot, Read(lane.Field, value, lane.Storage));
+                    count++;
+                }
+                continue;
+            }
+            // (gap-calls r4) a 64-bit compare / subtract of a fully packed 8-byte struct against a constant that does not fit 32 bits
+            // (CancelModel {reason, fromStationIndex}: cmp x20, #0xFFFFFFFEFFFFFFFF; b.ls - fromStationIndex != -1): the struct's
+            // packed integer, rebuilt from its fields (each zero-extended, shifted to its offset, or-ed)
+            if (instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckGreater
+                    or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual or OpCode.Subtract
+                && instruction.Operands.Count == 3 && instruction.NativeComparisonSize != 4 && instruction.NativeArithmeticSize != 4)
+            {
+                for (var slot = 1; slot <= 2; slot++)
+                {
+                    if (StructOf(instruction.Operands[slot]) is not { Type: { } packedType } packedValue
+                        || Wide(instruction.Operands[3 - slot]) is not { } wideConstant
+                        || Size(packedType) != 8 || FullLanes(packedType) is not { } fields) continue;
+                    instruction.SetOperand(slot, Packed(fields, packedValue));
+                    instruction.SetOperand(3 - slot, wideConstant);
                     count++;
                 }
                 continue;
@@ -104,6 +134,36 @@ public static class PackedStructLaneRecovery
                 count++;
             }
 
+            LocalVariable Packed(List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)> fields, LocalVariable owner)
+            {
+                var u64 = method.AppContext.SystemTypes.SystemUInt64Type;
+                LocalVariable? acc = null;
+                foreach (var (field, offset, storage) in fields)
+                {
+                    var read = Read(field, owner, storage);
+                    var unsigned = TypeSizes.UnboxedSize(storage, 8) switch
+                    {
+                        1 => method.AppContext.SystemTypes.SystemByteType, 2 => method.AppContext.SystemTypes.SystemUInt16Type,
+                        4 => method.AppContext.SystemTypes.SystemUInt32Type, _ => u64,
+                    };
+                    var wide = Temp(u64);
+                    Insert(new Instruction(nextIndex++, OpCode.NumericConvert, wide, u64, unsigned, read));
+                    var placed = wide;
+                    if (offset > 0) { placed = Temp(u64); Insert(new Instruction(nextIndex++, OpCode.ShiftLeft, placed, wide, new Immediate(8 * offset))); }
+                    if (acc == null) acc = placed;
+                    else { var or = Temp(u64); Insert(new Instruction(nextIndex++, OpCode.Or, or, acc, placed)); acc = or; }
+                }
+                return acc!;
+            }
+            LocalVariable Temp(TypeAnalysisContext type)
+            {
+                var name = "struct_packed_" + nextIndex;
+                var local = new LocalVariable(name, new Register(null, name), type);
+                method.Locals.Add(local);
+                return local;
+            }
+            void Insert(Instruction added) => block.Instructions.Insert(block.Instructions.IndexOf(instruction), added);
+
             LocalVariable Read(FieldAnalysisContext field, LocalVariable owner, TypeAnalysisContext storage)
             {
                 var name = "struct_lane_" + nextIndex;
@@ -118,6 +178,23 @@ public static class PackedStructLaneRecovery
     }
 
     private static long Size(TypeAnalysisContext type) => TypeSizes.UnboxedSize(type, 8);
+
+    // the lanes of a packed struct whose fields cover every byte exactly once (no padding whose native bits are unknown)
+    private static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? FullLanes(TypeAnalysisContext type)
+    {
+        if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
+            || type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) != null) return null;
+        var size = Size(type);
+        if (PackedStructArgumentRecovery.Lanes(type, size) is not { } lanes) return null;
+        var covered = new bool[size];
+        foreach (var (_, offset, storage) in lanes)
+            for (var b = offset; b < offset + TypeSizes.UnboxedSize(storage, 8); b++)
+            {
+                if (covered[b]) return null;
+                covered[b] = true;
+            }
+        return covered.All(c => c) ? lanes.OrderBy(l => l.Offset).ToList() : null;
+    }
 
     // the one field covering exactly bytes [offset, offset + width) of a packed small struct
     private static (FieldAnalysisContext Field, TypeAnalysisContext Storage)? Lane(TypeAnalysisContext? type, long offset, long width)
