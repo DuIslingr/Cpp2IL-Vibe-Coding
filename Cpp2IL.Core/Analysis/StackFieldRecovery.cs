@@ -136,7 +136,10 @@ public static class StackFieldRecovery
                 if (!preceding) continue;
                 if (defined && writer.UndefinedOnly) continue;
                 if (defined && !KilledOnEveryPath(graph,local,block,instruction,writers.Where(w=>ReferenceEquals(w.Storage,writer.Storage) && !w.UndefinedOnly).Select(w=>w.Call))) continue;
-                if (!matches.Any(m=>m.Field == field && ReferenceEquals(m.Local,writer.Storage)))
+                // the same leaf through another writer of the same storage (a closed generic's field contexts are made per lookup:
+                // compare the leaf by name and offset, not by reference)
+                if (!matches.Any(m=>ReferenceEquals(m.Local,writer.Storage) && ChainOffset(m) == delta
+                        && (m.Field == field || m.Field.Name == field.Name && TrivialConstructorRecovery.SameType(m.Field.FieldType,field.FieldType))))
                     matches.Add(access ?? new(field,writer.Storage,delta));
             }
             if (trace) Console.Error.WriteLine("read " + instruction + " slot " + local + " defined=" + defined + " matches=" + matches.Count);
