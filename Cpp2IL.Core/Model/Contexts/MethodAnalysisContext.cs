@@ -323,8 +323,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (Definition != null)
         {
+            var t0 = Utils.StageClock.Allocated();
             InitCustomAttributeData();
+            Utils.StageClock.Count("method attributes", t0); t0 = Utils.StageClock.Allocated();
 
+            var parameterData = Definition.InternalParameterData!;
+            Utils.StageClock.Count("method parameter data", t0);
             for (var i = 0; i < Definition.InternalParameterData!.Length; i++)
             {
                 var parameterDefinition = Definition.InternalParameterData![i];
