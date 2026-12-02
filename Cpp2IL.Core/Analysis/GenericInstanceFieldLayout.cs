@@ -110,6 +110,12 @@ public static class GenericInstanceFieldLayout
 
         if (fieldType.IsEnumType && fieldType.Fields.FirstOrDefault(f => !f.IsStatic) is { } underlying)
             return GetSizeAndAlignment(underlying.FieldType, pointerSize);
+        // (BDSP fork) an enum nested in a generic class is itself generic in metadata (BattleViewPlayable<T>.StateType is
+        // StateType<T>): its storage is the definition's value__, which no type argument touches
+        if (fieldType is GenericInstanceTypeAnalysisContext { GenericType: { IsEnumType: true } enumDefinition }
+            && enumDefinition.Fields.FirstOrDefault(f => !f.IsStatic) is { } genericUnderlying
+            && !genericUnderlying.FieldType.HasAnyGenericParameters())
+            return GetSizeAndAlignment(genericUnderlying.FieldType, pointerSize);
 
         (long Size, long Alignment)? primitive = fieldType.FullName switch
         {
