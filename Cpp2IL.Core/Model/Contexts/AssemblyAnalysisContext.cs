@@ -193,7 +193,9 @@ public class AssemblyAnalysisContext : HasCustomAttributesAndName
 
         foreach (var il2CppTypeDefinition in Definition.Image.Types)
         {
+            var t0 = Utils.StageClock.Allocated();
             var typeContext = new TypeAnalysisContext(il2CppTypeDefinition, this);
+            Utils.StageClock.Count("type context (all)", t0);
             Types.Add(typeContext);
             TypesByName[il2CppTypeDefinition.FullName!] = typeContext;
             TypesByDefinition[il2CppTypeDefinition] = typeContext;

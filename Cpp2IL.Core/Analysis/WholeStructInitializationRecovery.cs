@@ -116,6 +116,11 @@ public static class WholeStructInitializationRecovery
                 changed |= RecoverGroup(block,start,target.Storage,target.Type,(int)size);
             }
         }
+        // (BDSP fork) a `ref` argument's referent assembled from pieces of other values (an SROA slice of a struct field)
+        foreach(var target in targets.Where(t=>t.Call.Operands[0] is Immediate a && method.AppContext.MethodsByAddress.TryGetValue(a.UnsignedValue,out var cs)
+                    && cs.Count==1 && cs[0].Parameters.Any(p=>p.ParameterType is ByRefTypeAnalysisContext {ElementType:var e} && ReferenceEquals(e,t.Type)
+                        && (p.Attributes&System.Reflection.ParameterAttributes.Out)==0)).ToList())
+            changed |= ArgumentAggregateAssembly.Run(method,target.Block,target.Call,target.Storage,target.Type);
         changed |= AddressedStackFieldStoreRecovery.Recover(graph,targets.Select(t=>(t.Storage,t.Type)))>0;
         foreach(var target in byValue)
         {

@@ -24,6 +24,8 @@ public sealed class AnalysisProfiler
     private string _livePeakLine = "";
     private readonly System.Collections.Generic.List<string> _liveSteps = new();
     private static readonly ConcurrentDictionary<string, long> Totals = new();
+    private static readonly ConcurrentDictionary<string, long> AllocTotals = new();
+    private long _lastAlloc;
     private static int _registered;
 
     private readonly MethodAnalysisContext _method;
@@ -40,6 +42,7 @@ public sealed class AnalysisProfiler
         _method = method;
         if (LiveMinBytes >= 0 && method.RawBytes.Length >= LiveMinBytes) _liveBase = GC.GetTotalMemory(true);
         _start = _last = Stopwatch.GetTimestamp();
+        _lastAlloc = GC.GetAllocatedBytesForCurrentThread();
         _outer = _current;
         _current = this;
     }
@@ -72,6 +75,10 @@ public sealed class AnalysisProfiler
         var ticks = now - _last;
         _last = now;
         _marks.Add((line, ticks));
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        var bytes = allocated - _lastAlloc;
+        _lastAlloc = allocated;
+        AllocTotals.AddOrUpdate(line, bytes, (_, t) => t + bytes);
         if (_liveBase >= 0)
         {
             var live = GC.GetTotalMemory(true) - _liveBase;
@@ -100,5 +107,6 @@ public sealed class AnalysisProfiler
     private static void PrintTotals()
     {
         Console.Error.WriteLine("PROFILE totals: " + string.Join(", ", Totals.OrderByDescending(t => t.Value).Take(40).Select(t => $"{t.Key} {Ms(t.Value):F0}")));
+        Console.Error.WriteLine("PROFILE allocation totals (MB): " + string.Join(", ", AllocTotals.OrderByDescending(t => t.Value).Take(60).Select(t => $"{t.Key} {t.Value / 1048576}")));
     }
 }

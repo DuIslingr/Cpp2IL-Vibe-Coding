@@ -111,6 +111,9 @@ public static class VirtualDelegateRecovery
     private static bool AddressEscapes(IOperand operand, params LocalVariable[] values)
         => operand switch
         {
+            // (BDSP fork) &obj.field of a class instance does not expose the local holding obj (ref this.m_attrEffParam passed
+            // to a struct method: the receiver local itself cannot be rebound through it)
+            AddressOf { Target: FieldReference { Local: { Type.IsValueType: false } } } => false,
             AddressOf address => values.Any(v => Uses(address.Target, v)),
             MemoryOperand memory => memory.Base != null && AddressEscapes(memory.Base, values)
                 || memory.Index != null && AddressEscapes(memory.Index, values),

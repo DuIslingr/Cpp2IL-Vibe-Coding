@@ -136,6 +136,30 @@ public static class NativeInlineCopyRecovery
         // skip the common suffix, then the rest must fit in the prologue window
         int i = x.Length - 1, j = y.Length - 1;
         while (i >= 0 && j >= 0 && x[i] == y[j]) { i--; j--; }
-        return i < 32 && j < 32;   // (the frame saves, the method-init guard and its class init: up to ~30 instructions)
+        if (i < 32 && j < 32) return true;   // (the frame saves, the method-init guard and its class init: up to ~30 instructions)
+        // (gap-calls r5) the init guard laid out elsewhere (FastMath.RotationAxis's copy 0x19AD2C0: the flag through the GOT, the
+        // initialize call in a cold block after the return): the longest common subsequence covers all but at most 24 instructions
+        // of each, and every instruction outside it is guard material - page addresses, flag/slot loads and stores, flag tests,
+        // branches, small constants, and calls (the callee sequences outside the init call are equal already)
+        if (x.Length > 600 || y.Length > 600) return false;
+        var lcs = new int[x.Length + 1, y.Length + 1];
+        for (var p = x.Length - 1; p >= 0; p--)
+            for (var q = y.Length - 1; q >= 0; q--)
+                lcs[p, q] = x[p] == y[q] ? lcs[p + 1, q + 1] + 1 : Math.Max(lcs[p + 1, q], lcs[p, q + 1]);
+        if (x.Length - lcs[0, 0] > 24 || y.Length - lcs[0, 0] > 24) return false;
+        bool Guard(Arm64Instruction instruction) => instruction.Mnemonic is Arm64Mnemonic.ADRP or Arm64Mnemonic.LDR or Arm64Mnemonic.LDRB
+            or Arm64Mnemonic.STRB or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.B
+            or Arm64Mnemonic.BL or Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ or Arm64Mnemonic.NOP;
+        // walk the LCS: every skipped instruction on either side must be guard material
+        int u = 0, v = 0;
+        while (u < x.Length && v < y.Length)
+        {
+            if (x[u] == y[v]) { u++; v++; continue; }
+            if (lcs[u + 1, v] >= lcs[u, v + 1]) { if (!Guard(a[u])) return false; u++; }
+            else { if (!Guard(b[v])) return false; v++; }
+        }
+        for (; u < x.Length; u++) if (!Guard(a[u])) return false;
+        for (; v < y.Length; v++) if (!Guard(b[v])) return false;
+        return true;
     }
 }

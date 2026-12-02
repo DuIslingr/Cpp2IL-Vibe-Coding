@@ -103,7 +103,12 @@ public static class PackedFieldConstantSplit
 
     private static int Size(TypeAnalysisContext type)
     {
-        if (type.IsEnumType) type = type.EnumUnderlyingType!;
+        // (gap-calls r6) an enum whose underlying type is not known (CameraFilePlayable's generic one) is no scalar lane: crashed here
+        if (type.IsEnumType)
+        {
+            if (type.EnumUnderlyingType is not { } underlying) return 0;
+            type = underlying;
+        }
         return type.FullName switch
         {
             "System.Boolean" or "System.Byte" or "System.SByte" => 1,

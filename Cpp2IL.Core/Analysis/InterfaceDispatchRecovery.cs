@@ -98,6 +98,9 @@ public static class InterfaceDispatchRecovery
         // non-generic managed calls, one trailing runtime MethodInfo is not a
         // C# argument and must not keep an unrelated lookup alive.
         var trimmedMetadata = false;
+        // (BDSP 2026-12-02) with no matched lookup every predicate below is false (each needs a matched phi): skip the walk and
+        // its per-instruction enumerables, the same result for the ~all methods without an interface dispatch
+        if (matchedLookups.Count > 0)
         foreach(var instruction in cfg.Blocks.SelectMany(b=>b.Instructions))
             if(instruction.Operands.Count>0 && (IsMatchedInvokeDataInfo(instruction.Operands[^1],definitions,
                 matchedLookups.Select(m=>m.Lookup.InvokeDataPhi))

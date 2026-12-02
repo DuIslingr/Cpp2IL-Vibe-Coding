@@ -368,6 +368,22 @@ public static class MetadataResolver
             }
         }
 
+        // (BDSP fork) the address of a static field: static_fields + offset taken as a value (ldsflda), e.g. the receiver of a
+        // struct method on a static struct (GameController.analogStickR.Equals(..) in GMSInput.get_Analog): the storage load
+        // stayed an unmanaged read of the class's static_fields because its only use was this add
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable destination, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext { OwnerType: var staticType } } storage, Immediate { Value: >= 0 and <= int.MaxValue } offset] }
+                || staticType.GenericParameters.Count > 0) continue;
+            var fields = staticType.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+                && f.BackingData?.FieldOffset == offset.Value).ToArray();
+            if (fields.Length != 1) continue;
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(destination, new AddressOf(new FieldReference(fields[0], storage, (int)offset.Value)));
+            destination.Type = new ByRefTypeAnalysisContext(fields[0].FieldType);
+            changed = true;
+        }
+
         return changed;
     }
 
@@ -759,9 +775,15 @@ public static class MetadataResolver
                 continue;
             }
 
-            if ((GetMethodInfoArgument(instruction) is { RepresentedMethod: not null } direct ? direct
-                    : GetMergedMethodInfoArgument(instruction, merged ??= MergedMethodInfos(method)))
-                is not { RepresentedMethod: { } representedMethod })
+            var methodInfoArgument = GetMethodInfoArgument(instruction) is { RepresentedMethod: not null } direct ? direct
+                : GetMergedMethodInfoArgument(instruction, merged ??= MergedMethodInfos(method));
+            // (gap-calls r5) the caller's own MethodInfo left in a later argument register (Sequencer.OnDestroy's in X1) is no
+            // callee identity for an unmapped target: the one before it (methodof(SingletonMonoBehaviour<Sequencer>.get_isQuit)
+            // in X0) may be
+            if (methodInfoArgument?.RepresentedMethod is { } own && ReferenceEquals(own, method)
+                && !method.AppContext.MethodsByAddress.ContainsKey(target.UnsignedValue))
+                methodInfoArgument = GetMethodInfoArgument(instruction, skip: method) ?? methodInfoArgument;
+            if (methodInfoArgument is not { RepresentedMethod: { } representedMethod })
                 //No MethodInfo to work with
                 continue;
 
@@ -771,7 +793,8 @@ public static class MetadataResolver
                 // not a native callee identity. Require this metadata method's
                 // own actual native entry (or its architecture-proven unboxed
                 // entry); never turn an unknown runtime helper into a ctor.
-                if (!UnmappedNativeEntryMatches(representedMethod,target.UnsignedValue))
+                if (!UnmappedNativeEntryMatches(representedMethod,target.UnsignedValue)
+                    && !SharedGenericEntryProof.Matches(representedMethod, target.UnsignedValue))
                     continue;
                 // However, make sure it isn't our OWN hidden MethodInfo arg, because that would turn all unknown calls into recursion
                 if (ReferenceEquals(representedMethod, method))
@@ -1330,13 +1353,13 @@ public static class MetadataResolver
         return null;
     }
 
-    private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(Instruction call)
+    private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(Instruction call, MethodAnalysisContext? skip = null)
     {
         var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
 
         for (var i = call.Operands.Count - 1; i >= firstArg; i--)
         {
-            if (AsMethodInfo(call.Operands[i]) is { } methodInfo)
+            if (AsMethodInfo(call.Operands[i]) is { } methodInfo && !(skip != null && ReferenceEquals(methodInfo.RepresentedMethod, skip)))
                 return methodInfo;
         }
 

@@ -509,8 +509,67 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
 
     public T ReadReadableHereNoLock<T>() where T : ReadableClass, new() => InternalReadReadableClass<T>();
 
+    // (BDSP 2026-12-02) After the initial read, a structure at an explicit offset is read through this thread's own read-only
+    // view of the in-memory buffer instead of under the position lock (NsoFile.ReadReadable: 18 M takes, 1.9 M waits, 80 s of
+    // waiting in one parallel method stage). The view reads the same bytes with the same width, endianness and metadata
+    // version and hands new structures to this reader's OnReadableCreated; only this reader's stream position is left alone.
+    private System.Threading.ThreadLocal<ViewReader>? _views;
+    private int _viewsUsable = -1;   // -1 unknown, 0 no, 1 yes
+
+    private bool ViewsUsable()
+    {
+        if (_viewsUsable < 0)
+        {
+            // only a reader whose primitive reads are this class's own over its own stream
+            var readPrimitive = GetType().GetMethod(nameof(ReadPrimitive), System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+                null, [typeof(Type), typeof(bool)], null);
+            _viewsUsable = readPrimitive?.DeclaringType == typeof(ClassReadingBinaryReader) && NUintReadsOwnStream ? 1 : 0;
+        }
+        return _viewsUsable == 1;
+    }
+
+    private bool TryGetView(out ViewReader view)
+    {
+        view = null!;
+        if (!_hasFinishedInitialRead || EnableReadableSizeInformation || _memoryStream == null || !ViewsUsable()
+            || !_memoryStream.TryGetBuffer(out var buffer) || buffer.Offset != 0 || buffer.Count != _memoryStream.Length) return false;
+        _views ??= new System.Threading.ThreadLocal<ViewReader>();
+        var current = _views.Value;
+        if (current == null || !ReferenceEquals(current.Buffer, buffer.Array) || current.Length != buffer.Count)
+            _views.Value = current = new ViewReader(this, buffer);
+        view = current;
+        return true;
+    }
+
+    internal void ReadableCreatedThroughView(ReadableClass instance) => OnReadableCreated(instance);
+
+    private sealed class ViewReader : ClassReadingBinaryReader
+    {
+        private readonly ClassReadingBinaryReader _owner;
+        public readonly byte[] Buffer;
+
+        public ViewReader(ClassReadingBinaryReader owner, ArraySegment<byte> buffer)
+            : base(new MemoryStream(buffer.Array!, 0, buffer.Count, false, false))
+        {
+            _owner = owner;
+            Buffer = buffer.Array!;
+            is32Bit = owner.is32Bit;
+            if (owner.IsBigEndian) SetBigEndian();
+            _hasFinishedInitialRead = true;
+        }
+
+        public override float MetadataVersion => _owner.MetadataVersion;
+        protected override void OnReadableCreated(ReadableClass instance) => _owner.ReadableCreatedThroughView(instance);
+    }
+
     public T ReadReadable<T>(long offset = -1) where T : ReadableClass, new()
     {
+        if (offset >= 0 && TryGetView(out var view))
+        {
+            view.Position = offset;
+            return view.ReadReadableHereNoLock<T>();
+        }
+
         GetLockOrThrow();
 
         if (offset >= 0)
