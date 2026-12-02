@@ -74,6 +74,12 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        try { GenerateIlCore(context, definition); }
+        finally { _homes = null; }   // never keep a (possibly huge) graph alive past its method
+    }
+
+    private static void GenerateIlCore(MethodAnalysisContext context, MethodDefinition definition)
+    {
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
         var factory = module.CorLibTypeFactory;
@@ -106,6 +112,9 @@ public static class IlGenerator
         definition.CilMethodBody = body;
 
         // Make sure context.Locals actually has all locals (idk why it doesn't sometimes)
+        // (BDSP 2026-12-02) membership from a set beside the list (same order of additions): List.Contains per operand was
+        // quadratic on huge methods
+        var knownLocals = new HashSet<LocalVariable>(context.Locals, ReferenceEqualityComparer.Instance);
         foreach (var operand in context.ControlFlowGraph.Instructions.SelectMany(i => i.Operands))
         {
             LocalVariable? local = null;
@@ -125,7 +134,7 @@ public static class IlGenerator
             {
                 local = arrayAccess.Array;
 
-                if (arrayAccess.Index is LocalVariable index && !context.Locals.Contains(index))
+                if (arrayAccess.Index is LocalVariable index && knownLocals.Add(index))
                     context.Locals.Add(index);
             }
 
@@ -138,7 +147,7 @@ public static class IlGenerator
             if (operand is AddressOf { Target: FieldReference addressedField } && addressedField.RequiresReceiver)
                 local = addressedField.Local;
 
-            if (local != null && !context.Locals.Contains(local))
+            if (local != null && knownLocals.Add(local))
                 context.Locals.Add(local);
         }
 
@@ -176,6 +185,7 @@ public static class IlGenerator
         // Identify calls absorbed by native allocation->CIL newobj BEFORE any
         // block is emitted, otherwise a ctor emitted earlier survives twice.
         var absorbedConstructors = new HashSet<Instruction>();
+        _homes = (context.ControlFlowGraph, Homes(context.ControlFlowGraph));
         foreach(var allocation in context.ControlFlowGraph.Instructions.Where(i=>i.OpCode==OpCode.Newobj))
         {
             if(allocation.Operands is not [_,TypeAnalysisContext allocatedType]
@@ -186,9 +196,11 @@ public static class IlGenerator
         }
 
         // (BDSP 2026-11-30) native try regions: each try's blocks contiguous (span entry first), handlers after everything
+        _homes = null;   // the layout may move blocks and instructions
         var tryLayout = TryRegionLayout.Prepare(context);
         // (2026-12-02) nested regions: TryRegionLayout.Order gives the blocks with try open/close and handler-start steps
         var order = tryLayout.Order(context.ControlFlowGraph!);
+        _homes = (context.ControlFlowGraph!, Homes(context.ControlFlowGraph!));
         var tryStartIndex = new Dictionary<TryRegionLayout.Item, int>();
         var handlerStartIndex = new Dictionary<TryRegionLayout.Item, int>();
 
@@ -1119,6 +1131,19 @@ public static class IlGenerator
     
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
 
+    // (BDSP 2026-12-02) which blocks hold each instruction, while IL generation does not move them (FindConstructorCall's
+    // origin search scanned every block per allocation, three times per allocation: quadratic on huge methods)
+    [System.ThreadStatic] private static (ISILControlFlowGraph Graph, Dictionary<Instruction, (Block Block, int Blocks)> Homes)? _homes;
+
+    private static Dictionary<Instruction, (Block Block, int Blocks)> Homes(ISILControlFlowGraph graph)
+    {
+        var homes = new Dictionary<Instruction, (Block Block, int Blocks)>(ReferenceEqualityComparer.Instance);
+        foreach (var block in graph.Blocks)
+            foreach (var instruction in block.Instructions.Distinct(ReferenceEqualityComparer.Instance).Cast<Instruction>())
+                homes[instruction] = homes.TryGetValue(instruction, out var home) ? (home.Block, home.Blocks + 1) : (block, 1);
+        return homes;
+    }
+
     // Try find the follow up CallVoid for a constructor, after a Newobj.
     internal static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction newobj)
     {
@@ -1128,7 +1153,12 @@ public static class IlGenerator
         // post-SSA locals may be reused. Follow actual successor paths while
         // this allocation's value is live; never cross a redefinition.
         var graph=context.ControlFlowGraph!;
-        var origin=graph.Blocks.SingleOrDefault(b=>b.Instructions.Contains(newobj));
+        Block? origin;
+        if(_homes is var (homesGraph,homes) && ReferenceEquals(homesGraph,graph) && homes.TryGetValue(newobj,out var home) && home.Blocks==1)
+            origin=home.Block;
+        else if(_homes is var (homesGraph2,homes2) && ReferenceEquals(homesGraph2,graph) && !homes2.ContainsKey(newobj))
+            origin=null;
+        else origin=graph.Blocks.SingleOrDefault(b=>b.Instructions.Contains(newobj));
         if(origin==null)return null;
         var pending=new Queue<(Block Block,int Start)>();
         var visited=new HashSet<(Block,int)>();

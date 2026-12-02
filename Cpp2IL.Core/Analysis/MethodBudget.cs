@@ -46,6 +46,10 @@ public static class MethodBudget
 
     private static volatile bool _exceeded;
     private static long _peak;
+    private static long _peakLive;
+    /// <summary>The live heap at the last collections of the last method run alone: the largest heap size less fragmentation
+    /// that a collection during it left (what the method really holds, without garbage not yet collected).</summary>
+    public static long LastPeakLive => Interlocked.Read(ref _peakLive);
     [ThreadStatic] private static bool _budgetedThread;
 
     /// <summary>True on the thread analysing a budgeted method: the analysis profiler checks the budget at every pass boundary.</summary>
@@ -64,7 +68,10 @@ public static class MethodBudget
         GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
         var baseline = GC.GetTotalMemory(false);
         var limit = (long)BudgetMb * 1024 * 1024;
-        _exceeded = false; _peak = 0;
+        _exceeded = false; _peak = 0; _peakLive = 0;
+        var baseInfo = GC.GetGCMemoryInfo();
+        var baseLive = baseInfo.HeapSizeBytes - baseInfo.FragmentedBytes;
+        var lastIndex = baseInfo.Index;
         using var done = new ManualResetEventSlim(false);
         var watchdog = new Thread(() =>
         {
@@ -73,6 +80,13 @@ public static class MethodBudget
                 var grown = GC.GetTotalMemory(false) - baseline;
                 if (grown > Interlocked.Read(ref _peak)) Interlocked.Exchange(ref _peak, grown);
                 if (limit > 0 && grown > limit) _exceeded = true;
+                var info = GC.GetGCMemoryInfo();
+                if (info.Index != lastIndex)
+                {
+                    lastIndex = info.Index;
+                    var live = info.HeapSizeBytes - info.FragmentedBytes - baseLive;
+                    if (live > Interlocked.Read(ref _peakLive)) Interlocked.Exchange(ref _peakLive, live);
+                }
             } while (!done.Wait(10));
         }) { IsBackground = true, Name = "Cpp2IL method budget" };
         watchdog.Start();
@@ -93,12 +107,12 @@ public static class MethodBudget
 
     // ---- per-method report -------------------------------------------------------------------------------------------------
 
-    private static readonly ConcurrentBag<(ulong rva, string name, int bytes, long allocated, double ms, long peak)> Rows = new();
+    private static readonly ConcurrentBag<(ulong rva, string name, int bytes, long allocated, double ms, long peak, long live)> Rows = new();
 
     public static bool Reporting => ReportPath != null;
 
-    public static void Record(MethodAnalysisContext method, long allocated, double ms, long peak)
-        => Rows.Add((method.Rva, method.FullName, method.RawBytes.Length, allocated, ms, peak));
+    public static void Record(MethodAnalysisContext method, long allocated, double ms, long peak, long live = 0)
+        => Rows.Add((method.Rva, method.FullName, method.RawBytes.Length, allocated, ms, peak, live));
 
     public static void WriteReport()
     {
@@ -106,13 +120,13 @@ public static class MethodBudget
         var rows = Rows.OrderByDescending(r => Math.Max(r.allocated, r.peak)).ToList();
         using (var w = new StreamWriter(path))
         {
-            w.WriteLine("rva\tnative_bytes\tallocated_mb\tms\tpeak_heap_growth_mb\tmethod");
+            w.WriteLine("rva\tnative_bytes\tallocated_mb\tms\tpeak_heap_growth_mb\tpeak_live_at_gc_mb\tmethod");
             foreach (var r in rows)
-                w.WriteLine($"{r.rva:X}\t{r.bytes}\t{r.allocated / 1048576.0:F1}\t{r.ms:F0}\t{(r.peak > 0 ? (r.peak / 1048576.0).ToString("F1") : "")}\t{r.name}");
+                w.WriteLine($"{r.rva:X}\t{r.bytes}\t{r.allocated / 1048576.0:F1}\t{r.ms:F0}\t{(r.peak > 0 ? (r.peak / 1048576.0).ToString("F1") : "")}\t{(r.live > 0 ? (r.live / 1048576.0).ToString("F1") : "")}\t{r.name}");
         }
         Logger.InfoNewline($"Per-method memory report: {path} ({rows.Count} methods). Largest: "
                            + string.Join("; ", rows.Take(8).Select(r => $"{r.name} {r.bytes} B: alloc {r.allocated / 1048576.0:F0} MB"
-                               + (r.peak > 0 ? $", peak +{r.peak / 1048576.0:F0} MB" : "") + $", {r.ms:F0} ms")), "Budget");
+                               + (r.peak > 0 ? $", peak +{r.peak / 1048576.0:F0} MB (live at GC +{r.live / 1048576.0:F0} MB)" : "") + $", {r.ms:F0} ms")), "Budget");
         Rows.Clear();
     }
 

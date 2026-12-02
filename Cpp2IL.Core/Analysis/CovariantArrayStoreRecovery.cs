@@ -241,7 +241,7 @@ public static class CovariantArrayStoreRecovery
         cfg.RemoveEdge(guard, failure); guard.CalculateBlockType();
         graphIndex?.Learn(call, callTimes); graphIndex?.Learn(jump, jumpTimes);
         for (var n = 0; n < phis.Length; n++) graphIndex?.Learn(phis[n], phiTimes[n]);
-        graphIndex?.CheckReachability();
+        graphIndex?.CheckReachability(failure);
         return true;
     }
 
@@ -653,10 +653,31 @@ public static class CovariantArrayStoreRecovery
             return seen;
         }
 
-        public void CheckReachability()
+        private readonly Dictionary<Block, HashSet<Block>> _descendants = new();
+
+        /// <summary>After the edge into <paramref name="target"/> was removed. Reachability only shrinks, and only below
+        /// target: it is unchanged while target keeps a reachable predecessor that is not reachable from target itself (that
+        /// predecessor's paths never used the removed edge). Otherwise recount, and rebuild everything if it changed.</summary>
+        public void CheckReachability(Block target)
         {
+            if (!_descendants.TryGetValue(target, out var below))
+            {
+                // blocks reachable from target (edges are only ever removed here, so this stays a superset)
+                below = new HashSet<Block>();
+                var queue = new Queue<Block>(target.Successors);
+                while (queue.Count > 0)
+                {
+                    var block = queue.Dequeue();
+                    if (!below.Add(block)) continue;
+                    foreach (var successor in block.Successors) queue.Enqueue(successor);
+                }
+                _descendants[target] = below;
+            }
+            foreach (var predecessor in target.Predecessors)
+                if (_reachable.Contains(predecessor) && !below.Contains(predecessor) && !ReferenceEquals(predecessor, target))
+                    return;
             var now = Reachable();
-            if (!now.SetEquals(_reachable)) Build();
+            if (!now.SetEquals(_reachable)) { Build(); _descendants.Clear(); }
         }
 
         /// <summary>Adds the instruction's facts the given number of times (its occurrences in the reachable blocks).</summary>

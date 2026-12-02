@@ -26,6 +26,8 @@ public static class Arm64AggregateReturnLowWordRecovery
             .GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.Count() == 1 ? g.Single() : null);
         var changed = 0;
+        // operands change below, never blocks, instruction positions or definitions
+        var snapshot = new GraphSnapshot(graph);
         foreach (var instruction in graph.Instructions.ToArray())
         {
             if (instruction.NativeComparisonSize != 4 || instruction.Operands.Count != 3
@@ -36,7 +38,7 @@ public static class Arm64AggregateReturnLowWordRecovery
             {
                 if (instruction.Operands[index] is not LocalVariable value
                     || !TryResolveRegisterView(graph, definitions, instruction, value,
-                        out var root, out var origin, out var offset)
+                        out var root, out var origin, out var offset, snapshot)
                     || root.Type is not {} type
                     || !type.IsValueType || TypeSizes.IsScalarValueType(type)
                     || type.IsGenericInstance || type.HasAnyGenericParameters()
@@ -59,7 +61,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                 changed++;
             }
         }
-        changed += RecoverReferenceArguments(method, graph, definitions);
+        changed += RecoverReferenceArguments(method, graph, definitions, snapshot);
         return changed;
     }
 
@@ -68,7 +70,7 @@ public static class Arm64AggregateReturnLowWordRecovery
     // bytes, i.e. its reference field at offset 0 (Macro.ParseBool(macro.GetValue(n)) inlined: IsNullOrEmpty(value.Name)
     // passes GetValue's X0 straight on). The whole struct there is no CIL (a struct where a string is wanted).
     private static int RecoverReferenceArguments(MethodAnalysisContext method, ISILControlFlowGraph graph,
-        Dictionary<LocalVariable, Instruction?> definitions)
+        Dictionary<LocalVariable, Instruction?> definitions, GraphSnapshot snapshot)
     {
         var changed = 0;
         foreach (var call in graph.Instructions.ToArray())
@@ -84,7 +86,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                 if (wanted == null || wanted.IsValueType || wanted is GenericParameterTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
                     || call.Operands[slot] is not LocalVariable value
                     || value.Type is not { IsValueType: true } aggregate || TypeSizes.IsScalarValueType(aggregate)
-                    || !TryResolveRegisterView(graph, definitions, call, value, out var root, out var origin, out var offset)
+                    || !TryResolveRegisterView(graph, definitions, call, value, out var root, out var origin, out var offset, snapshot)
                     || offset != 0 || root.Type is not { } type || !TrivialConstructorRecovery.SameType(type, aggregate)
                     || type.IsGenericInstance || type.HasAnyGenericParameters() || type.Definition?.RawSizes == null
                     || TypeSizes.UnboxedSize(type, 8) is <= 8 or > 16
@@ -127,17 +129,23 @@ public static class Arm64AggregateReturnLowWordRecovery
     // operations, and the existing SSA DCE removes only unused pure chains.
     internal static bool TryResolveRegisterView(ISILControlFlowGraph graph,
         Dictionary<LocalVariable, Instruction?> definitions, Instruction consumer,
-        LocalVariable value, out LocalVariable root, out Instruction? origin, out int offset)
+        LocalVariable value, out LocalVariable root, out Instruction? origin, out int offset, GraphSnapshot? snapshot = null)
     {
         root = value; origin = null; offset = 0;
         var seen = new HashSet<LocalVariable>();
+        // (BDSP 2026-12-02) the dominance proof (a whole-graph scan and dominator build per edge) after the cheap shape test,
+        // and from a snapshot when the caller has one: the same answer, not quadratic on methods with thousands of compares
+        bool Dominates(Instruction definition, Instruction use) => snapshot != null ? snapshot.DefinitionDominates(definition, use)
+            : ForwardNullCheckRecovery.DefinitionDominates(graph, definition, use);
         while (seen.Add(root) && seen.Count <= 16
             && definitions.TryGetValue(root, out var definition) && definition != null)
         {
             // Check every def-use edge, including edges inside the chain.
-            if (!ForwardNullCheckRecovery.DefinitionDominates(graph, definition, consumer)) return false;
             if (definition is { OpCode: OpCode.Call })
-            { origin = definition; return true; }
+            {
+                if (!Dominates(definition, consumer)) return false;
+                origin = definition; return true;
+            }
             LocalVariable? source = null;
             if (definition is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0,
                     Operands: [LocalVariable, LocalVariable copied] }
@@ -160,6 +168,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                 && shifted.Type?.FullName == "System.UInt64")
             { source = shifted; offset = 4; }
             if (source == null) return false;
+            if (!Dominates(definition, consumer)) return false;
             consumer = definition;
             root = source;
         }

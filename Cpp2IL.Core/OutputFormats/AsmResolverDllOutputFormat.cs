@@ -287,7 +287,8 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             if (runAlone) peak = Analysis.MethodBudget.RunAlone(() => FillOne(pair));
             else FillOne(pair);
             if (Analysis.MethodBudget.Reporting)
-                Analysis.MethodBudget.Record(pair.Method, GC.GetAllocatedBytesForCurrentThread() - allocated, timer.Elapsed.TotalMilliseconds, peak);
+                Analysis.MethodBudget.Record(pair.Method, GC.GetAllocatedBytesForCurrentThread() - allocated, timer.Elapsed.TotalMilliseconds, peak,
+                    runAlone ? Analysis.MethodBudget.LastPeakLive : 0);
         }
 
         var workers = Analysis.MethodBudget.Workers;
