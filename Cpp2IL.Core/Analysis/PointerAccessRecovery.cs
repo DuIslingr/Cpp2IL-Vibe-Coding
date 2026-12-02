@@ -48,6 +48,16 @@ public static class PointerAccessRecovery
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
         {
+            // (BDSP fork 2026-12-02) `return *(uint*)p` folded into the return: [p] of the method's scalar return type
+            if (instruction is { OpCode: OpCode.Return, Operands: [MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext } returnPointer, Index: null } returned] }
+                && method.ReturnType is { } returnType && Scalar(returnType) is { } returnScalar
+                && (instruction.NativeReadSize == 0 || instruction.NativeReadSize == Size(returnScalar)))
+            {
+                instruction.SetOperand(0, new PointerAccess(returnPointer, null, 0, returned.Addend, returnType.IsEnumType ? returnScalar : returnType));
+                instruction.NativeReadSize = 0;
+                count++;
+                continue;
+            }
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
             var slot = instruction.Operands[0] is MemoryOperand ? 0 : instruction.Operands[1] is MemoryOperand ? 1 : -1;
             if (slot < 0 || instruction.Operands[slot] is not MemoryOperand memory) continue;

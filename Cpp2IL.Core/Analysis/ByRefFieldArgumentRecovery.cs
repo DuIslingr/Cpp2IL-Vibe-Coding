@@ -21,6 +21,7 @@ public static class ByRefFieldArgumentRecovery
         var writes = instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToArray());
         var dominance = new DominatorInfo(graph);
+        var singles = writes.Where(p => p.Value.Length == 1).ToDictionary(p => p.Key, p => p.Value[0]);
         bool Before(Instruction definition, Instruction use)
         {
             var a = graph.Blocks.Single(b => b.Instructions.Contains(definition));
@@ -39,9 +40,10 @@ public static class ByRefFieldArgumentRecovery
                     || element.HasAnyGenericParameters()
                     || call.Operands[first + parameter] is not LocalVariable pointer
                     || !writes.TryGetValue(pointer, out var addressWrites) || addressWrites.Length != 1
-                    || addressWrites[0] is not {OpCode: OpCode.Add, NativeArithmeticSize: 8,
-                        Operands: [_, LocalVariable {Type: {} rootType} root, Immediate {Value: >= 0} offset] } address
-                    || !Before(address, call)) continue;
+                    || SsaFieldAddressRecovery.Flatten(addressWrites[0], singles) is not {OpCode: OpCode.Add, NativeArithmeticSize: 8,
+                        Operands: [_, LocalVariable {Type: {} rootType} root, Immediate {Value: >= 0} offset] }
+                    || !Before(addressWrites[0], call)) continue;
+                var address = addressWrites[0];
                 var owner = rootType is ByRefTypeAnalysisContext {ElementType: {IsValueType: true} value} ? value : rootType;
                 if (owner.HasAnyGenericParameters()
                     || (ReferenceEquals(owner, rootType) && (owner.IsValueType || owner.Type is not

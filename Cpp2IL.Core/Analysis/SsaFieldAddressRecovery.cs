@@ -39,8 +39,8 @@ public static class SsaFieldAddressRecovery
                 if (width <= 0 || instruction.Operands[n] is not MemoryOperand
                     { Base: LocalVariable pointer, Index: null, Scale: 0 } memory
                     || !definitions.TryGetValue(pointer, out var address)
-                    || address is not { OpCode: OpCode.Add, NativeArithmeticSize: 8,
-                        Operands: [_, LocalVariable { Type: { } type } root, Immediate { Value: >= 0 } offset] }
+                    || Flatten(address, definitions) is not { OpCode: OpCode.Add, NativeArithmeticSize: 8,
+                        Operands: [_, LocalVariable { Type: { } type } root, Immediate { Value: >= 0 } offset] } flat
                     // (an interior base this+0x80 reaches earlier fields at negative
                     // displacements, [x20,#-0x1c]: only the combined offset must be a field)
                     || offset.Value + memory.Addend < 0 || offset.Value + memory.Addend > int.MaxValue) continue;
@@ -80,5 +80,27 @@ public static class SsaFieldAddressRecovery
             }
         }
         return changed + ByRefFieldArgumentRecovery.Run(method);
+    }
+
+    // (BDSP fork) `p = this + 0x18; q = p + 8` (an stp xzr, xzr pair, or an inner field of a struct reached through a base
+    // pointer): an add of an untyped single-definition add chain is one add of the chain's root and the summed constant.
+    // Returns a synthetic Add (never inserted) or the definition itself.
+    internal static Instruction Flatten(Instruction address, System.Collections.Generic.IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (address is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [var destination, LocalVariable { Type: null } inner, Immediate { Value: >= 0 } outer] })
+            return address;
+        long total = outer.Value;
+        var current = inner;
+        for (var depth = 0; depth < 4; depth++)
+        {
+            if (!definitions.TryGetValue(current, out var definition)
+                || definition is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [_, LocalVariable next, Immediate { Value: >= 0 } step] }
+                || total > int.MaxValue - step.Value) return address;
+            total += step.Value;
+            if (next.Type != null)
+                return new Instruction(address.Index, OpCode.Add, destination, next, new Immediate(total)) { NativeArithmeticSize = 8 };
+            current = next;
+        }
+        return address;
     }
 }
