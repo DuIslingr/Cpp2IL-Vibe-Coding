@@ -1245,6 +1245,14 @@ public static class IlGenerator
 
         switch (operand)
         {
+            // (BDSP fork) an integer constant stored where a float is wanted is that float's BITS: `mov w8, #0x3EDE...;
+            // str w8, [x9, x10, lsl #2]` into a float[] element / float field (scvtf conversions are NumericConvert, never this)
+            case Immediate { Value: >= int.MinValue and <= uint.MaxValue } singleBits when expectedType?.FullName == "System.Single":
+                instructions.Add(CilOpCodes.Ldc_R4, System.BitConverter.Int32BitsToSingle(unchecked((int)singleBits.Value)));
+                break;
+            case Immediate doubleBits when expectedType?.FullName == "System.Double":
+                instructions.Add(CilOpCodes.Ldc_R8, System.BitConverter.Int64BitsToDouble(doubleBits.Value));
+                break;
             case Immediate wide when integralType is { FullName: "System.Int64" or "System.UInt64" }:
                 // Even zero and one must be I8 for a long field/argument/return.
                 instructions.Add(CilOpCodes.Ldc_I8, wide.Value);
