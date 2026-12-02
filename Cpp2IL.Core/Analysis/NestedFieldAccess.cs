@@ -54,7 +54,7 @@ public static class NestedFieldAccess
             }
             else fields.AddRange(type.Fields.Where(f=>!f.IsStatic
                 && (f.Attributes&FieldAttributes.Literal)==0 && f.Offset>=0)
-                .Select(f=>(f,(long)f.Offset,StorageSize(f.FieldType))));
+                .Select(f=>(f,(long)f.Offset,StorageSize(f.FieldType,addressOnly))));
         }
         var matches=fields.Where(f=>f.Size>0 && offset>=f.Offset && offset+width<=f.Offset+f.Size).ToArray();
         if(matches.Length!=1 || matches[0].Offset>int.MaxValue) return null;
@@ -71,9 +71,12 @@ public static class NestedFieldAccess
         return Find(field.FieldType,root,delta,width,access,seen,remaining-1,nativeMethod,addressOnly);
     }
 
-    private static long StorageSize(TypeAnalysisContext type)
+    // (BDSP fork) an address consumer may also take a pointer-typed field's own slot (ref T* : in m_buffer); value reads keep
+    // the old contract (no pointer fields)
+    private static long StorageSize(TypeAnalysisContext type,bool addressOnly=false)
     {
         if(type.IsValueType) return TypeSizes.UnboxedSize(type,8);
+        if(addressOnly && type is PointerTypeAnalysisContext) return 8;
         return !type.HasAnyGenericParameters() && type.Type is
             Il2CppTypeEnum.IL2CPP_TYPE_CLASS or Il2CppTypeEnum.IL2CPP_TYPE_STRING
             or Il2CppTypeEnum.IL2CPP_TYPE_OBJECT or Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY

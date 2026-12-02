@@ -501,7 +501,8 @@ public static class LocalVariables
                     break;
                 case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
-                    changed |= PropagateBooleanResult(instruction, method) || PropagateIntegerResult(instruction, method);
+                    changed |= PropagateBooleanResult(instruction, method) || PropagateFloatNegate(instruction, method)
+                        || PropagateIntegerResult(instruction, method);
                     break;
             }
         }
@@ -526,6 +527,11 @@ public static class LocalVariables
                 || Boolean(instruction.Operands[2]) && BooleanConstant(instruction.Operands[1]);
         return isBoolean && SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemBooleanType);
     }
+
+    // (BDSP fork) -x of a float is that float (fneg s0, s0): an untyped negation became an object local (stores F into O)
+    private static bool PropagateFloatNegate(Instruction instruction, MethodAnalysisContext method)
+        => instruction is { OpCode: OpCode.Negate, Operands: [LocalVariable { Type: null } destination, var value] }
+           && FloatOperandType(value, method) is { } floatType && SetTypeIfUnknown(destination, floatType);
 
     // A local assigned a float/double literal (a lifted rodata constant load) is that float type
     private static void SeedFloatLiterals(MethodAnalysisContext method)

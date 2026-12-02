@@ -185,21 +185,10 @@ public static class IlGenerator
 
         // (BDSP 2026-11-30) native try regions: each try's blocks contiguous (span entry first), handlers after everything
         var tryLayout = TryRegionLayout.Prepare(context);
-        var emissionOrder = new List<Block>();
-        var tryFirst = new Dictionary<Block, TryRegionLayout.Item>();
-        var tryLast = new Dictionary<Block, TryRegionLayout.Item>();
-        foreach (var candidate in context.ControlFlowGraph!.Blocks)
-        {
-            if (tryLayout.IsHandler(candidate)) continue;
-            if (tryLayout.RegionOf(candidate) is not { } owner) { emissionOrder.Add(candidate); continue; }
-            if (tryFirst.ContainsValue(owner)) continue;
-            tryFirst[owner.Blocks[0]] = owner; tryLast[owner.Blocks[^1]] = owner;
-            emissionOrder.AddRange(owner.Blocks);
-        }
-        foreach (var item in tryLayout.Items) emissionOrder.Add(item.Handler);
+        // (2026-12-02) nested regions: TryRegionLayout.Order gives the blocks with try open/close and handler-start steps
+        var order = tryLayout.Order(context.ControlFlowGraph!);
         var tryStartIndex = new Dictionary<TryRegionLayout.Item, int>();
         var handlerStartIndex = new Dictionary<TryRegionLayout.Item, int>();
-        TryRegionLayout.Item? closing = null;
 
         // (BDSP 2026-12-01) The entry block emits nothing; IL starts at the first emitted block. When that is not the entry's
         // successor (a loop header laid out after the return: PlayerWork.GenerateUniqueId's do { Random.Range } while (r == 0)
@@ -211,13 +200,26 @@ public static class IlGenerator
             pendingBlockBranchFixups.Add((entryBridge, entrySuccessor));
         }
 
-        foreach (var block in emissionOrder)
+        var tryEndAtHandler = new HashSet<TryRegionLayout.Item>();
+        for (var step = 0; step < order.Count; step++)
         {
-            if (closing != null) { closing.TryEndMarker = definition.CilMethodBody!.Instructions.Add(CilOpCodes.Nop); closing = null; }
-            if (tryFirst.TryGetValue(block, out var opening)) tryStartIndex[opening] = definition.CilMethodBody!.Instructions.Count;
-            if (tryLast.TryGetValue(block, out var ending)) closing = ending;
-            if (tryLayout.Items.FirstOrDefault(i => ReferenceEquals(i.Handler, block)) is { } handled)
-                handlerStartIndex[handled] = definition.CilMethodBody!.Instructions.Count;
+            var (kind, stepBlock, stepItem) = order[step];
+            switch (kind)
+            {
+                case TryRegionLayout.StepKind.Open:
+                    tryStartIndex[stepItem!] = definition.CilMethodBody!.Instructions.Count;
+                    continue;
+                case TryRegionLayout.StepKind.Close:
+                    // a nested try ends where its handler starts; an outermost one at a marker before the next block
+                    if (step + 1 < order.Count && order[step + 1] is (TryRegionLayout.StepKind.Handler, _, var next) && ReferenceEquals(next, stepItem))
+                        tryEndAtHandler.Add(stepItem!);
+                    else stepItem!.TryEndMarker = definition.CilMethodBody!.Instructions.Add(CilOpCodes.Nop);
+                    continue;
+                case TryRegionLayout.StepKind.Handler:
+                    handlerStartIndex[stepItem!] = definition.CilMethodBody!.Instructions.Count;
+                    continue;
+            }
+            var block = stepBlock!;
 
             if (block == context.ControlFlowGraph.EntryBlock || block == context.ControlFlowGraph.ExitBlock)
                 continue;
@@ -258,9 +260,9 @@ public static class IlGenerator
                 pendingBlockBranchFixups.Add((bridge, successor));
             }
         }
-        if (closing != null) closing.TryEndMarker = definition.CilMethodBody!.Instructions.Add(CilOpCodes.Nop);
         foreach (var (item, index) in tryStartIndex) item.TryStart = definition.CilMethodBody!.Instructions[index];
         foreach (var (item, index) in handlerStartIndex) item.HandlerStart = definition.CilMethodBody!.Instructions[index];
+        foreach (var item in tryEndAtHandler) item.TryEndMarker = item.HandlerStart;
 
         // Set IL branch targets
         foreach (var kvp in instructionMap)
@@ -1245,6 +1247,14 @@ public static class IlGenerator
 
         switch (operand)
         {
+            // (BDSP fork) an integer constant stored where a float is wanted is that float's BITS: `mov w8, #0x3EDE...;
+            // str w8, [x9, x10, lsl #2]` into a float[] element / float field (scvtf conversions are NumericConvert, never this)
+            case Immediate { Value: >= int.MinValue and <= uint.MaxValue } singleBits when expectedType?.FullName == "System.Single":
+                instructions.Add(CilOpCodes.Ldc_R4, System.BitConverter.Int32BitsToSingle(unchecked((int)singleBits.Value)));
+                break;
+            case Immediate doubleBits when expectedType?.FullName == "System.Double":
+                instructions.Add(CilOpCodes.Ldc_R8, System.BitConverter.Int64BitsToDouble(doubleBits.Value));
+                break;
             case Immediate wide when integralType is { FullName: "System.Int64" or "System.UInt64" }:
                 // Even zero and one must be I8 for a long field/argument/return.
                 instructions.Add(CilOpCodes.Ldc_I8, wide.Value);

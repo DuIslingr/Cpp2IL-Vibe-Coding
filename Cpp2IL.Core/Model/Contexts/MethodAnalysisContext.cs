@@ -357,7 +357,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             {
                 Console.Error.WriteLine("BLOCK " + block.ID + " PREDECESSORS "
                     + string.Join(",", block.Predecessors.Select(b => b.ID)));
-                foreach (var instruction in block.Instructions) Console.Error.WriteLine(instruction);
+                foreach (var instruction in block.Instructions) Console.Error.WriteLine((instruction.NativeAddress != 0 ? instruction.NativeAddress.ToString("X") + " " : "") + instruction);
             }
         }
         if (MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
@@ -566,6 +566,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
         ArrayRecovery.Run(this);
+        // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
+        ArrayElementAddressValueRecovery.Run(this);
 
         LocalVariables.TypeAddressedLocals(this);
 
@@ -670,6 +672,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UnsignedSmallLoadRecovery.Run(this);
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
         SingleFieldStructOperandRecovery.Run(this);
+        PackedStructArgumentRecovery.Run(this);
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this);
         NativeStructCopyRecovery.Run(this);

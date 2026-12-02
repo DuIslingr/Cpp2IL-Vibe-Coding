@@ -344,10 +344,6 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         var addresses = new List<ulong>();
         var internalAddresses = insns.Select(instruction => instruction.Address).ToHashSet();
 
-        // (BDSP 2026-11-30) native try/catch: pads rewritten, span entries marked - NativeTryRegions
-        var tryPlan = Cpp2IL.Core.Analysis.NativeTryRegions.Enabled
-            ? Cpp2IL.Core.Analysis.NativeTryRegions.Build(context, insns, NormalizeRegister) : null;
-        context.NativeTryRegions = tryPlan?.Regions;
         var markers = new HashSet<Instruction>();
         void EmitPlanned(List<Instruction> planned, ulong address)
         {
@@ -371,6 +367,13 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         if (readOnlyData != null)
             foreach(var table in Arm64JumpTableRecovery.RecognizeAll(insns,readOnlyData))
                 tables[table.LoadIndex]=table;
+
+        // (BDSP 2026-11-30) native try/catch: pads rewritten, span entries marked - NativeTryRegions (after the jump tables: a
+        // switch inside a protected region needs its targets for the region's control flow)
+        var tryPlan = Cpp2IL.Core.Analysis.NativeTryRegions.Enabled
+            ? Cpp2IL.Core.Analysis.NativeTryRegions.Build(context, insns, NormalizeRegister,
+                tables.Values.ToDictionary(t => t.BranchIndex, t => t.Targets)) : null;
+        context.NativeTryRegions = tryPlan?.Regions;
         for (var i = 0; i < insns.Count; i++)
         {
             if (tryPlan != null)
@@ -537,6 +540,21 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                             ctx = method;
                         }
                     }
+                }
+
+                // (BDSP fork) an open generic definition registered at one of its instantiations' addresses
+                // (TaskValueControl`1::.ctor(!0, !0, Action<!0>) at TaskValueControl<float>.ctor) lays its !0 parameters out
+                // as integer registers: the float instance takes them in S0/S1. When the closed candidates with that argument
+                // count all agree on the register layout, that is the layout of the code at this address.
+                if (possibleMethods.Count > 1 && ctx.Parameters.Any(p => p.ParameterType.HasAnyGenericParameters()))
+                {
+                    var arity = ctx.Parameters.Count + (ctx.IsStatic ? 0 : 1);
+                    var closed = possibleMethods.Where(m => m.Parameters.Count + (m.IsStatic ? 0 : 1) == arity
+                        && !m.Parameters.Any(p => p.ParameterType.HasAnyGenericParameters())).ToList();
+                    static string Layout(IOperand[] operands) => string.Join(",", operands.Select(o => o.ToString()));
+                    if (closed.Count > 0 && closed.All(m => m.IsVoid == ctx.IsVoid && m.IsStatic == ctx.IsStatic)
+                        && closed.Select(m => Layout(CallingConventions.ResolveForManaged(m)) + "|" + CallingConventions.ReturnRegister(m)).Distinct().Count() == 1)
+                        ctx = closed[0];
                 }
 
                 var call = ctx.IsVoid

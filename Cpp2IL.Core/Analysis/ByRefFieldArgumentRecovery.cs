@@ -56,18 +56,29 @@ public static class ByRefFieldArgumentRecovery
                 var referenceSlot = !element.IsValueType && element.Type is
                     Il2CppTypeEnum.IL2CPP_TYPE_CLASS or Il2CppTypeEnum.IL2CPP_TYPE_STRING or Il2CppTypeEnum.IL2CPP_TYPE_OBJECT
                     or Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY or Il2CppTypeEnum.IL2CPP_TYPE_ARRAY or Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST;
-                var size = element.IsValueType ? TypeSizes.UnboxedSize(element, 8) : referenceSlot ? 8 : 0;
+                // (BDSP fork) a pointer slot (ref SEND_DATA_BUFFER* p: SEND_DATA_BUFFER.GetSerialNumber(in m_buffer)) is 8 bytes too
+                var size = element.IsValueType ? TypeSizes.UnboxedSize(element, 8) : referenceSlot || element is PointerTypeAnalysisContext ? 8 : 0;
                 if (size <= 0 || size > int.MaxValue) continue;
                 var field = NestedFieldAccess.FindAddress(owner, root, offset.Value, (int)size, method);
-                if (field == null || !ReferenceEquals(field.Field.FieldType, element)) continue;
+                if (field == null || !SameSlotType(field.Field.FieldType, element)) continue;
+                // (BDSP fork) an `in` parameter only reads through the reference: C# passes a readonly field's own address
+                // (BattleEnv.CopyFrom(in m_pSrcBattleEnv)), as the native code does
+                var readOnlyParameter = (callee.Parameters[parameter].Attributes & (ParameterAttributes.In | ParameterAttributes.Out)) == ParameterAttributes.In;
                 var writable = true;
                 for (var part = field; part != null; part = part.Parent)
                     writable &= (part.Field.Attributes & FieldAttributes.InitOnly) == 0;
-                if (!writable) continue;
+                if (!writable && !readOnlyParameter) continue;
                 call.SetOperand(first + parameter, new AddressOf(field));
                 changes++;
             }
         }
         return changes;
     }
+
+    // the field's declared type is the parameter's referent: the same context, an equal generic instance (an inherited field
+    // of a generic base is a fresh concrete context), or pointers to the same type
+    private static bool SameSlotType(TypeAnalysisContext fieldType, TypeAnalysisContext element)
+        => TrivialConstructorRecovery.SameType(fieldType, element)
+           || fieldType is PointerTypeAnalysisContext { ElementType: { } a } && element is PointerTypeAnalysisContext { ElementType: { } b }
+              && SameSlotType(a, b);
 }
