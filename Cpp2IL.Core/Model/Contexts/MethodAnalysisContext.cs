@@ -403,6 +403,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeFloatingLoadLeafExpansion.Run(this); _prof?.Mark();
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
+        SelectedStackAddressMerge.Run(this); _prof?.Mark();
         InlineBoxedHfaRecovery.Run(this); _prof?.Mark();
         NativeNullableConstructorRecovery.PrepareStackReceivers(this); _prof?.Mark();
         NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
@@ -559,6 +560,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
+        PartialWholeCopyRefusal.Run(this); _prof?.Mark();
         SsaForm.Remove(this); _prof?.Mark();
         TraceAnalysis("ssa-removed"); _prof?.Mark();
 
@@ -720,6 +723,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
         StructReturnSlotSplit.Run(this); _prof?.Mark();
+        ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
+        HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();

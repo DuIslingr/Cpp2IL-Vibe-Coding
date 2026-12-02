@@ -21,6 +21,8 @@ public static class StructArrayFieldRecovery
         var system = method.AppContext.SystemTypes;
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         var count = 0;
+        var singleDefinitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         LocalVariable Temp(string stem, TypeAnalysisContext type)
         {
             var name = stem + nextIndex;
@@ -36,6 +38,13 @@ public static class StructArrayFieldRecovery
             if (slot < 0) continue;
             var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
             if (width is not (1 or 2 or 4 or 8)) continue;
+            // (BDSP fork) through an interior pointer p = arr + c0 (a pre-indexed store `str x8, [x20, #0x28]!` then
+            // `stur x9, [x20, #-8]`: GET_FUNC_TABLE_ELEM[] tables in the battle handler .cctors): [p + d] is [arr + c0 + d]
+            if (access.Operands[slot] is MemoryOperand { Base: LocalVariable interior, Index: null } through && interior.Type is not SzArrayTypeAnalysisContext
+                && singleDefinitions.TryGetValue(interior, out var interiorDefinition)
+                && interiorDefinition is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } interiorArray, Immediate { Value: >= 0x20 and <= int.MaxValue } interiorOffset] }
+                && interiorOffset.Value + through.Addend >= 0x20)
+                access.SetOperand(slot, new MemoryOperand(interiorArray, addend: interiorOffset.Value + through.Addend));
             if (access.Operands[slot] is not MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array } memory) continue;
             var element = arrayType.ElementType;
             if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element)
@@ -55,9 +64,15 @@ public static class StructArrayFieldRecovery
             var containers = element.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.Offset >= 0)
                 .Select(f => (Field: f, Size: f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8))
                 .Where(f => f.Size > 0 && f.Field.Offset < inner + width && inner < f.Field.Offset + f.Size).ToList();
-            if (containers is not [var (field, fieldSize)] || inner < field.Offset || inner + width > field.Offset + fieldSize) continue;
+            if (containers is not [var (field, fieldSize)] || inner < field.Offset) continue;
             var fieldType = field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType! : field.FieldType;
-            var exact = inner == field.Offset && width == fieldSize;
+            // (BDSP fork) a STORE wider than its field whose extra bytes are padding (no other field there): an 8-byte half of
+            // a struct copy into a 4-byte enum field + padding (GET_FUNC_TABLE_ELEM.tokusei) stores the low part
+            var padded = slot == 0 && inner == field.Offset && width > fieldSize && inner + width <= size
+                && TypeSizes.IsScalarValueType(fieldType) && fieldType.FullName is not ("System.Single" or "System.Double")
+                && access.Operands[1] is Immediate or LocalVariable;
+            if (inner + width > field.Offset + fieldSize && !padded) continue;
+            var exact = inner == field.Offset && width == fieldSize || padded;
             if (!exact)
             {
                 // a narrower unsigned LOAD of an integral field (little-endian bytes)
@@ -91,6 +106,18 @@ public static class StructArrayFieldRecovery
             var elementRef = Temp("structArrayElement", new ByRefTypeAnalysisContext(element));
             prefix.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, final))));
             var fieldRef = new FieldReference(field, elementRef, field.Offset);
+            if (padded)
+            {
+                if (access.Operands[1] is Immediate wide)
+                    access.SetOperand(1, new Immediate(fieldSize switch { 1 => (long)(byte)wide.Value, 2 => (long)(ushort)wide.Value, 4 => (long)(int)wide.Value, _ => wide.Value }));
+                else
+                {
+                    var low = Temp("structArrayLow", fieldType);
+                    var from = ((LocalVariable)access.Operands[1]).Type ?? system.SystemInt64Type;
+                    prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, low, fieldType, from, access.Operands[1]));
+                    access.SetOperand(1, low);
+                }
+            }
             if (exact)
             {
                 access.SetOperand(slot, fieldRef);
