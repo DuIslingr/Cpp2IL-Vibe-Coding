@@ -56,6 +56,50 @@ public static class SingleDefinitionTypeRefinement
         return count;
     }
 
+    // (BDSP fork) the same refinement late, for what the early run could not see: an element load recovered after the
+    // type fixpoint (`p = pokemons[i]` typed UnityEngine.Object by its op_Inequality use, then [p + 0xA8]). Only locals that
+    // are still the base of an unresolved [p + offset] are refined (nothing else changes), and their offsets are resolved
+    // against the derived type.
+    public static int RunLate(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var bases = graph.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>()
+            .Select(m => m.Base).OfType<LocalVariable>().ToHashSet();
+        if (bases.Count == 0) return 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var count = 0;
+        foreach (var local in bases)
+        {
+            if (!defs.TryGetValue(local, out var d) || local.Type is not { IsValueType: false } current
+                || method.ParameterLocals.Contains(local) || local.IsThis
+                || current is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+                    or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+                    or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                || graph.Instructions.Any(i => i.ImplicitDefinition is { } r && r.Number == local.Register.Number && r.Name == local.Register.Name)) continue;
+            TypeAnalysisContext? source = d switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, FieldReference f] } => f.Field.FieldType,
+                { OpCode: OpCode.Move, Operands: [_, ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array }] } => array.ElementType,
+                { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable { Type: { } t }] } => t,
+                _ => null,
+            };
+            if (source is not { IsValueType: false } || source.IsInterface || source.HasAnyGenericParameters()
+                || source is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+                    or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+                    or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or GenericParameterTypeAnalysisContext
+                || TrivialConstructorRecovery.SameType(source, current) || !StrictlyDerives(source, current)) continue;
+            local.Type = source;
+            count++;
+        }
+        if (count > 0)
+        {
+            MetadataResolver.ResolveFieldOffsets(method);
+            LateFieldLoadTyping.Run(method);
+        }
+        return count;
+    }
+
     private static bool StrictlyDerives(TypeAnalysisContext type, TypeAnalysisContext ancestor)
     {
         var seen = new HashSet<TypeAnalysisContext>();

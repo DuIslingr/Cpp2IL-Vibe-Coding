@@ -458,6 +458,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState);
         LocalVariables.ResolveTypesAndFields(this);
         if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
+        // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read
+        // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
+        // (foreach over a struct enumerator: Current read as null, the loop body folded away)
+        if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this);
         TraceAnalysis("typed");
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
@@ -622,7 +626,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         AllocatedArrayElementClassRecovery.Run(this);
         EmptyRuntimeGuardRecovery.Run(this);
         ArrayRecovery.RecoverLateSplitLoads(this);
-        InductionArrayAccessRecovery.Run(this);
+        // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
+        if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this);
         AggregateMemoryReturnRecovery.Run(this);
         SubFieldLoadRecovery.Run(this);
         if (SsaFieldAddressRecovery.Run(this) > 0)
@@ -663,6 +668,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         PackedScalarConstantStoreRecovery.Run(this);
         NativePublicFieldAccessorRecovery.Run(this);
         ValueGetterFieldRecovery.Run(this);
+        SingleDefinitionTypeRefinement.RunLate(this);
+        SelectedFieldOffsetRecovery.Run(this);
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
         PointerAccessRecovery.Run(this);
         // (BDSP fork) zero-extending loads of signed small storage keep the unsigned value
@@ -679,6 +686,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeSelectorCloneRecovery.Run(this);
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this);
+        IntegerGroupTypeRecovery.Run(this);
         // Field/property and literal recovery may establish floating operands
         // only after the early SSA proof. Reapply the identical four-outcome
         // proof, retaining unique writes, dominance and escape rejection even
