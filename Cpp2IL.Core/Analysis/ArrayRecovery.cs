@@ -370,6 +370,37 @@ public static class ArrayRecovery
                     }
                     else continue;
                     if (width > stride || component > stride - width) continue;
+                    // (gap-typetail) an access inside one element that no single field resolves (a narrow read of a wider field,
+                    // a constant over several fields + padding, a zero store of a whole wrapper element): address the element
+                    // (ref S e = ref arr[i]) and leave [e + component] to the struct-pointer passes (sub-field loads, constant lanes)
+                    bool ElementBase()
+                    {
+                        // only what the later passes model exactly: a constant store (byte lanes), or a zero-extending load
+                        // inside ONE integral leaf (sub-field load); never a packed multi-field register value
+                        var constantStore = slot == 0 && instruction.Operands[1] is Immediate;
+                        if (!constantStore)
+                        {
+                            if (slot != 1 || ConstantStoreLaneRecovery.LeafRanges(element) is not { } leafRanges
+                                || leafRanges.Where(r => r.Offset < component + width && component < r.Offset + r.Size).ToList()
+                                    is not [var leafRange] || leafRange.Offset > component || component + width > leafRange.Offset + leafRange.Size
+                                || width >= leafRange.Size || !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
+                        }
+                        if (index is LocalVariable { Type: null }
+                            || terms.Where(t => t.Value != 0).Any(t => !StableFullWidthTerm(t.Key, instruction))
+                            || !FullWidthAddressStable(memory.Base, instruction) || !FullWidthAddressStable(memory.Index, instruction)) return false;
+                        var elementName = "arrayElementAddress" + nextIndex;
+                        var elementAddress = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
+                        prefixes.Add(new Instruction(nextIndex++, OpCode.Move, elementAddress, new AddressOf(new ArrayAccess(array, index))));
+                        method.Locals.Add(elementAddress);
+                        instruction.SetOperand(slot, new MemoryOperand(elementAddress, null, component, 0));
+                        changed = true;
+                        return true;
+                    }
+                    if(width==stride && slot==0 && instruction.Operands[1] is Immediate)
+                    {
+                        ElementBase();
+                        continue;
+                    }
                     if(width==stride)
                     {
                         // A real native whole-width scalar/vector transfer can
@@ -441,7 +472,7 @@ public static class ArrayRecovery
                     var name = "arrayElementAddress" + nextIndex;
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
                     var field = NestedFieldAccess.Find(element, address, component, width);
-                    if (field == null) continue;
+                    if (field == null) { ElementBase(); continue; }
                     // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
                     static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
                     if (slot == 1 && instruction.Operands[0] is FieldReference targetField

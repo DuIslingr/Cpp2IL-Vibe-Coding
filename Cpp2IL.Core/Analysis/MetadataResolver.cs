@@ -359,6 +359,16 @@ public static class MetadataResolver
                 if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
                     continue;
 
+                // (gap-typetail) an access WIDER than the field at its start that also covers another field is a packed
+                // multi-field value (str w9, [x8] of 0x505 over two byte fields; ldr x9 of typeA+typeB): `field = v` would drop
+                // the rest. Field + padding (a struct copy's 8-byte piece over an int and its padding) still resolves.
+                if (genericOwner == null && staticOwner == null && nativeWidth > 0
+                    && (field.FieldType.IsValueType ? (field.FieldType.IsEnumType || TypeSizes.IsScalarValueType(field.FieldType)
+                        ? TypeSizes.UnboxedSize(field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType ?? field.FieldType : field.FieldType, 8)
+                        : TypeSizes.UnboxedSize(field.FieldType, 8)) : 8) is var resolvedSize and > 0
+                    && ConstantStoreLaneRecovery.WiderThanFieldOverlapsAnother(owner, memory.Addend, nativeWidth, resolvedSize))
+                    continue;
+
                 // make sure we have a full GIT for field access. open type is bad.
                 if (genericOwner != null)
                     field = new ConcreteGenericFieldAnalysisContext(field, genericOwner);

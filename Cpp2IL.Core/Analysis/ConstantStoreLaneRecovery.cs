@@ -176,6 +176,42 @@ public static class ConstantStoreLaneRecovery
         return count;
     }
 
+    // (gap-typetail) leaf byte ranges of owner (scalars, references, opaque generic parts), no access paths; null = unknown layout
+    public static List<(long Offset, long Size)>? LeafRanges(TypeAnalysisContext owner, int depth = 0)
+    {
+        if (depth > 6) return null;
+        var ranges = new List<(long, long)>();
+        for (var type = owner; type != null; type = owner.IsValueType ? null : type.BaseType)
+        {
+            if (Generic(type)) return null;
+            foreach (var field in type.Fields)
+            {
+                if (field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0) continue;
+                if (field.Offset < 0) return null;
+                var fieldType = field.FieldType;
+                if (fieldType.IsValueType && !fieldType.IsEnumType && !TypeSizes.IsScalarValueType(fieldType) && !Generic(fieldType))
+                {
+                    if (LeafRanges(fieldType, depth + 1) is not { } inner) return null;
+                    ranges.AddRange(inner.Select(r => (r.Offset + field.Offset, r.Size)));
+                    continue;
+                }
+                var size = !fieldType.IsValueType || fieldType is PointerTypeAnalysisContext ? 8
+                    : TypeSizes.UnboxedSize(fieldType.IsEnumType ? fieldType.EnumUnderlyingType ?? fieldType : fieldType, 8);
+                if (size <= 0) return null;
+                ranges.Add((field.Offset, size));
+            }
+        }
+        return ranges;
+    }
+
+    // (gap-typetail) an access of `width` bytes at `offset` that starts at a field but is wider than it: true when the extra
+    // bytes belong to another field (the access is a packed multi-field value, not the field plus padding)
+    public static bool WiderThanFieldOverlapsAnother(TypeAnalysisContext owner, long offset, int width, long fieldSize)
+    {
+        if (width <= fieldSize || LeafRanges(owner) is not { } ranges) return false;
+        return ranges.Any(r => r.Offset >= offset + fieldSize && r.Offset < offset + width);
+    }
+
     private static long StorageSize(TypeAnalysisContext type) => type.IsEnumType || TypeSizes.IsScalarValueType(type)
         ? TypeSizes.UnboxedSize(type.IsEnumType ? type.EnumUnderlyingType ?? type : type, 8) : TypeSizes.UnboxedSize(type, 8);
 
