@@ -50,11 +50,15 @@ public static class Arm64HfaRecovery
         for(var index=0;index<block.Instructions.Count;index++)
         {
             var instruction=block.Instructions[index];
-            if(instruction.IsCall && instruction.Operands[0] is Immediate address
-                && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets) && targets.Count>=1)
+            // (gap-calls r6) a call lifted with its managed method as the target (an out-of-line `_inline` copy, a P/Invoke whose
+            // wrapper was inlined) has that method's ABI as well (SimpleCamera.Pan: FastMath.RotationAxis's Quaternion in V0-V3)
+            if(instruction.IsCall && (instruction.Operands[0] is Immediate address
+                    && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets) && targets.Count>=1
+                    ? Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet.RepresentativeCallee(targets)
+                    : instruction.Operands[0] as MethodAnalysisContext) is { } target)
             {
                 // (BDSP fork) folded bodies: the representative the call was lifted with (one ABI for all of them)
-                var target=Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet.RepresentativeCallee(targets);var arguments=resolver.ResolveForManaged(target);
+                var arguments=resolver.ResolveForManaged(target);
                 // (BDSP fork) one name per call site: ResolveForManaged names a pair argument "pair_arg_<parameter index>" for EVERY
                 // call, so a pair this pass cannot define silently took the previous call's definition in SSA (AnimationPlayer
                 // .get_currentPlayable: op_Explicit received GetInput's argument, the mixer, instead of GetInput's result)
