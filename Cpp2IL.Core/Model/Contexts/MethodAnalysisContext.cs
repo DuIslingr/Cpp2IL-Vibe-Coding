@@ -648,6 +648,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
+        // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
+        ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
+        TraceAnalysis("covariant-stores");
         AggregateMemoryReturnRecovery.Run(this); _prof?.Mark();
         SubFieldLoadRecovery.Run(this); _prof?.Mark();
         if (SsaFieldAddressRecovery.Run(this) > 0)
