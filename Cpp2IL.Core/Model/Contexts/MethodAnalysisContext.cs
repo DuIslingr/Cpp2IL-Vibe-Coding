@@ -72,6 +72,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
     // (BDSP 2026-12-02) CPP2IL_MAX_METHOD_BYTES overrides (-1 = no cap): the game's ability / move function tables are filled in static
     // constructors of 86-105 KB (Handler.Tokusei / Handler.Waza .cctor), which the 30 KB cap left as "No native instructions"
+    public static int MaxAttributeGeneratorSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_ATTRIBUTE_GENERATOR_BYTES"), out var maxAg) ? maxAg : 30000;
     public static int MaxMethodSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_METHOD_BYTES"), out var max) ? max : 30000;
 
     public List<ParameterAnalysisContext> Parameters = [];
@@ -362,7 +363,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
                 foreach (var instruction in block.Instructions) Console.Error.WriteLine((instruction.NativeAddress != 0 ? instruction.NativeAddress.ToString("X") + " " : "") + instruction);
             }
         }
-        if (MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
+        // (BDSP 2026-12-02) the attribute generator keeps the 30 KB cap whatever CPP2IL_MAX_METHOD_BYTES says: on BDSP it is a
+        // 23 MB span, not a method (uncapped, it alone held a run for >10 min at 12 GB)
+        var cap = this is AttributeGeneratorMethodAnalysisContext ? MaxAttributeGeneratorSizeBytes : MaxMethodSizeBytes;
+        if (cap != -1 && RawBytes.Length > cap)
         {
             Logger.WarnNewline($"Method {FullName} is too big ({RawBytes.Length} bytes), skipping analysis.");
             ConvertedIsil = [];
