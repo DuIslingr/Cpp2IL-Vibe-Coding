@@ -1001,9 +1001,7 @@ public static class MetadataResolver
                     // every float lane the parameters take must hold a value written after the last call before this branch
                     // (a call clobbers V0..V7: an HFA returned by an earlier virtual call is not modelled in its lanes, so the
                     // lane operand would name a stale earlier value - StaffrollRow.SetSpriteAlpha: get_color() then set_color)
-                    var lanes = resolved.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
-                        ?? (p.ParameterType.FullName is "System.Single" or "System.Double" ? 1 : 0));
-                    if (lanes > 8 || originalOperands.Count != 2 + 16 || Enumerable.Range(0, lanes).Any(lane => !LaneWrittenSinceLastCall(method, instruction, originalOperands[2 + 8 + lane])))
+                    if (!HfaLanesFresh(method, instruction, resolved, originalOperands))
                     {
                         instruction.OpCode = OpCode.IndirectJump;
                         instruction.SetOperands(originalOperands);
@@ -1025,6 +1023,11 @@ public static class MetadataResolver
             }
             else
             {
+                // (BDSP gap-classmeta) the same lane proof for an ordinary virtual call with HFA parameters: without it
+                // `c = img.color; c.a = x; img.color = c` built the Color from lanes written before get_color (FieldWazaCutIn
+                // .<Play>b__36_0, NoteIcon.Create, ... set (0,0,0,a))
+                if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null)
+                    && !HfaLanesFresh(method, instruction, resolved, instruction.Operands.ToList())) continue;
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
             }
@@ -1061,6 +1064,16 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    // Every float lane the target's parameters take (V0.. in the raw snapshot `operands` of an IndirectJump/IndirectCall:
+    // pointer, result, X0..X7, V0..V7) holds a value written after the last call before the branch or call
+    private static bool HfaLanesFresh(MethodAnalysisContext method, Instruction call, MethodAnalysisContext target, List<IOperand> operands)
+    {
+        var lanes = target.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
+            ?? (p.ParameterType.FullName is "System.Single" or "System.Double" ? 1 : 0));
+        return lanes <= 8 && operands.Count == 2 + 16
+            && Enumerable.Range(0, lanes).All(lane => LaneWrittenSinceLastCall(method, call, operands[2 + 8 + lane]));
     }
 
     // (BDSP gap-eh round 4) `operand`, read by `branch`, was written after the last call on every path to the branch (through

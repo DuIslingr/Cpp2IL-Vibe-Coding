@@ -648,9 +648,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InlineClassTestRecovery.Run(this); _prof?.Mark();
         UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();
         SharedClassTestRecovery.Run(this); _prof?.Mark();
+        // (BDSP gap-classmeta) unbox of a value type with IL2CPP's inlined element_class test
+        InlineUnboxCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("class-tests"); _prof?.Mark();
         NullEdgeValueRecovery.Run(this); _prof?.Mark();
         MetadataResolver.ResolveLateFieldVirtualCalls(this); _prof?.Mark();
+        // (BDSP gap-classmeta) inlined virtual calls whose class read was typed before the receiver (array elements)
+        LateReceiverVirtualCallRecovery.Run(this); _prof?.Mark();
         CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
         AllocatedArrayElementClassRecovery.Run(this); _prof?.Mark();
         EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
@@ -667,6 +671,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             MetadataResolver.ResolveFieldOffsets(this); _prof?.Mark();
             DeadCodeEliminator.Run(this); _prof?.Mark();
         }
+        // (BDSP gap-classmeta) static struct fields zeroed piecewise, static field addresses returned by ref
+        StaticFieldStorageRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
