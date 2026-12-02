@@ -97,7 +97,7 @@ public static class PackedStructArgumentRecovery
     }
 
     // every instance field an integral/Boolean/enum scalar inside the struct (its storage type); null otherwise
-    private static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? Lanes(TypeAnalysisContext type, long size)
+    internal static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? Lanes(TypeAnalysisContext type, long size)
     {
         var lanes = new List<(FieldAnalysisContext, long, TypeAnalysisContext)>();
         foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0))

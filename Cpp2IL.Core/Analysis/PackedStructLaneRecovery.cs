@@ -1,0 +1,136 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (gap-calls r3) A struct of at most 8 bytes passed by value travels in ONE X register, its fields packed little-endian
+// (EvData.Aregment { ArgType argType @0; int data @4 } in x1). Native code reads a field straight from the register:
+//   cmp w1, #2            the 4-byte field at offset 0 (a 32-bit compare sees bytes 0..3 only)
+//   lsr x8, x1, #32       the field at offset 4 that ends the struct (the shift leaves exactly its bytes, zero-extended)
+// Both lifted as integer work on the struct-typed value ("Unresolved native aggregate comparison", a conversion of a struct).
+// Each becomes a read of that field. Only for structs whose every instance field is an integral / bool / enum scalar inside
+// the struct (PackedStructArgumentRecovery.Lanes), and only when the bytes the native instruction sees are exactly one field.
+// Runs in SSA form, after typing.
+public static class PackedStructLaneRecovery
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var system = method.AppContext.SystemTypes;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var uses = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var instruction in graph.Instructions)
+            foreach (var source in instruction.Sources.OfType<LocalVariable>())
+            {
+                if (!uses.TryGetValue(source, out var list)) uses[source] = list = [];
+                list.Add(instruction);
+            }
+        // a register copy of the struct (mov x20, x2 - typed as the integer it is natively) is still the struct
+        var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        LocalVariable? StructOf(IOperand operand)
+        {
+            for (var depth = 0; depth < 8 && operand is LocalVariable local; depth++)
+            {
+                if (local.Type is { IsValueType: true, IsEnumType: false } t && !TypeSizes.IsScalarValueType(t)) return local;
+                if (!definitions.TryGetValue(local, out var d)
+                    || d is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, NativeBitCast: 0, Operands: [_, LocalVariable copied] }
+                    || d.NativeRegisterCopySize is not (0 or 8))
+                    return null;
+                operand = copied;
+            }
+            return null;
+        }
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions.ToArray())
+        {
+            // cmp wS, #imm on the struct: the 4-byte field at offset 0
+            // (and the subs / adds / logical op of a 32-bit flag test - sub w8, w1, #1 - on the struct)
+            if ((instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckGreater
+                    or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual && instruction.NativeComparisonSize == 4
+                    || instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or or OpCode.Xor
+                    && instruction.NativeArithmeticSize == 4)
+                && instruction.Operands.Count == 3)
+            {
+                for (var slot = 1; slot <= 2; slot++)
+                {
+                    // the other side a constant or a scalar (cmp w21, w9 against an array length), never the struct again
+                    if (StructOf(instruction.Operands[slot]) is not { } value
+                        || instruction.Operands[3 - slot] is not (Immediate or LocalVariable)
+                        || instruction.Operands[3 - slot] is LocalVariable other && StructOf(other) != null
+                        || Lane(value.Type, 0, 4) is not { } lane) continue;
+                    instruction.SetOperand(slot, Read(lane.Field, value, lane.Storage));
+                    count++;
+                }
+                continue;
+            }
+            // (ulong)s >> 8*offset: the field ending the struct, zero-extended
+            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable converted, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, _, LocalVariable copyOrStruct] }
+                && StructOf(copyOrStruct) is { } structValue
+                && uses.TryGetValue(converted, out var convertedUses) && convertedUses.Count == 1
+                && convertedUses[0] is { OpCode: OpCode.ShiftRightUnsigned or OpCode.ShiftLeft, Operands: [LocalVariable shifted, LocalVariable shiftInput, Immediate { Value: > 0 and < 64 } amount] } shift
+                && ReferenceEquals(shiftInput, converted) && amount.Value % 8 == 0
+                && structValue.Type is { } type && Size(type) >= 8
+                // lsr #k: the field filling bytes k/8..7 of the register; lsl #k: the field filling bytes 0..(64-k)/8-1, whose
+                // upper bits the shift discards
+                && (shift.OpCode == OpCode.ShiftRightUnsigned ? Lane(type, amount.Value / 8, 8 - amount.Value / 8)
+                    : Lane(type, 0, (64 - amount.Value) / 8)) is { } top)
+            {
+                if (shift.OpCode == OpCode.ShiftLeft)
+                {
+                    instruction.SetOperand(2, top.Storage);
+                    instruction.SetOperand(3, Read(top.Field, structValue, top.Storage));
+                    count++;
+                    continue;
+                }
+                // the field as its unsigned storage, widened by conv.u8 (zero-extension, as the shift leaves it)
+                var unsigned = TypeSizes.UnboxedSize(top.Storage, 8) switch
+                {
+                    1 => method.AppContext.SystemTypes.SystemByteType,
+                    2 => method.AppContext.SystemTypes.SystemUInt16Type,
+                    4 => method.AppContext.SystemTypes.SystemUInt32Type,
+                    _ => null,
+                };
+                if (unsigned == null) continue;
+                instruction.SetOperand(2, unsigned);
+                instruction.SetOperand(3, Read(top.Field, structValue, top.Storage));
+                shift.OpCode = OpCode.Move;
+                shift.SetOperands(shifted, converted);
+                shift.NativeArithmeticSize = 0;
+                count++;
+            }
+
+            LocalVariable Read(FieldAnalysisContext field, LocalVariable owner, TypeAnalysisContext storage)
+            {
+                var name = "struct_lane_" + nextIndex;
+                var read = new LocalVariable(name, new Register(null, name), storage);
+                method.Locals.Add(read);
+                block.Instructions.Insert(block.Instructions.IndexOf(instruction),
+                    new Instruction(nextIndex++, OpCode.Move, read, new FieldReference(field, owner, (int)field.Offset)));
+                return read;
+            }
+        }
+        return count;
+    }
+
+    private static long Size(TypeAnalysisContext type) => TypeSizes.UnboxedSize(type, 8);
+
+    // the one field covering exactly bytes [offset, offset + width) of a packed small struct
+    private static (FieldAnalysisContext Field, TypeAnalysisContext Storage)? Lane(TypeAnalysisContext? type, long offset, long width)
+    {
+        if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
+            || type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) != null) return null;
+        var size = Size(type);
+        // (up to 16 bytes: an X0:X1 pair - a returned EvCallData {int, int, int} - keeps bytes 0..7 in the struct's own register;
+        // every lane asked for lies inside those 8 bytes)
+        if (size is <= 0 or > 16 || offset + width > 8 || PackedStructArgumentRecovery.Lanes(type, size) is not { } lanes) return null;
+        // nothing else may share those bytes (a union-like layout or a smaller field inside them)
+        var inside = lanes.Where(l => l.Offset < offset + width && l.Offset + TypeSizes.UnboxedSize(l.Storage, 8) > offset).ToList();
+        if (inside is not [var only] || only.Offset != offset || TypeSizes.UnboxedSize(only.Storage, 8) != width) return null;
+        return (only.Field, only.Storage);
+    }
+}

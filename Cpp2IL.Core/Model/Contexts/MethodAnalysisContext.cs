@@ -464,6 +464,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (foreach over a struct enumerator: Current read as null, the loop body folded away)
         if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this);
         TraceAnalysis("typed");
+        // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
+        PackedStructLaneRecovery.Run(this);
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this);
@@ -512,6 +514,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SsaSimplifier.Run(this);
 
         BitCastConstantRecovery.Run(this);
+        // (gap-calls r3) fmov s, w / fmov d, x of a computed integer: BitConverter reinterpretation, not a conversion
+        if (BitCastValueRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
         if (ClassInitFlagConstants.Run(this) > 0) SsaSimplifier.Run(this);
         // Folding a constant exposes more to propagate
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
