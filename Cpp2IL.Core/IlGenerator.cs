@@ -60,7 +60,9 @@ public static class IlGenerator
         var helpersType = appContext.InjectTypeIntoAllAssemblies(
             HelpersNamespace,
             HelpersTypeName,
-            null,
+            // (BDSP 2026-12-02) System.Object as the parent: with none, CoreCLR throws TypeLoadException in every method that calls the
+            // marker (2,248 in the game assembly) - the editor and a whole-assembly player load them, not only spliced bodies
+            appContext.SystemTypes.SystemObjectType,
             TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Abstract | TypeAttributes.Sealed);
 
         helpersType.InjectMethodToAllAssemblies(
