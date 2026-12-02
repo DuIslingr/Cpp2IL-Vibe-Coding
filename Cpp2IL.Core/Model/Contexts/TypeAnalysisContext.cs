@@ -97,7 +97,11 @@ public class TypeAnalysisContext : HasGenericParameters, ITypeInfoProvider, ISIL
         set => OverrideEnumUnderlyingType = value;
     }
 
-    public TypeAnalysisContext? DefaultEnumUnderlyingType => Definition == null ? null : AppContext.ResolveIl2CppType(Definition.EnumUnderlyingType);
+    // (gap-calls r6) an enum nested in a generic type is used through a generic instance (no Definition of its own): its generic
+    // definition's underlying type (was null - PackedFieldConstantSplit.Size crashed on CameraFilePlayable's)
+    public TypeAnalysisContext? DefaultEnumUnderlyingType => Definition == null
+        ? this is GenericInstanceTypeAnalysisContext { GenericType: { } definition } && !ReferenceEquals(definition, this) ? definition.EnumUnderlyingType : null
+        : AppContext.ResolveIl2CppType(Definition.EnumUnderlyingType);
 
     private List<TypeAnalysisContext>? _interfaceContexts;
     public List<TypeAnalysisContext> InterfaceContexts
