@@ -34,7 +34,6 @@ internal sealed class TryRegionLayout
         var layout = new TryRegionLayout();
         if (context.NativeTryRegions is not { Count: > 0 } regions) return layout;
         var cfg = context.ControlFlowGraph!;
-        var taken = new HashSet<Block>();
         foreach (var region in regions)
         {
             var item = new Item { Region = region };
@@ -45,8 +44,28 @@ internal sealed class TryRegionLayout
                     if (NativeTryRegions.IsMarker(instruction, NativeTryRegions.TryMarker) && NativeTryRegions.MarkerId(instruction) == region.Id)
                     {
                         item.Entry = block; item.TryCall = instruction;
-                        item.TryJump = block.Instructions.Skip(i + 1).FirstOrDefault(x => x.OpCode != OpCode.Nop)
+                        // (2026-12-02) the branch on the marker's flag. Out-of-SSA copies for the entry's successors may sit
+                        // between, and the marker call may end its block (calls end blocks; not every pair is merged back):
+                        // the copies run before the try either way, on the normal and the exceptional edge alike
+                        var flag = instruction.Destination;
+                        var holder = block;
+                        var rest = block.Instructions.Skip(i + 1).Where(x => x.OpCode != OpCode.Nop).ToList();
+                        while (rest.All(x => x.OpCode == OpCode.Move) && holder.Successors is [var next]
+                               && next.Predecessors is [var only] && ReferenceEquals(only, holder) && !ReferenceEquals(next, cfg.ExitBlock))
+                        {
+                            holder = next;
+                            rest.AddRange(next.Instructions.Where(x => x.OpCode != OpCode.Nop));
+                            if (rest.Any(x => x.OpCode != OpCode.Move)) break;
+                        }
+                        var jumpAt = rest.FindIndex(x => x.OpCode == OpCode.ConditionalJump);
+                        item.TryJump = rest.FirstOrDefault()
                             ?? throw new DecompilerException("Native exception handlers: try marker without its branch");
+                        if (jumpAt >= 0 && (jumpAt == 0 || flag != null && Equals(rest[jumpAt].Operands[^1], flag)
+                            && rest.Take(jumpAt).All(x => x.OpCode == OpCode.Move && x.Operands.All(o => o is not Instruction))))
+                        {
+                            item.TryJump = rest[jumpAt];
+                            item.Entry = holder;
+                        }
                     }
                     if (NativeTryRegions.IsMarker(instruction, NativeTryRegions.CaughtMarker) && NativeTryRegions.MarkerId(instruction) == region.Id)
                     { item.Handler = block; item.CaughtCall = instruction; }
@@ -54,32 +73,69 @@ internal sealed class TryRegionLayout
             if (item.Entry == null || item.Handler == null || item.TryJump.OpCode != OpCode.ConditionalJump
                 || !ReferenceEquals(item.Entry.Instructions.Last(), item.TryJump))
                 throw new DecompilerException($"Native exception handlers: markers of span 0x{region.Start:X} lost");
-            // the handler: exactly [caught, jump CONT], reached only from the try marker
+            // (2026-12-02) when the pads rebuild handler state first (NativeTryRegions.Pad.Restore), the handler path is a chain
+            // [fix-ups] -> [caught, jump CONT]: one handler block again, the caught value stored first (the fix-ups never touch it)
+            if (region.HandlerEntry != region.Catch) MergeHandlerChain(cfg, item, region);
+            // the handler: [caught, (fix-ups), jump CONT], reached only from the try marker
             var real = item.Handler.Instructions.Where(x => x.OpCode != OpCode.Nop).ToArray();
-            if (real.Length != 2 || !ReferenceEquals(real[0], item.CaughtCall) || real[1].OpCode != OpCode.Jump
+            if (real.Length < 2 || !ReferenceEquals(real[0], item.CaughtCall) || real[^1].OpCode != OpCode.Jump
+                || real[1..^1].Any(x => !IsPlain(x) || x.Operands.Contains(item.CaughtCall.Operands.ElementAtOrDefault(1)))
+                || real.Length > 2 && region.HandlerEntry == region.Catch
                 || item.Handler.Predecessors.Any(p => !ReferenceEquals(p, item.Entry)) || item.CaughtCall.Operands.Count < 2
                 || item.CaughtCall.Operands[1] is not LocalVariable)
                 throw new DecompilerException($"Native exception handlers: handler of span 0x{region.Start:X} reshaped by analysis");
+            layout.Items.Add(item);
+        }
+        // (2026-12-02) nested regions: an item's ancestors (its try and handler lie inside each one's try)
+        var byId = layout.Items.ToDictionary(i => i.Region.Id);
+        IEnumerable<Item> Ancestors(Item item)
+        {
+            for (var p = item.Region.Parent; p >= 0; p = byId[p].Region.Parent) yield return byId[p];
+        }
+        // the deepest first: splitting a block at an inner boundary leaves both halves inside the enclosing region
+        foreach (var item in layout.Items.OrderByDescending(i => Ancestors(i).Count()))
+        {
+            var region = item.Region;
+            // the markers and handlers of this region and the ones it is nested in are never part of its try
+            var foreign = Ancestors(item).Append(item).SelectMany(i => new[] { i.Entry, i.Handler }).ToHashSet();
             // the try's blocks: every native instruction inside the span (none outside it)
             foreach (var block in cfg.Blocks.ToList())
             {
-                if (ReferenceEquals(block, item.Entry) || ReferenceEquals(block, item.Handler)) continue;
+                if (foreign.Contains(block)) continue;
                 var native = block.Instructions.Where(x => x.NativeAddress != 0).ToArray();
                 if (native.Length == 0) continue;
-                var inside = native.Count(x => x.NativeAddress >= region.Start && x.NativeAddress < region.End);
+                var inside = native.Count(x => region.Contains(x.NativeAddress));
                 if (inside == 0) continue;
                 if (inside != native.Length)
                 {
                     // the span ends inside this block: split there (the analysis is over, the CFG is only laid out now).
                     // Anything else (a block entering the span midway, interleaved addresses) is refused.
-                    var cut = block.Instructions.FindIndex(x => x.NativeAddress != 0 && x.NativeAddress >= region.End);
-                    if (cut <= 0 || block.Instructions.Take(cut).Any(x => x.NativeAddress != 0 && x.NativeAddress < region.Start)
-                        || block.Instructions.Skip(cut).Any(x => x.NativeAddress != 0 && x.NativeAddress >= region.Start && x.NativeAddress < region.End))
+                    var cut = block.Instructions.FindIndex(x => x.NativeAddress != 0 && !region.Contains(x.NativeAddress));
+                    if (cut <= 0 || block.Instructions.Take(cut).Any(x => x.NativeAddress != 0 && !region.Contains(x.NativeAddress))
+                        || block.Instructions.Skip(cut).Any(x => x.NativeAddress != 0 && region.Contains(x.NativeAddress)))
                         throw new DecompilerException($"Native exception handlers: a block straddles span 0x{region.Start:X}-0x{region.End:X}");
                     Split(cfg, block, cut);
                 }
-                if (!taken.Add(block)) throw new DecompilerException("Native exception handlers: block in two spans");
                 item.Blocks.Add(block);
+            }
+            // the marker blocks and handlers of the regions nested inside (the markers carry no native address)
+            foreach (var inner in layout.Items.Where(i => Ancestors(i).Contains(item)))
+                foreach (var block in new[] { inner.Entry, inner.Handler })
+                    if (!item.Blocks.Contains(block)) item.Blocks.Add(block);
+            // (2026-12-02) blocks the analysis made that hold no native instruction (an edge's phi copies: `X22 = isinst result`
+            // on the cast arm) belong to the try when only its blocks reach them and they lead back into it: they run between
+            // two of its instructions (one that only leads out stays outside, as before: the try's exit)
+            for (var grown = true; grown;)
+            {
+                grown = false;
+                foreach (var block in cfg.Blocks)
+                    if (!item.Blocks.Contains(block) && !foreign.Contains(block) && !layout.IsHandler(block)
+                        && block != cfg.EntryBlock && block != cfg.ExitBlock && block.Instructions.Count > 0
+                        && block.Instructions.All(x => x.NativeAddress == 0) && block.Predecessors.Count > 0
+                        && block.Predecessors.All(p => item.Blocks.Contains(p)) && block.Successors.Any(item.Blocks.Contains))
+                    {
+                        item.Blocks.Add(block); grown = true;
+                    }
             }
             var entryBlock = item.Entry.Successors.FirstOrDefault(s => !ReferenceEquals(s, item.Handler));
             if (entryBlock == null || !item.Blocks.Contains(entryBlock))
@@ -89,13 +145,130 @@ internal sealed class TryRegionLayout
             foreach (var block in item.Blocks)
                 foreach (var predecessor in block.Predecessors)
                     if (!members.Contains(predecessor) && !(ReferenceEquals(predecessor, item.Entry) && ReferenceEquals(block, entryBlock)))
-                        throw new DecompilerException($"Native exception handlers: span 0x{region.Start:X} entered past its start");
+                        throw new DecompilerException($"Native exception handlers: span 0x{region.Start:X} entered past its start (block {block.ID}@{Native(block)} from {predecessor.ID}@{Native(predecessor)})");
             item.Blocks.Remove(entryBlock);
             item.Blocks.Insert(0, entryBlock);
-            layout.Items.Add(item);
         }
+        // regions are nested or disjoint: an inner try's blocks, marker block and handler all inside its parent's try, and a
+        // block shared by two regions only when one encloses the other
+        foreach (var item in layout.Items)
+        {
+            if (item.Region.Parent >= 0)
+            {
+                var parent = byId[item.Region.Parent].Blocks.ToHashSet();
+                if (!item.Blocks.All(parent.Contains) || !parent.Contains(item.Entry) || !parent.Contains(item.Handler))
+                    throw new DecompilerException($"Native exception handlers: span 0x{item.Region.Start:X} not inside its enclosing try");
+            }
+            foreach (var other in layout.Items)
+                if (!ReferenceEquals(item, other) && item.Blocks.Intersect(other.Blocks).Any()
+                    && !Ancestors(item).Contains(other) && !Ancestors(other).Contains(item))
+                    throw new DecompilerException("Native exception handlers: block in two spans");
+        }
+        layout._byId = byId;
         return layout;
     }
+
+    Dictionary<int, Item> _byId = [];
+
+    public int Depth(Item item)
+    {
+        var depth = 0;
+        for (var p = item.Region.Parent; p >= 0; p = _byId[p].Region.Parent) depth++;
+        return depth;
+    }
+
+    // (2026-12-02) The emission order with nesting: blocks in CFG order, a try's blocks together (its entry block first) when
+    // its first block comes up, a nested try's handler right after that try (inside the enclosing try), the outermost
+    // handlers after everything.
+    public enum StepKind { Block, Open, Close, Handler }
+
+    public List<(StepKind Kind, Block? Block, Item? Item)> Order(ISILControlFlowGraph cfg)
+    {
+        var steps = new List<(StepKind, Block?, Item?)>();
+        var emitted = new HashSet<Block>();
+        // the child of `scope` (null: top level) whose try holds `block`, if any
+        Item? ChildOf(Item? scope, Block block)
+        {
+            var holders = Items.Where(i => i.Blocks.Contains(block)).ToList();
+            return holders.FirstOrDefault(i => i.Region.Parent == (scope?.Region.Id ?? -1)
+                                               && (scope == null || scope.Blocks.Contains(block)));
+        }
+        void Scope(Item? scope, IEnumerable<Block> blocks)
+        {
+            foreach (var block in blocks)
+            {
+                if (emitted.Contains(block) || IsHandler(block)) continue;
+                if (ChildOf(scope, block) is { } child)
+                {
+                    steps.Add((StepKind.Open, null, child));
+                    Scope(child, child.Blocks.Take(1).Concat(cfg.Blocks.Where(b => !ReferenceEquals(b, child.Blocks[0]) && child.Blocks.Contains(b))));
+                    steps.Add((StepKind.Close, null, child));
+                    if (scope != null)
+                    {
+                        steps.Add((StepKind.Handler, null, child));
+                        steps.Add((StepKind.Block, child.Handler, child));
+                        emitted.Add(child.Handler);
+                    }
+                    continue;
+                }
+                steps.Add((StepKind.Block, block, null));
+                emitted.Add(block);
+            }
+        }
+        Scope(null, cfg.Blocks);
+        foreach (var item in Items.Where(i => i.Region.Parent < 0))
+        {
+            steps.Add((StepKind.Handler, null, item));
+            steps.Add((StepKind.Block, item.Handler, item));
+        }
+        return steps;
+    }
+
+    // straight-line work that may sit on a handler path: no call, branch or return
+    static bool IsPlain(Instruction x) => x.OpCode is not (OpCode.Call or OpCode.CallVoid or OpCode.Jump or OpCode.ConditionalJump
+        or OpCode.IndirectJump or OpCode.Return or OpCode.Throw) && !NativeTryRegions.IsMarker(x, NativeTryRegions.TryMarker);
+
+    // the chain from the try marker's exceptional successor to the caught block: blocks of plain work, each entered only from the
+    // previous one. Merged into its first block; the caught marker moves to the front (it only stores the exception object, which
+    // the fix-ups neither read nor write - checked by the caller)
+    static void MergeHandlerChain(ISILControlFlowGraph cfg, Item item, NativeTryRegions.Region region)
+    {
+        if (item.TryJump.Operands.ElementAtOrDefault(0) is not Instruction target
+            || item.Entry.Successors.FirstOrDefault(b => b.Instructions.Contains(target)) is not { } head)
+            throw new DecompilerException($"Native exception handlers: handler path of span 0x{region.Start:X} not found");
+        var chain = new List<Block> { head };
+        while (!ReferenceEquals(chain[^1], item.Handler))
+        {
+            var block = chain[^1];
+            if (block.Successors is not [var next] || next.Predecessors.Count != 1 || chain.Contains(next)
+                || block.Instructions.Take(block.Instructions.Count - 1).Any(x => !IsPlain(x) && x.OpCode != OpCode.Nop)
+                || block.Instructions.LastOrDefault() is { } last && !IsPlain(last) && last.OpCode is not (OpCode.Jump or OpCode.Nop))
+                throw new DecompilerException($"Native exception handlers: handler path of span 0x{region.Start:X} is not straight-line");
+            chain.Add(next);
+        }
+        if (head.Predecessors.Any(p => !ReferenceEquals(p, item.Entry)))
+            throw new DecompilerException($"Native exception handlers: handler path of span 0x{region.Start:X} entered elsewhere");
+        if (chain.Count > 1)
+        {
+            var merged = new List<Instruction>();
+            foreach (var block in chain)
+                merged.AddRange(ReferenceEquals(block, item.Handler) ? block.Instructions
+                    : block.Instructions.Where(x => x.OpCode != OpCode.Jump));
+            head.Instructions.Clear();
+            head.Instructions.AddRange(merged);
+            head.Successors = item.Handler.Successors;
+            foreach (var successor in head.Successors)
+                for (var j = 0; j < successor.Predecessors.Count; j++)
+                    if (chain.Contains(successor.Predecessors[j])) successor.Predecessors[j] = head;
+            foreach (var block in chain.Skip(1)) cfg.Blocks.Remove(block);
+            item.Handler = head;
+        }
+        head.Instructions.Remove(item.CaughtCall);
+        head.Instructions.Insert(0, item.CaughtCall);
+    }
+
+    static string Native(Block block)
+        => block.Instructions.Where(x => x.NativeAddress != 0).Select(x => x.NativeAddress).DefaultIfEmpty().Min().ToString("X");
 
     // block -> [head (falls through to the new tail), tail (the original successors)]
     private static void Split(ISILControlFlowGraph cfg, Block block, int cut)
@@ -147,7 +320,10 @@ internal sealed class TryRegionLayout
             else returnBlock = all.Add(CilOpCodes.Ret);
             return returnBlock;
         }
-        foreach (var item in Items)
+        // (2026-12-02) enclosing regions first: their exits become leave (and stubs) before an inner region's own pass turns its
+        // branches to those into leaves; the clauses inner first, as the EH table demands
+        var exits = new Dictionary<Item, CilInstruction>();
+        foreach (var item in Items.OrderBy(Depth))
         {
             int Start() => At(item.TryStart!);
             int End() => At(item.TryEndMarker!);
@@ -203,6 +379,11 @@ internal sealed class TryRegionLayout
             if (exit.OpCode.Code is not (CilCode.Br or CilCode.Br_S or CilCode.Leave or CilCode.Leave_S))
                 throw new DecompilerException("Native exception handlers: handler does not end in a jump");
             exit.OpCode = CilOpCodes.Leave;
+            exits[item] = exit;
+        }
+        foreach (var item in Items.OrderByDescending(Depth))
+        {
+            var exit = exits[item];
             // the handler-end label needs an instruction after it; at the end of the body one that cannot fall off the method
             // (the JIT rejects a trailing fall-through even when unreachable)
             CilInstruction handlerEnd;

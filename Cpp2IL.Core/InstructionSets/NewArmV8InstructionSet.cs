@@ -344,10 +344,6 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         var addresses = new List<ulong>();
         var internalAddresses = insns.Select(instruction => instruction.Address).ToHashSet();
 
-        // (BDSP 2026-11-30) native try/catch: pads rewritten, span entries marked - NativeTryRegions
-        var tryPlan = Cpp2IL.Core.Analysis.NativeTryRegions.Enabled
-            ? Cpp2IL.Core.Analysis.NativeTryRegions.Build(context, insns, NormalizeRegister) : null;
-        context.NativeTryRegions = tryPlan?.Regions;
         var markers = new HashSet<Instruction>();
         void EmitPlanned(List<Instruction> planned, ulong address)
         {
@@ -371,6 +367,13 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         if (readOnlyData != null)
             foreach(var table in Arm64JumpTableRecovery.RecognizeAll(insns,readOnlyData))
                 tables[table.LoadIndex]=table;
+
+        // (BDSP 2026-11-30) native try/catch: pads rewritten, span entries marked - NativeTryRegions (after the jump tables: a
+        // switch inside a protected region needs its targets for the region's control flow)
+        var tryPlan = Cpp2IL.Core.Analysis.NativeTryRegions.Enabled
+            ? Cpp2IL.Core.Analysis.NativeTryRegions.Build(context, insns, NormalizeRegister,
+                tables.Values.ToDictionary(t => t.BranchIndex, t => t.Targets)) : null;
+        context.NativeTryRegions = tryPlan?.Regions;
         for (var i = 0; i < insns.Count; i++)
         {
             if (tryPlan != null)
