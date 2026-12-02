@@ -807,6 +807,12 @@ public static class NativeTryRegions
                 if (n.Address >= start && n.Address < stop) continue;
                 if (NativeGraph.Target(n) is { } t && t >= start && t < stop) entries.Add(t);
             }
+            // (2026-12-02) and a resolved jump table's targets (br x10 into each switch case: one try per case's identical catch)
+            if (switches != null)
+                foreach (var (index, targets) in switches)
+                    if (insns[index].Address < start || insns[index].Address >= stop)
+                        foreach (var t in targets)
+                            if (t >= start && t < stop) entries.Add(t);
             if (Ins(start - 4) is { } before && NativeGraph.FallsThrough(before))
                 entries.Add(start);
             if (entries.Count > 1)
