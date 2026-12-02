@@ -48,6 +48,13 @@ public static class LateScalarTypeRecovery
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
         var instructions = graph.Instructions.ToArray();
+        // (BDSP fork) a box's result is an object reference: an untyped one compared against 0 (the inlined covariant array
+        // store's `if (boxed != null)` check) loaded the 0 as an int (compares O with I4)
+        var boxed = 0;
+        foreach (var box in instructions)
+            if (box is { OpCode: OpCode.Box, Operands: [LocalVariable { Type: null } boxResult, ..] }
+                && instructions.Count(i => ReferenceEquals(i.Destination, boxResult)) == 1)
+            { boxResult.Type = method.AppContext.SystemTypes.SystemObjectType; boxed++; }
         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LATE_SCALAR") == method.UnderlyingPointer.ToString("X"))
             foreach (var probe in instructions.Where(i => i.Destination is LocalVariable { Type: null }))
                 System.Console.Error.WriteLine($"late-scalar untyped: {probe} read={probe.NativeReadSize} write={probe.NativeWriteSize} arith={probe.NativeArithmeticSize}");
@@ -153,7 +160,7 @@ public static class LateScalarTypeRecovery
                 changes++;
             }
         }
-        return changes + RunMerged(method, instructions, definitions, Clobbered, StableAt);
+        return boxed + changes + RunMerged(method, instructions, definitions, Clobbered, StableAt);
     }
 
     // (BDSP fork) A value with SEVERAL definitions (a loop counter `n += cond`, a select `x = c ? len - 4 : 0`, a loaded
