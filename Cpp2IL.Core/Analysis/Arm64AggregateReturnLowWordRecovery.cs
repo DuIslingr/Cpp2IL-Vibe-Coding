@@ -31,8 +31,10 @@ public static class Arm64AggregateReturnLowWordRecovery
             // (BDSP fork 2026-12-02) a W arithmetic (`sub w8, w0, w1` of GetUgItem(id).Count - num) reads the same view
             var arithmetic = instruction is { NativeArithmeticSize: 4, NativeFloatingPointSize: 0,
                 OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor };
+            // (BDSP fork) a narrow mask (`and w8, w0, #0xffff` of GetAffixSealData(..).SealId) reads the first field of that width
+            var maskWidth = instruction is { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: 0xFF or 0xFFFF } mask] } ? (mask.Value == 0xFF ? 1 : 2) : 0;
             if (instruction.Operands.Count != 3
-                || !arithmetic && (instruction.NativeComparisonSize != 4 || instruction.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual
+                || maskWidth == 0 && !arithmetic && (instruction.NativeComparisonSize != 4 || instruction.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual
                     or OpCode.CheckLess or OpCode.CheckLessOrEqual
                     or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual))) continue;
             for (var index = 1; index <= 2; index++)
@@ -49,12 +51,24 @@ public static class Arm64AggregateReturnLowWordRecovery
                 if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false,
                         Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
                     || !ReferenceEquals(returned, root) || root.Register.Name != "X0"
-                    || target.Definition == null || target.UnderlyingPointer == 0
+                    || !HasMetadata(target) || target.UnderlyingPointer == 0
                     || origin.NativeDirectCallTarget != target.UnderlyingPointer
                     || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
                     || !ProveReturnAliases(method, target, aliases)
                     || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
                     || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) continue;
+                if (maskWidth != 0)
+                {
+                    if (index != 1 || offset != 0 || NestedFieldAccess.Find(type, root, 0, maskWidth, method) is not { Parent: null } narrow
+                        || narrow.Field.IsStatic || narrow.Field.Offset != 0 || narrow.Field.BackingData == null
+                        || (narrow.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(narrow.Field.DeclaringType, method.DeclaringType))
+                        || (narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType : narrow.Field.FieldType)?.FullName is not
+                            ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char")
+                        || TypeSizes.UnboxedSize(narrow.Field.FieldType, 8) != maskWidth) continue;
+                    instruction.SetOperand(index, narrow);
+                    changed++;
+                    continue;
+                }
                 var field = NestedFieldAccess.Find(type, root, offset, 4, method);
                 if (field == null || field.Parent != null
                     || !ProveField(field.Field, method, instruction, offset)) continue;
@@ -62,7 +76,104 @@ public static class Arm64AggregateReturnLowWordRecovery
                 changed++;
             }
         }
+        changed += RecoverMaskedNot(method, graph, definitions);
         changed += RecoverReferenceArguments(method, graph, definitions);
+        return changed;
+    }
+
+    // (BDSP fork 2026-12-02) `~ret & 0xFF` (mvn w8, w0; and w8, w8, #0xff - !Array.Find(..).IsNull inlined over PoffinData's
+    // first byte): a Not of a small aggregate return whose every use masks it to one narrow width reads the first field of
+    // that width
+    private static int RecoverMaskedNot(MethodAnalysisContext method, ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        var changed = 0;
+        foreach (var not in graph.Instructions.ToArray())
+        {
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LOWWORD") == method.UnderlyingPointer.ToString("X") && not.OpCode == OpCode.Not)
+            {
+                var resolved = not.Operands is [_, LocalVariable v] && TryResolveRegisterView(graph, definitions, not, v, out var r, out var o, out var off);
+                System.Console.Error.WriteLine($"lowword not {not} resolved={resolved}");
+                if (resolved && not.Operands[1] is LocalVariable v2 && TryResolveRegisterView(graph, definitions, not, v2, out var r2, out var o2, out var off2))
+                    System.Console.Error.WriteLine($"  root={r2} type={r2.Type} origin={o2} off={off2} target={(o2?.Operands.FirstOrDefault() as MethodAnalysisContext)?.GetType().Name} aliases="
+                        + (o2?.Operands.FirstOrDefault() is MethodAnalysisContext t && method.AppContext.MethodsByAddress.TryGetValue(t.UnderlyingPointer, out var al)
+                            ? string.Join(";", al.Select(a => a + "/" + a.ReturnType + "/" + HasMetadata(a))) + " prove=" + ProveReturnAliases(method, t, al) + " direct=" + (o2!.NativeDirectCallTarget == t.UnderlyingPointer) : "none"));
+            }
+            if (not is not { OpCode: OpCode.Not, Operands: [LocalVariable result, LocalVariable value] }
+                || !TryResolveRegisterView(graph, definitions, not, value, out var root, out var origin, out var offset) || offset != 0
+                || root.Type is not { IsValueType: true } type || TypeSizes.IsScalarValueType(type) || type.IsGenericInstance
+                || type.HasAnyGenericParameters() || type.Definition?.RawSizes == null || TypeSizes.UnboxedSize(type, 8) is <= 1 or > 16
+                || Arm64HfaLayout.Fields(type) != null) continue;
+            if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false, Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
+                || !ReferenceEquals(returned, root) || root.Register.Name != "X0" || !HasMetadata(target) || target.UnderlyingPointer == 0
+                || origin.NativeDirectCallTarget != target.UnderlyingPointer
+                || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
+                || !ProveReturnAliases(method, target, aliases) || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
+                || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) continue;
+            // every use masks it (directly, or through a 32-bit conversion; the mask an immediate or a local holding one)
+            long? MaskValue(IOperand operand)
+            {
+                for (var depth = 0; depth < 4; depth++)
+                {
+                    if (operand is Immediate immediate) return immediate.Value;
+                    if (operand is not LocalVariable holder || !definitions.TryGetValue(holder, out var def) || def == null) return null;
+                    operand = def switch
+                    {
+                        { OpCode: OpCode.Move, Operands: [_, var source] } => source,
+                        { OpCode: OpCode.NumericConvert, Operands: [_, _, _, var source] } => source,
+                        _ => null!,
+                    };
+                    if (operand == null) return null;
+                }
+                return null;
+            }
+            List<Instruction> UsesOf(LocalVariable local) => graph.Instructions
+                .Where(i => !ReferenceEquals(i, not) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, local))).ToList();
+            int WidthOf(Instruction use, LocalVariable value, int depth)
+            {
+                if (use is { OpCode: OpCode.And, Operands: [_, var a, var b] })
+                {
+                    var other = a is LocalVariable la && ReferenceEquals(la, value) ? b : b is LocalVariable lb && ReferenceEquals(lb, value) ? a : null;
+                    return other != null && MaskValue(other) is { } mask ? mask switch { 0xFF => 1, 0xFFFF => 2, _ => 0 } : 0;
+                }
+                if (depth < 3 && use is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable copy, LocalVariable copied] }
+                    && ReferenceEquals(copied, value) && definitions.TryGetValue(copy, out var copyDef) && copyDef != null)
+                {
+                    var next = UsesOf(copy).Select(u => WidthOf(u, copy, depth + 1)).Distinct().ToList();
+                    return next is [var single] ? single : 0;
+                }
+                // `0 | x` (a bitfield insert into a cleared register) is x
+                if (depth < 3 && use is { OpCode: OpCode.Or, Operands: [LocalVariable merged, var p, var q] }
+                    && (p is Immediate { Value: 0 } && q is LocalVariable lq && ReferenceEquals(lq, value)
+                        || q is Immediate { Value: 0 } && p is LocalVariable lp && ReferenceEquals(lp, value))
+                    && definitions.TryGetValue(merged, out var mergedDef) && mergedDef != null)
+                {
+                    var next = UsesOf(merged).Select(u => WidthOf(u, merged, depth + 1)).Distinct().ToList();
+                    return next is [var single] ? single : 0;
+                }
+                if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LOWWORD") == method.UnderlyingPointer.ToString("X"))
+                    System.Console.Error.WriteLine($"  use {use}");
+                if (depth < 3 && use is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable { Type.FullName: "System.UInt32" or "System.Int32" } converted, _, _, LocalVariable convertedFrom] }
+                    && ReferenceEquals(convertedFrom, value))
+                {
+                    var next = UsesOf(converted).Select(u => WidthOf(u, converted, depth + 1)).Distinct().ToList();
+                    return next is [var single] ? single : 0;
+                }
+                return 0;
+            }
+            var uses = UsesOf(result);
+            var widths = uses.Select(u => WidthOf(u, result, 0)).Distinct().ToList();
+            if (uses.Count == 0 || widths is not [var width and > 0]) continue;
+            if (NestedFieldAccess.Find(type, root, 0, width, method) is not { Parent: null } narrow
+                || narrow.Field.IsStatic || narrow.Field.Offset != 0 || narrow.Field.BackingData == null
+                || (narrow.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(narrow.Field.DeclaringType, method.DeclaringType))
+                || (narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType : narrow.Field.FieldType)?.FullName is not
+                    ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char" or "System.Boolean")
+                || TypeSizes.UnboxedSize(narrow.Field.FieldType, 8) != width) continue;
+            not.SetOperand(1, narrow);
+            if (result.Type == null || result.Type.IsValueType && !TypeSizes.IsScalarValueType(result.Type))
+                result.Type = method.AppContext.SystemTypes.SystemInt32Type;
+            changed++;
+        }
         return changed;
     }
 
@@ -95,7 +206,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                 if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false,
                         Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
                     || !ReferenceEquals(returned, root) || root.Register.Name != "X0"
-                    || target.Definition == null || target.UnderlyingPointer == 0
+                    || !HasMetadata(target) || target.UnderlyingPointer == 0
                     || origin.NativeDirectCallTarget != target.UnderlyingPointer
                     || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
                     || !ProveReturnAliases(method, target, aliases)
@@ -186,12 +297,21 @@ public static class Arm64AggregateReturnLowWordRecovery
         if (resolver == null || aliases.Count == 0 || !aliases.Any(a => ReferenceEquals(a, target))
             || target.UnderlyingPointer == 0 || target.ReturnType.Definition == null
             || target.ReturnType.HasAnyGenericParameters()) return false;
-        return aliases.All(alias => alias.Definition != null && !alias.IsVoid
+        // (BDSP fork 2026-12-02) a generic instance (Array.Find<PoffinData>) is registered at its code's address beside the
+        // open definition (Find<T> returning !!0): the definition of a concrete alias proves nothing either way - skip it
+        static MethodAnalysisContext Base(MethodAnalysisContext m) => m is ConcreteGenericMethodAnalysisContext c ? c.BaseMethodContext : m;
+        var concrete = aliases.Where(alias => !(alias.ReturnType.HasAnyGenericParameters()
+            && aliases.Any(other => !ReferenceEquals(other, alias) && ReferenceEquals(Base(other), Base(alias)) && !other.ReturnType.HasAnyGenericParameters()))).ToList();
+        return concrete.All(alias => HasMetadata(alias) && !alias.IsVoid
             && alias.UnderlyingPointer == target.UnderlyingPointer
             && TrivialConstructorRecovery.SameType(alias.ReturnType, target.ReturnType)
             && !resolver.ReturnsViaHiddenBuffer(alias)
             && resolver.ReturnRegister(alias).Name == "X0");
     }
+
+    // metadata behind a method: its own, or a generic instance's definition
+    private static bool HasMetadata(MethodAnalysisContext method)
+        => method.Definition != null || method is ConcreteGenericMethodAnalysisContext { BaseMethodContext.Definition: not null };
 
     internal static bool ProveField(FieldAnalysisContext field, MethodAnalysisContext caller, Instruction compare, int offset = 0)
     {
