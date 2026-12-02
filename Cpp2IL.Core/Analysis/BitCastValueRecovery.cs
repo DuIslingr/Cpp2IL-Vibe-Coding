@@ -27,6 +27,17 @@ public static class BitCastValueRecovery
         foreach (var move in block.Instructions.ToArray())
         {
             if (move is not { OpCode: OpCode.Move, NativeBitCast: 4 or 8, Operands: [LocalVariable target, LocalVariable source] }) continue;
+            // a source that already holds the floating value (ldr w8, [x0, #0x10] of a float field; fmov s0, w8): the bits ARE the value
+            if (move.NativeBitCast == 4 && source.Type == types.SystemSingleType || move.NativeBitCast == 8 && source.Type == types.SystemDoubleType)
+            {
+                move.NativeBitCast = 0;
+                continue;
+            }
+            // only an integer source is reinterpreted (an untyped one counts as the integer register it is natively)
+            if (source.Type != null && !(source.Type.IsEnumType || source.Type.FullName is "System.Int32" or "System.UInt32" or "System.Int64"
+                    or "System.UInt64" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte" or "System.IntPtr" or "System.UIntPtr"
+                    or "System.Boolean" or "System.Char"))
+                continue;
             var at = block.Instructions.IndexOf(move);
             LocalVariable Temp(string kind, TypeAnalysisContext type)
             {
