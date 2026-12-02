@@ -130,6 +130,7 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
             AssembliesByName[assemblyDefinition.AssemblyName.Name] = aac;
             AssembliesByImageDefinition[assemblyDefinition.Image] = aac;
         }
+        Cpp2IL.Core.Utils.StageClock.Mark("model: assemblies, types, methods");
 
         SystemTypes = new(this);
 
@@ -140,6 +141,7 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
                 .Concat(Binary.AllCustomAttributeGenerators)
                 .OrderBy(a => a)
         ];
+        Cpp2IL.Core.Utils.StageClock.Mark("model: system types, function starts");
 
         PopulateMethodsByAddressTable();
 
@@ -170,11 +172,13 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
                 if (!aliases.Contains(m)) aliases.Add(m);
             }
         });
+        Cpp2IL.Core.Utils.StageClock.Mark("model: raw bytes + address table");
 
         Logger.VerboseNewline("\tProcessing internal calls...");
         RegisterInternalCallTargets(allMethods);
 
         RegisterPInvokeTargets(allMethods);
+        Cpp2IL.Core.Utils.StageClock.Mark("model: internal calls, p/invoke");
         DumpMethodsAtForDebug("after pinvoke");
 
         Logger.VerboseNewline("\tProcessing concrete generic methods...");
@@ -212,6 +216,7 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
 #endif
         }
         DumpMethodsAtForDebug("final");
+        Cpp2IL.Core.Utils.StageClock.Mark("model: concrete generic methods");
     }
 
     // ICalls are implemented as a stub that tail-jumps into the runtime (e.g. Math.Ceiling => the c runtime's

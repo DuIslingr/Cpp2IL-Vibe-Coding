@@ -79,24 +79,39 @@ public static class DeadCodeEliminator
     // memory/field reads, division, allocation and unknown operands remain roots.
     private static void RemoveUnobservableCycles(ISILControlFlowGraph cfg)
     {
-        var producers = new Dictionary<LocalVariable, List<Instruction>>();
+        // (BDSP 2026-12-02) a local's producers as one instruction or (rarely, after SSA) a list, and the used locals through a
+        // reused buffer: the same marking with far fewer allocations (dead-code elimination ran ~10 times per method and was
+        // ~10% of the generator's allocations)
+        var producers = new Dictionary<LocalVariable, object>();
         var instructions = cfg.Instructions;
         foreach (var instruction in instructions)
             if (instruction.Destination is LocalVariable local)
             {
-                if (!producers.TryGetValue(local, out var definitions)) producers[local] = definitions = [];
-                definitions.Add(instruction);
+                if (!producers.TryGetValue(local, out var definitions)) producers[local] = instruction;
+                else if (definitions is List<Instruction> list) list.Add(instruction);
+                else producers[local] = new List<Instruction> { (Instruction)definitions, instruction };
             }
         // Instruction deliberately uses object identity, not structural equality.
         var live = new HashSet<Instruction>();
         var pending = new Queue<Instruction>();
         foreach (var instruction in instructions)
             if (!IsCyclePure(instruction) && live.Add(instruction)) pending.Enqueue(instruction);
+        var used = UsedBuffer;
         while (pending.Count > 0)
-            foreach (var local in UsedLocals(pending.Dequeue()))
+        {
+            used.Clear();
+            CollectUsedLocals(pending.Dequeue(), used);
+            foreach (var local in used)
                 if (producers.TryGetValue(local, out var definitions))
-                    foreach (var definition in definitions)
-                        if (live.Add(definition)) pending.Enqueue(definition);
+                {
+                    if (definitions is List<Instruction> list)
+                    {
+                        foreach (var definition in list)
+                            if (live.Add(definition)) pending.Enqueue(definition);
+                    }
+                    else if (live.Add((Instruction)definitions)) pending.Enqueue((Instruction)definitions);
+                }
+        }
         foreach (var instruction in instructions)
             if (IsCyclePure(instruction) && !live.Contains(instruction))
             {
@@ -118,10 +133,15 @@ public static class DeadCodeEliminator
     {
         var counts = new Dictionary<LocalVariable, int>();
 
+        var buffer = UsedBuffer;
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
-                foreach (var used in UsedLocals(instruction))
+            {
+                buffer.Clear();
+                CollectUsedLocals(instruction, buffer);
+                foreach (var used in buffer)
                     counts[used] = counts.TryGetValue(used, out var c) ? c + 1 : 1;
+            }
 
         return counts;
     }
@@ -178,6 +198,55 @@ public static class DeadCodeEliminator
                     break;
                 case ConstantTable { Index: LocalVariable tableIndex }:
                     yield return tableIndex;
+                    break;
+            }
+        }
+    }
+
+    [System.ThreadStatic] private static List<LocalVariable>? _usedBuffer;
+    private static List<LocalVariable> UsedBuffer => _usedBuffer ??= new List<LocalVariable>(8);
+
+    /// <summary>UsedLocals(instruction), in the same order, into a list (no iterator per instruction).</summary>
+    private static void CollectUsedLocals(Instruction instruction, List<LocalVariable> into)
+    {
+        var destination = instruction.Destination as LocalVariable;
+        foreach (var operand in instruction.Operands)
+        {
+            switch (operand)
+            {
+                case LocalVariable local when !ReferenceEquals(local, destination):
+                    into.Add(local);
+                    break;
+                case MemoryOperand memory:
+                    if (memory.Base is LocalVariable baseLocal) into.Add(baseLocal);
+                    if (memory.Index is LocalVariable indexLocal) into.Add(indexLocal);
+                    break;
+                case FieldReference { RequiresReceiver: true, Local: { } fieldLocal }:
+                    into.Add(fieldLocal);
+                    break;
+                case AddressOf { Target: LocalVariable addressed }:
+                    into.Add(addressed);
+                    break;
+                case AddressOf { Target: FieldReference fieldAddress } when fieldAddress.RequiresReceiver:
+                    into.Add(fieldAddress.Local);
+                    break;
+                case AddressOf { Target: ArrayAccess addressedElement }:
+                    into.Add(addressedElement.Array);
+                    if (addressedElement.Index is LocalVariable addressedIndex) into.Add(addressedIndex);
+                    break;
+                case ArrayAccess access:
+                    into.Add(access.Array);
+                    if (access.Index is LocalVariable accessIndex) into.Add(accessIndex);
+                    break;
+                case ArrayLength { Array: { } lengthArray }:
+                    into.Add(lengthArray);
+                    break;
+                case PointerAccess pointerAccess:
+                    into.Add(pointerAccess.Base);
+                    if (pointerAccess.Index is LocalVariable pointerIndex) into.Add(pointerIndex);
+                    break;
+                case ConstantTable { Index: LocalVariable tableIndex }:
+                    into.Add(tableIndex);
                     break;
             }
         }

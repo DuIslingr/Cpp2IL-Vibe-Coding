@@ -664,12 +664,14 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         var insns=provenLength>0?Disassembler.Disassemble(context.AppContext.Binary.GetRawBinaryContent()
             .Slice(checked((int)context.AppContext.Binary.MapVirtualAddressToRaw(pointer)),provenLength),
             pointer,new(true,true,false)).ToList():NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(context.AppContext,pointer).ToList();
+        Cpp2IL.Core.Analysis.AnalysisProfiler.Here();
 
         if (adrpOffsets == null) // initializers for ThreadStatic fields only run on the first thread
             adrpOffsets = new();
         else
             adrpOffsets.Clear();
         FindAllocaArrays(insns);
+        Cpp2IL.Core.Analysis.AnalysisProfiler.Here();
 
         var instructions = new List<Instruction>();
         var addresses = new List<ulong>();
@@ -707,8 +709,19 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             ? Cpp2IL.Core.Analysis.NativeTryRegions.Build(context, insns, NormalizeRegister,
                 tables.Values.ToDictionary(t => t.BranchIndex, t => t.Targets)) : null;
         context.NativeTryRegions = tryPlan?.Regions;
+        // (gap-typetail) ADRP page registers known at each block's entry (dataflow, not layout order)
+        var flowKeys = context.AppContext.GetOrCreateKeyFunctionAddresses();
+        var raisesForFlow = new HashSet<ulong> { flowKeys.il2cpp_raise_exception, flowKeys.il2cpp_vm_exception_raise, flowKeys.il2cpp_codegen_raise_exception };
+        raisesForFlow.Remove(0);
+        var pageEntries = Arm64PageRegisterFlow.EntryStates(insns, tables.Values.Select(t => t.Targets), raisesForFlow, NormalizeRegister);
+        Cpp2IL.Core.Analysis.AnalysisProfiler.Here();
         for (var i = 0; i < insns.Count; i++)
         {
+            if (pageEntries.TryGetValue(insns[i].Address, out var pageEntry))
+            {
+                adrpOffsets.Clear();
+                foreach (var (register, page) in pageEntry) adrpOffsets[register] = page;
+            }
             if (tryPlan != null)
             {
                 if (tryPlan.Prefix.TryGetValue(insns[i].Address, out var prefix)) EmitPlanned(prefix, insns[i].Address);
@@ -747,6 +760,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             i = table.BranchIndex;
         }
 
+        Cpp2IL.Core.Analysis.AnalysisProfiler.Here();
         // Add return if the function doesn't end with one already
         if (instructions.Count > 0 && instructions[^1].OpCode != OpCode.Return)
         {
@@ -758,7 +772,8 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 instructions.Add(new Instruction(index, OpCode.Return, CallingConventions.ReturnRegister(context)));
         }
 
-        // fix branches
+        // fix branches ((BDSP 2026-12-02) the first index of each address from one map, not a scan per jump: the same index)
+        Dictionary<ulong, int>? firstIndex = null;
         for (var i = 0; i < instructions.Count; i++)
         {
             var instruction = instructions[i];
@@ -767,7 +782,12 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 continue;
 
             var targetAddress = ((Immediate)instruction.Operands[0]).UnsignedValue;
-            var targetIndex = addresses.FindIndex(addr => addr == targetAddress);
+            if (firstIndex == null)
+            {
+                firstIndex = new Dictionary<ulong, int>(addresses.Count);
+                for (var k = 0; k < addresses.Count; k++) firstIndex.TryAdd(addresses[k], k);
+            }
+            var targetIndex = firstIndex.TryGetValue(targetAddress, out var found) ? found : -1;
 
             if (targetIndex == -1)
             {
@@ -2045,11 +2065,9 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 break;
         }
 
-        // any register write invalidates a tracked ADRP page address (ADRP itself just set one)
-        if (instruction.Mnemonic != Arm64Mnemonic.ADRP && instruction.Op0Kind == Arm64OperandKind.Register)
-            adrpOffsets!.Remove(NormalizeRegister(instruction.Op0Reg));
-        if (instruction.MemIndexMode != Arm64MemoryIndexMode.Offset && instruction.MemBase != Arm64Register.INVALID)
-            adrpOffsets!.Remove(NormalizeRegister(instruction.MemBase));
+        // any register write invalidates a tracked ADRP page address (ADRP itself just set one); (gap-typetail) also a load
+        // pair's second register and the registers a call clobbers
+        Arm64PageRegisterFlow.Invalidate(instruction, adrpOffsets!, NormalizeRegister);
     }
 
     private IOperand ConvertOperand(Arm64Instruction instruction, int operand)
