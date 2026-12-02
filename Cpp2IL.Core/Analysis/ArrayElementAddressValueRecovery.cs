@@ -47,8 +47,92 @@ public static class ArrayElementAddressValueRecovery
             add.NativeArithmeticSize = 0;
             changed++;
         }
+        changed += RunSelected(method, graph);
         if (changed > 0) DeadCodeEliminator.Run(method);
         return changed;
+    }
+
+    // (BDSP fork) An element address SELECTED on several paths (an unrolled `for (i < 4) if (a[i] == 0) { a[i] = v; return; }`
+    // keeps `p = a + 0x20 / a + 0x24 / ...` and stores through [p] once): a local whose every definition is `array + constant`
+    // of one struct/scalar array (the same element type, a whole element each) and whose every use is a whole-element load
+    // or store through it is `ref T`, each definition &array[k].
+    private static int RunSelected(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var writes = graph.Instructions.Where(i => i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        // element address candidates: `p = array + constant` of a value-type array defined once (or a parameter)
+        var candidates = new Dictionary<Instruction, (ArrayAccess Target, TypeAnalysisContext Element)>();
+        foreach (var def in graph.Instructions)
+        {
+            if (def is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable { Type: null }, LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Immediate { Value: >= 32 } offset] }
+                || !arrayType.ElementType.IsValueType || arrayType.ElementType.HasAnyGenericParameters()
+                || (writes.TryGetValue(array, out var arrayWrites) ? arrayWrites.Count != 1 : !method.ParameterLocals.Contains(array))) continue;
+            var size = TypeSizes.UnboxedSize(arrayType.ElementType, 8);
+            if (size <= 0 || (offset.Value - 32) % size != 0 || (offset.Value - 32) / size > int.MaxValue) continue;
+            candidates[def] = (new ArrayAccess(array, new Immediate((offset.Value - 32) / size)), arrayType.ElementType);
+        }
+        if (candidates.Count == 0) return 0;
+        static bool IsCopy(Instruction d) => d is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable] };
+        // members: untyped locals every definition of which is a candidate or a copy of a member; sets connected by copies
+        var members = new HashSet<LocalVariable>(writes.Where(p => p.Key.Type == null && !method.ParameterLocals.Contains(p.Key)
+            && p.Value.All(candidates.ContainsKey)).Select(p => p.Key));
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var (local, list) in writes)
+                if (local.Type == null && !members.Contains(local) && !method.ParameterLocals.Contains(local)
+                    && list.All(d => candidates.ContainsKey(d) || IsCopy(d) && members.Contains((LocalVariable)d.Operands[1])))
+                { members.Add(local); grew = true; }
+        }
+        var parent = members.ToDictionary(m => m, m => m);
+        LocalVariable Find(LocalVariable x) { while (!ReferenceEquals(parent[x], x)) x = parent[x] = parent[parent[x]]; return x; }
+        foreach (var local in members)
+            foreach (var d in writes[local].Where(IsCopy)) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
+        var changed = 0;
+        foreach (var set in members.GroupBy(Find))
+        {
+            var setMembers = set.ToHashSet();
+            var adds = candidates.Where(c => setMembers.Contains((LocalVariable)c.Key.Destination!)).ToList();
+            if (adds.Count == 0) continue;
+            var element = adds[0].Value.Element;
+            if (adds.Any(a => !TrivialConstructorRecovery.SameType(a.Value.Element, element))) continue;
+            var width = TypeSizes.UnboxedSize(element, 8);
+            if (!graph.Instructions.All(i => UseAllowed(i, setMembers, width))) continue;
+            foreach (var (add, (target, _)) in adds)
+            {
+                add.OpCode = OpCode.Move;
+                add.SetOperands(add.Destination!, new AddressOf(target));
+                add.NativeArithmeticSize = 0;
+            }
+            var byref = new ByRefTypeAnalysisContext(element);
+            foreach (var member in setMembers) member.Type = byref;
+            changed++;
+        }
+        return changed;
+    }
+
+    private static bool UseAllowed(Instruction instruction, HashSet<LocalVariable> set, long width)
+    {
+        for (var slot = 0; slot < instruction.Operands.Count; slot++)
+        {
+            var operand = instruction.Operands[slot];
+            bool Mentions(IOperand? o) => o is LocalVariable l && set.Contains(l)
+                || o is MemoryOperand m && (Mentions(m.Base) || Mentions(m.Index))
+                || o is FieldReference f && (set.Contains(f.Local) || Mentions(f.Parent))
+                || o is AddressOf a && Mentions(a.Target) || o is ArrayAccess aa && (set.Contains(aa.Array) || Mentions(aa.Index))
+                || o is PointerAccess p && (set.Contains(p.Base) || Mentions(p.Index));
+            if (!Mentions(operand)) continue;
+            // a member's own definition (a candidate add or a copy of a member)
+            if (slot == 0 && instruction.Destination is LocalVariable d && set.Contains(d)
+                && instruction.OpCode is OpCode.Add or OpCode.Move && instruction.Operands.Count >= 2 && instruction.Operands[1] is not MemoryOperand) continue;
+            if (instruction is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0 } && slot == 1 && operand is LocalVariable
+                && instruction.Operands[0] is LocalVariable copyTarget && set.Contains(copyTarget)) continue;
+            // a whole-element load or store through it
+            if (instruction.OpCode == OpCode.Move && operand is MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }
+                && (slot == 1 ? instruction.NativeReadSize : instruction.NativeWriteSize) == width) continue;
+            return false;
+        }
+        return true;
     }
 
     // array + index*factor + constant through single-definition adds, shifts, constant multiplies and copies; an index is
