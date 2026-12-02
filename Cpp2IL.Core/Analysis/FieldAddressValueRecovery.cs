@@ -40,6 +40,25 @@ public static class FieldAddressValueRecovery
         var cands = new Dictionary<Instruction, (FieldReference Field, FieldReference? Leaf)>();
         foreach (var add in graph.Instructions)
         {
+            // (BDSP gap-classmeta) an address inside Il2CppClass::static_fields: the static field starting exactly there (ldsflda).
+            // The storage pointer is one constant per class, so how often the local holding it is (re)loaded does not matter.
+            if (add is { OpCode: OpCode.Add, NativeArithmeticSize: 8 or 0, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageType } storageLocal,
+                    Immediate { Value: >= 0 and <= int.MaxValue } staticOffset] })
+            {
+                if (StaticFieldStorageRecovery.FieldAt(storageType.OwnerType, storageLocal, staticOffset.Value) is { } staticField)
+                    cands[add] = (staticField, null);
+                continue;
+            }
+            // ... and the storage pointer itself kept as a `ref` value: the address of the static field at offset 0 (ref
+            // _isCrossMode passed to a call: the static_fields load or a copy of it into a ref-typed local)
+            if (add is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext } refLocal, var pointerSource] }
+                && (pointerSource is LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageAtZero } atZero
+                        && StaticFieldStorageRecovery.FieldAt(storageAtZero.OwnerType, atZero, 0) is { } copiedField
+                        && (cands[add] = (copiedField, null)) is var _
+                    || add.NativeReadSize == 8 && pointerSource is MemoryOperand { Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var staticOwner } } klassAtZero, Index: null, Scale: 0 } storageRead
+                        && storageRead.Addend == RuntimeMetadataLayout.For(method).StaticFields
+                        && StaticFieldStorageRecovery.FieldAt(staticOwner, refLocal, 0) is { } loadedField
+                        && (cands[add] = (new FieldReference(loadedField.Field, klassAtZero, 0), null)) is var _)) continue;
             if (add is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable local, LocalVariable root, Immediate { Value: > 0 and <= int.MaxValue } offset] }
                 || root.Type is not { IsValueType: false } owner || owner is SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
                     or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
@@ -84,6 +103,7 @@ public static class FieldAddressValueRecovery
         foreach (var local in members)
             foreach (var d in defs[local].Where(IsCopy)) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
         var count = 0;
+        var staticRoots = false;
         foreach (var set in members.GroupBy(Find))
         {
             var setMembers = set.ToHashSet();
@@ -121,6 +141,11 @@ public static class FieldAddressValueRecovery
                 add.NativeArithmeticSize = 0;
             }
             foreach (var local in setMembers) local.Type = byref;
+            // (BDSP gap-classmeta) an untyped value read through the reference is the field's type (it became an object local)
+            foreach (var read in graph.Instructions)
+                if (read is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: null } readInto, MemoryOperand { Base: LocalVariable through, Index: null, Scale: 0, Addend: 0 }] }
+                    && setMembers.Contains(through) && !setMembers.Contains(readInto))
+                    readInto.Type = fieldType;
             foreach (var access in graph.Instructions.Where(i => i.OpCode == OpCode.Move))
                 for (var slot = 0; slot < 2 && slot < access.Operands.Count; slot++)
                     if (PrimitiveValueField(access.Operands[slot], setMembers, fieldType) && access.Operands[slot] is FieldReference viaValue)
@@ -129,7 +154,10 @@ public static class FieldAddressValueRecovery
                 if (box is { OpCode: OpCode.Box, Operands: [_, _, LocalVariable boxedFrom] } && setMembers.Contains(boxedFrom))
                     box.SetOperand(2, new MemoryOperand(boxedFrom));
             count++;
+            // (BDSP gap-classmeta) a static field's address no longer reads the storage pointer: let its class reads die
+            staticRoots |= adds.Any(a => a.Field.Field.IsStatic);
         }
+        if (staticRoots) DeadCodeEliminator.Run(method);
         return count;
     }
 

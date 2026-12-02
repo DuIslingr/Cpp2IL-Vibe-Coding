@@ -1,0 +1,119 @@
+using System.Linq;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+/// <summary>
+/// (BDSP gap-classmeta) IL2CPP's unbox of a value type T inlines its type test: `if (obj->klass->element_class !=
+/// T_class->element_class) RaiseInvalidCastException(); p = Object::Unbox(obj)` (obj + 0x10). That test is exactly the one the
+/// CLI's `unbox T` performs (element_class is T itself, or for an enum its underlying type, so a boxed enum and its
+/// underlying integer unbox into each other in both), so the guard is dropped and the helper call becomes `unbox T`, typed
+/// `ref T` - its reads through the pointer then resolve to T's fields.
+/// Taken only when: the helper call is the unbox block's first real instruction, its one predecessor ends in the test of
+/// [[obj + 0] + 0x40] against [K + 0x40] with K the class handed to the helper (T, a non-nullable value type), the unequal
+/// edge is a plain InvalidCastException throw, and obj is the same value in the test and the call. Null stays the
+/// method's own explicit check (and `unbox` throws NullReferenceException for it as well).
+/// </summary>
+public static class InlineUnboxCheckRecovery
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8
+            || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)) return 0;
+        var changes = 0;
+        foreach (var block in graph.Blocks.ToArray())
+            if (TryRecover(method, graph, block)) changes++;
+        if (changes == 0) return 0;
+        graph.RemoveUnreachableBlocks();
+        DeadCodeEliminator.Run(method);
+        MetadataResolver.ResolveFieldOffsets(method);
+        return changes;
+    }
+
+    private static TypeAnalysisContext? ClassOf(IOperand operand) => operand switch
+    {
+        RuntimeClassTypeAnalysisContext klass => klass.RepresentedType,
+        LocalVariable { Type: RuntimeClassTypeAnalysisContext klass } => klass.RepresentedType,
+        TypeAnalysisContext type and not (RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
+            or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext) => type,
+        _ => null,
+    };
+
+    private static bool TryRecover(MethodAnalysisContext method, ISILControlFlowGraph graph, Block unboxBlock)
+    {
+        var call = unboxBlock.Instructions.FirstOrDefault(i => i.OpCode != OpCode.Nop);
+        if (call is not { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_unbox" }, LocalVariable result,
+                LocalVariable boxed, var classOperand, ..] }
+            || ClassOf(classOperand) is not { IsValueType: true } type || type.IsEnumType && type.EnumUnderlyingType == null
+            || type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext || type.FullName.StartsWith("System.Nullable`1")
+            || unboxBlock.Predecessors is not [var guard] || guard.Successors.Count != 2) return false;
+        var instructions = guard.Instructions;
+        if (instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, LocalVariable flag] } jump) return false;
+        var flagAt = instructions.FindLastIndex(i => ReferenceEquals(i.Destination, flag));
+        if (flagAt < 0 || instructions[flagAt] is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                Operands: [_, LocalVariable left, LocalVariable right] } test) return false;
+        // which side is the object's element class and which the target's (either order)
+        if (!(ObjectElementClass(instructions, flagAt, left, boxed) && TargetElementClass(instructions, flagAt, right, classOperand, type)
+              || ObjectElementClass(instructions, flagAt, right, boxed) && TargetElementClass(instructions, flagAt, left, classOperand, type)))
+            return false;
+        var equalBlock = test.OpCode == OpCode.CheckEqual ? target : guard.Successors.Single(b => !ReferenceEquals(b, target));
+        var unequalBlock = guard.Successors.Single(b => !ReferenceEquals(b, equalBlock));
+        if (!ReferenceEquals(equalBlock, unboxBlock) || ReferenceEquals(unequalBlock, unboxBlock)
+            || !PlainThrow(graph, unequalBlock, "System.InvalidCastException")) return false;
+        // the boxed object is not redefined between its class read (in the guard) and the call
+        if (instructions.Skip(flagAt).Any(i => ReferenceEquals(i.Destination, boxed))) return false;
+
+        jump.OpCode = OpCode.Jump;
+        jump.SetOperands(unboxBlock);
+        graph.RemoveEdge(guard, unequalBlock);
+        guard.CalculateBlockType();
+        call.OpCode = OpCode.Unbox;
+        call.SetOperands(result, type, boxed);
+        result.Type = new ByRefTypeAnalysisContext(type);
+        return true;
+    }
+
+    // value = [[boxed + 0] + 0x40], both reads in the guard before the test
+    private static bool ObjectElementClass(System.Collections.Generic.List<Instruction> instructions, int before, LocalVariable value, LocalVariable boxed)
+    {
+        if (before <= 0) return false;
+        var at = instructions.FindLastIndex(before - 1, before, i => ReferenceEquals(i.Destination, value));
+        if (at < 0 || instructions[at] is not { OpCode: OpCode.Move, NativeReadSize: 8,
+                Operands: [_, MemoryOperand { Base: LocalVariable klass, Index: null, Addend: 0x40 }] } || at == 0) return false;
+        var klassAt = instructions.FindLastIndex(at - 1, at, i => ReferenceEquals(i.Destination, klass));
+        return klassAt >= 0 && instructions[klassAt] is { OpCode: OpCode.Move, NativeReadSize: 8,
+                   Operands: [_, MemoryOperand { Base: LocalVariable source, Index: null, Addend: 0 }] }
+               && ReferenceEquals(source, boxed)
+               && !instructions.Skip(klassAt).Take(before - klassAt).Any(i => ReferenceEquals(i.Destination, boxed));
+    }
+
+    // value = [K + 0x40] where K is the class the unbox helper receives (the same local, or a handle of the same type)
+    private static bool TargetElementClass(System.Collections.Generic.List<Instruction> instructions, int before, LocalVariable value,
+        IOperand classOperand, TypeAnalysisContext type)
+    {
+        if (before <= 0) return false;
+        var at = instructions.FindLastIndex(before - 1, before, i => ReferenceEquals(i.Destination, value));
+        if (at < 0 || instructions[at] is not { OpCode: OpCode.Move, NativeReadSize: 8,
+                Operands: [_, MemoryOperand { Base: LocalVariable handle, Index: null, Addend: 0x40 }] }) return false;
+        if (ReferenceEquals(handle, classOperand)) return true;
+        if (ClassOf(handle) is { } typed) return TrivialConstructorRecovery.SameType(typed, type);
+        if (at == 0) return false;
+        var handleAt = instructions.FindLastIndex(at - 1, at, i => ReferenceEquals(i.Destination, handle));
+        return handleAt >= 0 && instructions[handleAt] is { OpCode: OpCode.Move, Operands: [_, var loaded] }
+               && ClassOf(loaded) is { } loadedType && TrivialConstructorRecovery.SameType(loadedType, type);
+    }
+
+    private static bool PlainThrow(ISILControlFlowGraph cfg, Block block, string type)
+    {
+        for (var hops = 0; hops < 4 && block.Successors.Count == 1 && !ReferenceEquals(block.Successors[0], cfg.ExitBlock)
+            && block.Instructions.All(i => i.OpCode is OpCode.Nop or OpCode.Jump); hops++)
+            block = block.Successors[0];
+        var instructions = block.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        return block.Successors.Count == 1 && ReferenceEquals(block.Successors[0], cfg.ExitBlock)
+            && (instructions is [{ OpCode: OpCode.Throw, Operands: [TypeAnalysisContext thrownType] }] && thrownType.FullName == type
+                || instructions is [{ OpCode: OpCode.Newobj, Operands: [LocalVariable exception, TypeAnalysisContext owner] },
+                    { OpCode: OpCode.Throw, Operands: [var thrown] }] && owner.FullName == type && ReferenceEquals(exception, thrown));
+    }
+}
