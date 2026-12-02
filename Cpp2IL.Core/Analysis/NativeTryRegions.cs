@@ -58,6 +58,8 @@ public static class NativeTryRegions
     // (Branch) and the state fix-ups before the test, canonical text (Restore, "" for none)
     private sealed record Pad(ulong Catch, string Register, ulong Cont, ulong Begin, ulong Body, List<ulong> Erase, ulong Branch, string Restore)
     {
+        // a typed catch with its test inside the C++ catch scope: the lifting of that test and rethrow (TypedCatch)
+        public Dictionary<ulong, List<Instruction>>? Typed { get; init; }
         public void Deconstruct(out ulong catchAt, out string register, out ulong cont, out ulong begin)
             => (catchAt, register, cont, begin) = (Catch, Register, Cont, Begin);
     }
@@ -133,6 +135,119 @@ public static class NativeTryRegions
         }
         sites = sites.Where(s => !Silent(s)).ToList();
 
+        // (2026-12-02) A typed catch (catch (T e)) whose type test clang kept inside the C++ catch scope:
+        //   bl begin_catch ; {ldr xE, [x0] ; mov xW, x0 ; ldr x0, [class] ; ldr x1, [xE] ; adrp/ldr of the class slot}
+        //   bl is_assignable_from(class, xE->klass) ; tbz w0, #0, MISMATCH ; (bl end_catch | epilogue ; b end_catch) ; ...
+        //   MISMATCH: mov w0, #8 ; bl alloc ; ldr x8, [xW] ; str x8, [x0] ; adrp x1, ti ; ldr x1, [x1, #o] ; mov x2, xzr ; bl throw
+        // = catch (Exception) { xE = e; } then ordinary code: if (!(xE is T)) rethrow xE (a C++ throw of the same managed
+        // object), else continue after end_catch. Lifted as: the caught marker defines xE, the test becomes
+        // il2cpp_vm_object_is_inst(xE, class) != null (exact for the never-null caught object), the copy into a new C++
+        // exception and its throw become il2cpp's raise of xW (which now holds xE), and end_catch disappears (a tail-called
+        // end_catch in a void method becomes the return). Anything else is refused.
+        var keyFunctions = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        (Arm64Register Exception, Dictionary<ulong, List<Instruction>> Replace)? TypedCatch(ulong beginAt)
+        {
+            var isInst = keyFunctions.il2cpp_vm_object_is_inst;
+            var raise = keyFunctions.il2cpp_codegen_raise_exception;
+            if (isInst == 0 || raise == 0) return null;
+            Arm64Register? xE = null, xW = null;
+            bool classLoaded = false, klassLoaded = false;
+            var replace = new Dictionary<ulong, List<Instruction>>();
+            var cursor = beginAt + 4;
+            for (var k = 0; k < 10; k++, cursor += 4)
+            {
+                if (Ins(cursor) is not { } n) return null;
+                if (n.Mnemonic == Arm64Mnemonic.BL) break;
+                if (n is { Mnemonic: Arm64Mnemonic.LDR, Op1Kind: Arm64OperandKind.Memory, MemBase: Arm64Register.X0, MemOffset: 0 }
+                    && !n.MemIsPreIndexed && xE == null && !classLoaded && Gpr(n.Op0Reg) is >= 2 and <= 28)
+                { xE = n.Op0Reg; replace[cursor] = [new Instruction(0, OpCode.Nop)]; continue; }
+                if (n is { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register, Op1Reg: Arm64Register.X0 }
+                    && xW == null && !classLoaded && Gpr(n.Op0Reg) is >= 19 and <= 28)
+                { xW = n.Op0Reg; continue; }
+                if (n is { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X1, Op1Kind: Arm64OperandKind.Memory, MemOffset: 0 }
+                    && xE != null && n.MemBase == xE && !n.MemIsPreIndexed && !klassLoaded)
+                { klassLoaded = true; replace[cursor] = [new Instruction(0, OpCode.Nop)]; continue; }
+                if (n is { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X0, Op1Kind: Arm64OperandKind.Memory }
+                    && xE != null && xW != null && !classLoaded && n.MemBase != Arm64Register.X0 && n.MemBase != xE && !n.MemIsPreIndexed)
+                { classLoaded = true; continue; }
+                // the class slot's address: adrp + ldr into a scratch register that is none of the above
+                if (n.Mnemonic is Arm64Mnemonic.ADRP or Arm64Mnemonic.LDR && Gpr(n.Op0Reg) is >= 2 and <= 17 && n.Op0Reg != xE
+                    && (n.Mnemonic == Arm64Mnemonic.ADRP || n is { Op1Kind: Arm64OperandKind.Memory } m && m.MemBase == m.Op0Reg && !m.MemIsPreIndexed))
+                    continue;
+                return null;
+            }
+            if (xE is not { } exception || xW is not { } wrapper || !classLoaded || !klassLoaded) return null;
+            var test = cursor;
+            if (Ins(test) is not { Mnemonic: Arm64Mnemonic.BL } assignable
+                || assignable.BranchTarget == begin || assignable.BranchTarget == end || quiet.Contains(assignable.BranchTarget)
+                || Ins(test + 4) is not { Mnemonic: Arm64Mnemonic.TBZ, Op0Reg: Arm64Register.W0, Op1Imm: 0 } branch)
+                return null;
+            var mismatch = unchecked((ulong)((long)branch.Address + branch.Op2Imm));
+            Register X(int i) => new(null, "X" + i);
+            Register R(Arm64Register r) => new(null, register(r));
+            Instruction Call(ulong target)
+            {
+                var operands = new List<IOperand> { new Immediate(unchecked((long)target)), X(0) };
+                for (var i = 0; i < 8; i++) operands.Add(X(i));
+                for (var i = 0; i < 8; i++) operands.Add(new Register(null, "V" + i));
+                var call = new Instruction(0, OpCode.Call, operands) { NativeDirectCallTarget = target };
+                call.MarkArm64DirectArgumentSnapshot();
+                return call;
+            }
+            replace[test] = [new Instruction(0, OpCode.Move, X(1), X(0)), new Instruction(0, OpCode.Move, X(0), R(exception)), Call(isInst)];
+            var flag = new Register(null, "TEMP");
+            replace[test + 4] = [new Instruction(0, OpCode.CheckEqual, flag, X(0), new Immediate(0)),
+                new Instruction(0, OpCode.ConditionalJump, new Immediate(unchecked((long)mismatch)), flag)];
+            // xW: the wrapper pointer, used only to copy the exception for the rethrow - now the exception itself
+            for (var a = beginAt + 4; a < test; a += 4)
+                if (Ins(a) is { Mnemonic: Arm64Mnemonic.MOV, Op1Reg: Arm64Register.X0 } w && w.Op0Reg == wrapper)
+                    replace[a] = [new Instruction(0, OpCode.Move, R(wrapper), R(exception))];
+            // the match path: end_catch, or an epilogue tail-calling it from a void method
+            if (Ins(test + 8) is { Mnemonic: Arm64Mnemonic.BL } endCall && endCall.BranchTarget == end)
+                replace[test + 8] = [new Instruction(0, OpCode.Nop)];
+            else
+            {
+                var tail = test + 8;
+                for (var k = 0; k < 8 && Ins(tail) is { Mnemonic: Arm64Mnemonic.LDP or Arm64Mnemonic.LDR or Arm64Mnemonic.ADD } epilogue
+                     && (epilogue.Mnemonic != Arm64Mnemonic.ADD || epilogue.Op0Reg == Arm64Register.X31); k++) tail += 4;
+                if (!method.IsVoid || Ins(tail) is not { Mnemonic: Arm64Mnemonic.B } tailCall || tailCall.BranchTarget != end) return null;
+                replace[tail] = [new Instruction(0, OpCode.Return)];
+            }
+            // the mismatch path: the rethrow
+            if (Ins(mismatch) is not { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.W0, Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 8 }
+                || Ins(mismatch + 4) is not { Mnemonic: Arm64Mnemonic.BL } alloc || alloc.BranchTarget == assignable.BranchTarget
+                || Ins(mismatch + 8) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X8, Op1Kind: Arm64OperandKind.Memory, MemOffset: 0 } copy
+                || copy.MemBase != wrapper || copy.MemIsPreIndexed
+                || Ins(mismatch + 12) is not { Mnemonic: Arm64Mnemonic.STR, Op0Reg: Arm64Register.X8, MemBase: Arm64Register.X0, MemOffset: 0 }
+                || Ins(mismatch + 16) is not { Mnemonic: Arm64Mnemonic.ADRP, Op0Reg: Arm64Register.X1 }
+                || Ins(mismatch + 20) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Reg: Arm64Register.X1, MemBase: Arm64Register.X1 }
+                || Ins(mismatch + 24) is not { Mnemonic: Arm64Mnemonic.MOV, Op0Reg: Arm64Register.X2 }
+                || Ins(mismatch + 28) is not { Mnemonic: Arm64Mnemonic.BL } cxaThrow || cxaThrow.BranchTarget == alloc.BranchTarget)
+                return null;
+            replace[mismatch + 4] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 8] = [new Instruction(0, OpCode.Move, X(8), R(wrapper))];
+            replace[mismatch + 12] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 16] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 20] = [new Instruction(0, OpCode.Nop)];
+            replace[mismatch + 28] = [new Instruction(0, OpCode.Move, X(0), X(8)), new Instruction(0, OpCode.Move, X(1), new Immediate(0)), Call(raise)];
+            return (exception, replace);
+        }
+
+        // (2026-12-02) call sites whose pad only ends a C++ catch and resumes unwinding (the calls inside a typed catch's own
+        // test and rethrow): the exception leaves this function, exactly as from a call site without a pad
+        bool Propagates(ulong pad)
+        {
+            var cursor = pad;
+            for (var k = 0; k < 6 && Ins(cursor) is { } n; k++, cursor += 4)
+            {
+                if (n is { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register }) continue;
+                if (n is { Mnemonic: Arm64Mnemonic.BL } c && c.BranchTarget == end) continue;
+                return n is { Mnemonic: Arm64Mnemonic.BL } r && r.BranchTarget == resume;
+            }
+            return false;
+        }
+        sites = sites.Select(s => s.LandingPad != 0 && Propagates(s.LandingPad) ? s with { LandingPad = 0 } : s).ToList();
+
         // pad -> (catch block, exception register, continuation, ...)
         var pads = new Dictionary<ulong, Pad>();
         foreach (var pad in sites.Where(s => s.LandingPad != 0).Select(s => s.LandingPad).Distinct())
@@ -206,17 +321,24 @@ public static class NativeTryRegions
                      Op1Kind: Arm64OperandKind.Register, Op2Kind: Arm64OperandKind.Immediate } frameAddress
                  && frameAddress.Op1Reg is Arm64Register.X31 or Arm64Register.X29
                  && frameAddress.Op0Reg is >= Arm64Register.X2 and <= Arm64Register.X28; scheduled++) beginAt += 4;
-            if (Ins(beginAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin
-                || Ins(beginAt + 4) is not { Mnemonic: Arm64Mnemonic.LDR, Op0Kind: Arm64OperandKind.Register, Op1Kind: Arm64OperandKind.Memory,
-                    MemBase: Arm64Register.X0, MemOffset: 0 } load
-                || load.Op0Reg is < Arm64Register.X0 or > Arm64Register.X28 || load.MemIsPreIndexed
-                || Ins(beginAt + 8) is not { Mnemonic: Arm64Mnemonic.BL } e || e.BranchTarget != end
-                || Ins(beginAt + 12) == null)
+            if (Ins(beginAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin)
                 throw new DecompilerException($"Native exception handlers: catch block 0x{catchAt:X} is not begin_catch/load/end_catch");
-            if (restore.Any(r => Gpr(r.Op0Reg) == Gpr(load.Op0Reg)))
+            Arm64Register exceptionRegister;
+            ulong continuation;
+            Dictionary<ulong, List<Instruction>>? typed = null;
+            if (Ins(beginAt + 4) is { Mnemonic: Arm64Mnemonic.LDR, Op0Kind: Arm64OperandKind.Register, Op1Kind: Arm64OperandKind.Memory,
+                    MemBase: Arm64Register.X0, MemOffset: 0 } load
+                && load.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X28 && !load.MemIsPreIndexed
+                && Ins(beginAt + 8) is { Mnemonic: Arm64Mnemonic.BL } e && e.BranchTarget == end && Ins(beginAt + 12) != null)
+                (exceptionRegister, continuation) = (load.Op0Reg, beginAt + 12);
+            else if (TypedCatch(beginAt) is var (typedRegister, typedReplace))
+                (exceptionRegister, continuation, typed) = (typedRegister, beginAt + 4, typedReplace);
+            else
+                throw new DecompilerException($"Native exception handlers: catch block 0x{catchAt:X} is not begin_catch/load/end_catch");
+            if (restore.Any(r => Gpr(r.Op0Reg) == Gpr(exceptionRegister)))
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} fix-ups write the exception register");
-            pads[pad] = new Pad(catchAt, register(load.Op0Reg), beginAt + 12, beginAt, body, erase, branchAt,
-                string.Join("; ", restore.Select(Canonical)));
+            pads[pad] = new Pad(catchAt, register(exceptionRegister), continuation, beginAt, body, erase, branchAt,
+                string.Join("; ", restore.Select(Canonical))) { Typed = typed };
         }
 
         // regions: the call sites whose pads reach the same catch block. First as one contiguous native span (the original
@@ -523,9 +645,16 @@ public static class NativeTryRegions
                 plan.Replace[representative.Branch] = [new Instruction(0, OpCode.Jump, new Immediate(unchecked((long)region.Catch)))];
             var beginCall = region.Begin != 0 ? region.Begin : region.Catch;
             plan.Replace[beginCall] = caught;
-            plan.Replace[beginCall + 4] = [new Instruction(0, OpCode.Nop)];
-            plan.Replace[beginCall + 8] = [new Instruction(0, OpCode.Nop)];
+            if (pads.Values.FirstOrDefault(p => p.Catch == region.Catch && p.Typed != null) == null)
+            {
+                plan.Replace[beginCall + 4] = [new Instruction(0, OpCode.Nop)];
+                plan.Replace[beginCall + 8] = [new Instruction(0, OpCode.Nop)];
+            }
         }
+        // typed catches: their test and rethrow, once per catch block
+        foreach (var typed in pads.Values.Where(p => p.Typed != null && regions.Any(r => r.Catch == p.Catch)).GroupBy(p => p.Catch).Select(g => g.First().Typed!))
+            foreach (var (address, replacement) in typed)
+                plan.Replace[address] = replacement;
         return plan;
     }
 

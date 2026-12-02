@@ -123,7 +123,8 @@ internal sealed class TryRegionLayout
                 foreach (var block in new[] { inner.Entry, inner.Handler })
                     if (!item.Blocks.Contains(block)) item.Blocks.Add(block);
             // (2026-12-02) blocks the analysis made that hold no native instruction (an edge's phi copies: `X22 = isinst result`
-            // on the cast arm) belong to the try when only its blocks reach them: they run between two of its instructions
+            // on the cast arm) belong to the try when only its blocks reach them and they lead back into it: they run between
+            // two of its instructions (one that only leads out stays outside, as before: the try's exit)
             for (var grown = true; grown;)
             {
                 grown = false;
@@ -131,7 +132,7 @@ internal sealed class TryRegionLayout
                     if (!item.Blocks.Contains(block) && !foreign.Contains(block) && !layout.IsHandler(block)
                         && block != cfg.EntryBlock && block != cfg.ExitBlock && block.Instructions.Count > 0
                         && block.Instructions.All(x => x.NativeAddress == 0) && block.Predecessors.Count > 0
-                        && block.Predecessors.All(p => item.Blocks.Contains(p)))
+                        && block.Predecessors.All(p => item.Blocks.Contains(p)) && block.Successors.Any(item.Blocks.Contains))
                     {
                         item.Blocks.Add(block); grown = true;
                     }
