@@ -46,7 +46,9 @@ public static class DelegateConstructionRecovery
                     if (i.Operands.Any(o => Mentions(o, created))) { ok = false; break; }
                 }
                 if (done || !ok) break;
-                if (current.Successors is not [var next] || next.Predecessors.Count != 1) { ok = false; break; }
+                // (BDSP gap-classmeta) the target's null check (`if (this == null)` throw) on the way does not leave the path
+                if (current.Successors.Where(b => !(b.Instructions.Where(x => x.OpCode != OpCode.Nop).ToArray() is [.., { OpCode: OpCode.Throw }]
+                        && b.Successors.Count <= 1)).ToArray() is not [var next] || next.Predecessors.Count != 1) { ok = false; break; }
                 current = next; index = 0;
             }
             // (BDSP gap-classmeta) the MethodInfo read from a vtable slot of the target's class (a virtual method: `new D(obj.M)`
