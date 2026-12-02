@@ -68,7 +68,17 @@ public static class DelegateConstructionRecovery
             var call = new Instruction(last.Store.Index, OpCode.CallVoid, constructor, created, target, (IOperand?)function ?? slotMethod!);
             if (function == null) virtualSlots++;
             last.Block.Instructions.Insert(last.Block.Instructions.IndexOf(last.Store) + 1, call);
+            // (BDSP gap-classmeta) the code pointer read out of a vtable slot's MethodInfo for method_ptr (`ldr x9, [x8]`) has no
+            // other use once its store is gone: drop it, so the slot read feeds the constructor alone
+            Instruction? pointerRead = null;
+            if (function == null && stores.FirstOrDefault(s => s.Field == "method_ptr").Store?.Operands is [_, LocalVariable codePointer]
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, codePointer)).ToList() is [{ OpCode: OpCode.Move, Operands: [_, var readFrom] } read]
+                && (readFrom is FieldReference { Local: var viaField } && ReferenceEquals(viaField, slotMethod)
+                    || readFrom is MemoryOperand { Base: LocalVariable viaMemory } && ReferenceEquals(viaMemory, slotMethod))
+                && graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, codePointer))) == 2)
+                pointerRead = read;
             foreach (var (_, store, _) in stores) { store.OpCode = OpCode.Nop; store.SetOperands(); }
+            if (pointerRead != null) { pointerRead.OpCode = OpCode.Nop; pointerRead.SetOperands(); }
             count++;
         }
         if (count > 0) DeadCodeEliminator.Run(method);

@@ -42,7 +42,7 @@ public static class FieldAddressValueRecovery
         {
             // (BDSP gap-classmeta) an address inside Il2CppClass::static_fields: the static field starting exactly there (ldsflda).
             // The storage pointer is one constant per class, so how often the local holding it is (re)loaded does not matter.
-            if (add is { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageType } storageLocal,
+            if (add is { OpCode: OpCode.Add, NativeArithmeticSize: 8 or 0, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageType } storageLocal,
                     Immediate { Value: >= 0 and <= int.MaxValue } staticOffset] })
             {
                 if (StaticFieldStorageRecovery.FieldAt(storageType.OwnerType, storageLocal, staticOffset.Value) is { } staticField)
@@ -93,6 +93,7 @@ public static class FieldAddressValueRecovery
         foreach (var local in members)
             foreach (var d in defs[local].Where(IsCopy)) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
         var count = 0;
+        var staticRoots = false;
         foreach (var set in members.GroupBy(Find))
         {
             var setMembers = set.ToHashSet();
@@ -138,7 +139,10 @@ public static class FieldAddressValueRecovery
                 if (box is { OpCode: OpCode.Box, Operands: [_, _, LocalVariable boxedFrom] } && setMembers.Contains(boxedFrom))
                     box.SetOperand(2, new MemoryOperand(boxedFrom));
             count++;
+            // (BDSP gap-classmeta) a static field's address no longer reads the storage pointer: let its class reads die
+            staticRoots |= adds.Any(a => a.Field.Field.IsStatic);
         }
+        if (staticRoots) DeadCodeEliminator.Run(method);
         return count;
     }
 

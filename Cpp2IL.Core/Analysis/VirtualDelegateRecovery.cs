@@ -48,7 +48,19 @@ public static class VirtualDelegateRecovery
                 || receiver.Type is not { IsValueType: false, GenericParameters.Count: 0 } receiverType
                 || receiverType is GenericInstanceTypeAnalysisContext
                 || !TrivialConstructorRecovery.SameType(receiverType, klassType.RepresentedType)
-                || instructions.Any(i => i.Operands.Any(o => AddressEscapes(o, receiver, klass, pointer)))) { Trace(51, load); continue; }
+                || instructions.Any(i => i.Operands.Any(o => AddressEscapes(o, receiver, klass, pointer))))
+            {
+                Trace(51, load);
+                if (TraceOn && load.Operands is [LocalVariable p, MemoryOperand { Base: LocalVariable k }])
+                    Console.Error.WriteLine("  at " + load.NativeAddress.ToString("X") + " pointer writes " + (writes.TryGetValue(p, out var pw) ? pw.Length : 0)
+                        + ", class writes " + (writes.TryGetValue(k, out var kw) ? string.Join(" | ", kw.Select(w => w.ToString())) : "none")
+                        + (kw is [{ Operands: [_, MemoryOperand { Base: LocalVariable r }] }]
+                            ? " | receiver " + r + " this " + r.IsThis + " param " + method.ParameterLocals.Contains(r) + " written "
+                              + (writes.TryGetValue(r, out var rw) ? string.Join(" ; ", rw.Select(w => w.ToString())) : "no")
+                              + " escapes " + instructions.Any(i => i.Operands.Any(o => AddressEscapes(o, r, k, p)))
+                            : ""));
+                continue;
+            }
 
             var offset = memory.Addend - layout.VTable - 8;
             if (offset < 0 || offset % 16 != 0 || offset / 16 > int.MaxValue) { Trace(54, load); continue; }
@@ -69,7 +81,12 @@ public static class VirtualDelegateRecovery
                 || constructor.Parameters[0].ParameterType.FullName != "System.Object"
                 || constructor.Parameters[1].ParameterType.FullName != "System.IntPtr"
                 || !ForwardNullCheckRecovery.DefinitionDominates(graph, klassWrites[0], load)
-                || !ForwardNullCheckRecovery.DefinitionDominates(graph, load, call)) { Trace(72, load); continue; }
+                || !ForwardNullCheckRecovery.DefinitionDominates(graph, load, call))
+            {
+                Trace(72, load);
+                if (TraceOn) foreach (var consumer in consumers) Console.Error.WriteLine("  consumer: " + consumer);
+                continue;
+            }
             var invoke = DelegateInvoke(delegateType);
             if (invoke == null || !TrivialConstructorRecovery.SameType(invoke.ReturnType, target.ReturnType)
                 || invoke.Parameters.Count != target.Parameters.Count
@@ -82,8 +99,20 @@ public static class VirtualDelegateRecovery
                 && (!ForwardNullCheckRecovery.DefinitionDominates(graph, receiverDefinition, klassWrites[0])
                     || !writes.TryGetValue(delegateObject, out var allocated) || allocated is not [var newobj]
                     || !ForwardNullCheckRecovery.DefinitionDominates(graph, receiverDefinition, newobj)
-                    || graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(newobj)) is not { } site
-                    || !site.Instructions.Contains(klassWrites[0]) || !site.Instructions.Contains(load) || !site.Instructions.Contains(call))) { Trace(86, load); continue; }
+                    || !StraightLine(graph, newobj, klassWrites[0], load, call)))
+            {
+                Trace(86, load);
+                if (TraceOn)
+                {
+                    Console.Error.WriteLine("  receiver def " + receiverDefinition + " | dominates class read "
+                        + ForwardNullCheckRecovery.DefinitionDominates(graph, receiverDefinition, klassWrites[0]));
+                    if (writes.TryGetValue(delegateObject, out var allocatedTrace))
+                        foreach (var a in allocatedTrace) Console.Error.WriteLine("  allocation " + a + " | receiver first "
+                            + ForwardNullCheckRecovery.DefinitionDominates(graph, receiverDefinition, a)
+                            + " | straight " + StraightLine(graph, a, klassWrites[0], load, call));
+                }
+                continue;
+            }
             if (!writes.TryGetValue(delegateObject, out var allocations) || allocations.Length != 1
                 || allocations[0] is not { OpCode: OpCode.Newobj, Operands: [_, TypeAnalysisContext allocatedType] } allocation
                 || !TrivialConstructorRecovery.SameType(allocatedType, delegateType)
@@ -104,6 +133,26 @@ public static class VirtualDelegateRecovery
             changed++;
         }
         return changed;
+    }
+
+    // the instructions in this order on one straight path: a block, then single-successor blocks each entered only from the
+    // one before (an allocation or a call ends its block until MergeCallBlocks) - no loop can run between them
+    private static bool StraightLine(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, params Instruction[] ordered)
+    {
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(ordered[0]));
+        if (block == null) return false;
+        var index = block.Instructions.IndexOf(ordered[0]);
+        for (var n = 1; n < ordered.Length; n++)
+        {
+            for (var hops = 0; ; hops++)
+            {
+                var at = block.Instructions.IndexOf(ordered[n]);
+                if (at > index || at >= 0 && at == index && ReferenceEquals(ordered[n], ordered[n - 1])) { index = at; break; }
+                if (at >= 0 || hops >= 8 || block.Successors is not [var next] || next.Predecessors.Count != 1) return false;
+                block = next; index = -1;
+            }
+        }
+        return true;
     }
 
     // CPP2IL_TRACE_VIRTUAL_DELEGATE=1: why each IntPtr read from a class was not taken (the refusing line)

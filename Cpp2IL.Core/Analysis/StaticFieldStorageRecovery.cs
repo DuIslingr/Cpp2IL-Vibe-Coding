@@ -11,10 +11,11 @@ namespace Cpp2IL.Core.Analysis;
 /// <summary>
 /// (BDSP gap-classmeta) Accesses through Il2CppClass::static_fields (+0xB8) that field resolution leaves as raw memory:
 /// <list type="bullet">
-/// <item>Zeroing a static struct field piecewise (`T s = default(T)` in a .cctor: `stp xzr, xzr, [x9]` / a run of str xzr
-/// over its bytes). Some pieces resolve to the struct field or its leaves, others stay [storage+k]. When one straight run
-/// of zero stores (nothing but loads of the storage pointer between them) writes every byte of every leaf field of the
-/// struct, and none of them reaches outside it, the run is `s = default(T)`.</item>
+/// <item>Setting a static struct field piecewise to constants (`static T s = default(T)` / `new T(4)` folded in a .cctor:
+/// `stp xzr, xzr, [x9]`, `str x10, [x9, #0x24]` with two packed ints). Some pieces resolve to the struct field or its
+/// leaves, others stay [storage+k]. When one straight run of constant stores (nothing but loads of the storage pointer
+/// between them) writes every byte of every leaf field of the struct, and none reaches outside it, the run is
+/// `s = default(T)` followed by a store of each non-zero leaf (its bytes, little-endian; references only null).</item>
 /// <item>A static field read through an address kept in a register (`p = storage + 0x100; return *p`, `return storage[0]`):
 /// the field at exactly that offset, when the access is its full width (a scalar or a reference) or a return of its type.
 /// Address uses (ref returns, ref arguments, struct receivers, selects) are FieldAddressValueRecovery's, which now also takes
@@ -28,7 +29,7 @@ public static class StaticFieldStorageRecovery
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
         var changes = 0;
         foreach (var block in graph.Blocks)
-            changes += ZeroRuns(block);
+            changes += ConstantRuns(method, block);
         changes += Addresses(method, graph);
         if (changes > 0) DeadCodeEliminator.Run(method);
         return changes;
@@ -40,20 +41,29 @@ public static class StaticFieldStorageRecovery
         => owner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.BackingData != null
             && f.BackingData.FieldOffset >= 0);
 
-    // ---- zero runs ----
+    // ---- constant runs ----
 
-    private sealed record Piece(Instruction Store, LocalVariable Storage, TypeAnalysisContext Owner, long Start, int Width);
+    private sealed record Piece(Instruction Store, LocalVariable Storage, TypeAnalysisContext Owner, long Start, int Width, long Value);
 
-    // a zero store into static storage: its storage local, owner and absolute byte range
-    private static Piece? ZeroPiece(Instruction instruction)
+    // a constant store into static storage: its storage local, owner, absolute byte range and value (little-endian bytes)
+    private static Piece? ConstantPiece(Instruction instruction)
     {
-        if (instruction is not { OpCode: OpCode.Move, Operands: [var destination, var value] }
-            || value is not (Immediate { Value: 0 } or DefaultStructValue)) return null;
+        if (instruction is not { OpCode: OpCode.Move, Operands: [var destination, var value] }) return null;
+        long bits;
+        switch (value)
+        {
+            case Immediate immediate: bits = immediate.Value; break;
+            case DefaultStructValue: bits = 0; break;
+            default: return null;
+        }
         switch (destination)
         {
             case MemoryOperand { Base: LocalVariable storage, Index: null, Scale: 0, Addend: var addend }
-                when Owner(storage) is { } owner && instruction.NativeWriteSize is 1 or 2 or 4 or 8 or 16:
-                return new(instruction, storage, owner, addend, instruction.NativeWriteSize);
+                when Owner(storage) is { } owner && instruction.NativeWriteSize is 1 or 2 or 4 or 8 && value is Immediate:
+                return new(instruction, storage, owner, addend, instruction.NativeWriteSize, bits);
+            case MemoryOperand { Base: LocalVariable storage, Index: null, Scale: 0, Addend: var addend }
+                when Owner(storage) is { } owner && instruction.NativeWriteSize == 16 && bits == 0:
+                return new(instruction, storage, owner, addend, 16, 0);
             case FieldReference field:
             {
                 // the path up to the static root: absolute offset = root's static offset + each level's offset inside its parent
@@ -73,18 +83,20 @@ public static class StaticFieldStorageRecovery
                     if (type == null) return null;
                     width = type.IsValueType ? TypeSizes.IsScalarValueType(type) ? (int)TypeSizes.UnboxedSize(type, 8) : 0 : 8;
                 }
-                if (width <= 0) return null;
-                return new(instruction, current.Local, owner, start, width);
+                if (width <= 0 || width > 8 && bits != 0) return null;
+                return new(instruction, current.Local, owner, start, width, bits);
             }
         }
         return null;
     }
 
-    // the byte ranges [offset, offset+size) of every leaf field of a value type (padding left out); null when unknown
-    private static List<(long Offset, long Size)>? Leaves(TypeAnalysisContext type, long basis, int depth = 0)
+    private sealed record Leaf(long Offset, long Size, TypeAnalysisContext Type);
+
+    // every scalar/reference leaf of a value type with its byte range (padding left out); null when unknown
+    private static List<Leaf>? Leaves(TypeAnalysisContext type, long basis, int depth = 0)
     {
         if (depth > 8) return null;
-        var list = new List<(long, long)>();
+        var list = new List<Leaf>();
         foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0))
         {
             if (field.BackingData == null || field.Offset < 0) return null;
@@ -92,13 +104,9 @@ public static class StaticFieldStorageRecovery
             if (fieldType == null) return null;
             // (a value type's field offsets are already relative to its own start, as NestedFieldAccess reads them)
             var offset = basis + field.Offset;
-            if (!fieldType.IsValueType) { list.Add((offset, 8)); continue; }
-            if (TypeSizes.IsScalarValueType(fieldType)) { list.Add((offset, TypeSizes.UnboxedSize(fieldType, 8))); continue; }
-            if (fieldType.HasAnyGenericParameters() || fieldType.FullName is "System.IntPtr" or "System.UIntPtr")
-            {
-                if (fieldType.FullName is "System.IntPtr" or "System.UIntPtr") { list.Add((offset, 8)); continue; }
-                return null;
-            }
+            if (!fieldType.IsValueType || fieldType.FullName is "System.IntPtr" or "System.UIntPtr") { list.Add(new(offset, 8, fieldType)); continue; }
+            if (TypeSizes.IsScalarValueType(fieldType)) { list.Add(new(offset, TypeSizes.UnboxedSize(fieldType, 8), fieldType)); continue; }
+            if (fieldType.HasAnyGenericParameters()) return null;
             var inner = Leaves(fieldType, offset, depth + 1);
             if (inner == null) return null;
             list.AddRange(inner);
@@ -106,31 +114,32 @@ public static class StaticFieldStorageRecovery
         return list;
     }
 
-    private static int ZeroRuns(Block block)
+    private static int ConstantRuns(MethodAnalysisContext method, Block block)
     {
         var changes = 0;
         var run = new List<Piece>();
         for (var n = 0; n <= block.Instructions.Count; n++)
         {
             var instruction = n < block.Instructions.Count ? block.Instructions[n] : null;
-            if (instruction != null && ZeroPiece(instruction) is { } piece
+            if (instruction != null && ConstantPiece(instruction) is { } piece
                 && (run.Count == 0 || ReferenceEquals(run[0].Owner, piece.Owner)))
             {
                 run.Add(piece);
                 continue;
             }
-            // only reloads of the storage pointer (or of the class) may sit between the pieces
+            // only reloads of the storage pointer (or of the class) and constant setup may sit between the pieces
             if (instruction is { OpCode: OpCode.Nop } or { OpCode: OpCode.Move, NativeWriteSize: 0,
                     Operands: [LocalVariable { Type: StaticFieldStorageTypeAnalysisContext or RuntimeClassTypeAnalysisContext },
                         MemoryOperand or TypeAnalysisContext or LocalVariable] }) continue;
-            if (run.Count > 0) changes += Collapse(run);
+            if (run.Count > 0) changes += Collapse(method, block, run);
             run.Clear();
-            if (instruction != null && ZeroPiece(instruction) is { } restart) run.Add(restart);
+            if (instruction != null && ConstantPiece(instruction) is { } restart) run.Add(restart);
         }
         return changes;
     }
 
-    private static int Collapse(List<Piece> run)
+    // A run that sets every leaf byte of one static struct field: `F = default(T)` and a leaf store per non-zero leaf
+    private static int Collapse(MethodAnalysisContext method, Block block, List<Piece> run)
     {
         var owner = run[0].Owner;
         var changes = 0;
@@ -140,26 +149,60 @@ public static class StaticFieldStorageRecovery
             if (!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()) continue;
             var start = (long)field.BackingData!.FieldOffset;
             var size = TypeSizes.UnboxedSize(type, 8);
-            if (size <= 0) continue;
+            if (size <= 0 || size > 4096) continue;
             var inside = run.Where(p => p.Start < start + size && p.Start + p.Width > start).ToList();
             if (inside.Count == 0 || inside.Count == 1 && inside[0].Store.Operands is [FieldReference { Parent: null } whole, DefaultStructValue]
                     && ReferenceEquals(whole.Field, field)) continue;
-            if (inside.Any(p => p.Start < start || p.Start + p.Width > start + size)) continue;
-            if (inside.Any(p => p.Store.OpCode != OpCode.Move)) continue;
+            if (inside.Any(p => p.Start < start || p.Start + p.Width > start + size || p.Store.OpCode != OpCode.Move)) continue;
             if (Leaves(type, 0) is not { } leaves) continue;
+            var bytes = new byte[size];
             var written = new bool[size];
             foreach (var p in inside)
-                for (var b = p.Start - start; b < p.Start - start + p.Width; b++) written[b] = true;
+                for (var b = 0; b < p.Width; b++)
+                {
+                    written[p.Start - start + b] = true;
+                    bytes[p.Start - start + b] = b < 8 ? (byte)(p.Value >> (8 * b)) : (byte)0;
+                }
             if (leaves.Any(l => l.Offset < 0 || l.Offset + l.Size > size
                     || Enumerable.Range((int)l.Offset, (int)l.Size).Any(b => !written[b]))) continue;
-            var first = inside[0];
-            first.Store.SetOperands(new FieldReference(field, first.Storage, (int)start), new DefaultStructValue(type));
-            first.Store.NativeWriteSize = 0;
+            // the non-zero leaves, as constants of their own type (references only null)
+            var stores = new List<Instruction>();
+            var ok = true;
+            foreach (var leaf in leaves)
+            {
+                long value = 0;
+                for (var b = (int)leaf.Size - 1; b >= 0; b--) value = value << 8 | bytes[leaf.Offset + b];
+                if (value == 0) continue;
+                if (!leaf.Type.IsValueType || leaf.Type.FullName is "System.IntPtr" or "System.UIntPtr" || leaf.Size is not (1 or 2 or 4 or 8)
+                    || NestedFieldAccess.Find(type, first(inside).Storage, leaf.Offset, (int)leaf.Size, method) is not { } inner)
+                { ok = false; break; }
+                IOperand constant = leaf.Type.FullName switch
+                {
+                    "System.Single" => new FloatLiteral(System.BitConverter.Int32BitsToSingle((int)value)),
+                    "System.Double" => new DoubleLiteral(System.BitConverter.Int64BitsToDouble(value)),
+                    // sign-extend narrow signed integers so the managed constant is the stored bits' value
+                    "System.SByte" => new Immediate((sbyte)value),
+                    "System.Int16" => new Immediate((short)value),
+                    "System.Int32" => new Immediate((int)value),
+                    _ => new Immediate(value),
+                };
+                var top = inner;
+                while (top.Parent != null) top = top.Parent;
+                top.Parent = new FieldReference(field, first(inside).Storage, (int)start);
+                stores.Add(new Instruction(first(inside).Store.Index, OpCode.Move, inner, constant) { NativeWriteSize = (int)leaf.Size });
+            }
+            if (!ok) continue;
+            var head = first(inside);
+            head.Store.SetOperands(new FieldReference(field, head.Storage, (int)start), new DefaultStructValue(type));
+            head.Store.NativeWriteSize = 0;
             foreach (var other in inside.Skip(1)) { other.Store.OpCode = OpCode.Nop; other.Store.SetOperands(); other.Store.NativeWriteSize = 0; }
+            block.Instructions.InsertRange(block.Instructions.IndexOf(head.Store) + 1, stores);
             run.RemoveAll(p => inside.Contains(p));
             changes++;
         }
         return changes;
+
+        static Piece first(List<Piece> pieces) => pieces[0];
     }
 
     // ---- addresses ----

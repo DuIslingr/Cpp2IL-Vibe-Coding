@@ -639,9 +639,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
         SharedClassTestRecovery.Run(this); _prof?.Mark();
+        // (BDSP gap-classmeta) unbox of a value type with IL2CPP's inlined element_class test
+        InlineUnboxCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("class-tests"); _prof?.Mark();
         NullEdgeValueRecovery.Run(this); _prof?.Mark();
         MetadataResolver.ResolveLateFieldVirtualCalls(this); _prof?.Mark();
+        // (BDSP gap-classmeta) inlined virtual calls whose class read was typed before the receiver (array elements)
+        LateReceiverVirtualCallRecovery.Run(this); _prof?.Mark();
         CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
         AllocatedArrayElementClassRecovery.Run(this); _prof?.Mark();
         EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
