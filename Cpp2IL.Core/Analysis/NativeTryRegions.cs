@@ -331,7 +331,15 @@ public static class NativeTryRegions
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} is not a managed catch (cleanup or unknown shape)");
             erase.Add(cursor);
             cursor += 4;
-            for (var skipped = 0; skipped < 2 && SaveOrCopy(Ins(cursor)); skipped++) { erase.Add(cursor); cursor += 4; }
+            for (var skipped = 0; skipped < 2; skipped++)
+            {
+                if (SaveOrCopy(Ins(cursor))) erase.Add(cursor);
+                // (2026-12-02) a fix-up scheduled between the compare and its branch (ldr x23, [x23, #0x930]): no flags written
+                else if (Ins(cursor) is { Mnemonic: Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR or Arm64Mnemonic.ADRP or Arm64Mnemonic.MOV } late
+                         && Restore(late)) restore.Add(late);
+                else break;
+                cursor += 4;
+            }
             if (Ins(cursor) is not { Mnemonic: Arm64Mnemonic.B } branch)
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} is not a managed catch (cleanup or unknown shape)");
             var branchAt = cursor;
@@ -375,7 +383,8 @@ public static class NativeTryRegions
                 (exceptionRegister, continuation, typed) = (typedRegister, beginAt + 4, typedReplace);
             else
                 throw new DecompilerException($"Native exception handlers: catch block 0x{catchAt:X} is not begin_catch/load/end_catch");
-            if (restore.Any(r => Gpr(r.Op0Reg) == Gpr(exceptionRegister)))
+            // (a store's first operand is what it reads: stur w20, [x29, #-0x100] spills the register, it does not write it)
+            if (restore.Any(r => Gpr(r.Op0Reg) == Gpr(exceptionRegister) && !r.Mnemonic.ToString().StartsWith("ST")))
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} fix-ups write the exception register");
             pads[pad] = new Pad(catchAt, register(exceptionRegister), continuation, beginAt, body, erase, branchAt,
                 string.Join("; ", restore.Select(Canonical))) { Typed = typed, RestoreInstructions = restore };
