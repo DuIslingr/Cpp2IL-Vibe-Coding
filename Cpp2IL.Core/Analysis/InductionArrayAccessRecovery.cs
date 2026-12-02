@@ -52,11 +52,12 @@ public static class InductionArrayAccessRecovery
                 if (width <= 0 || access.Operands[operandSlot] is not MemoryOperand memory0) continue;
                 // [arr + off + A], or [P + A] with P = arr + off (one definition)
                 LocalVariable? array = null, offset = null;
+                Instruction? addressDefinition = null;
                 if (memory0 is { Base: LocalVariable { Type: SzArrayTypeAnalysisContext } b1, Index: LocalVariable i1 }) { array = b1; offset = i1; }
                 else if (memory0 is { Base: LocalVariable p, Index: null, Scale: 0 } && defs.TryGetValue(p, out var pDefs)
-                    && pDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] } pDef]
-                    && Unchanged(block, pDef, access, x, y))
+                    && pDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] } pDef])
                 {
+                    addressDefinition = pDef;
                     if (x.Type is SzArrayTypeAnalysisContext && inductions.ContainsKey(y)) { array = x; offset = y; }
                     else if (y.Type is SzArrayTypeAnalysisContext && inductions.ContainsKey(x)) { array = y; offset = x; }
                 }
@@ -98,6 +99,14 @@ public static class InductionArrayAccessRecovery
                 var prefix = new List<Instruction>();
                 LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + nextIndex; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
                 if (offset.Type == null) offset.Type = system.SystemInt64Type;
+                // (BDSP fork) [P + A] with P = arr + off: the address is fixed where P is computed (clang steps off between
+                // `add x11, x11, x8` and the store through x11), so the element index - and the array - are taken THERE
+                if (addressDefinition != null)
+                {
+                    var snapshot = Temp(array.Type!);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Move, snapshot, array));
+                    array = snapshot;
+                }
                 IOperand value = offset;
                 if (induction.Start != 0)
                 {
@@ -121,22 +130,34 @@ public static class InductionArrayAccessRecovery
                     final = t;
                 }
                 IOperand replacement = new ArrayAccess(array, final);
+                var atAccess = new List<Instruction>();
                 if (structField != null)
                 {
                     var elementRef = Temp(new ByRefTypeAnalysisContext(element));
-                    prefix.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, final))));
+                    atAccess.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, final))));
                     replacement = new FieldReference(structField, elementRef, (int)fieldOffset);
                 }
-                block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
+                if (addressDefinition != null)
+                {
+                    var home = graph.Blocks.First(b => b.Instructions.Contains(addressDefinition));
+                    home.Instructions.InsertRange(home.Instructions.IndexOf(addressDefinition), prefix);
+                    foreach (var branch in graph.Instructions)
+                    for (var s = 0; s < branch.Operands.Count; s++)
+                        if (ReferenceEquals(branch.Operands[s], addressDefinition)) branch.SetOperand(s, prefix[0]);
+                    prefix = atAccess;
+                }
+                else prefix.AddRange(atAccess);
+                if (prefix.Count > 0) block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
                 access.SetOperand(operandSlot, replacement);
                 if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
                 // (BDSP fork) this runs after the type fixpoint: a loaded value's only definition takes the element/field type
                 if (returned == 0 && slot == 1 && access.Operands[0] is LocalVariable { Type: null } loaded
                     && defs.GetValueOrDefault(loaded)?.Count == 1 && !method.ParameterLocals.Contains(loaded))
                     loaded.Type = structField?.FieldType ?? element;
-                foreach (var branch in graph.Instructions)
-                for (var s = 0; s < branch.Operands.Count; s++)
-                    if (ReferenceEquals(branch.Operands[s], access)) branch.SetOperand(s, prefix[0]);
+                if (prefix.Count > 0)
+                    foreach (var branch in graph.Instructions)
+                    for (var s = 0; s < branch.Operands.Count; s++)
+                        if (ReferenceEquals(branch.Operands[s], access)) branch.SetOperand(s, prefix[0]);
                 count++;
                 break;
             }
@@ -404,17 +425,6 @@ public static class InductionArrayAccessRecovery
         if (scalar == null || !TypeSizes.IsScalarValueType(scalar)) return 0;
         var size = TypeSizes.UnboxedSize(scalar, 8);
         return size is 4 or 8 ? (int)size : 0;
-    }
-
-    // P = x + y in the access's own block, before it, with neither x nor y written in between: [P + A] can be re-read
-    // through x and y at the access
-    private static bool Unchanged(Block block, Instruction definition, Instruction access, LocalVariable x, LocalVariable y)
-    {
-        var from = block.Instructions.IndexOf(definition); var to = block.Instructions.IndexOf(access);
-        if (from < 0 || to <= from) return false;
-        for (var k = from + 1; k < to; k++)
-            if (block.Instructions[k].Destination is LocalVariable d && (ReferenceEquals(d, x) || ReferenceEquals(d, y))) return false;
-        return true;
     }
 
     private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
