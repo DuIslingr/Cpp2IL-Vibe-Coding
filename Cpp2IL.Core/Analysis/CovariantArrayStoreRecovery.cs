@@ -73,9 +73,11 @@ public static class CovariantArrayStoreRecovery
             }
         }
         if (lengths > 0) DeadCodeEliminator.Run(method);
+        AnalysisProfiler.Here();
         var changes = 0;
         foreach (var guard in method.ControlFlowGraph!.Blocks.ToArray())
             if (TryRecover(method, guard)) changes++;
+        AnalysisProfiler.Here();
         if (changes != 0)
         {
             method.ControlFlowGraph.RemoveUnreachableBlocks();

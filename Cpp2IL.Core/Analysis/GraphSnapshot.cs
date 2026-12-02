@@ -52,6 +52,15 @@ internal sealed class GraphSnapshot
         return _homes;
     }
 
+    /// <summary>The single block holding the instruction (false when none or several do) and its first position there.</summary>
+    public bool SingleHome(Instruction instruction, out Block block, out int index)
+    {
+        block = null!; index = -1;
+        if (!Homes().TryGetValue(instruction, out var home) || home.Homes != 1) return false;
+        block = home.Block; index = home.Index;
+        return true;
+    }
+
     /// <summary>ForwardNullCheckRecovery.DefinitionDominates without its per-call scans and dominator rebuild.</summary>
     public bool DefinitionDominates(Instruction definition, Instruction use)
     {

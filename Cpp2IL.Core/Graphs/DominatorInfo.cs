@@ -6,7 +6,17 @@ namespace Cpp2IL.Core.Graphs;
 public class DominatorInfo
 {
     public Dictionary<Block, List<Block>> DominanceTree = new();
-    public Dictionary<Block, HashSet<Block>> DominanceFrontier = new();
+    // (BDSP 2026-12-02) built on first use: on a graph where a thousand bounds checks share one throw block it costs
+    // blocks x depth, and most DominatorInfo users only ask Dominates()
+    private Dictionary<Block, HashSet<Block>>? _dominanceFrontier;
+    public Dictionary<Block, HashSet<Block>> DominanceFrontier
+    {
+        get
+        {
+            if (_dominanceFrontier == null) { _dominanceFrontier = new(); CalculateDominanceFrontiers(_graph); }
+            return _dominanceFrontier;
+        }
+    }
     public Dictionary<Block, Block?> ImmediateDominators = new();
     public Dictionary<Block, Block?> ImmediatePostDominators = new();
     public Dictionary<Block, HashSet<Block>> PostDominators = new();
@@ -41,7 +51,6 @@ public class DominatorInfo
             CalculateImmediateDominators(graph);
         }
 
-        CalculateDominanceFrontiers(graph);
         BuildDominanceTree();
         if (!_slow) NumberDominanceTree(graph);
     }
@@ -318,6 +327,7 @@ public class DominatorInfo
 
     private void CalculateDominanceFrontiers(ISILControlFlowGraph graph)
     {
+        var DominanceFrontier = _dominanceFrontier!;
         DominanceFrontier.Clear();
 
         foreach (var block in graph.Blocks)
