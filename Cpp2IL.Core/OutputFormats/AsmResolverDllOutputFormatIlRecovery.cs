@@ -86,6 +86,13 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         Logger.InfoNewline($"Prepared {count} pure field-initialization constructor templates.");
     }
 
+    private static readonly Lazy<HashSet<ulong>?> OnlyRvas = new(() =>
+        Environment.GetEnvironmentVariable("CPP2IL_ONLY_RVAS") is { Length: > 0 } path
+            ? File.ReadLines(path).Select(l => l.Split('\t')[0].Trim()).Where(f => f.Length > 0)
+                .Select(f => ulong.TryParse(f.StartsWith("0x") ? f[2..] : f, System.Globalization.NumberStyles.HexNumber, null, out var v) ? v : ulong.MaxValue)
+                .Where(v => v != ulong.MaxValue).ToHashSet()
+            : null);
+
     protected override void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)
     {
         var module = methodDefinition.DeclaringModule!;
@@ -99,7 +106,10 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         methodDefinition.CilMethodBody = new();
         var instructions = methodDefinition.CilMethodBody.Instructions;
 
-        if (shouldSkip)
+        // (BDSP fork) CPP2IL_ONLY_RVAS=<file>: recover only the methods at these RVAs (hex, first column - an address map or a
+        // callflow candidates.tsv works), every other body a stub. For checking a fix on the methods it is meant to change in
+        // seconds instead of a full generation; preparation (templates, key functions) still sees the whole program.
+        if (shouldSkip || (OnlyRvas.Value is { } only && !only.Contains(methodContext.Rva)))
         {
             FillMethodBodyWithStub(methodDefinition);
             return;
