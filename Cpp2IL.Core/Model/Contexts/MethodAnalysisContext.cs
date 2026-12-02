@@ -357,7 +357,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             {
                 Console.Error.WriteLine("BLOCK " + block.ID + " PREDECESSORS "
                     + string.Join(",", block.Predecessors.Select(b => b.ID)));
-                foreach (var instruction in block.Instructions) Console.Error.WriteLine(instruction);
+                foreach (var instruction in block.Instructions) Console.Error.WriteLine((instruction.NativeAddress != 0 ? instruction.NativeAddress.ToString("X") + " " : "") + instruction);
             }
         }
         if (MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
