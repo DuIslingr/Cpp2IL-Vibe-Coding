@@ -118,8 +118,9 @@ public static class NativeTryRegions
         => (Cpp2IL.Core.Api.GeneratorProfile.Eh ?? "").Split(',').Skip(3)
             .Select(p => Convert.ToUInt64(p.Trim(), 16))
             // (2026-12-02) the C library's memory primitives (named by CPP2IL_NATIVE_IMPORTS): they never unwind, so a call to
-            // one inside a try is not a site of another handler (il2cpp copies a struct array element with memmove)
-            .Concat(NativeImportRecovery.AddressesNamed("memcpy", "memmove", "memset", "memcmp")).ToHashSet();
+            // one inside a try is not a site of another handler (il2cpp copies a struct array element with memmove); nor the
+            // wrapper allocation of a typed catch's rethrow (TypedCatch erases it: the rethrow is a managed raise)
+            .Concat(NativeImportRecovery.AddressesNamed("memcpy", "memmove", "memset", "memcmp", "__cxa_allocate_exception")).ToHashSet();
 
     public static bool Enabled => Helpers() != null;
 
@@ -308,11 +309,23 @@ public static class NativeTryRegions
             {
                 var n = Ins(cursor);
                 if (n is { Mnemonic: Arm64Mnemonic.CMP } || n == null) break;
+                // (2026-12-02) a call inside a catch block (a typed catch's test or rethrow) unwinds to the enclosing handler:
+                // its pad ends the inner C++ catch (end_catch) and joins that handler's pad code (`b` to its selector compare)
+                if (n is { Mnemonic: Arm64Mnemonic.BL } inner && inner.BranchTarget == end && restore.Count == 0) { erase.Add(cursor); continue; }
+                if (n is { Mnemonic: Arm64Mnemonic.B, MnemonicConditionCode: Arm64ConditionCode.NONE or Arm64ConditionCode.AL } join
+                    && restore.Count == 0 && erase.Count > 0 && at.ContainsKey(join.BranchTarget))
+                { cursor = join.BranchTarget - 4; continue; }
                 if (SaveOrCopy(n)) erase.Add(cursor);
                 else if (Restore(n)) restore.Add(n.Value);
                 else break;
             }
-            if (Ins(cursor) is not { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 1 } compare || compare.Op0Reg != selector)
+            // (2026-12-02) the selector compared with a register the pad set to 1 (mov w8, #1; ... cmp w21, w8)
+            if (Ins(cursor) is { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Register } byRegister && byRegister.Op0Reg == selector
+                && restore.LastOrDefault(r => Gpr(r.Op0Reg) == Gpr(byRegister.Op1Reg)) is { Mnemonic: Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ,
+                    Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 1 } one
+                && restore.Count(r => Gpr(r.Op0Reg) == Gpr(byRegister.Op1Reg)) == 1)
+                restore.Remove(one);
+            else if (Ins(cursor) is not { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Immediate, Op1Imm: 1 } compare || compare.Op0Reg != selector)
                 throw new DecompilerException($"Native exception handlers: landing pad 0x{pad:X} is not a managed catch (cleanup or unknown shape)");
             erase.Add(cursor);
             cursor += 4;
