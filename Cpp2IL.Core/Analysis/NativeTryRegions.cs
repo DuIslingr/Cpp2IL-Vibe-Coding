@@ -344,11 +344,23 @@ public static class NativeTryRegions
                 && saved.Contains(unsave.Op1Reg) && unsave.Op1Reg != Arm64Register.X0) catchAt += 4;
             // (BDSP fork) up to two frame-address computations scheduled before begin_catch (add x21, sp, #0x30 - used by the
             // handler's cleanup later): they stay in the handler, which still enters at catchAt
+            // (2026-12-02) or stored to a frame slot (sub x8, x29, #0xa0; stur x8, [x29, #-0xe0]: an enumerator's address spilled)
             var beginAt = catchAt;
-            for (var scheduled = 0; scheduled < 2 && Ins(beginAt) is { Mnemonic: Arm64Mnemonic.ADD or Arm64Mnemonic.SUB,
-                     Op1Kind: Arm64OperandKind.Register, Op2Kind: Arm64OperandKind.Immediate } frameAddress
-                 && frameAddress.Op1Reg is Arm64Register.X31 or Arm64Register.X29
-                 && frameAddress.Op0Reg is >= Arm64Register.X2 and <= Arm64Register.X28; scheduled++) beginAt += 4;
+            var frameAddresses = new HashSet<Arm64Register>();
+            for (var scheduled = 0; scheduled < 3; scheduled++)
+            {
+                if (Ins(beginAt) is { Mnemonic: Arm64Mnemonic.ADD or Arm64Mnemonic.SUB, Op1Kind: Arm64OperandKind.Register,
+                        Op2Kind: Arm64OperandKind.Immediate } frameAddress
+                    && frameAddress.Op1Reg is Arm64Register.X31 or Arm64Register.X29
+                    && frameAddress.Op0Reg is >= Arm64Register.X2 and <= Arm64Register.X28)
+                    frameAddresses.Add(frameAddress.Op0Reg);
+                else if (Ins(beginAt) is { Mnemonic: Arm64Mnemonic.STR or Arm64Mnemonic.STUR, Op1Kind: Arm64OperandKind.Memory } spill
+                         && frameAddresses.Contains(spill.Op0Reg) && spill.MemBase is Arm64Register.X31 or Arm64Register.X29
+                         && spill.MemIndexMode == Arm64MemoryIndexMode.Offset)
+                { }
+                else break;
+                beginAt += 4;
+            }
             if (Ins(beginAt) is not { Mnemonic: Arm64Mnemonic.BL } b || b.BranchTarget != begin)
                 throw new DecompilerException($"Native exception handlers: catch block 0x{catchAt:X} is not begin_catch/load/end_catch");
             Arm64Register exceptionRegister;
