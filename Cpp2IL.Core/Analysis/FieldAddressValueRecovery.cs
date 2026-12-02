@@ -299,6 +299,11 @@ public static class FieldAddressValueRecovery
                 && TrivialConstructorRecovery.SameType(valueReturn.IsEnumType ? valueReturn.EnumUnderlyingType : valueReturn,
                     fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)
                 && instruction.NativeReadSize is var returnWidth && (returnWidth == 0 || returnWidth == size)) continue;
+            // (BDSP fork 2026-12-02) the same for a reference (string battleBgm => p = cond ? &this.a : &data.b; return *p)
+            if (instruction.OpCode == OpCode.Return && operand is MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }
+                && method.ReturnType is { IsValueType: false } referenceReturn && referenceReturn is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                && !fieldType.IsValueType && TrivialConstructorRecovery.SameType(referenceReturn, fieldType)
+                && instruction.NativeReadSize is 0 or 8) continue;
             // the method's ref return
             if (instruction.OpCode == OpCode.Return && operand is LocalVariable
                 && method.ReturnType is ByRefTypeAnalysisContext { ElementType: { } returned } && TrivialConstructorRecovery.SameType(returned, fieldType)) continue;

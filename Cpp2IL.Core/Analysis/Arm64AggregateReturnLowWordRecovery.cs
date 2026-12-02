@@ -166,8 +166,8 @@ public static class Arm64AggregateReturnLowWordRecovery
             var uses = UsesOf(result);
             var widths = uses.Select(u => WidthOf(u, result, 0)).Distinct().ToList();
             if (uses.Count == 0 || widths is not [var width and > 0]) continue;
-            if (NestedFieldAccess.Find(type, root, 0, width, method) is not { Parent: null } narrow
-                || narrow.Field.IsStatic || narrow.Field.Offset != 0 || narrow.Field.BackingData == null
+            if (FirstField(type, root) is not { } narrow
+                || narrow.Field.IsStatic || narrow.Field.BackingData == null
                 || (narrow.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(narrow.Field.DeclaringType, method.DeclaringType))
                 || (narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType : narrow.Field.FieldType)?.FullName is not
                     ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char" or "System.Boolean")
@@ -317,6 +317,16 @@ public static class Arm64AggregateReturnLowWordRecovery
             && TrivialConstructorRecovery.SameType(alias.ReturnType, target.ReturnType)
             && !resolver.ReturnsViaHiddenBuffer(alias)
             && resolver.ReturnRegister(alias).Name == "X0");
+    }
+
+    // the struct's first instance field (lowest offset) as a direct field of the value (no nested lookup: a struct holding an
+    // array reference beside packed bytes - PoffinData - has no usable layout probe)
+    private static FieldReference? FirstField(TypeAnalysisContext type, LocalVariable root)
+    {
+        var fields = type.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToList();
+        if (fields.Count == 0) return null;
+        var first = fields.OrderBy(f => f.Offset).First();
+        return fields.Count(f => f.Offset == first.Offset) == 1 ? new FieldReference(first, root, 0) : null;
     }
 
     // metadata behind a method: its own, or a generic instance's definition
