@@ -190,6 +190,9 @@ public static class Simplifier
             // shadow slot handed to the try marker, whose handler reads it; a ref argument)
             var addressTaken = _graph.Blocks.SelectMany(b => b.Instructions).SelectMany(i => i.Operands)
                 .OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>().ToHashSet();
+            // (BDSP 2026-12-02) the locals dropped here leave the method's list in one pass at the end (the same removals:
+            // List.Remove per inlined copy was quadratic on huge methods; nothing below reads the list meanwhile)
+            var dropped = new Dictionary<LocalVariable, int>(ReferenceEqualityComparer.Instance);
 
             var visited = new HashSet<Block>();
             var queue = new Queue<Block>(_method.ControlFlowGraph!.Blocks.Count);
@@ -230,7 +233,7 @@ public static class Simplifier
                             continue;
 
                         if (!_method.ParameterLocals.Contains(local))
-                            _method.Locals.Remove(local);
+                            dropped[local] = dropped.GetValueOrDefault(local) + 1;
 
                         // Change that move to nop
                         instruction.OpCode = OpCode.Nop;
@@ -245,6 +248,7 @@ public static class Simplifier
                         queue.Enqueue(successor);
                 }
             }
+            _method.Locals.RemoveEach(dropped);
         }
 
         // Counts how many instructions define each local. A local with more than one definition is not in

@@ -51,7 +51,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     /// <summary>
     /// All ISIL local variables.
     /// </summary>
-    public List<LocalVariable> Locals = [];
+    public LocalVariableList Locals = [];
 
     /// <summary>
     /// Operands used as parameters.
