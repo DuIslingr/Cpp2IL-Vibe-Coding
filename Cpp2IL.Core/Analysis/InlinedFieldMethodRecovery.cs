@@ -274,6 +274,7 @@ public static class InlinedFieldMethodRecovery
                 }
                 if (matches.Count != 1) continue;
                 var match = matches[0];
+                if (!MayForward(caller, match.Template)) continue;
                 instructions[index].OpCode = OpCode.CallVoid;
                 instructions[index].SetOperands(new List<IOperand> { match.Template.Method, field.Local }.Concat(match.Arguments).ToList());
                 for (var n = 1; n < match.Length; n++) { instructions[index + n].OpCode = OpCode.Nop; instructions[index + n].SetOperands(); }
@@ -282,6 +283,31 @@ public static class InlinedFieldMethodRecovery
         }
         return count;
     }
+
+    // (BDSP gap-triage 2026-12-02) A caller that is itself a template with the same complete effect as the match is not an inlined
+    // copy of it: the two are twins (bd100: OpcManager.SetDataTable and the auto-property setter set__DataTable, one
+    // `str x1,[x0,#0x20]!` + barrier each). Rewriting both made each call the other -> unbounded recursion. A twin forwards only
+    // when the target is a property setter and the caller is no property accessor (the C# source shape `_P = value`); every other
+    // twin keeps its own stores, so no forwarding cycle can form.
+    private static bool MayForward(MethodAnalysisContext caller, Template target)
+    {
+        if (caller.DeclaringType?.GetExtraData<Template[]>(CacheKey)?.FirstOrDefault(t => ReferenceEquals(t.Method, caller))
+            is not { } own || !Equivalent(own, target)) return true;
+        static bool Accessor(MethodAnalysisContext m) => m.DeclaringType?.Properties.Any(p =>
+            ReferenceEquals(p.Setter, m) || ReferenceEquals(p.Getter, m)) == true;
+        return target.Method.DeclaringType?.Properties.Any(p => ReferenceEquals(p.Setter, target.Method)) == true
+            && !Accessor(caller);
+    }
+
+    private static bool Equivalent(Template a, Template b)
+        => a.Method.Parameters.Count == b.Method.Parameters.Count && a.Stores.Length == b.Stores.Length
+            // order-insensitive: the scalar-reordering match pairs commuted stores by field
+            && a.Stores.All(x => b.Stores.Count(y => ReferenceEquals(x.Field, y.Field)) == 1
+                && b.Stores.Single(y => ReferenceEquals(x.Field, y.Field)) is var y && x.Parameter == y.Parameter
+                && x.NativeWidth == y.NativeWidth
+                && (x.Constant == null ? y.Constant == null : y.Constant != null && Same(x.Constant, y.Constant)))
+            && ReferenceEquals(a.Tail, b.Tail) && a.TailVirtualDispatch == b.TailVirtualDispatch
+            && a.TailParameters.SequenceEqual(b.TailParameters);
 
     // A single scalar store can evaluate one same-receiver field argument at
     // the exact original read/store point. Multiple stores may read values
