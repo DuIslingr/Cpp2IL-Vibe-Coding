@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -30,6 +31,7 @@ public static class StructArrayFieldRecovery
             method.Locals.Add(local);
             return local;
         }
+        count += WholeElementCopies(graph, singleDefinitions);
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
         {
@@ -170,5 +172,94 @@ public static class StructArrayFieldRecovery
         var w = BitConverter.ToUInt32(word, 0);
         // LDR (unsigned immediate / register / unscaled) integer, opc = 01: a zero-extending load
         return ((w >> 27) & 7) == 7 && ((w >> 26) & 1) == 0 && ((w >> 22) & 3) == 1;
+    }
+
+    // (BDSP fork) A struct built on the stack and copied into an array element in 8/4-byte pieces that cross its fields
+    // (Waza .cctor: GetCombiWazaTypeTableElem { WazaNo waza1, waza2; CombiEffectType effect } stored as an 8-byte and a 4-byte
+    // piece loaded from the constructed slot): when the stores into one constant element in one block take every byte of the
+    // element from one stack slot of the element type at the same offsets, the element is that struct: arr[k] = slot.
+    private static int WholeElementCopies(ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction> singleDefinitions)
+    {
+        var count = 0;
+        var slots = graph.Instructions.SelectMany(i => i.Operands).OfType<LocalVariable>()
+            .Where(l => l.Register.Name.StartsWith("stack_", StringComparison.Ordinal) && l.Type is { IsValueType: true })
+            .GroupBy(l => l.Register.Name).ToDictionary(g => g.Key, g => g.First());
+        static int? SlotOffset(string name)
+        {
+            if (!name.StartsWith("stack_", StringComparison.Ordinal)) return null;
+            var text = name.Substring(6); var negative = text.StartsWith("-", StringComparison.Ordinal);
+            if (negative) text = text.Substring(1);
+            return int.TryParse(text, System.Globalization.NumberStyles.AllowHexSpecifier, null, out var v) ? (negative ? -v : v) : null;
+        }
+        foreach (var block in graph.Blocks)
+        {
+            var groups = new Dictionary<(LocalVariable Array, long Element), List<(Instruction Store, long Inner, int Width, int Source)>>();
+            foreach (var store in block.Instructions)
+            {
+                if (store is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Index: null } target, LocalVariable value] }
+                    || store.NativeWriteSize is not (1 or 2 or 4 or 8)) continue;
+                var element = arrayType.ElementType;
+                if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()
+                    || element is GenericInstanceTypeAnalysisContext || target.Addend < 0x20) continue;
+                var size = TypeSizes.UnboxedSize(element, 8);
+                if (size <= 8) continue;
+                // the stored value: a load of the same width from a stack slot
+                int? source = SlotOffset(value.Register.Name);
+                if (source == null && singleDefinitions.TryGetValue(value, out var load) && load is { OpCode: OpCode.Move, Operands: [_, LocalVariable loaded] }
+                    && (load.NativeReadSize == store.NativeWriteSize || load.NativeReadSize == 0)) source = SlotOffset(loaded.Register.Name);
+                if (source == null) continue;
+                var key = (array, (target.Addend - 0x20) / size);
+                if (!groups.TryGetValue(key, out var list)) groups[key] = list = [];
+                list.Add((store, (target.Addend - 0x20) % size, store.NativeWriteSize, source.Value));
+            }
+            foreach (var ((array, k), pieces) in groups)
+            {
+                var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+                var size = (int)TypeSizes.UnboxedSize(element, 8);
+                var bases = pieces.Select(p => p.Source - p.Inner).Distinct().ToList();
+                if (bases.Count != 1 || !slots.TryGetValue(bases[0] < 0 ? "stack_-" + (-bases[0]).ToString("X") : "stack_" + bases[0].ToString("X"), out var slot)
+                    || !TrivialConstructorRecovery.SameType(slot.Type, element)) continue;
+                var covered = new bool[size];
+                foreach (var p in pieces) for (var b = p.Inner; b < p.Inner + p.Width && b < size; b++) covered[b] = true;
+                // every byte of every field (padding may stay uncovered)
+                var fieldBytes = element.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.Offset >= 0)
+                    .SelectMany(f => Enumerable.Range(f.Offset, (int)(f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8)));
+                if (fieldBytes.Any(b => b >= size || !covered[b]))
+                {
+                    // not the whole element here (another piece is already a field store): each piece becomes copies of the
+                    // fields it holds, field by field from the source slot (fields wholly inside it; the rest is padding)
+                    foreach (var piece in pieces)
+                    {
+                        var inside = element.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.Offset >= 0)
+                            .Select(f => (Field: f, Size: (int)(f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8)))
+                            .Where(f => f.Field.Offset < piece.Inner + piece.Width && piece.Inner < f.Field.Offset + f.Size).ToList();
+                        if (inside.Count == 0 || inside.Any(f => f.Field.Offset < piece.Inner || f.Field.Offset + f.Size > piece.Inner + piece.Width)) continue;
+                        var at = block.Instructions.IndexOf(piece.Store);
+                        if (at < 0) continue;
+                        var moves = new List<Instruction>();
+                        var elementName = "structArrayPieceElement" + piece.Store.Index;
+                        var elementRef = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
+                        moves.Add(new Instruction(piece.Store.Index, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, new Immediate(k)))));
+                        foreach (var (field, _) in inside)
+                        {
+                            var name = "structArrayPieceField" + piece.Store.Index + "_" + field.Offset;
+                            var value = new LocalVariable(name, new Register(null, name), field.FieldType);
+                            moves.Add(new Instruction(piece.Store.Index, OpCode.Move, value, new FieldReference(field, slot, field.Offset)));
+                            moves.Add(new Instruction(piece.Store.Index, OpCode.Move, new FieldReference(field, elementRef, field.Offset), value));
+                        }
+                        block.Instructions.RemoveAt(at);
+                        block.Instructions.InsertRange(at, moves);
+                        count++;
+                    }
+                    continue;
+                }
+                var first = pieces[0].Store;
+                first.SetOperands(new ArrayAccess(array, new Immediate(k)), slot);
+                first.NativeWriteSize = 0;
+                foreach (var other in pieces.Skip(1)) { other.Store.OpCode = OpCode.Nop; other.Store.SetOperands(); other.Store.NativeWriteSize = 0; }
+                count++;
+            }
+        }
+        return count;
     }
 }
