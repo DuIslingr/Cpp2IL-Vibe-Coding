@@ -467,6 +467,13 @@ public static class MetadataResolver
                 singleTargetMethod = sole;
             }
 
+            // (BDSP fork) an unbindable core-library throw helper (System.ThrowHelper) is the throw it performs
+            if (ManagedThrowHelperRecovery.ThrownBy(singleTargetMethod) is { } helperThrown)
+            {
+                RewriteNamedExceptionCall(method, callInstruction, helperThrown, true);
+                continue;
+            }
+
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
         }

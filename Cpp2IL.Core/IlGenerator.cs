@@ -337,6 +337,34 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning));
             instructions.Add(CilOpCodes.Call, writeLine);
         }
+
+        // (BDSP fork 2026-12-02) A body with a decompiler issue is not recovered: its placeholders (`ldc.i4.0; conv.i` for an
+        // unmanaged load stored into a struct field, a dropped store's `pop`, a nop'd branch) are ill-typed or wrong, and a
+        // runtime that loads the whole assembly (the editor, a whole-assembly player) JITs it: CoreCLR's JIT crashed on such
+        // bodies (genCodeForCpBlkUnroll) and ran the rest. The body now starts by noting every issue (the harness reads them as
+        // the reason) and throwing; the partial IL stays after the throw, unreachable - the JIT imports only reachable code, and
+        // the harness still matches compiler-generated members by it. CPP2IL_KEEP_MARKER_BODIES=1 leaves the body as it was.
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_KEEP_MARKER_BODIES") != "1"
+            && instructions.Any(i => i.OpCode.Code == CilCode.Call && ReferenceEquals(i.Operand, writeLine)))
+        {
+            var notes = instructions.Select((i, n) => (i, n))
+                .Where(p => p.i.OpCode.Code == CilCode.Ldstr && p.i.Operand is string && p.n + 1 < instructions.Count
+                    && instructions[p.n + 1].OpCode.Code == CilCode.Call && ReferenceEquals(instructions[p.n + 1].Operand, writeLine))
+                .Select(p => (string)p.i.Operand!).Distinct().ToList();
+            var notSupported = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "NotSupportedException")
+                .CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.String]));
+            var prefix = new List<CilInstruction>();
+            foreach (var note in notes)
+            {
+                prefix.Add(new CilInstruction(CilOpCodes.Ldstr, note));
+                prefix.Add(new CilInstruction(CilOpCodes.Call, writeLine));
+            }
+            prefix.Add(new CilInstruction(CilOpCodes.Ldstr, "Cpp2IL: body not recovered (decompiler issues noted above)"));
+            prefix.Add(new CilInstruction(CilOpCodes.Newobj, notSupported));
+            prefix.Add(new CilInstruction(CilOpCodes.Throw));
+            for (var n = prefix.Count - 1; n >= 0; n--) instructions.Insert(0, prefix[n]);
+            body.MaxStack = (ushort)System.Math.Max((int)body.MaxStack, 2);
+        }
     }
 
     internal static bool TryFinalizeMaxStack(CilMethodBody body)
@@ -627,6 +655,17 @@ public static class IlGenerator
             case OpCode.IsInst:
                 if (instruction.Operands is not [_, TypeAnalysisContext testedType, var testedValue])
                     throw new DecompilerException("Unresolved IsInst operands");
+                // (BDSP fork) isinst !!0 yields an object reference (a box when T is a struct): kept in a T-typed local it was
+                // compared with default(T) by ceq and stored by stobj !!0 - CoreCLR's JIT crashed compiling such bodies
+                // (DOTweenAnimationExtensions.IsSameOrSubclassOf<T>, UnmanagedMemoryManager.ReadObject<T>). Refuse.
+                if (testedType is GenericParameterTypeAnalysisContext possiblyValue
+                    && (possiblyValue.Attributes & System.Reflection.GenericParameterAttributes.ReferenceTypeConstraint) == 0
+                    // `where T : SomeClass` makes T a reference type too
+                    && !possiblyValue.ConstraintTypes.Any(c => c is { IsValueType: false, IsInterface: false }
+                        && c.FullName is not ("System.ValueType" or "System.Enum" or "System.Object"))
+                    && instruction.Operands[0] is LocalVariable { Type: { } isInstResult }
+                    && TrivialConstructorRecovery.SameType(isInstResult, testedType))
+                    throw new DecompilerException("isinst of a generic parameter that may be a struct, kept as that parameter");
                 LoadOperand(testedValue, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
                 instructions.Add(CilOpCodes.Isinst, testedType.ToTypeSignature().ToTypeDefOrRef());
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);

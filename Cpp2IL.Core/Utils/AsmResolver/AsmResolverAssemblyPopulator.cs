@@ -264,7 +264,9 @@ public static class AsmResolverAssemblyPopulator
                 if (IsTypeContextModule(type))
                     continue;
 
-                CopyCustomAttributes(type, type.GetExtraData<TypeDefinition>("AsmResolverType")!.CustomAttributes);
+                var typeDefinition = type.GetExtraData<TypeDefinition>("AsmResolverType")!;
+                CopyCustomAttributes(type, typeDefinition.CustomAttributes);
+                AddDefaultMember(typeDefinition, asmContext);
 
                 foreach (var method in type.Methods)
                 {
@@ -294,6 +296,20 @@ public static class AsmResolverAssemblyPopulator
             throw new($"Failed to populate custom attributes in {asmContext}", e);
         }
 #endif
+    }
+
+    // (BDSP fork 2026-12-02) C# reads an indexer (this[...]) only on a type with [DefaultMember("Item")]; the C# compiler emits
+    // it, IL2CPP's metadata drops it (CS0021 against the generated assembly)
+    private static void AddDefaultMember(TypeDefinition type, AssemblyAnalysisContext asmContext)
+    {
+        if (!type.Properties.Any(p => p.Name == "Item" && p.Signature?.ParameterTypes.Count > 0)
+            || type.CustomAttributes.Any(a => a.Constructor?.DeclaringType?.Name == "DefaultMemberAttribute")
+            || type.DeclaringModule is not { } module) return;
+        var attributeType = asmContext.AppContext.SystemTypes.SystemObjectType.DeclaringAssembly
+            .GetTypeByFullName("System.Reflection.DefaultMemberAttribute")?.GetExtraData<TypeDefinition>("AsmResolverType");
+        if (attributeType?.Methods.FirstOrDefault(m => m.IsConstructor && m.Signature?.ParameterTypes.Count == 1) is not { } constructor) return;
+        type.CustomAttributes.Add(new CustomAttribute(constructor,
+            new CustomAttributeSignature(new CustomAttributeArgument(module.CorLibTypeFactory.String, "Item"))));
     }
 
     public static void CopyDataFromIl2CppToManaged(AssemblyAnalysisContext asmContext)
@@ -358,6 +374,48 @@ public static class AsmResolverAssemblyPopulator
 
             ilTypeDefinition.Fields.Add(managedField);
         }
+        if (ilTypeDefinition.IsExplicitLayout) RelocateUnloadableOverlaps(typeContext);
+    }
+
+    // (BDSP fork 2026-12-02) IL2CPP accepts an explicit layout whose union members contain object references overlapping plain
+    // data (LMSFlowNodeData: LMSFlowEntry/Event/Jump, each with a ushort[] marshalled ByValArray, at offset 8 over Rawdata0..3);
+    // CoreCLR refuses to load the whole type ("object field ... overlapped by a non-object field"), and with it every method that
+    // touches it. Move just those reference-holding members past the other fields, each on its own 8-aligned slot, so the type
+    // loads; their aliasing with the plain fields (which CoreCLR cannot express) is the departure.
+    private static void RelocateUnloadableOverlaps(TypeAnalysisContext typeContext)
+    {
+        var fields = typeContext.Fields.Where(f => !f.IsStatic && f.GetExtraData<FieldDefinition>("AsmResolverField") is { FieldOffset: not null })
+            .Select(f => (Context: f, Definition: f.GetExtraData<FieldDefinition>("AsmResolverField")!, Size: ManagedSize(f.FieldType),
+                References: HoldsReferences(f.FieldType, 0))).ToList();
+        if (fields.Any(f => f.Size <= 0) || !fields.Any(f => f.References)) return;
+        bool Overlap((FieldAnalysisContext Context, FieldDefinition Definition, long Size, bool References) a,
+            (FieldAnalysisContext Context, FieldDefinition Definition, long Size, bool References) b)
+            => a.Definition.FieldOffset < b.Definition.FieldOffset + b.Size && b.Definition.FieldOffset < a.Definition.FieldOffset + a.Size;
+        static bool PlainReference(TypeAnalysisContext t) => !t.IsValueType;
+        var moved = fields.Where(f => f.References && (f.Definition.FieldOffset % 8 != 0
+            || fields.Any(o => !ReferenceEquals(o.Definition, f.Definition) && Overlap(f, o)
+                && !(PlainReference(f.Context.FieldType) && PlainReference(o.Context.FieldType) && o.Definition.FieldOffset == f.Definition.FieldOffset)))).ToList();
+        if (moved.Count == 0) return;
+        var end = fields.Where(f => !moved.Contains(f)).Select(f => f.Definition.FieldOffset!.Value + f.Size).DefaultIfEmpty(0).Max();
+        foreach (var f in moved)
+        {
+            end = (end + 7) & ~7L;
+            f.Definition.FieldOffset = (int)end;
+            end += f.Size;
+        }
+        if (typeContext.GetExtraData<TypeDefinition>("AsmResolverType") is { ClassLayout: { } layout } && layout.ClassSize != 0
+            && layout.ClassSize < end)
+            layout.ClassSize = 0;
+    }
+
+    private static long ManagedSize(TypeAnalysisContext type)
+        => !type.IsValueType ? 8 : TypeSizes.UnboxedSize(type, 8);
+
+    private static bool HoldsReferences(TypeAnalysisContext type, int depth)
+    {
+        if (!type.IsValueType) return true;
+        if (depth > 8 || type.IsEnumType || TypeSizes.IsScalarValueType(type)) return false;
+        return type.Fields.Any(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && HoldsReferences(f.FieldType, depth + 1));
     }
 
     private static void CopyMethodsInType(TypeAnalysisContext typeContext, TypeDefinition ilTypeDefinition)
@@ -372,7 +430,7 @@ public static class AsmResolverAssemblyPopulator
             foreach (var parameterAnalysisContext in methodCtx.Parameters)
             {
                 var i = parameterAnalysisContext.ParameterIndex;
-                parameterTypes[i] = parameterAnalysisContext.ParameterType.ToTypeSignature();
+                parameterTypes[i] = parameterAnalysisContext.ToTypeSignature();
 
                 var sequence = (ushort)(i + 1); //Add one because sequence 0 is the return type
                 parameterDefinitions[i] = new(sequence, parameterAnalysisContext.Name, (ParameterAttributes)parameterAnalysisContext.Attributes);
