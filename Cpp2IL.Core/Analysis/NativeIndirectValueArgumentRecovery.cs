@@ -65,6 +65,17 @@ public static class NativeIndirectValueArgumentRecovery
                 nonFloating |= !BaseCallingConventionResolver.IsFloatingPoint(current);
                 return true;
             }
+            // (BDSP fork) an object reference field (depth > 0) is a pointer-sized integer leaf: such a struct is no HFA either
+            // (ShadowCastObject { Transform, Renderer[] ... }, MsgOpenParam) - it is passed through the caller's copy as well
+            if (depth > 0 && !current.IsValueType && !current.HasAnyGenericParameters() && current is not (PointerTypeAnalysisContext
+                    or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                && current.Type is LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_STRING
+                    or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_OBJECT or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY
+                    or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_ARRAY or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST)
+            {
+                nonFloating = true;
+                return true;
+            }
             if (!current.IsValueType || current.HasAnyGenericParameters() || !seen.Add(current))
                 return false;
             var fields = current.Fields.Where(f => !f.IsStatic).ToArray();
