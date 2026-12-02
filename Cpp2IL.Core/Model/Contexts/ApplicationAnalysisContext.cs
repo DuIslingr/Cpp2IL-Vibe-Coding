@@ -174,6 +174,9 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
         Logger.VerboseNewline("\tProcessing internal calls...");
         RegisterInternalCallTargets(allMethods);
 
+        RegisterPInvokeTargets(allMethods);
+        DumpMethodsAtForDebug("after pinvoke");
+
         Logger.VerboseNewline("\tProcessing concrete generic methods...");
         foreach (var methodRef in Binary.ConcreteGenericMethods.Values.SelectMany(v => v))
         {
@@ -208,6 +211,7 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
             }
 #endif
         }
+        DumpMethodsAtForDebug("final");
     }
 
     // ICalls are implemented as a stub that tail-jumps into the runtime (e.g. Math.Ceiling => the c runtime's
@@ -238,6 +242,44 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
             MethodsByAddress[target] = methods;
 
         Logger.VerboseNewline($"\t\tRegistered {byTarget.Count} internal call targets, of which {byTarget.Count(t => t.Value.Count > 1)} are ambiguous");
+    }
+
+    private void DumpMethodsAtForDebug(string stage)
+    {
+        if (Environment.GetEnvironmentVariable("CPP2IL_DEBUG_METHODS_AT") is not { Length: > 0 } list) return;
+        foreach (var hex in list.Split(','))
+        {
+            var address = Convert.ToUInt64(hex, 16);
+            var methods = MethodsByAddress.TryGetValue(address, out var m) ? m : [];
+            Console.Error.WriteLine($"METHODS_AT {stage} {address:X}: {methods.Count} " + string.Join(" | ", methods.Select(x => x.DeclaringType?.FullName + "::" + x.Name + "(" + string.Join(",", x.Parameters.Select(p => p.ParameterType.FullName)) + ")")));
+        }
+    }
+
+    // (BDSP fork) the native functions pass-through P/Invoke wrappers forward to (Cpp2IlInstructionSet.GetPInvokeForwardTarget):
+    // callers that inlined the wrapper call the native function, which stands for the P/Invoke method. A native function
+    // reached by several P/Invokes is registered only when they all share one signature (any of them is then the same call).
+    private void RegisterPInvokeTargets(List<MethodAnalysisContext> allMethods)
+    {
+        var byTarget = new Dictionary<ulong, List<MethodAnalysisContext>>();
+        foreach (var method in allMethods)
+        {
+            if ((method.Attributes & MethodAttributes.PinvokeImpl) == 0) continue;
+            var target = InstructionSet.GetPInvokeForwardTarget(method);
+            if (target == 0 || MethodsByAddress.ContainsKey(target)) continue;
+            if (!byTarget.TryGetValue(target, out var methods)) byTarget[target] = methods = [];
+            methods.Add(method);
+        }
+        static string Shape(MethodAnalysisContext m) => m.ReturnType.FullName + "(" + string.Join(",", m.Parameters.Select(p => p.ParameterType.FullName)) + ")" + m.IsStatic;
+        var registered = 0;
+        foreach (var (target, methods) in byTarget)
+        {
+            if (methods.Select(Shape).Distinct().Count() != 1) continue;
+            MethodsByAddress[target] = methods;
+            registered++;
+        }
+        Logger.InfoNewline($"P/Invoke pass-through wrappers: {registered} native functions named ({byTarget.Count - registered} with differing signatures left out)", "PInvoke");
+        if (Environment.GetEnvironmentVariable("CPP2IL_PINVOKE_TARGETS_DUMP") is { Length: > 0 } dump)
+            System.IO.File.WriteAllLines(dump, byTarget.OrderBy(t => t.Key).Select(t => $"0x{t.Key:X}\t{string.Join(";", t.Value.Select(m => m.DeclaringType?.FullName + "::" + m.Name))}"));
     }
 
     /// <summary>

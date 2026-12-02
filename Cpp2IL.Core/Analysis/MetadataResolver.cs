@@ -461,13 +461,32 @@ public static class MetadataResolver
 
             // Duplicated/Shared method bodies are resolved later in ResolveCallsViaMethodInfo/ResolveAmbiguousCalls.
             if (targetMethods is not [{ } singleTargetMethod])
-                continue;
+            {
+                if (SoleConcreteInstance(targetMethods) is not { } sole)
+                    continue;
+                singleTargetMethod = sole;
+            }
 
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
         }
 
         method.ControlFlowGraph.MergeCallBlocks();
+    }
+
+    // (BDSP fork) A generic method definition has no code of its own: LibCpp2IL gives it the pointer of the first instance the
+    // generic method table lists (Il2CppBinary.GetMethodPointer via _genericMethodDictionary), so that address holds the open
+    // definition next to the real instance(s). When the only other candidates are that instance's own open definition, the one
+    // concrete instance IS the code there (SetSpeed<AnimationClipPlayable>, Nullable<HONEY_DATA>..ctor). Two or more concrete
+    // instances (folded or shared code) stay ambiguous for the MethodInfo / receiver passes.
+    internal static MethodAnalysisContext? SoleConcreteInstance(List<MethodAnalysisContext> candidates)
+    {
+        if (candidates.OfType<ConcreteGenericMethodAnalysisContext>().ToList() is not [{ IsPartialInstantiation: false } concrete])
+            return null;
+        foreach (var candidate in candidates)
+            if (!ReferenceEquals(candidate, concrete) && !ReferenceEquals(candidate, concrete.BaseMethodContext))
+                return null;
+        return concrete;
     }
 
     /// <summary>
