@@ -98,6 +98,7 @@ public static class CovariantArrayStoreRecovery
         var defs = cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
             .ToDictionary(g => g.Key, g => g.Single());
+        AnalysisProfiler.Here();
         if (calls.Length != 1 || calls[0] is not { OpCode: OpCode.Call,
             Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable result, var value,
                 var elementClass, ..] } call
@@ -118,8 +119,10 @@ public static class CovariantArrayStoreRecovery
         // the runtime class load; do not guess a static element type or mutate
         // an unknown handle into a CIL isinst token. Contradictory known types
         // and multiply defined handles continue to fail closed.
+        AnalysisProfiler.Here();
         if (cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
             !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && Contains(o, result)))) return Fail(79);
+        AnalysisProfiler.Here();
         // Even a local copy can make the tested result escape via a second
         // variable. Only the exact null predicate may consume the result.
         if (guard.Instructions.Where(i => !ReferenceEquals(i, call)).Any(i => i.Operands.Any(o => Contains(o, result))
@@ -137,12 +140,15 @@ public static class CovariantArrayStoreRecovery
                 if (i.Destination is LocalVariable destination
                     && i.Sources.Any(o => dependent.Any(local => Contains(o, local)))) grew |= dependent.Add(destination);
         } while (grew);
+        AnalysisProfiler.Here();
         if (cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
             !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && dependent.Any(local => Contains(o, local))))) return Fail(98);
+        AnalysisProfiler.Here();
         if (!Branch(cfg, guard, defs, result, out var success, out var failure)
             // (BDSP fork) clang shares ONE ArrayTypeMismatch throw block between all the
             // element stores of an array initializer; only this guard's edge to it is removed.
             || !PlainThrow(cfg, failure, "System.ArrayTypeMismatchException")) return Fail(102);
+        AnalysisProfiler.Here();
 
         var visited = new HashSet<Block>();
         IOperand? boundsIndex = null;
@@ -212,6 +218,7 @@ public static class CovariantArrayStoreRecovery
             if (!PlainThrow(cfg, fail, "System.IndexOutOfRangeException")) return Fail(161);
             boundsIndex = index; boundsComparison = comparison; current = pass;
         }
+        AnalysisProfiler.Here();
         if (!found) return Fail(164);
         call.OpCode = OpCode.Nop; call.SetOperands();
         guard.Instructions.Last().OpCode = OpCode.Jump;
