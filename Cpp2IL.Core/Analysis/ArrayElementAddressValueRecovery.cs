@@ -69,7 +69,14 @@ public static class ArrayElementAddressValueRecovery
                 || (writes.TryGetValue(array, out var arrayWrites) ? arrayWrites.Count != 1 : !method.ParameterLocals.Contains(array))) continue;
             var size = TypeSizes.UnboxedSize(arrayType.ElementType, 8);
             if (size <= 0 || (offset.Value - 32) % size != 0 || (offset.Value - 32) / size > int.MaxValue) continue;
-            candidates[def] = (new ArrayAccess(array, new Immediate((offset.Value - 32) / size)), arrayType.ElementType);
+            // ldelema checks the bounds where the native add does not: only where the same element was already accessed earlier
+            // in the block (the unrolled loop reads a[k] before it selects &a[k]), so the check cannot fire there
+            var k = (offset.Value - 32) / size;
+            var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
+            if (home == null || !home.Instructions.Take(home.Instructions.IndexOf(def)).Any(i => i.Operands.Any(o =>
+                    (o is AddressOf { Target: ArrayAccess a } ? a : o as ArrayAccess) is { Index: Immediate { Value: var seen } } access
+                    && ReferenceEquals(access.Array, array) && seen == k))) continue;
+            candidates[def] = (new ArrayAccess(array, new Immediate(k)), arrayType.ElementType);
         }
         if (candidates.Count == 0) return 0;
         static bool IsCopy(Instruction d) => d is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable] };
