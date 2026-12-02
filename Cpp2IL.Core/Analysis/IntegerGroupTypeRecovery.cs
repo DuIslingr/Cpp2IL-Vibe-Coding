@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -62,19 +63,29 @@ public static class IntegerGroupTypeRecovery
         {
             var members = group.ToHashSet();
             if (members.Any(m => implicitWrites.Contains((m.Register.Number, m.Register.Name)))) continue;
-            int? width = null; var arithmetic = false; var ok = true;
+            int? width = null; var arithmetic = false; var ok = true; var arithmetic4 = false; TypeAnalysisContext? copied4 = null;
             bool Value(IOperand o) => o is Immediate { Value: > int.MinValue and < int.MaxValue }
-                || o is LocalVariable l && (members.Contains(l) || Integral(l.Type));
+                || o is LocalVariable l && (members.Contains(l) || Integral(l.Type) || l.Type?.FullName == "System.Boolean");
             foreach (var d in members.SelectMany(m => defs.GetValueOrDefault(m) ?? new List<Instruction>()))
             {
                 if (d is { OpCode: OpCode.Move, Operands: [_, var source] } && d.NativeReadSize == 0 && d.NativeWriteSize == 0
                     && (source is Immediate { Value: >= int.MinValue and <= int.MaxValue } || source is LocalVariable s && members.Contains(s)))
                     continue;
+                // a copy of an integral local anchors the group as well as arithmetic does
+                if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: var copiedType }], NativeReadSize: 0, NativeWriteSize: 0 }
+                    && Integral(copiedType) && TypeSizes.UnboxedSize(copiedType!, 8) is 4 or 8)
+                {
+                    var size = (int)TypeSizes.UnboxedSize(copiedType!, 8);
+                    if (width != null && width != size) { ok = false; break; }
+                    width = size; arithmetic = true;
+                    if (size == 4) copied4 = copied4 == null || TrivialConstructorRecovery.SameType(copied4, copiedType!) ? copiedType : method.AppContext.SystemTypes.SystemUInt32Type;
+                    continue;
+                }
                 if (d is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, var a, var b], NativeFloatingPointSize: 0 }
                     && Value(a) && Value(b) && d.NativeArithmeticSize is 4 or 8)
                 {
                     if (width != null && width != d.NativeArithmeticSize) { ok = false; break; }
-                    width = d.NativeArithmeticSize; arithmetic = true;
+                    width = d.NativeArithmeticSize; arithmetic = true; arithmetic4 |= width == 4;
                     continue;
                 }
                 ok = false; break;
@@ -99,7 +110,9 @@ public static class IntegerGroupTypeRecovery
                 if (!allowed) { ok = false; break; }
             }
             if (!ok) continue;
-            var type = width == 4 ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
+            // (a W group only copied from one 32-bit integral type keeps that type; W arithmetic keeps UInt32 as LateScalar does)
+            var type = width == 4 ? (!arithmetic4 && copied4 != null ? copied4 : method.AppContext.SystemTypes.SystemUInt32Type)
+                : method.AppContext.SystemTypes.SystemInt64Type;
             foreach (var member in members) member.Type = type;
             count++;
         }

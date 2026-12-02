@@ -620,7 +620,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         AllocatedArrayElementClassRecovery.Run(this);
         EmptyRuntimeGuardRecovery.Run(this);
         ArrayRecovery.RecoverLateSplitLoads(this);
-        InductionArrayAccessRecovery.Run(this);
+        // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
+        if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this);
         AggregateMemoryReturnRecovery.Run(this);
         SubFieldLoadRecovery.Run(this);
         if (SsaFieldAddressRecovery.Run(this) > 0)
