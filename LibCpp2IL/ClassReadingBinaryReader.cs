@@ -338,18 +338,19 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
         }
     }
 
-    protected internal void GetLockOrThrow()
+    protected internal void GetLockOrThrow([System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
         var obtained = false;
         if (LockProfiler.Enabled)
         {
             PositionShiftLock.TryEnter(ref obtained);
-            if (obtained) LockProfiler.Record("ClassReadingBinaryReader.PositionShiftLock (spin)", false, 0);
+            var name = "PositionShiftLock (spin) " + GetType().Name + "." + caller;
+            if (obtained) LockProfiler.Record(name, false, 0);
             else
             {
                 var start = System.Diagnostics.Stopwatch.GetTimestamp();
                 PositionShiftLock.Enter(ref obtained);
-                LockProfiler.Record("ClassReadingBinaryReader.PositionShiftLock (spin)", true, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+                LockProfiler.Record(name, true, System.Diagnostics.Stopwatch.GetTimestamp() - start);
             }
         }
         else
