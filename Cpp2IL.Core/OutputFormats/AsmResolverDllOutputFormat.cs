@@ -330,7 +330,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         if (budgetMode && big.Count > 0)
         {
             GC.Collect();
-            Logger.InfoNewline($"Budget mode: {Analysis.MethodBudget.ValveCollections} collections forced past half the budget", "DllOutput");
+            Logger.InfoNewline($"Budget mode: {Analysis.MethodBudget.ValveCollections} collections forced by the budget watchdog", "DllOutput");
         }
         Analysis.MethodBudget.WriteReport();
     }
