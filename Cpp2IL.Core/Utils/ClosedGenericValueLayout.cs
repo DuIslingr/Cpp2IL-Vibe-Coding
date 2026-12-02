@@ -68,8 +68,10 @@ public static class ClosedGenericValueLayout
                 return Layout(underlying.FieldType, pointerSize, active);
             var metadata = definition.Definition;
             var layoutKind = definition.Attributes & TypeAttributes.LayoutMask;
-            if (metadata == null || layoutKind != TypeAttributes.SequentialLayout
-                    && !(generic == null && layoutKind == TypeAttributes.AutoLayout)
+            // (BDSP fork) IL2CPP lays out an auto-layout struct in declaration order too (libil2cpp FieldLayout::LayoutFields
+            // walks the fields in order, aligning each; only explicit layout takes metadata offsets): ValueTuple`2 is
+            // [StructLayout(Auto)], so List<(A, B)>.Enumerator.current.Item1 at +0x10 had no layout
+            if (metadata == null || layoutKind != TypeAttributes.SequentialLayout && layoutKind != TypeAttributes.AutoLayout
                 || metadata.PackingSize != 0 || metadata.SpecifiedPackingSize != 0
                 || (generic != null && !metadata.ClassSizeIsDefault && metadata.Size is not (0 or -1))
                 || generic != null && generic.GenericArguments.Count != definition.GenericParameters.Count)

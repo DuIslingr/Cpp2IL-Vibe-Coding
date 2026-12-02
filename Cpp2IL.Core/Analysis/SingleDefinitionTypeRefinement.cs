@@ -93,10 +93,13 @@ public static class SingleDefinitionTypeRefinement
             count++;
         }
         if (count > 0)
-        {
-            MetadataResolver.ResolveFieldOffsets(method);
-            LateFieldLoadTyping.Run(method);
-        }
+            // (BDSP 2026-12-02) a chain: a field loaded through a refined local types its value, which a further field load
+            // reads through (iterator.<>8__2.CS$<>8__locals1.unloadLangId) - resolve again while loads gain types
+            for (var round = 0; round < 4; round++)
+            {
+                MetadataResolver.ResolveFieldOffsets(method);
+                if (LateFieldLoadTyping.Run(method) == 0) break;
+            }
         return count;
     }
 

@@ -69,11 +69,16 @@ public static class NativeImportRecovery
 
     // What the lift emits for a BL to an import: the managed method the call stands for, or (fmod / fmodf) a float Modulo whose
     // registers follow a two-argument proxy of that precision (Math.Pow / Mathf.Pow: V0, V1 -> V0); null = not a known import.
-    public sealed record Lowering(MethodAnalysisContext? Managed, MethodAnalysisContext? ModuloProxy, bool Single);
+    // (gap-calls r3) SplitFraction: modf(x, &whole) - whole = Math.Truncate(x) stored through X0, x - whole returned in V0 (Mono's
+    // Math.Round inlined into Mathf.RoundToInt callers calls it). For an infinite x modf returns 0 where x - whole is NaN; both
+    // differ from every finite fraction it is compared with.
+    public sealed record Lowering(MethodAnalysisContext? Managed, MethodAnalysisContext? ModuloProxy, bool Single, bool SplitFraction = false);
 
     public static Lowering? For(ApplicationAnalysisContext app, ulong target)
     {
         if (ImportAt(target) is not { } name) return null;
+        if (name == "modf")
+            return Resolve(app, "trunc") is { } truncate ? new Lowering(truncate, null, false, SplitFraction: true) : null;
         if (name is "fmod" or "fmodf")
             return Resolve(app, "pow") is { } proxy ? new Lowering(null, proxy, name == "fmodf") : null;
         return Map.ContainsKey(name) && Resolve(app, name) is { } managed ? new Lowering(managed, null, Map[name].Single) : null;

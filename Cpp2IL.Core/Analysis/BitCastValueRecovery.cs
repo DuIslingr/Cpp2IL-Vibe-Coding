@@ -1,0 +1,115 @@
+using System.Collections.Concurrent;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (gap-calls r3) `fmov s0, w8` / `fmov d0, x8` copy the BITS of an integer register into a floating-point one (C#'s
+// FloatBits.ToFloat, an unsafe *(float*)&i). Lifted as a Move flagged NativeBitCast; BitCastConstantRecovery folds a constant
+// source, but a computed one stayed a Move, which the IL then emitted as a numeric CONVERSION (or simplification dropped,
+// leaving the integer where a float was read: EvDataManager.GetArgInt converted the raw bits to int). The non-constant ones
+// become the managed reinterpretation the dumped corlib offers: BitConverter.Int64BitsToDouble((long)x) for 8 bytes, and
+// BitConverter.ToSingle(BitConverter.GetBytes((int)x), 0) for 4 (Mono 2019's BitConverter has no Int32BitsToSingle).
+// Runs in SSA form after the constant fold, before typing.
+public static class BitCastValueRecovery
+{
+    private static readonly ConcurrentDictionary<(ApplicationAnalysisContext, string, string), MethodAnalysisContext?> Methods = new();
+
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var app = method.AppContext;
+        var types = app.SystemTypes;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var move in block.Instructions.ToArray())
+        {
+            if (move is not { OpCode: OpCode.Move, NativeBitCast: 4 or 8, Operands: [LocalVariable target, LocalVariable source] }) continue;
+            // a source that already holds the floating value (ldr w8, [x0, #0x10] of a float field; fmov s0, w8): the bits ARE the value
+            if (move.NativeBitCast == 4 && source.Type == types.SystemSingleType || move.NativeBitCast == 8 && source.Type == types.SystemDoubleType)
+            {
+                move.NativeBitCast = 0;
+                continue;
+            }
+            // only an integer source is reinterpreted (an untyped one counts as the integer register it is natively)
+            if (source.Type != null && !(source.Type.IsEnumType || source.Type.FullName is "System.Int32" or "System.UInt32" or "System.Int64"
+                    or "System.UInt64" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte" or "System.IntPtr" or "System.UIntPtr"
+                    or "System.Boolean" or "System.Char"))
+                continue;
+            var at = block.Instructions.IndexOf(move);
+            LocalVariable Temp(string kind, TypeAnalysisContext type)
+            {
+                var name = "bitcast_" + kind + "_" + nextIndex;
+                var local = new LocalVariable(name, new Register(null, name), type);
+                method.Locals.Add(local);
+                return local;
+            }
+            if (move.NativeBitCast == 8)
+            {
+                if (Find(app, "Int64BitsToDouble", "System.Int64") is not { } toDouble) continue;
+                var bits = Temp("bits", types.SystemInt64Type);
+                block.Instructions.Insert(at, new Instruction(nextIndex++, OpCode.NumericConvert, bits, types.SystemInt64Type, types.SystemInt64Type, source)
+                    { NativeIntegerSourceView = true });
+                move.OpCode = OpCode.Call;
+                move.SetOperands(toDouble, target, bits);
+            }
+            else if (Find(app, "Int32BitsToSingle", "System.Int32") is { } toSingleBits)
+            {
+                // (gap-calls r4) BitConverter.Int32BitsToSingle: injected into the dumped corlib's BitConverter (InjectPlayerCorlibMembers),
+                // bound by graft against the player's own corlib, where it exists - no allocation
+                var bits = Temp("bits", types.SystemInt32Type);
+                block.Instructions.Insert(at, new Instruction(nextIndex++, OpCode.NumericConvert, bits, types.SystemInt32Type, types.SystemInt64Type, source)
+                    { NativeIntegerSourceView = true });
+                move.OpCode = OpCode.Call;
+                move.SetOperands(toSingleBits, target, bits);
+            }
+            else
+            {
+                if (Find(app, "GetBytes", "System.Int32") is not { } getBytes || Find(app, "ToSingle", "System.Byte[]") is not { } toSingle) continue;
+                var bits = Temp("bits", types.SystemInt32Type);
+                var bytes = Temp("bytes", getBytes.ReturnType);
+                block.Instructions.Insert(at, new Instruction(nextIndex++, OpCode.NumericConvert, bits, types.SystemInt32Type, types.SystemInt64Type, source)
+                    { NativeIntegerSourceView = true });
+                block.Instructions.Insert(at + 1, new Instruction(nextIndex++, OpCode.Call, getBytes, bytes, bits));
+                move.OpCode = OpCode.Call;
+                move.SetOperands(toSingle, target, bytes, new Immediate(0));
+            }
+            move.NativeBitCast = 0;
+            target.Type = move.Operands[0] is MethodAnalysisContext m ? m.ReturnType : target.Type;
+            count++;
+        }
+        if (count > 0)
+            foreach (var block in graph.Blocks)
+                block.CalculateBlockType();
+        return count;
+    }
+
+    // (gap-calls r4) the bit-cast members the player's corlib (modern .NET / Unity 7's class libraries) has and the dumped Mono 2019
+    // corlib lacks, injected into its System.BitConverter before the assemblies are built so the generated code can reference them;
+    // graft binds them by name against the player's corlib. Called from AsmResolverDllOutputFormatIlRecovery.BuildAssemblies.
+    public static void InjectPlayerCorlibMembers(ApplicationAnalysisContext app)
+    {
+        var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
+        if (type == null) return;
+        var types = app.SystemTypes;
+        void Inject(string name, TypeAnalysisContext result, TypeAnalysisContext parameter)
+        {
+            if (type.Methods.Any(m => m.Name == name && m.Parameters.Count == 1)) return;
+            type.Methods.Add(new InjectedMethodAnalysisContext(type, name, result,
+                System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static | System.Reflection.MethodAttributes.HideBySig,
+                [parameter], ["value"]));
+        }
+        Inject("Int32BitsToSingle", types.SystemSingleType, types.SystemInt32Type);
+        Inject("SingleToInt32Bits", types.SystemInt32Type, types.SystemSingleType);
+    }
+
+    private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, string name, string firstParameter)
+        => Methods.GetOrAdd((app, name, firstParameter), _ =>
+        {
+            var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
+            return type?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name && m.Parameters.Count >= 1
+                && m.Parameters[0].ParameterType.FullName == firstParameter);
+        });
+}

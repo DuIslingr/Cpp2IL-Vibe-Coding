@@ -411,9 +411,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
         HiddenStructReturnRecovery.Run(this); _prof?.Mark();
         WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
+        ByRefReturnCopyRecovery.Run(this); _prof?.Mark();
         WholeStructInitializationRecovery.Run(this); _prof?.Mark();
         AddressedStackFieldStoreRecovery.Run(this); _prof?.Mark();
         BoxAddressRecovery.Run(this); _prof?.Mark();
+        // (gap-calls r3) a returning tail shared by switch cases that each select a MethodInfo: one copy per case
+        MetadataSelectTailDuplication.Run(this); _prof?.Mark();
+        StackAddressStoreRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("stack-recovered"); _prof?.Mark();
 
         // Dominator info must be computed after stack analysis, which removes unreachable/empty
@@ -475,6 +479,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (foreach over a struct enumerator: Current read as null, the loop body folded away)
         if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
+        // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
+        PackedStructLaneRecovery.Run(this); _prof?.Mark();
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
@@ -523,6 +529,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SsaSimplifier.Run(this); _prof?.Mark();
 
         BitCastConstantRecovery.Run(this); _prof?.Mark();
+        // (gap-calls r3) fmov s, w / fmov d, x of a computed integer: BitConverter reinterpretation, not a conversion
+        if (BitCastValueRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (ClassInitFlagConstants.Run(this) > 0) SsaSimplifier.Run(this); _prof?.Mark();
         // Folding a constant exposes more to propagate
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
@@ -650,6 +658,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
+        MultiDimensionalArrayRecovery.Run(this); _prof?.Mark();
         RodataTableRecovery.Run(this); _prof?.Mark();
         StructElementReceiverRecovery.Run(this); _prof?.Mark();
         StructArrayFieldRecovery.Run(this); _prof?.Mark();
@@ -709,6 +718,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SignedConstantDivisionRecovery.Run(this); _prof?.Mark();
         FrameworkInternalStaticRecovery.Run(this); _prof?.Mark();
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
+        // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
+        StructReturnSlotSplit.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();

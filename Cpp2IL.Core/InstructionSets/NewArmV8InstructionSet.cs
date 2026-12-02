@@ -56,6 +56,156 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
     [ThreadStatic]
     private static Dictionary<string, ulong>? adrpOffsets;
 
+    // (BDSP 2026-12-02) IL2CPP 2019's finally bookkeeping: `int32_t __leave_targets_storage[N]` on the stack as an alloca
+    // (sub x24, sp, #0x10; mov sp, x24), pushed and popped as [x24, w22, sxtw #2] (LeaveTargetStack). Such a buffer - its
+    // register written once, read only as the base of 32-bit element accesses - is a managed int[N]: the sub becomes newarr,
+    // each access [xA + i*4 + c] gets the array's element offset, and the array recovery makes it arr[i].
+    // allocaArrays: normalized register -> element count; allocaAt: the sub's address
+    [ThreadStatic]
+    private static Dictionary<string, long>? allocaArrays;
+    [ThreadStatic]
+    private static HashSet<ulong>? allocaAt;
+    [ThreadStatic]
+    private static HashSet<ulong>? allocaSpSet;
+    // the instructions whose memory access is an element of such a buffer (its address in any holder register)
+    [ThreadStatic]
+    private static HashSet<ulong>? allocaAccess;
+
+    // the prologue's stack depths: where `add x29, sp, #k` set the frame pointer, k, and after the last sp move before the first
+    // branch or call (null when there is no frame pointer)
+    [ThreadStatic]
+    private static (long AtFramePointer, long FrameOffset, long AfterPrologue)? frameDepth;
+
+    private static void FindFrameDepth(List<Arm64Instruction> insns)
+    {
+        frameDepth = null;
+        long depth = 0;
+        (long, long)? fp = null;
+        foreach (var n in insns.Take(40))
+        {
+            if (n.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ) break;
+            if (n.MemIndexMode is Arm64MemoryIndexMode.PreIndex or Arm64MemoryIndexMode.PostIndex && n.MemBase == Arm64Register.X31) depth += n.MemOffset;
+            else if (n.Mnemonic is Arm64Mnemonic.ADD or Arm64Mnemonic.SUB && IsReg31(n.Op0Reg) && IsReg31(n.Op1Reg) && n.Op2Kind == Arm64OperandKind.Immediate)
+                depth += n.Mnemonic == Arm64Mnemonic.ADD ? n.Op2Imm : -n.Op2Imm;
+            else if (n is { Mnemonic: Arm64Mnemonic.ADD, Op0Reg: Arm64Register.X29, Op2Kind: Arm64OperandKind.Immediate } && IsReg31(n.Op1Reg))
+                fp = (depth, n.Op2Imm);
+        }
+        if (fp is var (at, offset)) frameDepth = (at, offset, depth);
+    }
+
+    private static void FindAllocaArrays(List<Arm64Instruction> insns)
+    {
+        FindFrameDepth(insns);
+        allocaArrays ??= new(); allocaAt ??= new(); allocaSpSet ??= new(); allocaAccess ??= new();
+        allocaArrays.Clear(); allocaAt.Clear(); allocaSpSet.Clear(); allocaAccess.Clear();
+        var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_ALLOCA") == "1";
+        var at = new Dictionary<ulong, int>();
+        for (var i = 0; i < insns.Count; i++) at[insns[i].Address] = i;
+        static bool SetsSp(Arm64Instruction n, Arm64Register from) => IsReg31(n.Op0Reg) && n.Op1Kind == Arm64OperandKind.Register && n.Op1Reg == from
+            && (n.Mnemonic == Arm64Mnemonic.MOV || n.Mnemonic == Arm64Mnemonic.ADD && n.Op2Kind == Arm64OperandKind.Immediate && n.Op2Imm == 0);
+        static bool X(Arm64Register r) => r is >= Arm64Register.X0 and <= Arm64Register.X30;
+        static string? Slot(Arm64Instruction n) => n.MemIndexMode == Arm64MemoryIndexMode.Offset && n.MemAddendReg == Arm64Register.INVALID
+            && (IsReg31(n.MemBase) || n.MemBase == Arm64Register.X29) ? (IsReg31(n.MemBase) ? "SP" : "FP") + n.MemOffset : null;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            var sub = insns[i];
+            if (sub is not { Mnemonic: Arm64Mnemonic.SUB, Op2Kind: Arm64OperandKind.Immediate } || !IsReg31(sub.Op1Reg)
+                || sub.Op0Reg is < Arm64Register.X0 or > Arm64Register.X28 || sub.Op2Imm is <= 0 or > 4096 || sub.Op2Imm % 4 != 0)
+                continue;
+            var reg = sub.Op0Reg;
+            var spSets = insns.Skip(i + 1).Take(12).Where(n => SetsSp(n, reg)).Select(n => n.Address).ToList();
+            if (trace) Console.Error.WriteLine($"alloca? 0x{sub.Address:X} {NormalizeRegister(reg)} setsSp={spSets.Count > 0}");
+            if (spSets.Count == 0) continue;
+            var size = sub.Op2Imm;
+            // forward dataflow over the native code from the sub: which registers and frame slots hold the buffer's address
+            // (copies, spills to the frame and reloads; a write, or a call for x0..x18, ends it). Proven holders only: a join
+            // keeps what every way in agrees on. Any other use of a holder (an argument, arithmetic, a store elsewhere, an access
+            // that is not one 32-bit element) gives up on this buffer.
+            var states = new HashSet<string>?[insns.Count];
+            var work = new Stack<int>();
+            void Flow(int index, HashSet<string> incoming)
+            {
+                if (index < 0 || index >= insns.Count) return;
+                if (states[index] == null) { states[index] = new(incoming); work.Push(index); return; }
+                var before = states[index]!.Count;
+                states[index]!.IntersectWith(incoming);
+                if (states[index]!.Count != before) work.Push(index);
+            }
+            Flow(i + 1, [NormalizeRegister(reg)]);
+            var ok = true;
+            var accesses = new List<ulong>();
+            while (work.Count > 0 && ok)
+            {
+                var k = work.Pop();
+                var n = insns[k];
+                var state = new HashSet<string>(states[k]!);
+                bool Holds(Arm64Register r) => r != Arm64Register.INVALID && !IsReg31(r) && state.Contains(NormalizeRegister(r));
+                var isMemory = n.Op1Kind == Arm64OperandKind.Memory || n.Op2Kind == Arm64OperandKind.Memory;
+                var mnemonic = n.Mnemonic.ToString();
+                if (spSets.Contains(n.Address)) { }
+                else if (isMemory && Holds(n.MemBase))
+                {
+                    if (n.Mnemonic is not (Arm64Mnemonic.LDR or Arm64Mnemonic.STR or Arm64Mnemonic.LDUR or Arm64Mnemonic.STUR)
+                        || n.Op0Reg is < Arm64Register.W0 or > Arm64Register.W31 || n.MemIndexMode != Arm64MemoryIndexMode.Offset
+                        || (n.MemAddendReg != Arm64Register.INVALID
+                            ? n.MemExtendOrShiftAmount != 2 || n.MemOffset != 0 || Holds(n.MemAddendReg)
+                            : n.MemOffset < 0 || n.MemOffset % 4 != 0 || n.MemOffset >= size))
+                    { ok = false; if (trace) Console.Error.WriteLine($"  access 0x{n.Address:X} {n}"); break; }
+                    accesses.Add(n.Address);
+                    if (mnemonic.StartsWith("LD")) state.Remove(NormalizeRegister(n.Op0Reg));
+                }
+                else if (isMemory && mnemonic.StartsWith("ST") && X(n.Op0Reg) && Holds(n.Op0Reg) && n.Mnemonic is Arm64Mnemonic.STR or Arm64Mnemonic.STUR
+                         && Slot(n) is { } spill)
+                    state.Add(spill);                                          // a spill to the frame
+                else if (isMemory && n.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR && X(n.Op0Reg) && Slot(n) is { } reload && state.Contains(reload))
+                    state.Add(NormalizeRegister(n.Op0Reg));                     // its reload
+                else if (n is { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register } && X(n.Op0Reg) && Holds(n.Op1Reg))
+                    state.Add(NormalizeRegister(n.Op0Reg));                     // a copy
+                else
+                {
+                    // the callee-saved holder's own restore (epilogue ldp against sp) just ends it, below
+                    var restore = isMemory && IsReg31(n.MemBase) && n.Mnemonic is Arm64Mnemonic.LDP or Arm64Mnemonic.LDR;
+                    var stores = mnemonic.StartsWith("ST");
+                    foreach (var r in new[] { stores ? n.Op0Reg : Arm64Register.INVALID, stores && mnemonic.StartsWith("STP") ? n.Op1Reg : Arm64Register.INVALID,
+                                 n.Op1Kind == Arm64OperandKind.Register && !mnemonic.StartsWith("LDP") ? n.Op1Reg : Arm64Register.INVALID,
+                                 n.Op2Kind == Arm64OperandKind.Register ? n.Op2Reg : Arm64Register.INVALID, n.Op3Reg,
+                                 isMemory ? n.MemBase : Arm64Register.INVALID, n.MemAddendReg })
+                        if (Holds(r) && !(restore && false))
+                        {
+                            // a callee-saved holder saved by an stp against sp (an inner prologue) is a spill of no consequence
+                            if (stores && isMemory && IsReg31(n.MemBase)) continue;
+                            ok = false; if (trace) Console.Error.WriteLine($"  use 0x{n.Address:X} {n}"); break;
+                        }
+                    if (!ok) break;
+                }
+                // writes end what a register held; calls end the caller-saved ones
+                if (!(isMemory && mnemonic.StartsWith("ST")) && n.Op0Kind == Arm64OperandKind.Register && n.Op0Reg != Arm64Register.INVALID && !IsReg31(n.Op0Reg)
+                    && !(n.Mnemonic is Arm64Mnemonic.MOV && Holds(n.Op1Reg) && X(n.Op0Reg))
+                    && !(n.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR && Slot(n) is { } r2 && state.Contains(r2) && X(n.Op0Reg)))
+                    state.Remove(NormalizeRegister(n.Op0Reg));
+                if (mnemonic.StartsWith("LDP") && n.Op1Reg != Arm64Register.INVALID) state.Remove(NormalizeRegister(n.Op1Reg));
+                if (isMemory && mnemonic.StartsWith("ST") && Slot(n) is { } overwritten && !(X(n.Op0Reg) && Holds(n.Op0Reg))) state.Remove(overwritten);
+                if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+                    state.RemoveWhere(h => h.StartsWith("X") && int.TryParse(h[1..], out var g) && g <= 18);
+                // successors
+                if (n.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.BR) continue;
+                var target = n.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ
+                    ? (ulong?)(n.Mnemonic is Arm64Mnemonic.B ? n.BranchTarget : (ulong)((long)n.Address + (n.Mnemonic is Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ ? n.Op2Imm : n.Op1Imm)))
+                    : null;
+                if (target is { } t && at.TryGetValue(t, out var ti)) Flow(ti, state);
+                var unconditional = n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+                if (!unconditional) Flow(k + 1, state);
+            }
+            if (!ok) continue;
+            allocaArrays[NormalizeRegister(reg)] = size / 4;
+            allocaAt.Add(sub.Address);
+            allocaSpSet.UnionWith(spSets);
+            allocaAccess.UnionWith(accesses);
+            if (trace) Console.Error.WriteLine($"  alloca int[{size / 4}] at 0x{sub.Address:X}, {accesses.Count} element accesses");
+        }
+    }
+
     private static readonly Arm64CallingConventionResolver CallingConventions = new();
 
     public override BaseCallingConventionResolver CallingConventionResolver => CallingConventions;
@@ -519,6 +669,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             adrpOffsets = new();
         else
             adrpOffsets.Clear();
+        FindAllocaArrays(insns);
 
         var instructions = new List<Instruction>();
         var addresses = new List<ulong>();
@@ -748,7 +899,16 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 // (BDSP fork) a C library import (CPP2IL_NATIVE_IMPORTS): the managed call its source made, with that method's own
                 // return / argument registers (a double comes back in V0, not X0); fmod / fmodf as a float Modulo. No
                 // NativeDirectCallTarget: the managed method is not at that address.
-                if (import.Managed is { } managed)
+                if (import is { SplitFraction: true, Managed: { } truncate })
+                {
+                    // (gap-calls r3) modf(V0, X0): whole = Math.Truncate(V0); [X0] = whole; V0 = V0 - whole
+                    var whole = new Register(null, "IMPORT_RESULT");
+                    var value = CallingConventions.ResolveForManaged(truncate).ToList()[0];
+                    Add(address, OpCode.Call, truncate, whole).AddOperands([value]);
+                    Add(address, OpCode.Move, new MemoryOperand(new Register(null, "X0")), whole).NativeWriteSize = 8;
+                    Add(address, OpCode.Subtract, CallingConventions.ReturnRegister(truncate), value, whole).NativeFloatingPointSize = 8;
+                }
+                else if (import.Managed is { } managed)
                 {
                     var types = context.AppContext.SystemTypes;
                     var arguments = CallingConventions.ResolveForManaged(managed).ToList();
@@ -788,6 +948,14 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     : Add(address, OpCode.Call, pinvoke, CallingConventions.ReturnRegister(pinvoke));
                 call.AddOperands(CallingConventions.ResolveForManaged(pinvoke));
             }
+            else if (Cpp2IL.Core.Analysis.NativeInlineCopyRecovery.For(context.AppContext, target) is { } original)
+            {
+                // (gap-calls r3) an out-of-line `_inline` copy of a managed method (same code): a call of that method
+                var call = original.IsVoid
+                    ? Add(address, OpCode.CallVoid, original)
+                    : Add(address, OpCode.Call, original, CallingConventions.ReturnRegister(original));
+                call.AddOperands(CallingConventions.ResolveForManaged(original));
+            }
             else
             {
                 // Not a managed method, so we don't know its signature, preserve all argument registers
@@ -802,8 +970,34 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         {
             if (context.IsVoid)
                 Add(address, OpCode.Return);
+            else if (SmallStructUpperHalf())
+                Add(address, OpCode.Return, CallingConventions.ReturnRegister(context), new Register(null, "X1"));
             else
                 Add(address, OpCode.Return, CallingConventions.ReturnRegister(context));
+        }
+
+        // (BDSP 2026-12-02) a struct of 9..16 bytes returned in X0/X1 that this code builds from constants (the last writes of X0
+        // and X1 before the return, in straight-line code, are immediate moves - `mov x0, #0x80; movk x0, #0x8, lsl #32;
+        // mov x1, xzr`): X1 holds its upper bytes (Arm64SmallStructReturn). A struct loaded from memory (ldp x0, x1, [..]) or a
+        // call's result keeps its own recovery.
+        bool SmallStructUpperHalf()
+        {
+            if (Arm64SmallStructReturn.Leaves(context) == null || Arm64SmallStructReturn.Size(context) <= 8) return false;
+            bool? x0 = null, x1 = null;
+            for (var k = instructions.Count - 1; k >= 0 && (x0 == null || x1 == null); k--)
+            {
+                var previous = instructions[k];
+                if (previous.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Return or OpCode.Call
+                        or OpCode.CallVoid or OpCode.IndirectCall)
+                    return false;
+                if (previous.Operands.Count == 0 || previous.Operands[0] is not Register { Name: var written and ("X0" or "X1") }) continue;
+                // immediates, and movk-style combinations of the register with immediates
+                var constant = previous.OpCode is OpCode.Move or OpCode.Or or OpCode.And or OpCode.ShiftLeft
+                               && previous.Operands.Skip(1).All(o => o is Immediate || o is Register { Name: var r } && r == written);
+                if (written == "X0") x0 ??= constant; else x1 ??= constant;
+                if (written == "X0" && !constant || written == "X1" && !constant) return false;
+            }
+            return x0 == true && x1 == true;
         }
 
         // (BDSP fork) a pre-indexed access through an ordinary base - `str x19, [x0, #0x18]!` before a write barrier - is lifted
@@ -847,6 +1041,10 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
 
             if (IsReg31(baseReg))
                 return new StackOffset((int)offset);
+
+            // an alloca'd int buffer modelled as int[] (FindAllocaArrays): its elements start at the array's element offset
+            if (allocaAccess!.Contains(instruction.Address))
+                offset += 0x20;
 
             if (instruction.MemAddendReg != Arm64Register.INVALID)
                 return new MemoryOperand(Reg(baseReg), Reg(instruction.MemAddendReg), offset, 1 << instruction.MemExtendOrShiftAmount);
@@ -1006,6 +1204,13 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             Add(address, OpCode.Jump, Imm(address + 2));
             emitFalseValue(address + 1);
             Add(address + 2, OpCode.Nop);
+        }
+
+        // the alloca'd buffer's sp move (mov sp, xA): the buffer is a managed array now (FindAllocaArrays)
+        if (allocaSpSet!.Contains(address))
+        {
+            Add(address, OpCode.Nop);
+            return;
         }
 
         switch (instruction.Mnemonic)
@@ -1266,10 +1471,28 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     var isSubtract = instruction.Mnemonic is Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS;
                     var setsFlags = instruction.Mnemonic is Arm64Mnemonic.ADDS or Arm64Mnemonic.SUBS;
 
+                    // (BDSP 2026-12-02) sp restored from the frame pointer (sub sp, x29, #k: an epilogue after an alloca moved sp):
+                    // back to the depth x29 - k names, relative to the prologue's (FindAllocaArrays' prologue scan)
+                    if (IsReg31(instruction.Op0Reg) && instruction.Op1Reg == Arm64Register.X29 && instruction.Op2Kind == Arm64OperandKind.Immediate
+                        && !setsFlags && frameDepth is { } fp)
+                    {
+                        var target = fp.AtFramePointer + fp.FrameOffset + (isSubtract ? -instruction.Op2Imm : instruction.Op2Imm);
+                        Add(address, OpCode.ShiftStack, Imm(target - fp.AfterPrologue));
+                        break;
+                    }
+
                     // stack pointer adjustment
                     if (IsReg31(instruction.Op0Reg) && IsReg31(instruction.Op1Reg) && instruction.Op2Kind == Arm64OperandKind.Immediate && !setsFlags)
                     {
                         Add(address, OpCode.ShiftStack, Imm(isSubtract ? -instruction.Op2Imm : instruction.Op2Imm));
+                        break;
+                    }
+
+                    // an alloca'd int buffer (FindAllocaArrays): a new int[N]
+                    if (isSubtract && allocaAt!.Contains(address))
+                    {
+                        Add(address, OpCode.NewArr, ConvertOperand(instruction, 0), context.AppContext.SystemTypes.SystemInt32Type.MakeSzArrayType(),
+                            Imm(allocaArrays![NormalizeRegister(instruction.Op0Reg)]));
                         break;
                     }
 

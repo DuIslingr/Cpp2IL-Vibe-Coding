@@ -93,6 +93,9 @@ public static class IlGenerator
                 .CreateTypeReference("System", "Console")
                 .CreateMemberReference("WriteLine", MethodSignature.CreateStatic(factory.Void, [factory.String]));
 
+        // (BDSP fork) copies into locals nothing reads (a coalesced register that only receives) are not emitted
+        UnreadCopyRemoval.Run(context);
+
         // Change branch targets to instructions
         foreach (var instruction in context.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
         {
@@ -553,6 +556,34 @@ public static class IlGenerator
                     throw new DecompilerException("Unresolved partial managed-byref load");
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
+                    // (BDSP fork 2026-12-02) an integer constant stored whole into a struct field whose instance fields are all
+                    // integers within the constant's bytes (NpDateTime's year/month/.../isNotNever packed into one `str x8` of
+                    // 0x13B3...): store each field its own little-endian slice - a constant is never the struct itself
+                    if (instruction.Operands[1] is Immediate packed && field.Field.FieldType is { IsValueType: true, IsEnumType: false } holder
+                        && !TypeSizes.IsScalarValueType(holder) && !holder.HasAnyGenericParameters()
+                        && holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList() is { Count: > 0 } parts
+                        && TypeSizes.UnboxedSize(holder, 8) is var holderSize and > 0 and <= 8
+                        && parts.All(f => (f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType : f.FieldType) is { } storage
+                            && TypeSizes.IsScalarValueType(storage) && storage.FullName is not ("System.Single" or "System.Double")
+                            && f.Offset - parts.Min(p => p.Offset) + TypeSizes.UnboxedSize(storage, 8) <= holderSize))
+                    {
+                        var first = parts.Min(p => p.Offset);
+                        foreach (var part in parts)
+                        {
+                            if (field.Field.IsStatic) instructions.Add(CilOpCodes.Ldsflda, field.Field.ToFieldDescriptor());
+                            else
+                            {
+                                LoadFieldReceiver(field, method, locals);
+                                instructions.Add(CilOpCodes.Ldflda, field.Field.ToFieldDescriptor());
+                            }
+                            var storage = part.FieldType.IsEnumType ? part.FieldType.EnumUnderlyingType! : part.FieldType;
+                            var width = TypeSizes.UnboxedSize(storage, 8);
+                            var slice = (long)(((ulong)packed.Value >> (int)(8 * (part.Offset - first))) & (width == 8 ? ulong.MaxValue : (1UL << (8 * (int)width)) - 1));
+                            LoadOperand(new Immediate(slice), method, locals, writeLine, storage);
+                            instructions.Add(CilOpCodes.Stfld, part.ToFieldDescriptor());
+                        }
+                        break;
+                    }
                     if (!field.Field.IsStatic)
                         LoadFieldReceiver(field, method, locals);
 
@@ -581,6 +612,18 @@ public static class IlGenerator
                 {
                     LoadOperand(length, method, locals, writeLine);
                     instructions.Add(CilOpCodes.Newarr, newArrayElement.ToTypeSignature().ToTypeDefOrRef());
+                }
+                // (gap-calls r3) new T[a, b, ...]: newobj instance void T[,]::.ctor(int32, int32, ...)
+                else if (instruction.Operands.Count >= 4 && instruction.Operands[1] is ArrayTypeAnalysisContext { Rank: var rank } mdArray
+                         && instruction.Operands.Count == 2 + rank)
+                {
+                    for (var dimension = 0; dimension < rank; dimension++)
+                        LoadOperand(instruction.Operands[2 + dimension], method, locals, writeLine, context.AppContext.SystemTypes.SystemInt32Type);
+                    var arraySignature = mdArray.ToTypeSignature();
+                    var constructor = new MemberReference(arraySignature.ToTypeDefOrRef(), ".ctor",
+                        MethodSignature.CreateInstance(module.CorLibTypeFactory.Void,
+                            Enumerable.Repeat<TypeSignature>(module.CorLibTypeFactory.Int32, rank)));
+                    instructions.Add(CilOpCodes.Newobj, constructor);
                 }
                 else
                     instructions.Add(CilOpCodes.Ldnull);
@@ -791,7 +834,30 @@ public static class IlGenerator
 
                 if (!targetMethod.IsStatic) // Load 'this' param
                 {
-                    if ((instruction.Operands.Count - 1) >= thisParamIndex)
+                    // (BDSP fork 2026-12-02) a struct method takes `ref this`: a receiver held as the struct VALUE (a large struct
+                    // parameter the native code got by address - AnimatorStateInfo.shortNameHash of OnStateEnter's stateInfo) is
+                    // that storage's address, not a copy on the stack (`call` on a value: verify "struct method called on V")
+                    if ((instruction.Operands.Count - 1) >= thisParamIndex
+                        && targetMethod.DeclaringType is { IsValueType: true } receiverStruct && !receiverStruct.IsEnumType
+                        && !TypeSizes.IsScalarValueType(receiverStruct) && !receiverStruct.HasAnyGenericParameters()
+                        && instruction.Operands[thisParamIndex] is LocalVariable { Type: { } heldType } heldStruct
+                        && TrivialConstructorRecovery.SameType(heldType, receiverStruct))
+                        LoadLocalAddress(heldStruct, method, locals);
+                    // the same through an outer struct whose first field is the receiver's struct (giftData.commonData.IsReceiveOnce:
+                    // the address of giftData is that of its first field)
+                    else if ((instruction.Operands.Count - 1) >= thisParamIndex
+                        && targetMethod.DeclaringType is { IsValueType: true } innerStruct && !innerStruct.IsEnumType
+                        && !TypeSizes.IsScalarValueType(innerStruct) && !innerStruct.HasAnyGenericParameters()
+                        && instruction.Operands[thisParamIndex] is LocalVariable { Type: { IsValueType: true, IsEnumType: false } outerType } outerStruct
+                        && !outerType.HasAnyGenericParameters()
+                        && outerType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0)
+                            .OrderBy(f => f.Offset).FirstOrDefault() is { } firstField
+                        && TrivialConstructorRecovery.SameType(firstField.FieldType, innerStruct))
+                    {
+                        LoadLocalAddress(outerStruct, method, locals);
+                        instructions.Add(CilOpCodes.Ldflda, firstField.ToFieldDescriptor());
+                    }
+                    else if ((instruction.Operands.Count - 1) >= thisParamIndex)
                         LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
                     else
                     {
@@ -810,6 +876,16 @@ public static class IlGenerator
                 for (var i = 0; i < targetMethod.Parameters.Count; i++)
                 {
                     var parameterType = targetMethod.Parameters[i].ParameterType;
+
+                    // (BDSP fork 2026-12-02) a by-value argument the native code passed as the address of a caller-made copy,
+                    // whose copy was recovered as some other local (only its first field: `ldloca V_string` for OpenTalk's
+                    // MsgOpenParam, `ldloca V_transform` for List<ShadowCastObject>.Add): the address of a local of another
+                    // type, or of a reference, is never that value - CoreCLR's JIT crashed on it. Refuse the body.
+                    if (i < availableArgs && instruction.Operands[callParamIndex + i] is AddressOf { Target: LocalVariable { Type: { } copiedType } }
+                        && parameterType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                        && parameterType.FullName is not ("System.IntPtr" or "System.UIntPtr")
+                        && (!copiedType.IsValueType || parameterType.IsValueType && !TrivialConstructorRecovery.SameType(copiedType, parameterType)))
+                        throw new DecompilerException($"By-value argument {i} of {targetMethod.Name} is the address of a {copiedType.Name} copy, not a {parameterType.Name}");
 
                     if (i < availableArgs)
                         LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
@@ -840,9 +916,56 @@ public static class IlGenerator
                 break;
 
             case OpCode.Return:
+                // (BDSP 2026-12-02) a small struct returned in X0/X1 that the native code built from integers (Factory():
+                // `mov w0, #0xff`): rebuild the struct from its packed bits, leaf by leaf (Arm64SmallStructReturn)
+                if (!context.IsVoid && instruction.Operands.Count is 1 or 2 && Arm64SmallStructReturn.Leaves(context) is { } leaves
+                    && instruction.Operands.All(o => o is Immediate || DestinationType(o) is { IsValueType: true } t && TypeSizes.IsScalarValueType(t) && !t.IsEnumType)
+                    && (Arm64SmallStructReturn.Size(context) <= 8 || instruction.Operands.Count == 2))
+                {
+                    var structType = context.ReturnType.ToTypeSignature();
+                    var built = new CilLocalVariable(structType);
+                    method.CilMethodBody!.LocalVariables.Add(built);
+                    instructions.Add(CilOpCodes.Ldloca, built);
+                    instructions.Add(CilOpCodes.Initobj, structType.ToTypeDefOrRef());
+                    var u64 = context.AppContext.SystemTypes.SystemUInt64Type;
+                    // all zero: the default value (initobj alone)
+                    foreach (var leaf in instruction.Operands.All(IsZeroConstant) ? [] : leaves)
+                    {
+                        instructions.Add(CilOpCodes.Ldloca, built);
+                        foreach (var outer in leaf.Path.Take(leaf.Path.Length - 1))
+                            instructions.Add(CilOpCodes.Ldflda, outer.ToFieldDescriptor());
+                        var packed = instruction.Operands[(int)(leaf.Offset / 8)];
+                        if (packed is Immediate { Value: var bits })
+                            instructions.Add(CilOpCodes.Ldc_I8, (long)((ulong)bits >> (int)(leaf.Offset % 8 * 8)));
+                        else
+                        {
+                            LoadOperandCore(packed, method, locals, writeLine, u64, coerceIntegral: true);
+                            instructions.Add(CilOpCodes.Conv_U8);
+                            if (leaf.Offset % 8 != 0)
+                            {
+                                instructions.Add(CilOpCodes.Ldc_I4, (int)(leaf.Offset % 8 * 8));
+                                instructions.Add(CilOpCodes.Shr_Un);
+                            }
+                        }
+                        var leafType = leaf.Type.IsEnumType ? leaf.Type.EnumUnderlyingType ?? leaf.Type : leaf.Type;
+                        var signed = leafType.FullName is "System.SByte" or "System.Int16" or "System.Int32" or "System.Int64";
+                        instructions.Add(leafType.FullName is "System.IntPtr" ? CilOpCodes.Conv_I : leafType.FullName is "System.UIntPtr" ? CilOpCodes.Conv_U : leaf.Size switch
+                        {
+                            1 => signed ? CilOpCodes.Conv_I1 : CilOpCodes.Conv_U1,
+                            2 => signed ? CilOpCodes.Conv_I2 : CilOpCodes.Conv_U2,
+                            4 => signed ? CilOpCodes.Conv_I4 : CilOpCodes.Conv_U4,
+                            _ => CilOpCodes.Conv_I8,
+                        });
+                        instructions.Add(CilOpCodes.Stfld, leaf.Path[^1].ToFieldDescriptor());
+                    }
+                    instructions.Add(CilOpCodes.Ldloc, built);
+                    instructions.Add(CilOpCodes.Ret);
+                    break;
+                }
                 if (!context.IsVoid)
                 {
-                    if (instruction.Operands.Count == 1)
+                    // (a second operand is a small struct's X1, used only by the rebuild above)
+                    if (instruction.Operands.Count is 1 or 2)
                         LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType);
                     else
                         instructions.Add(CilOpCodes.Ldnull); // ret still pops a value even if we lost track of it

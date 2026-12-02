@@ -42,17 +42,21 @@ public static class ValueGetterFieldRecovery
                 TypeAnalysisContext owner=rootType;
                 foreach(var link in chain)
                 {
+                    // (BDSP fork) public links after the restored private prefix stay field reads of the getter's value
+                    // (foreach over List<(A, B)>: enumerator.current.Item1 = Current.Item1)
+                    if(getters.Count>0 && link.Field is {IsStatic:false, Visibility:FieldAttributes.Public})break;
                     if(link.Field.IsStatic || link.Field.Visibility==FieldAttributes.Public
                         || owner is not GenericInstanceTypeAnalysisContext {IsValueType:true} closed
                         || Getter(method.AppContext,closed,link.Field,link.Offset) is not {} getter){getters.Clear();break;}
                     getters.Add(getter);owner=getter.ReturnType;
                 }
-                if(getters.Count!=chain.Count)continue;
+                if(getters.Count==0 || chain.Skip(getters.Count).Any(l=>l.Field.IsStatic || l.Field.Visibility!=FieldAttributes.Public))continue;
+                var suffix=chain.Skip(getters.Count).ToArray();
                 IOperand receiver=new AddressOf(chain[0].Local);
                 for(var g=0;g<getters.Count;g++)
                 {
                     var last=g==getters.Count-1;
-                    if(last && instruction is {OpCode:OpCode.Move,Operands:[LocalVariable result,_]} && i==1)
+                    if(last && suffix.Length==0 && instruction is {OpCode:OpCode.Move,Operands:[LocalVariable result,_]} && i==1)
                     {
                         instruction.OpCode=OpCode.Call;
                         instruction.SetOperands(getters[g],result,receiver);
@@ -65,7 +69,13 @@ public static class ValueGetterFieldRecovery
                     var call=new Instruction(serial++,OpCode.Call);
                     call.SetOperands(getters[g],temporary,receiver);
                     method.Locals.Add(temporary);block.Instructions.Insert(index,call);index++;
-                    if(last)instruction.SetOperand(i,temporary);
+                    if(last && suffix.Length==0)instruction.SetOperand(i,temporary);
+                    else if(last)
+                    {
+                        FieldReference? rebuilt=null;
+                        foreach(var link in suffix)rebuilt=new FieldReference(link.Field,temporary,link.Offset){Parent=rebuilt};
+                        instruction.SetOperand(i,rebuilt!);
+                    }
                     else receiver=new AddressOf(temporary);
                 }
                 block.CalculateBlockType();count++;
@@ -149,10 +159,11 @@ public static class ValueGetterFieldRecovery
         return (word&0xffc003ffu)==encoding && ((word>>10)&4095)*bytes==offset;
     }
 
-    // A struct of 9..16 bytes comes back in X0:X1 (AAPCS64, not HFA): the getter
-    // must be loads from [X0,#imm] (LDR/LDP 64-bit), register moves and RET only,
-    // ending with X0 = the 8 bytes at offset and X1 = the 8 bytes at offset+8.
-    // (8-byte structs: X0 alone.) Anything else - HFA, indirect x8 - is not proven.
+    // A struct returned by value: the getter must be loads from [X0,#imm], register moves, stores to [X8,#imm] and RET only
+    // (at most 24 instructions), leaving exactly the field's bytes where AAPCS64 returns that struct:
+    //   9..16 bytes, not HFA: X0 = the 8 bytes at offset, X1 = the 8 bytes at offset+8 (8-byte structs: X0 alone);
+    //   (BDSP fork) an HFA (Vector2/3/4, Color): V0..V3 = its float/double lanes (ldp s0, s1, [x0, #0x10]; ret);
+    //   (BDSP fork) larger: copied whole to the caller's buffer at X8 (List<RaycastResult>.Enumerator.Current: ldp/stp pairs).
     private static bool StructLoads(LibCpp2IL.Il2CppBinary binary,long raw,int offset,TypeAnalysisContext returned)
     {
         var size=returned is GenericInstanceTypeAnalysisContext
@@ -160,36 +171,81 @@ public static class ValueGetterFieldRecovery
         var members=returned is GenericInstanceTypeAnalysisContext
             ? ClosedGenericValueLayout.Fields(returned,8)?.Select(f=>f.Field.FieldType).ToArray()
             : returned.Fields.Where(f=>!f.IsStatic).Select(f=>f.FieldType).ToArray();
+        var lanes=returned is GenericInstanceTypeAnalysisContext ? null : Arm64HfaLayout.Fields(returned);
+        if(size<=0 || members is not {Length:>0})return false;
         // (an all-float struct is an HFA: returned in S/D registers, not X0:X1)
-        if(size is <=0 or >16 || members is not {Length:>0}
-            || members.All(t=>t.FullName is "System.Single" or "System.Double"))return false;
-        if(raw>binary.RawLength-32)return false;
-        var code=binary.GetRawBinaryContent().Slice((int)raw,32);
-        var regs=new long?[32];var baseIntact=true;
-        for(var k=0;k<8;k++)
+        if(lanes==null && size<=16 && members.All(t=>t.FullName is "System.Single" or "System.Double"))return false;
+        const int Max=24;
+        if(raw>binary.RawLength-4*Max)return false;
+        var code=binary.GetRawBinaryContent().Slice((int)raw,4*Max);
+        var x=new (long Source,int Width)?[32];var v=new (long Source,int Width)?[32];
+        var written=new long?[size];var baseIntact=true;var bufferIntact=true;
+        // (mask, value, scale, vector register, store, pair)
+        (uint Mask,uint Value,int Scale,bool Vector,bool Store,bool Pair)[] forms=[
+            (0xffc00000u,0xf9400000u,8,false,false,false),(0xffc00000u,0xb9400000u,4,false,false,false),
+            (0xffc00000u,0xbd400000u,4,true,false,false),(0xffc00000u,0xfd400000u,8,true,false,false),(0xffc00000u,0x3dc00000u,16,true,false,false),
+            (0xffc00000u,0xa9400000u,8,false,false,true),(0xffc00000u,0x29400000u,4,false,false,true),
+            (0xffc00000u,0x2d400000u,4,true,false,true),(0xffc00000u,0x6d400000u,8,true,false,true),(0xffc00000u,0xad400000u,16,true,false,true),
+            (0xffc00000u,0xf9000000u,8,false,true,false),(0xffc00000u,0xb9000000u,4,false,true,false),
+            (0xffc00000u,0xbd000000u,4,true,true,false),(0xffc00000u,0xfd000000u,8,true,true,false),(0xffc00000u,0x3d800000u,16,true,true,false),
+            (0xffc00000u,0xa9000000u,8,false,true,true),(0xffc00000u,0x29000000u,4,false,true,true),
+            (0xffc00000u,0x2d000000u,4,true,true,true),(0xffc00000u,0x6d000000u,8,true,true,true),(0xffc00000u,0xad000000u,16,true,true,true)];
+        for(var k=0;k<Max;k++)
         {
             var w=BitConverter.ToUInt32(code.Slice(k*4,4));
             if(w==0xd65f03c0u)
-                return regs[0]==offset && (size<=8 || regs[1]==offset+8);
-            if((w&0xffc00000u)==0xf9400000u)                           // LDR Xt,[Xn,#imm]
             {
-                var rt=(int)(w&31);var rn=(w>>5)&31;
-                if(rn!=0 || !baseIntact)return false;
-                regs[rt]=((w>>10)&4095)*8;if(rt==0)baseIntact=false;continue;
-            }
-            if((w&0xffc00000u)==0xa9400000u)                           // LDP Xt,Xt2,[Xn,#imm]
-            {
-                var rt=(int)(w&31);var rt2=(int)((w>>10)&31);var rn=(w>>5)&31;
-                var imm=(long)((w>>15)&0x7f);if(imm>=64)imm-=128;
-                if(rn!=0 || !baseIntact || imm<0)return false;
-                regs[rt]=imm*8;regs[rt2]=imm*8+8;if(rt==0 || rt2==0)baseIntact=false;continue;
+                if(lanes!=null)
+                {
+                    if(lanes.Length>4)return false;
+                    for(var l=0;l<lanes.Length;l++)
+                    {
+                        var width=lanes[l].FieldType.FullName=="System.Single"?4:8;
+                        if(v[l] is not {} lane || lane.Source!=offset+lanes[l].Offset || lane.Width!=width)return false;
+                    }
+                    return true;
+                }
+                if(size<=16)
+                    return x[0]?.Source==offset && x[0]?.Width>=Math.Min(size,8) && (size<=8 || x[1]?.Source==offset+8 && x[1]?.Width==8);
+                for(var b=0;b<size;b++)if(written[b]!=offset+b)return false;
+                return true;
             }
             if((w&0xffe0ffe0u)==0xaa0003e0u)                           // MOV Xd,Xm
             {
                 var rd=(int)(w&31);var rm=(int)((w>>16)&31);
-                regs[rd]=regs[rm];if(rd==0)baseIntact=false;continue;
+                if(rd==8)bufferIntact=false;
+                x[rd]=x[rm];if(rd==0)baseIntact=false;continue;
             }
-            return false;
+            var matched=false;
+            foreach(var f in forms)
+            {
+                if((w&f.Mask)!=f.Value)continue;
+                matched=true;
+                var rt=(int)(w&31);var rt2=(int)((w>>10)&31);var rn=(int)((w>>5)&31);
+                long imm=f.Pair?(long)((w>>15)&0x7f):(long)((w>>10)&4095);
+                if(f.Pair && imm>=64)imm-=128;
+                imm*=f.Scale;
+                var file=f.Vector?v:x;
+                if(!f.Store)
+                {
+                    if(rn!=0 || !baseIntact || imm<0)return false;
+                    if(!f.Vector && (rt==8 || f.Pair && rt2==8))bufferIntact=false;
+                    file[rt]=(imm,f.Scale);
+                    if(f.Pair)file[rt2]=(imm+f.Scale,f.Scale);
+                    if(!f.Vector && (rt==0 || f.Pair && rt2==0))baseIntact=false;
+                }
+                else
+                {
+                    if(rn!=8 || !bufferIntact || lanes!=null || size<=16 || imm<0)return false;
+                    foreach(var (reg,at) in f.Pair?new[]{(rt,imm),(rt2,imm+f.Scale)}:new[]{(rt,imm)})
+                    {
+                        if(file[reg] is not {} held || held.Width!=f.Scale || at+f.Scale>size)return false;
+                        for(var b=0;b<f.Scale;b++)written[at+b]=held.Source+b;
+                    }
+                }
+                break;
+            }
+            if(!matched)return false;
         }
         return false;
     }
