@@ -341,8 +341,9 @@ public static class IlGenerator
         // (BDSP fork 2026-12-02) A body with a decompiler issue is not recovered: its placeholders (`ldc.i4.0; conv.i` for an
         // unmanaged load stored into a struct field, a dropped store's `pop`, a nop'd branch) are ill-typed or wrong, and a
         // runtime that loads the whole assembly (the editor, a whole-assembly player) JITs it: CoreCLR's JIT crashed on such
-        // bodies (genCodeForCpBlkUnroll) and ran the rest. Keep every issue note (the harness reads them as the reason) and throw
-        // after them - a refusal, never a partial body. CPP2IL_KEEP_MARKER_BODIES=1 keeps the partial IL for debugging.
+        // bodies (genCodeForCpBlkUnroll) and ran the rest. The body now starts by noting every issue (the harness reads them as
+        // the reason) and throwing; the partial IL stays after the throw, unreachable - the JIT imports only reachable code, and
+        // the harness still matches compiler-generated members by it. CPP2IL_KEEP_MARKER_BODIES=1 leaves the body as it was.
         if (System.Environment.GetEnvironmentVariable("CPP2IL_KEEP_MARKER_BODIES") != "1"
             && instructions.Any(i => i.OpCode.Code == CilCode.Call && ReferenceEquals(i.Operand, writeLine)))
         {
@@ -350,20 +351,19 @@ public static class IlGenerator
                 .Where(p => p.i.OpCode.Code == CilCode.Ldstr && p.i.Operand is string && p.n + 1 < instructions.Count
                     && instructions[p.n + 1].OpCode.Code == CilCode.Call && ReferenceEquals(instructions[p.n + 1].Operand, writeLine))
                 .Select(p => (string)p.i.Operand!).Distinct().ToList();
-            body.ExceptionHandlers.Clear();
-            body.LocalVariables.Clear();
-            instructions.Clear();
-            foreach (var note in notes)
-            {
-                instructions.Add(CilOpCodes.Ldstr, note);
-                instructions.Add(CilOpCodes.Call, writeLine);
-            }
             var notSupported = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "NotSupportedException")
                 .CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.String]));
-            instructions.Add(CilOpCodes.Ldstr, "Cpp2IL: body not recovered (decompiler issues noted above)");
-            instructions.Add(CilOpCodes.Newobj, notSupported);
-            instructions.Add(CilOpCodes.Throw);
-            body.MaxStack = 8;
+            var prefix = new List<CilInstruction>();
+            foreach (var note in notes)
+            {
+                prefix.Add(new CilInstruction(CilOpCodes.Ldstr, note));
+                prefix.Add(new CilInstruction(CilOpCodes.Call, writeLine));
+            }
+            prefix.Add(new CilInstruction(CilOpCodes.Ldstr, "Cpp2IL: body not recovered (decompiler issues noted above)"));
+            prefix.Add(new CilInstruction(CilOpCodes.Newobj, notSupported));
+            prefix.Add(new CilInstruction(CilOpCodes.Throw));
+            for (var n = prefix.Count - 1; n >= 0; n--) instructions.Insert(0, prefix[n]);
+            body.MaxStack = (ushort)System.Math.Max((int)body.MaxStack, 2);
         }
     }
 
