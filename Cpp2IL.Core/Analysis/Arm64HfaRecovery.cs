@@ -62,7 +62,30 @@ public static class Arm64HfaRecovery
                 for(var k=0;k<arguments.Length;k++)
                     if(arguments[k] is Register {Name:var pairName} && pairName.StartsWith("pair_arg_"))
                     {arguments[k]=new Register(null,pairName+"_c"+serial++);renamed=true;}
+                // (gap-calls r6) stack-passed arguments (V0-V7 used up by Vector3s: CollisionUtility.CollideObstacle(Vector3, Single,
+                // Vector3, ...)): the lifted call's own operand there, which the stack analysis already named after its outgoing slot -
+                // a fresh StackOffset from ResolveForManaged stayed 'stack[0]' (unknown operand) in the IL
+                {
+                    var argumentBase=instruction.OpCode==OpCode.CallVoid?1:2;
+                    for(var k=0;k<arguments.Length;k++)
+                        if(arguments[k] is StackOffset && argumentBase+k<instruction.Operands.Count
+                            && instruction.Operands[argumentBase+k] is not StackOffset && instruction.Operands[argumentBase+k] is Register {Name:var slotName}
+                            && slotName.StartsWith("stack_"))
+                            arguments[k]=instruction.Operands[argumentBase+k];
+                }
                 var prefix=new List<Instruction>();
+                // (gap-calls r6) an HFA AAPCS64 passed wholly on the stack (V0-V7 full): its lanes were stored to the outgoing
+                // slots one by one (str s0, [sp]; str s1, [sp, #4] ...), so the struct is assembled from exactly those slot
+                // writes; a lane slot this method never writes at the lane's width leaves the single-slot operand (refused)
+                foreach(var (ordinal,type,lanes,slot) in StackParameters(target,arguments))
+                {
+                    if(!lanes.All(field=>WritesSlot(graph,SlotName(slot+field.Offset),LaneWidth(field)))) continue;
+                    var storage=new Register(null,"hfa_stack_out_"+serial++);
+                    prefix.Add(Move(storage,new DefaultStructValue(type)));
+                    foreach(var field in lanes)
+                        prefix.Add(LaneMove(new MemoryOperand(storage,addend:field.Offset),new Register(null,SlotName(slot+field.Offset)),field));
+                    arguments[ordinal]=storage;
+                }
                 foreach(var item in Parameters(target,arguments))
                 {
                     prefix.Add(Move(item.Storage,new DefaultStructValue(item.Type)));
@@ -193,6 +216,46 @@ public static class Arm64HfaRecovery
                 foreach(var nested in StorageRegisters(memory.Base)) yield return nested;
             if(memory.Index!=null)
                 foreach(var nested in StorageRegisters(memory.Index)) yield return nested;
+        }
+    }
+
+    private static string SlotName(long offset) => offset < 0 ? $"stack_-{-offset:X}" : $"stack_{offset:X}";
+
+    private static bool TrySlot(string name,out long offset)
+    {
+        offset=0;
+        if(!name.StartsWith("stack_",System.StringComparison.Ordinal)) return false;
+        var text=name.Substring(6);var negative=text.StartsWith('-');
+        if(!long.TryParse(negative?text.Substring(1):text,System.Globalization.NumberStyles.AllowHexSpecifier,
+            System.Globalization.CultureInfo.InvariantCulture,out offset)) return false;
+        if(negative) offset=-offset;
+        return true;
+    }
+
+    private static int LaneWidth(Arm64HfaLayout.Lane lane)=>(int)TypeSizes.UnboxedSize(lane.FieldType,8);
+
+    private static bool WritesSlot(ISILControlFlowGraph graph,string slot,int width)=>graph.Instructions.Any(instruction=>
+        instruction.OpCode==OpCode.Move && instruction.Destination is Register {Name:var name} && name==slot && instruction.NativeWriteSize==width);
+
+    // the HFA parameters that did not fit in V0-V7 (so went wholly to the stack) whose call operand is a named outgoing slot
+    private static IEnumerable<(int Ordinal,TypeAnalysisContext Type,Arm64HfaLayout.Lane[] Fields,long Slot)> StackParameters(MethodAnalysisContext method,IOperand[] operands)
+    {
+        var floating=0;
+        for(var p=0;p<method.Parameters.Count;p++)
+        {
+            var type=method.Parameters[p].ParameterType;
+            if(Arm64HfaLayout.Fields(type) is { } fields)
+            {
+                var ordinal=p+(method.IsStatic?0:1);
+                if(floating+fields.Length<=8) floating+=fields.Length;
+                else
+                {
+                    floating=8;
+                    if(ordinal<operands.Length && operands[ordinal] is Register {Name:var name} && TrySlot(name,out var slot))
+                        yield return (ordinal,type,fields,slot);
+                }
+            }
+            else if(BaseCallingConventionResolver.IsFloatingPoint(type)) floating++;
         }
     }
 
