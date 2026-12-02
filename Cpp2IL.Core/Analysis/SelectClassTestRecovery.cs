@@ -113,11 +113,61 @@ public static class SelectClassTestRecovery
                 if (ancestor.Predecessors.Count != 1 || ancestor.Successors.Count != 2 || ancestor.Successors.Distinct().Count() != 2
                     || ancestor.Successors.Contains(fail)) continue;
                 foreach (var nullArm in ancestor.Successors.ToArray())
+                {
+                    SplitSelfSelect(method, cfg, ancestor, nullArm);
                     if (TryHierarchy(method, cfg, depth, ancestor, fail, nullArm)) { changes++; goto next; }
+                }
             }
             next: ;
         }
         return changes;
+    }
+
+    // (gap-eh round 5) `csel x8, x8, xzr, eq`: the select writes over its own input, so the match arm is empty (x stays x) and
+    // the null arm is x = 0 (BattleSequenceSystem.DprParticleCreateSeal). Give the select its own result R: the null arm writes
+    // R = 0, the match arm R = x, and every read of x after the join (all dominated by it) reads R - the same value on each
+    // path. Untouched unless x's only other write dominates the ancestor and nothing past the join reads x without the join
+    // dominating it.
+    private static void SplitSelfSelect(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block ancestor, Block nullArm)
+    {
+        var valueArm = Other(ancestor, nullArm);
+        if (Arm(nullArm, ancestor) is not { result: var x, value: Immediate { Value: 0 } }
+            || valueArm.Predecessors.Count != 1 || valueArm.Successors.Count != 1
+            || !ReferenceEquals(valueArm.Successors[0], nullArm.Successors[0])
+            || Real(valueArm).Any(i => i.OpCode != OpCode.Jump)
+            || x.Type is not { IsValueType: false } || method.ParameterLocals.Contains(x)) return;
+        var join = valueArm.Successors[0];
+        if (join.Predecessors.Count != 2 || ReferenceEquals(join, cfg.ExitBlock)) return;
+        var writes = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, x)).ToArray();
+        var dominance = new DominatorInfo(cfg);
+        var nullWrite = nullArm.Instructions.First(i => ReferenceEquals(i.Destination, x));
+        if (writes.Length != 2) return;
+        var other = writes.Single(i => !ReferenceEquals(i, nullWrite));
+        var otherBlock = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(other));
+        if (otherBlock == null || ReferenceEquals(otherBlock, nullArm) || !dominance.Dominates(otherBlock, ancestor)) return;
+        // the blocks reached from the join before x's other write runs again: each read of x there must be dominated by the join
+        var reached = new HashSet<Block>(); var pending = new Queue<Block>(); pending.Enqueue(join);
+        while (pending.TryDequeue(out var block))
+        {
+            if (!reached.Add(block) || ReferenceEquals(block, otherBlock)) continue;
+            foreach (var next in block.Successors) pending.Enqueue(next);
+        }
+        reached.Remove(otherBlock);
+        bool Reads(Instruction i) => i.Operands.Where((o, n) => !(n == 0 && ReferenceEquals(o, i.Destination))).Any(o => Uses(o, x));
+        if (reached.Any(b => b.Instructions.Any(i => i.OpCode == OpCode.Phi && Reads(i))
+                || !dominance.Dominates(join, b) && b.Instructions.Any(Reads))) return;
+        var result = new LocalVariable("select_" + ancestor.ID, new(null, "select_" + ancestor.ID), x.Type);
+        method.Locals.Add(result);
+        nullWrite.SetOperand(0, result);
+        var index = valueArm.Instructions.LastOrDefault()?.Index ?? nullWrite.Index;
+        var copy = new Instruction(index, OpCode.Move, result, x);
+        if (valueArm.Instructions.LastOrDefault()?.OpCode == OpCode.Jump) valueArm.Instructions.Insert(valueArm.Instructions.Count - 1, copy);
+        else valueArm.Instructions.Add(copy);
+        foreach (var block in reached)
+            foreach (var instruction in block.Instructions)
+                for (var n = 0; n < instruction.Operands.Count; n++)
+                    if (!(n == 0 && ReferenceEquals(instruction.Operands[n], instruction.Destination)))
+                        instruction.SetOperand(n, InlineClassCastRecovery.Replace(instruction.Operands[n], x, result));
     }
 
     private static bool TryHierarchy(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block depth, Block ancestor, Block fail, Block nullArm)
@@ -132,8 +182,11 @@ public static class SelectClassTestRecovery
         // (gap-eh round 4) or the depth failure runs a copy of what follows the join, with null in place of R
         // (NullSelectTailEquivalence): then it may as well go through the null arm and the join
         var duplicate = NullSelectTailEquivalence.Same(cfg, fail, join, result, [ancestor, nullArm, valueArm]);
-        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } filter && method.FullName.Contains(filter))
-            System.Console.Error.WriteLine($"selecttest {method.FullName} b{depth.ID}: duplicate={duplicate} miss L{NullSelectTailEquivalence.MissLine}");
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } filter && method.FullName.Contains(filter);
+        void Trace(string why)
+        {
+            if (trace) System.Console.Error.WriteLine($"selecttest {method.FullName} b{depth.ID}: duplicate={duplicate} miss L{NullSelectTailEquivalence.MissLine}: {why}");
+        }
         var writes = cfg.Instructions.Count(i => ReferenceEquals(i.Destination, result));
         if (duplicate) writes -= fail.Instructions.Count(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable d, Immediate { Value: 0 }] }
             && ReferenceEquals(d, result));
@@ -146,7 +199,12 @@ public static class SelectClassTestRecovery
             && !depth.Instructions.Concat(ancestor.Instructions).Any(i => i.Operands.Skip(1).Any(o => Uses(o, result)))
             && DominatingReferenceGuardProof.NonNullEdge(cfg, source, guard, depth, Defs(cfg)))
         { guardCopy = copy; writes--; }
-        if (writes != 2) return false;
+        if (writes != 2)
+        {
+            Trace($"writes {writes}: " + string.Join("; ", cfg.Blocks.SelectMany(b => b.Instructions.Where(i => ReferenceEquals(i.Destination, result))
+                .Select(i => "b" + b.ID + " " + i)).Take(6)));
+            return false;
+        }
 
         // tentatively: the depth failure to the null arm, then the ordinary kernel must match with that arm as its failure
         Retarget(depth, fail, nullArm);
@@ -156,7 +214,12 @@ public static class SelectClassTestRecovery
                  && ReferenceEquals(match.Success, valueArm)
                  && ReferenceEquals(Resolve(val.value, defs), Resolve(match.Object, defs))
                  && (duplicate ? Retype(cfg, result, match.Target, guardCopy) : Commit(method, cfg, defs, match, depth, ancestor, fail, join, result));
-        if (!ok) Retarget(depth, nullArm, fail);
+        if (!ok)
+        {
+            Retarget(depth, nullArm, fail);
+            Trace(match == null ? "no kernel L" + InlineClassCastRecovery.MissLine : $"match failure b{match.Failure.ID} ancestor b{match.Ancestor.ID} success b{match.Success.ID} object {match.Object}");
+        }
+        else Trace("ok");
         return ok;
     }
 
