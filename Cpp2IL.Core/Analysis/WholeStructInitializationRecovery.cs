@@ -60,8 +60,8 @@ public static class WholeStructInitializationRecovery
                 };
                 if(storage is { } slot && Offset(slot,out _))
                 {
-                    targets.Add((slot,type,block,call));
                     if(value) byValue.Add((slot,type,block,call));
+                    else targets.Add((slot,type,block,call));
                 }
             }
             if(!callee.IsStatic && callee.DeclaringType is {IsValueType:true} receiver) AddTarget(0,receiver);
@@ -147,6 +147,13 @@ public static class WholeStructInitializationRecovery
                 for(var k=0;k<w;k++) covered[store.Addend+k]=true;
                 earliest=i;earliestBlock=current; continue;
             }
+            // a store AddressedStackFieldStoreRecovery will tie to the copy's fields once it is typed
+            if(instruction.Destination is Register piece0 && Inside(piece0) && piece0.Name!=storage.Name
+                && AddressedStackFieldStoreRecovery.Pieces(current,i,storage,type) is { } pieces)
+            {
+                foreach(var p in pieces) for(var k=0;k<p.Width;k++) covered[p.Offset+k]=true;
+                earliest=i;earliestBlock=current; continue;
+            }
             if(instruction.Destination is Register written && Inside(written))
             {
                 // the whole value at once, a store into padding only (clang copies the tail padding too), or a piece
@@ -170,6 +177,7 @@ public static class WholeStructInitializationRecovery
         foreach(var instruction in other.Instructions)
             if(instruction.Sources.Any(o=>o is Register r && Inside(r) && r.Name!=storage.Name)) return false;
         earliestBlock!.Instructions.Insert(earliest,new Instruction(-1,OpCode.Move,storage,new DefaultStructValue(type)));
+        AddressedStackFieldStoreRecovery.Recover(method.ControlFlowGraph!,[(storage,type)]);
         return true;
     }
 

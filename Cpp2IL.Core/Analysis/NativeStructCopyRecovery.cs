@@ -98,14 +98,20 @@ public static class NativeStructCopyRecovery
         // every use of an untyped buffer must be a planned copy, all with the same leaves
         var buffers = plans.SelectMany(p => new[] { p.Destination.Buffer, p.Source.Buffer }).OfType<LocalVariable>().Distinct().ToList();
         var rejected = new HashSet<LocalVariable>();
+        var zeroings = new List<(Block Block, Instruction Store, LocalVariable Buffer, Leaf[] Leaves)>();
         foreach (var buffer in buffers)
         {
             var mine = plans.Where(p => ReferenceEquals(p.Destination.Buffer, buffer) || ReferenceEquals(p.Source.Buffer, buffer)).ToList();
             var planned = new HashSet<Instruction>(mine.Select(p => p.Call), ReferenceEqualityComparer.Instance);
+            // (a zero store into the buffer's leading bytes - clang's initialization of the local before a branch - zeroes the
+            // leaves it covers exactly)
+            bool Zeroing(Instruction i) => i is { OpCode: OpCode.Move, Operands: [LocalVariable target, Immediate { Value: 0 }], NativeWriteSize: > 0 }
+                && ReferenceEquals(target, buffer) && mine[0].Leaves.Where(l => l.Offset < i.NativeWriteSize).All(l => l.Offset + l.Width <= i.NativeWriteSize);
             if (mine.Skip(1).Any(p => !SameLeaves(p.Leaves, mine[0].Leaves))
                 || !mine.Any(p => ReferenceEquals(p.Destination.Buffer, buffer))
-                || graph.Instructions.Any(i => !planned.Contains(i) && Uses(i, buffer)))
+                || graph.Instructions.Any(i => !planned.Contains(i) && Uses(i, buffer) && !Zeroing(i)))
                 rejected.Add(buffer);
+            else zeroings.AddRange(graph.Blocks.SelectMany(b => b.Instructions.Where(Zeroing).Select(i => (b, i, buffer, mine[0].Leaves))));
         }
         var leafLocals = new Dictionary<(LocalVariable, long), LocalVariable>();
         LocalVariable LeafLocal(LocalVariable buffer, Leaf leaf)
@@ -120,6 +126,16 @@ public static class NativeStructCopyRecovery
         }
         IOperand Operand(Range range, Leaf leaf) => range.Buffer != null ? LeafLocal(range.Buffer, leaf) : range.Access!(leaf);
         var count = 0;
+        foreach (var (zeroBlock, store, buffer, bufferLeaves) in zeroings)
+        {
+            var index = zeroBlock.Instructions.IndexOf(store);
+            if (index < 0) continue;
+            var zeros = bufferLeaves.Where(l => l.Offset < store.NativeWriteSize).Select(l => new Instruction(store.Index, OpCode.Move, LeafLocal(buffer, l),
+                l.Type.FullName == "System.Single" ? new FloatLiteral(0) : l.Type.FullName == "System.Double" ? new DoubleLiteral(0) : new Immediate(0))).ToList();
+            zeroBlock.Instructions.RemoveAt(index);
+            zeroBlock.Instructions.InsertRange(index, zeros);
+            count++;
+        }
         foreach (var (block, call, destination, source, leaves) in plans)
         {
             if (destination.Buffer is { } d && rejected.Contains(d) || source.Buffer is { } s && rejected.Contains(s)) continue;

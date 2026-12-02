@@ -43,45 +43,7 @@ public static class AddressedStackFieldStoreRecovery
                 || !Offset(slot,out var written))continue;
             var matches=new List<(Register Root,List<Piece> Pieces)>();
             foreach(var root in roots)
-            {
-                if(!Offset(root.Slot,out var basis))continue;
-                var delta=(long)written-basis;
-                if(delta<0 || delta>int.MaxValue
-                    || (root.Type.Attributes&System.Reflection.TypeAttributes.LayoutMask)==System.Reflection.TypeAttributes.ExplicitLayout)
-                    continue;
-                var proof=new LocalVariable("layout-proof",root.Slot,root.Type);
-                var resolved=ConstantAt(block,index,value);
-                var pieces=new List<Piece>();var cursor=0;
-                while(cursor<instruction.NativeWriteSize)
-                {
-                    Piece? piece=null;
-                    foreach(var width in new[]{8,4,2,1})
-                    {
-                        if(width>instruction.NativeWriteSize-cursor)continue;
-                        var field=NestedFieldAccess.Find(root.Type,proof,delta+cursor,width)?.Field;
-                        if(field==null || !TypeSizes.IsScalarValueType(field.FieldType)
-                            || TypeSizes.UnboxedSize(field.FieldType,8)!=width)continue;
-                        IOperand? part=null;
-                        if(resolved is Immediate bits)
-                        {
-                            // A 128-bit zero has unambiguous zero high lanes;
-                            // nonzero constants beyond a single native word do not.
-                            if(instruction.NativeWriteSize<=8 || bits.Value==0)
-                                part=Decode(bits,width,cursor,field.FieldType);
-                        }
-                        else if(cursor==0 && width==instruction.NativeWriteSize)
-                        {
-                            if(field.FieldType.FullName is not ("System.Single" or "System.Double")
-                                || value is FloatLiteral or DoubleLiteral
-                                || value is Register reg && reg.Name.StartsWith("V",StringComparison.Ordinal))part=value;
-                        }
-                        if(part!=null){piece=new(delta+cursor,width,part);break;}
-                    }
-                    if(piece==null)break;
-                    pieces.Add(piece);cursor+=piece.Width;
-                }
-                if(cursor==instruction.NativeWriteSize)matches.Add((root.Slot,pieces));
-            }
+                if(Pieces(block,index,root.Slot,root.Type) is { } pieces)matches.Add((root.Slot,pieces));
             if(matches.Count!=1)continue;
             var match=matches[0];var first=match.Pieces[0];
             instruction.SetOperands(new MemoryOperand(match.Root,addend:first.Offset),first.Value);
@@ -94,7 +56,56 @@ public static class AddressedStackFieldStoreRecovery
         return changed;
     }
 
-    private sealed record Piece(long Offset,int Width,IOperand Value);
+    internal sealed record Piece(long Offset,int Width,IOperand Value);
+
+    // the field pieces a store into the root's bytes writes (null: not exactly scalar leaves of the root's type)
+    internal static List<Piece>? Pieces(Block block,int index,Register rootSlot,TypeAnalysisContext rootType)
+    {
+        var instruction=block.Instructions[index];
+        if(instruction is not {OpCode:OpCode.Move,Operands:[Register slot,var value],NativeWriteSize:1 or 2 or 4 or 8 or 16}
+            || value is not (Register or Immediate or FloatLiteral or DoubleLiteral)
+            || !Offset(slot,out var written))return null;
+        var root=(Slot:rootSlot,Type:rootType);
+        if(!Offset(root.Slot,out var basis))return null;
+        var delta=(long)written-basis;
+        if(delta<0 || delta>int.MaxValue
+            || (root.Type.Attributes&System.Reflection.TypeAttributes.LayoutMask)==System.Reflection.TypeAttributes.ExplicitLayout)
+            return null;
+        var proof=new LocalVariable("layout-proof",root.Slot,root.Type);
+        var resolved=ConstantAt(block,index,value);
+        var pieces=new List<Piece>();var cursor=0;
+        while(cursor<instruction.NativeWriteSize)
+        {
+            Piece? piece=null;
+            foreach(var width in new[]{8,4,2,1})
+            {
+                if(width>instruction.NativeWriteSize-cursor)continue;
+                var field=NestedFieldAccess.Find(root.Type,proof,delta+cursor,width)?.Field;
+                if(field==null || !TypeSizes.IsScalarValueType(field.FieldType)
+                    || TypeSizes.UnboxedSize(field.FieldType,8)!=width)continue;
+                IOperand? part=null;
+                if(resolved is Immediate bits)
+                {
+                    // A 128-bit zero has unambiguous zero high lanes;
+                    // nonzero constants beyond a single native word do not.
+                    if(instruction.NativeWriteSize<=8 || bits.Value==0)
+                        part=Decode(bits,width,cursor,field.FieldType);
+                }
+                else if(cursor==0 && width==instruction.NativeWriteSize)
+                {
+                    if(field.FieldType.FullName is not ("System.Single" or "System.Double")
+                        || value is FloatLiteral or DoubleLiteral
+                        || value is Register reg && reg.Name.StartsWith("V",StringComparison.Ordinal))part=value;
+                }
+                if(part!=null){piece=new(delta+cursor,width,part);break;}
+            }
+            if(piece==null)break;
+            pieces.Add(piece);cursor+=piece.Width;
+        }
+        return cursor==instruction.NativeWriteSize?pieces:null;
+    }
+
+
 
     private static IOperand ConstantAt(Block block,int before,IOperand value)
     {
