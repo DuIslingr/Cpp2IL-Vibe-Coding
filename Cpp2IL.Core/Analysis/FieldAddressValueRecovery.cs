@@ -40,10 +40,31 @@ public static class FieldAddressValueRecovery
         var cands = new Dictionary<Instruction, (FieldReference Field, FieldReference? Leaf)>();
         foreach (var add in graph.Instructions)
         {
+            // (BDSP gap-classmeta) an address inside Il2CppClass::static_fields: the static field starting exactly there (ldsflda).
+            // The storage pointer is one constant per class, so how often the local holding it is (re)loaded does not matter.
+            if (add is { OpCode: OpCode.Add, NativeArithmeticSize: 8 or 0, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageType } storageLocal,
+                    Immediate { Value: >= 0 and <= int.MaxValue } staticOffset] })
+            {
+                if (StaticFieldStorageRecovery.FieldAt(storageType.OwnerType, storageLocal, staticOffset.Value) is { } staticField)
+                    cands[add] = (staticField, null);
+                continue;
+            }
+            // ... and the storage pointer itself kept as a `ref` value: the address of the static field at offset 0 (ref
+            // _isCrossMode passed to a call: the static_fields load or a copy of it into a ref-typed local)
+            if (add is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext } refLocal, var pointerSource] }
+                && (pointerSource is LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageAtZero } atZero
+                        && StaticFieldStorageRecovery.FieldAt(storageAtZero.OwnerType, atZero, 0) is { } copiedField
+                        && (cands[add] = (copiedField, null)) is var _
+                    || add.NativeReadSize == 8 && pointerSource is MemoryOperand { Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var staticOwner } } klassAtZero, Index: null, Scale: 0 } storageRead
+                        && storageRead.Addend == RuntimeMetadataLayout.For(method).StaticFields
+                        && StaticFieldStorageRecovery.FieldAt(staticOwner, refLocal, 0) is { } loadedField
+                        && (cands[add] = (new FieldReference(loadedField.Field, klassAtZero, 0), null)) is var _)) continue;
             if (add is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable local, LocalVariable root, Immediate { Value: > 0 and <= int.MaxValue } offset] }
                 || root.Type is not { IsValueType: false } owner || owner is SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
                     or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
-                || defs.TryGetValue(root, out var rootDefs) && rootDefs.Count != 1) continue;
+                // (BDSP fork 2026-12-02) a root with several definitions (`grid = null; ... grid = GetComponent<>()`) only where
+                // it is proven non-null at the add (ldflda dereferences the value it has there)
+                || defs.TryGetValue(root, out var rootDefs) && rootDefs.Count != 1 && !NonNullAt(root, add, graph, defs)) continue;
             // (BDSP fork 2026-12-02) a generic class's own body, recovered from one instantiation's code
             // (TaskValueControl<TValue>.OnDispose at TaskValueControl<float>'s address: Mem.Del(ref _onUpdate) passes this+0x78):
             // the field every instantiation registered at this address has at that offset, as the definition's field
@@ -84,6 +105,7 @@ public static class FieldAddressValueRecovery
         foreach (var local in members)
             foreach (var d in defs[local].Where(IsCopy)) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
         var count = 0;
+        var staticRoots = false;
         foreach (var set in members.GroupBy(Find))
         {
             var setMembers = set.ToHashSet();
@@ -121,6 +143,11 @@ public static class FieldAddressValueRecovery
                 add.NativeArithmeticSize = 0;
             }
             foreach (var local in setMembers) local.Type = byref;
+            // (BDSP gap-classmeta) an untyped value read through the reference is the field's type (it became an object local)
+            foreach (var read in graph.Instructions)
+                if (read is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: null } readInto, MemoryOperand { Base: LocalVariable through, Index: null, Scale: 0, Addend: 0 }] }
+                    && setMembers.Contains(through) && !setMembers.Contains(readInto))
+                    readInto.Type = fieldType;
             foreach (var access in graph.Instructions.Where(i => i.OpCode == OpCode.Move))
                 for (var slot = 0; slot < 2 && slot < access.Operands.Count; slot++)
                     if (PrimitiveValueField(access.Operands[slot], setMembers, fieldType) && access.Operands[slot] is FieldReference viaValue)
@@ -129,7 +156,10 @@ public static class FieldAddressValueRecovery
                 if (box is { OpCode: OpCode.Box, Operands: [_, _, LocalVariable boxedFrom] } && setMembers.Contains(boxedFrom))
                     box.SetOperand(2, new MemoryOperand(boxedFrom));
             count++;
+            // (BDSP gap-classmeta) a static field's address no longer reads the storage pointer: let its class reads die
+            staticRoots |= adds.Any(a => a.Field.Field.IsStatic);
         }
+        if (staticRoots) DeadCodeEliminator.Run(method);
         return count;
     }
 
@@ -177,28 +207,38 @@ public static class FieldAddressValueRecovery
                 ?? test.Successors.FirstOrDefault(b => targetOperand is Instruction t && b.Instructions.FirstOrDefault() == t);
             if (target == null || !test.Successors.Contains(target)) continue;
             var fallthrough = test.Successors.First(b => !ReferenceEquals(b, target));
-            // takenMeansNull: the jump is taken exactly when the root is null
-            bool? takenMeansNull = null;
-            var current = condition;
-            for (var depth = 0; depth < 4 && takenMeansNull == null; depth++)
+            // takenMeansNull: the jump is taken exactly when the root is null (a CheckEqual/CheckNotEqual against 0, through
+            // Nots and boolean tests of an earlier result; (BDSP fork 2026-12-02) or a UnityEngine.Object equality/implicit-bool
+            // call on it: `if (grid != null)` - whose true outcome also proves a live object, so only that edge is trusted)
+            bool? TrueMeansNull(LocalVariable value, int depth)
             {
-                var definition = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, current));
-                if (definition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var x, var y] }
-                    && (x is LocalVariable xl && aliases.Contains(xl) && y is Immediate { Value: 0 } || y is LocalVariable yl && aliases.Contains(yl) && x is Immediate { Value: 0 }))
-                    takenMeansNull = definition.OpCode == OpCode.CheckEqual;
-                else if (definition is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] })
+                if (depth > 4) return null;
+                var definition = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, value))
+                    ?? (defs.TryGetValue(value, out var valueDefs) && valueDefs.Count == 1 ? valueDefs[0] : null);
+                bool IsRoot(IOperand o) => o is LocalVariable l && aliases.Contains(l);
+                bool IsNull(IOperand o) => o is Immediate { Value: 0 };
+                switch (definition)
                 {
-                    var innerAnswer = (bool?)null;
-                    current = inner;
-                    var innerDefinition = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, current));
-                    if (innerDefinition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var c] }
-                        && (a is LocalVariable al && aliases.Contains(al) && c is Immediate { Value: 0 } || c is LocalVariable cl && aliases.Contains(cl) && a is Immediate { Value: 0 }))
-                        innerAnswer = innerDefinition.OpCode != OpCode.CheckEqual;
-                    takenMeansNull = innerAnswer;
-                    break;
+                    case { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var x, var y] } when IsRoot(x) && IsNull(y) || IsRoot(y) && IsNull(x):
+                        return definition.OpCode == OpCode.CheckEqual;
+                    // a test of a boolean result: result == 0 is its negation
+                    case { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable inner, var zero] } when IsNull(zero):
+                        return TrueMeansNull(inner, depth + 1) is { } innerAnswer ? definition.OpCode == OpCode.CheckEqual ? !innerAnswer : innerAnswer : null;
+                    case { OpCode: OpCode.Not, Operands: [_, LocalVariable negated] }:
+                        return TrueMeansNull(negated, depth + 1) is { } negatedAnswer ? !negatedAnswer : null;
+                    case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copied] }:
+                        return TrueMeansNull(copied, depth + 1);
+                    case { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { DeclaringType.FullName: "UnityEngine.Object" } call, _, ..] }:
+                        var arguments = definition.Operands.Skip(2).ToList();
+                        if (call.Name == "op_Implicit" && arguments is [var tested] && IsRoot(tested)) return false;
+                        if (call.Name is "op_Inequality" or "op_Equality" && arguments is [var left, var right]
+                            && (IsRoot(left) && IsNull(right) || IsRoot(right) && IsNull(left)))
+                            return call.Name == "op_Equality";
+                        return null;
                 }
-                else break;
+                return null;
             }
+            var takenMeansNull = TrueMeansNull(condition, 0);
             if (takenMeansNull == null) continue;
             var nonNull = takenMeansNull.Value ? fallthrough : target;
             if (nonNull.Predecessors.Count == 1 && (ReferenceEquals(nonNull, home) || dominance.Dominates(nonNull, home))) return true;
@@ -299,6 +339,15 @@ public static class FieldAddressValueRecovery
                 && TrivialConstructorRecovery.SameType(valueReturn.IsEnumType ? valueReturn.EnumUnderlyingType : valueReturn,
                     fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)
                 && instruction.NativeReadSize is var returnWidth && (returnWidth == 0 || returnWidth == size)) continue;
+            // (BDSP fork 2026-12-02) a field of the struct read or written through the address (p = &this._pos; p.y, p.z:
+            // ldfld/stfld on a managed pointer to the struct)
+            if (operand is FieldReference { Parent: null } through && set.Contains(through.Local) && fieldType.IsValueType
+                && !TypeSizes.IsScalarValueType(fieldType) && TrivialConstructorRecovery.SameType(through.Field.DeclaringType, fieldType)) continue;
+            // (BDSP fork 2026-12-02) the same for a reference (string battleBgm => p = cond ? &this.a : &data.b; return *p)
+            if (instruction.OpCode == OpCode.Return && operand is MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }
+                && method.ReturnType is { IsValueType: false } referenceReturn && referenceReturn is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                && !fieldType.IsValueType && TrivialConstructorRecovery.SameType(referenceReturn, fieldType)
+                && instruction.NativeReadSize is 0 or 8) continue;
             // the method's ref return
             if (instruction.OpCode == OpCode.Return && operand is LocalVariable
                 && method.ReturnType is ByRefTypeAnalysisContext { ElementType: { } returned } && TrivialConstructorRecovery.SameType(returned, fieldType)) continue;

@@ -21,6 +21,21 @@ public static class StageClock
     /// <summary>The first stage counts from here (Program.Main).</summary>
     public static void Start() => _wall = Stopwatch.GetTimestamp();
 
+    // CPP2IL_STAGE_LIVE=1: also the live heap after a full collection, and the current resident set, at every stage mark
+    private static readonly bool Live = Environment.GetEnvironmentVariable("CPP2IL_STAGE_LIVE") == "1";
+
+    public static long ResidentMb()
+    {
+        try
+        {
+            foreach (var line in File.ReadLines("/proc/self/status"))
+                if (line.StartsWith("VmRSS:", StringComparison.Ordinal))
+                    return long.Parse(line.Substring(6).Trim().Split(' ')[0]) / 1024;
+        }
+        catch (Exception) { }
+        return Environment.WorkingSet / 1048576;
+    }
+
     /// <summary>Peak resident set (VmHWM) in MB where /proc exists, else the current working set.</summary>
     public static long PeakResidentMb()
     {
@@ -34,6 +49,12 @@ public static class StageClock
         return Environment.WorkingSet / 1048576;
     }
 
+    // CPP2IL_STAGE_LIVE: allocation per named step inside a stage (Count), printed and cleared with the next mark
+    public static readonly bool Detail = Live;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> Steps = new();
+    public static long Allocated() => GC.GetAllocatedBytesForCurrentThread();
+    public static void Count(string step, long since) { if (Detail) Steps.AddOrUpdate(step, GC.GetAllocatedBytesForCurrentThread() - since, (_, v) => v + GC.GetAllocatedBytesForCurrentThread() - since); }
+
     public static void Mark(string stage)
     {
         var now = Stopwatch.GetTimestamp();
@@ -44,7 +65,14 @@ public static class StageClock
         var cpuMs = (cpu - _cpu).TotalMilliseconds;
         Logger.InfoNewline($"Stage {stage}: wall {wallMs:F0} ms, cpu {cpuMs:F0} ms ({(wallMs > 0 ? cpuMs / wallMs : 0):F1} cores), "
                            + $"lock contentions {contentions - _contentions}, GC pause {(pause - _pause).TotalMilliseconds:F0} ms, "
-                           + $"heap {GC.GetTotalMemory(false) / 1048576} MB, peak resident {PeakResidentMb()} MB", "Stage");
+                           + $"heap {GC.GetTotalMemory(false) / 1048576} MB, peak resident {PeakResidentMb()} MB"
+                           + (Live ? $", live {GC.GetTotalMemory(true) / 1048576} MB, resident {ResidentMb()} MB" : ""), "Stage");
+        if (Detail && !Steps.IsEmpty)
+        {
+            Logger.InfoNewline($"Allocation by step in {stage}: " + string.Join(", ", System.Linq.Enumerable.Select(
+                System.Linq.Enumerable.OrderByDescending(Steps, p => p.Value), p => $"{p.Key} {p.Value / 1048576} MB")), "Stage");
+            Steps.Clear();
+        }
         if (LibCpp2IL.LockProfiler.Enabled) Logger.InfoNewline($"Locks in stage {stage}: {LibCpp2IL.LockProfiler.Report()}", "Stage");
         _wall = now; _cpu = cpu; _contentions = contentions; _pause = pause;
     }

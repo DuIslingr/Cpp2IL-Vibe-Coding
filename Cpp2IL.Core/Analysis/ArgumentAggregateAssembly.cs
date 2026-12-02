@@ -27,29 +27,106 @@ public static class ArgumentAggregateAssembly
         public static Byte Constant(int value) => new(-1, value & 0xff);
     }
 
-    private sealed record Region(Register Slot, int Base, TypeAnalysisContext Type, int Size);
+    // Parameter >= 0: the value of this method's parameter - a by-value struct of > 16 bytes (so the address of the caller's
+    // copy, which only this method can reach while that address has not escaped) or a `ref T` parameter's referent - as it is
+    // in epoch Epoch; Slot is then only a placeholder. A referent (or an escaped copy) changes epoch at every call or store
+    // outside the stack, a copy only at a store through it or a call that is handed its address
+    private sealed record Region(Register Slot, int Base, TypeAnalysisContext Type, int Size, int Parameter = -1, int Epoch = 0);
 
     public static bool Run(MethodAnalysisContext method, Block block, Instruction call, Register storage, TypeAnalysisContext type)
+        => Assemble(method, block, call, storage, type, out _);
+
+    // (gap-calls r6) the copy as it is at the end of `block` (a predecessor of a call that tail-merged the paths making the
+    // copy, each into a slot of its own): proven = the copy is one whole value or was assembled (emitted before the jump)
+    public static bool AssembleAtEnd(MethodAnalysisContext method, Block block, Register storage, TypeAnalysisContext type)
     {
+        var changed = Assemble(method, block, null, storage, type, out var proven);
+        return changed || proven;
+    }
+
+    private static int EndOf(Block block)
+    {
+        var end = block.Instructions.Count;
+        while (end > 0 && block.Instructions[end - 1].OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) end--;
+        return end;
+    }
+
+    private static bool Assemble(MethodAnalysisContext method, Block block, Instruction? call, Register storage, TypeAnalysisContext type, out bool proven)
+    {
+        proven = false;
         if (method.AppContext.InstructionSet.CallingConventionResolver is not Arm64CallingConventionResolver resolver
             || !Offset(storage, out var destination) || type.HasAnyGenericParameters()) return false;
         var size = (int)TypeSizes.UnboxedSize(type, 8);
-        if (size is <= 16 or > 4096) return false;
-        // the straight-line run that ends with the call
-        var chain = new List<Block> { block };
-        for (var current = block; chain.Count < 16 && current.Predecessors.Count == 1 && current.Predecessors[0].Successors.Count == 1;)
-        {
-            current = current.Predecessors[0];
-            if (chain.Contains(current)) break;
-            chain.Insert(0, current);
-        }
+        if (size is <= 8 or > 4096) return false;
         var copies = NativeStructCopyRecovery.CopyAddresses();
         var regions = new List<Region>();
         var memory = new Dictionary<int, Byte>();
         var registers = new Dictionary<string, Byte[]>();
         var addresses = new Dictionary<string, int>();
+        var holders = new Dictionary<string, int>();   // registers holding a by-value aggregate parameter's address -> its ordinal
+        var epoch = 0; var epochs = 0; var valueEpoch = 0;
+        var escaped = new HashSet<int>();
+        bool IsReference(int ordinal) => method.Parameters[ordinal - (method.IsStatic ? 0 : 1)].ParameterType is ByRefTypeAnalysisContext;
+        int EpochFor(int ordinal) => IsReference(ordinal) || escaped.Contains(ordinal) ? epoch : valueEpoch;
+        bool MentionsHolder(IOperand operand) => operand switch
+        {
+            Register r => holders.ContainsKey(r.Name),
+            AddressOf a => MentionsHolder(a.Target),
+            MemoryOperand m => m.Base != null && MentionsHolder(m.Base) || m.Index != null && MentionsHolder(m.Index),
+            _ => false
+        };
+        // the uses of the registers holding a by-value parameter's address: loads through it and copies to other registers keep
+        // it private; a store through it changes it; a call handed it may write it; anything else (arithmetic, a spill) lets
+        // the address escape, after which every call or store may change it
+        void Uses(Instruction instruction)
+        {
+            if (holders.Count == 0) return;
+            var before = escaped.Count;
+            UsesCore(instruction);
+            if (escaped.Count != before && System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Contains(method.UnderlyingPointer.ToString("X")) == true)
+                Console.Error.WriteLine("Aggregate escape at " + instruction);
+        }
+        void UsesCore(Instruction instruction)
+        {
+            if (instruction.IsCall)
+            {
+                foreach (var argument in instruction.Operands.Skip(instruction.OpCode == OpCode.Call ? 2 : 1))
+                    if (argument is Register { Name: var passed } && holders.TryGetValue(passed, out var handed)) { if (!IsReference(handed)) valueEpoch = ++epochs; }
+                    else if (MentionsHolder(argument)) foreach (var h in holders.Values) escaped.Add(h);
+                return;
+            }
+            for (var k = 0; k < instruction.Operands.Count; k++)
+            {
+                var operand = instruction.Operands[k];
+                if (!MentionsHolder(operand)) continue;
+                if (k == 0 && instruction.Destination != null && ReferenceEquals(operand, instruction.Destination))
+                {
+                    if (operand is Register) continue;   // the register is overwritten (Clobber)
+                    if (operand is MemoryOperand { Base: Register { Name: var through }, Index: null } && holders.ContainsKey(through)) valueEpoch = ++epochs;
+                    else foreach (var h in holders.Values) escaped.Add(h);
+                    continue;
+                }
+                if (operand is MemoryOperand { Base: Register, Index: null } && instruction.OpCode == OpCode.Move) continue;   // a load
+                if (operand is Register && instruction.OpCode == OpCode.Move && instruction.Operands.Count == 2 && k == 1
+                    && instruction.Destination is Register { Name: var copyName } && !copyName.StartsWith("stack_", StringComparison.Ordinal)) continue;
+                // the parameter's value copied whole into a slot (an argument assembled here before), not its address
+                if (operand is Register && instruction.OpCode == OpCode.Move && instruction.Operands.Count == 2 && k == 1
+                    && instruction.NativeWriteSize == 0 && instruction.Destination is Register { Name: var wholeName } && wholeName.StartsWith("stack_", StringComparison.Ordinal)) continue;
+                if (operand is Register { Name: var used } && holders.TryGetValue(used, out var usedParameter)) escaped.Add(usedParameter);
+                else foreach (var h in holders.Values) escaped.Add(h);
+            }
+        }
         var lastWholeWrite = (Instruction?)null;
-        void Clobber(string name) { registers.Remove(name); addresses.Remove(name); }
+        void Clobber(string name) { registers.Remove(name); addresses.Remove(name); holders.Remove(name); }
+        int ParameterRegion(int ordinal)
+        {
+            for (var n = 0; n < regions.Count; n++)
+                if (regions[n].Parameter == ordinal && regions[n].Epoch == EpochFor(ordinal)) return n;
+            var parameterType = method.Parameters[ordinal - (method.IsStatic ? 0 : 1)].ParameterType;
+            if (parameterType is ByRefTypeAnalysisContext { ElementType: { } referent }) parameterType = referent;
+            regions.Add(new Region(new Register(null, "parameter_" + ordinal), 0, parameterType, (int)TypeSizes.UnboxedSize(parameterType, 8), ordinal, EpochFor(ordinal)));
+            return regions.Count - 1;
+        }
         void Write(int at, IReadOnlyList<Byte> bytes) { for (var k = 0; k < bytes.Count; k++) memory[at + k] = bytes[k]; }
         Byte[] Read(int at, int width) => Enumerable.Range(0, width).Select(k => memory.TryGetValue(at + k, out var b) ? b : Byte.Unknown).ToArray();
         void NewRegion(Register slot, int at, TypeAnalysisContext t, int bytes)
@@ -64,17 +141,98 @@ public static class ArgumentAggregateAssembly
             AddressOf { Target: Register slot } when Offset(slot, out var a) => a,
             _ => null
         };
-        foreach (var current in chain)
+        // (gap-calls r6) the state at the call: the blocks before it simulated back along every predecessor (up to 64 deep,
+        // 4 predecessors, 192 blocks; a cycle or a limit is a state with nothing known). Where paths join, a byte stays known
+        // when every path has the same byte, or when every path has the byte of the value its own slot S currently holds whole
+        // (S intact on that path, the same slot, base and type everywhere): then it is the joined value of S, which the IL's
+        // local S carries through the join (RadialBlur.Build: `rt = cond ? op_Implicit(2) : new RenderTargetIdentifier(tex)`)
+        var memo = new Dictionary<Block, State>();
+        var active = new HashSet<Block>();
+        var budget = 192;
+        State Empty() => new(new(), new(), new(), new(), ++epochs, ++epochs, new());
+        State StartState(Block current, int depth)
         {
-            var end = ReferenceEquals(current, block) ? current.Instructions.IndexOf(call) : current.Instructions.Count;
+            if (current.Predecessors.Count == 0 && ReferenceEquals(current, method.ControlFlowGraph!.EntryBlock))
+            {
+                // the method's start: a by-value aggregate parameter is the address of the caller's copy, in its register
+                var entry = Empty();
+                for (var p = 0; p < method.Parameters.Count; p++)
+                {
+                    var ordinal = p + (method.IsStatic ? 0 : 1);
+                    if (ordinal < method.ParameterOperands.Count && method.ParameterOperands[ordinal] is Register { Name: var held }
+                        && !held.StartsWith("stack_", StringComparison.Ordinal)
+                        && (NativeIndirectValueArgumentRecovery.IsIndirectAggregate(method.Parameters[p].ParameterType)
+                            // a `ref T` parameter's referent likewise (T a struct; any call or store outside the stack may change it)
+                            || method.Parameters[p].ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } referent }
+                                && !referent.HasAnyGenericParameters() && !TypeSizes.IsScalarValueType(referent)
+                                && TypeSizes.UnboxedSize(referent, 8) is > 0 and <= 4096))
+                        entry.Holders[held] = ordinal;
+                }
+                return entry;
+            }
+            if (depth >= 64 || current.Predecessors.Count is 0 or > 4) return Empty();
+            var states = current.Predecessors.Select(p => EndState(p, depth + 1)).ToList();
+            return states.Count == 1 ? states[0].Copy() : Merge(states);
+        }
+        State EndState(Block current, int depth)
+        {
+            if (memo.TryGetValue(current, out var known)) return known;
+            if (budget <= 0 || !active.Add(current)) return Empty();
+            budget--;
+            (memory, registers, addresses, holders, epoch, valueEpoch, escaped) = StartState(current, depth);
+            Simulate(current, current.Instructions.Count);
+            active.Remove(current);
+            return memo[current] = new State(memory, registers, addresses, holders, epoch, valueEpoch, escaped);
+        }
+        State Merge(List<State> states)
+        {
+            var merged = new Dictionary<int, Byte>();
+            var joined = new Dictionary<(string, int, string, int), int>();
+            bool Whole(Dictionary<int, Byte> m, int region) => Enumerable.Range(0, regions[region].Size)
+                .All(k => m.TryGetValue(regions[region].Base + k, out var b) && b == new Byte(region, k));
+            foreach (var (at, first) in states[0].Memory)
+            {
+                var bytes = states.Select(st => st.Memory.TryGetValue(at, out var b) ? b : Byte.Unknown).ToList();
+                if (bytes.All(b => b == first)) { if (first != Byte.Unknown) merged[at] = first; continue; }
+                if (bytes.Any(b => b.Region < 0 || regions[b.Region].Parameter >= 0) || bytes.Select(b => b.Offset).Distinct().Count() != 1) continue;
+                var shapes = bytes.Select(b => regions[b.Region]).Select(r => (r.Slot.Name, r.Base, r.Type.FullName, r.Size)).Distinct().ToList();
+                if (shapes.Count != 1 || !bytes.Select((b, n) => Whole(states[n].Memory, b.Region)).All(x => x)) continue;
+                if (!joined.TryGetValue(shapes[0], out var region))
+                {
+                    var r = regions[bytes[0].Region];
+                    joined[shapes[0]] = region = regions.Count;
+                    regions.Add(new Region(new Register(null, r.Slot.Name), r.Base, r.Type, r.Size));
+                }
+                merged[at] = new Byte(region, first.Offset);
+            }
+            var mergedRegisters = new Dictionary<string, Byte[]>();
+            foreach (var (name, held) in states[0].Registers)
+                if (states.All(st => st.Registers.TryGetValue(name, out var other) && other.SequenceEqual(held))) mergedRegisters[name] = held;
+            var mergedAddresses = new Dictionary<string, int>();
+            foreach (var (name, address) in states[0].Addresses)
+                if (states.All(st => st.Addresses.TryGetValue(name, out var other) && other == address)) mergedAddresses[name] = address;
+            var mergedHolders = new Dictionary<string, int>();
+            foreach (var (name, ordinal) in states[0].Holders)
+                if (states.All(st => st.Holders.TryGetValue(name, out var other) && other == ordinal)) mergedHolders[name] = ordinal;
+            return new State(merged, mergedRegisters, mergedAddresses, mergedHolders,
+                states.All(st => st.Epoch == states[0].Epoch) ? states[0].Epoch : ++epochs,
+                states.All(st => st.ValueEpoch == states[0].ValueEpoch) ? states[0].ValueEpoch : ++epochs,
+                states.SelectMany(st => st.Escaped).ToHashSet());
+        }
+        (memory, registers, addresses, holders, epoch, valueEpoch, escaped) = StartState(block, 0);
+        Simulate(block, call != null ? block.Instructions.IndexOf(call) : EndOf(block));
+        void Simulate(Block current, int end)
+        {
             for (var index = 0; index < end; index++)
             {
                 var instruction = current.Instructions[index];
                 if (instruction.OpCode is OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump) continue;
+                Uses(instruction);
                 if (instruction.IsCall)
                 {
                     if (!Call(method, resolver, instruction, copies, regions, memory, registers, addresses, StackAddress, Read, Write, NewRegion)) memory.Clear();
-                    foreach (var volatileName in registers.Keys.Concat(addresses.Keys).Where(Volatile).ToList()) Clobber(volatileName);
+                    epoch = ++epochs;
+                    foreach (var volatileName in registers.Keys.Concat(addresses.Keys).Concat(holders.Keys).Where(Volatile).ToList()) Clobber(volatileName);
                     if (instruction.Destination is Register { Name: var result } && !result.StartsWith("stack_", StringComparison.Ordinal)) Clobber(result);
                     continue;
                 }
@@ -86,12 +244,22 @@ public static class ArgumentAggregateAssembly
                     var value = instruction.Operands[1];
                     if (value is DefaultStructValue zero && TypeSizes.UnboxedSize(zero.Type, 8) is var zeroSize and > 0)
                     { Write(at, Enumerable.Repeat(Byte.Constant(0), (int)zeroSize).ToArray()); lastWholeWrite = instruction; continue; }
+                    // a whole field read through a stack slot base (`slice = data.SaveTime`, emitted for a ref argument)
+                    if (value is MemoryOperand { Base: Register memoryBase, Index: null } fieldRead && Offset(memoryBase, out var fieldBase)
+                        && instruction.NativeReadSize > 0)
+                    { Write(at, Read(fieldBase + (int)fieldRead.Addend, instruction.NativeReadSize)); continue; }
                     if (instruction.NativeWriteSize == 0)
                     {
                         // a whole value: a region's complete copy, else nothing is known any more
                         if (value is Register source && Offset(source, out var from) && memory.TryGetValue(from, out var first) && first.Region >= 0
                             && first.Offset == 0 && regions[first.Region] is var r && Read(from, r.Size).Select((b, k) => b == new Byte(first.Region, k)).All(x => x))
                         { Write(at, Read(from, r.Size)); lastWholeWrite = instruction; }
+                        // a whole parameter value (an earlier argument assembled here: `copy = source` / `copy = *destination`)
+                        else if ((value is Register { Name: var holderName } ? (holderName, false) : value is MemoryOperand { Base: Register { Name: var derefName }, Index: null, Addend: 0 }
+                                ? (derefName, true) : (null, false)) is ({ } holder, var dereferenced) && holders.TryGetValue(holder, out var wholeParameter)
+                            && method.Parameters[wholeParameter - (method.IsStatic ? 0 : 1)].ParameterType is ByRefTypeAnalysisContext == dereferenced
+                            && ParameterRegion(wholeParameter) is var wr)
+                        { Write(at, Enumerable.Range(0, regions[wr].Size).Select(k => new Byte(wr, k)).ToArray()); lastWholeWrite = instruction; }
                         else memory.Clear();
                         continue;
                     }
@@ -105,12 +273,13 @@ public static class ArgumentAggregateAssembly
                     if (baseAddress is { } address && instruction.NativeWriteSize > 0)
                         Write(address + (int)target.Addend, Bytes(instruction.Operands[1], registers, instruction.NativeWriteSize));
                     else if (baseAddress != null) memory.Clear();
+                    else epoch = ++epochs;   // outside the stack: it may be the parameter's copy
                     continue;
                 }
-                if (written is not Register register) { memory.Clear(); continue; }
+                if (written is not Register register) { memory.Clear(); epoch = ++epochs; continue; }
                 var name = register.Name;
                 var operandValue = instruction.Operands.Count > 1 ? instruction.Operands[1] : null;
-                Byte[]? produced = null; int? addressValue = null;
+                Byte[]? produced = null; int? addressValue = null; int? heldParameter = null;
                 switch (instruction)
                 {
                     case { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: Register addressed }] } when Offset(addressed, out var a):
@@ -122,6 +291,7 @@ public static class ArgumentAggregateAssembly
                     case { OpCode: OpCode.Move, Operands: [_, Register source] }:
                         if (addresses.TryGetValue(source.Name, out var copiedAddress)) addressValue = copiedAddress;
                         else if (registers.TryGetValue(source.Name, out var copied)) produced = copied;
+                        if (holders.TryGetValue(source.Name, out var copiedParameter)) heldParameter = copiedParameter;
                         break;
                     case { OpCode: OpCode.Move, Operands: [_, Immediate] }:
                         produced = Bytes(operandValue!, registers, 8); break;
@@ -129,6 +299,11 @@ public static class ArgumentAggregateAssembly
                         int? loadBase = load.Base is Register lb && Offset(lb, out var d2) ? d2 : load.Base != null ? StackAddress(load.Base) : null;
                         if (loadBase is { } la && instruction.NativeReadSize is 1 or 2 or 4 or 8 or 16)
                             produced = Read(la + (int)load.Addend, instruction.NativeReadSize).Concat(Enumerable.Repeat(Byte.Unknown, Math.Max(0, 8 - instruction.NativeReadSize))).ToArray();
+                        // a load from the parameter's copy: its bytes in the current epoch
+                        else if (load.Base is Register pb && holders.TryGetValue(pb.Name, out var loadedParameter) && instruction.NativeReadSize is 1 or 2 or 4 or 8 or 16
+                            && ParameterRegion(loadedParameter) is var pr && load.Addend >= 0 && load.Addend + instruction.NativeReadSize <= regions[pr].Size)
+                            produced = Enumerable.Range(0, instruction.NativeReadSize).Select(k => new Byte(pr, (int)load.Addend + k))
+                                .Concat(Enumerable.Repeat(Byte.Unknown, Math.Max(0, 8 - instruction.NativeReadSize))).ToArray();
                         break;
                     case { OpCode: OpCode.Add, Operands: [_, Register b, Immediate { Value: var add }] } when addresses.TryGetValue(b.Name, out var ba):
                         addressValue = ba + (int)add; break;
@@ -143,18 +318,47 @@ public static class ArgumentAggregateAssembly
                 Clobber(name);
                 if (produced != null) registers[name] = produced;
                 if (addressValue != null) addresses[name] = addressValue.Value;
+                if (heldParameter != null) holders[name] = heldParameter.Value;
             }
         }
         // the copy, as it is when the call is made
         var copy = Read(destination, size);
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
+                method.UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase)) == true)
+            Console.Error.WriteLine($"Aggregate argument {storage} {type.FullName} holders={string.Join(",", holders.Select(h => h.Key + "=" + h.Value))} epoch={epoch} preds={block.Predecessors.Count} params={string.Join(",", method.ParameterOperands)} budget={budget}: " + string.Join(" ", copy.Select(b => b.Region >= 0
+                ? $"{regions[b.Region].Slot.Name}:{regions[b.Region].Type.Name}#{b.Region}+{b.Offset}" : b.Region == -1 ? $"c{b.Offset:X}" : "?")));
         if (copy.Any(b => b.Region == -2)) return false;
         // the base: the region of the parameter's type that the most bytes come from, at their own offsets
         var candidates = regions.Select((r, i) => (Region: r, Index: i, Count: copy.Where((b, k) => b.Region == i && b.Offset == k).Count()))
-            .Where(c => TrivialConstructorRecovery.SameType(c.Region.Type, type) && c.Count > 0 && c.Region.Base != destination).OrderByDescending(c => c.Count).ToList();
+            .Where(c => TrivialConstructorRecovery.SameType(c.Region.Type, type) && c.Count > 0 && (c.Region.Parameter >= 0 || c.Region.Base != destination))
+            .OrderByDescending(c => c.Count).ToList();
         var baseRegion = candidates.Count > 0 ? candidates[0].Index : -1;
-        bool Intact(int region) => Read(regions[region].Base, regions[region].Size).Select((b, k) => b == new Byte(region, k)).All(x => x)
+        // or a struct field of another value, read whole: every byte comes from region r at one constant shift c, and r's type
+        // has a field of the parameter's type at c (SetTime(ref data.SaveTime): the slice is SYSTEMDATA.SaveTime)
+        if (baseRegion < 0 && copy[0].Region >= 0 && copy.Select((b, k) => b.Region == copy[0].Region && b.Offset == copy[0].Offset + k).All(x => x)
+            && regions[copy[0].Region] is { Parameter: < 0 } whole && copy[0].Offset + size <= whole.Size
+            && FieldsAt(whole.Type, new LocalVariable("layout-proof", whole.Slot, whole.Type), copy[0].Offset, method)
+                .Any(f => f.Width == size && TrivialConstructorRecovery.SameType(f.Type, type))
+            && Read(whole.Base, whole.Size).Select((b, k) => b == new Byte(copy[0].Region, k)).All(x => x)
+            && !(whole.Base < destination + size && destination < whole.Base + whole.Size))
+        {
+            block.Instructions.Insert(call != null ? block.Instructions.IndexOf(call) : EndOf(block), new Instruction(-1, OpCode.Move, storage,
+                new MemoryOperand(whole.Slot, addend: copy[0].Offset)) { NativeReadSize = size });
+            return true;
+        }
+        // a parameter's value: unchanged since the loads (same epoch), and still in a register here, which stands for it
+        IOperand? OperandOf(int region) => regions[region].Parameter < 0 ? regions[region].Slot
+            : regions[region].Epoch == EpochFor(regions[region].Parameter) && holders.Where(h => h.Value == regions[region].Parameter).Select(h => h.Key).OrderBy(n => n, StringComparer.Ordinal).FirstOrDefault() is { } held
+                ? method.Parameters[regions[region].Parameter - (method.IsStatic ? 0 : 1)].ParameterType is ByRefTypeAnalysisContext
+                    ? new MemoryOperand(new Register(null, held)) : new Register(null, held)
+                : null;
+        bool Intact(int region) => regions[region].Parameter >= 0 ? OperandOf(region) != null
+            : Read(regions[region].Base, regions[region].Size).Select((b, k) => b == new Byte(region, k)).All(x => x)
             && !(regions[region].Base < destination + size && destination < regions[region].Base + regions[region].Size);
-        if (baseRegion >= 0 && !Intact(baseRegion)) return false;
+        var tracing = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
+            method.UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase)) == true;
+        bool Refuse(string why) { if (tracing) Console.Error.WriteLine($"Aggregate refused {storage}: {why} escaped={string.Join(",", escaped)} epoch={epoch} valueEpoch={valueEpoch} base={(baseRegion >= 0 ? regions[baseRegion].Epoch : -1)}"); return false; }
+        if (baseRegion >= 0 && !Intact(baseRegion)) return Refuse("base not intact");
         var proof = new LocalVariable("layout-proof", storage, type);
         var assignments = new List<(int Offset, int Width, IOperand Value)>();
         for (var k = 0; k < size;)
@@ -170,7 +374,7 @@ public static class ArgumentAggregateAssembly
                     && TrivialConstructorRecovery.SameType(r.Type, fieldType) && bytes.Select((b, j) => b == new Byte(bytes[0].Region, j)).All(x => x)
                     && Intact(bytes[0].Region))
                 {
-                    assignments.Add((k, width, r.Slot)); k += width; matched = true; break;
+                    assignments.Add((k, width, OperandOf(bytes[0].Region)!)); k += width; matched = true; break;
                 }
                 if (bytes.All(b => b.Region == -1) && TypeSizes.IsScalarValueType(fieldType) && width <= 8
                     && Decode(bytes.Select((b, j) => (ulong)b.Offset << (8 * j)).Aggregate(0UL, (x, y) => x | y), fieldType) is { } constant)
@@ -182,21 +386,30 @@ public static class ArgumentAggregateAssembly
             {
                 // padding: a byte no field covers is not part of the value
                 if (FieldsAt(type, proof, k, method).Count == 0 && !Covered(type, proof, k, method)) { k++; continue; }
-                return false;
+                return Refuse("byte " + k + " unexplained");
             }
         }
-        if (baseRegion < 0 && assignments.Count == 0) return false;
+        if (baseRegion < 0 && assignments.Count == 0) return Refuse("nothing");
         // nothing new: the copy is already a whole move of the base
         if (assignments.Count == 0 && lastWholeWrite is { Operands: [Register lastTarget, Register lastSource] }
-            && lastTarget.Name == storage.Name && baseRegion >= 0 && lastSource.Name == regions[baseRegion].Slot.Name) return false;
-        var at2 = block.Instructions.IndexOf(call);
+            && lastTarget.Name == storage.Name && baseRegion >= 0 && lastSource.Name == regions[baseRegion].Slot.Name) { proven = true; return Refuse("already whole"); }
+        var at2 = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
         var emitted = new List<Instruction>
         {
-            new(-1, OpCode.Move, storage, baseRegion >= 0 ? regions[baseRegion].Slot : new DefaultStructValue(type))
+            new(-1, OpCode.Move, storage, baseRegion >= 0 ? OperandOf(baseRegion)! : new DefaultStructValue(type))
         };
         emitted.AddRange(assignments.Select(a => new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), a.Value) { NativeWriteSize = a.Width }));
         block.Instructions.InsertRange(at2, emitted);
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
+                method.UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase)) == true)
+            Console.Error.WriteLine("Aggregate emitted: " + string.Join(" ; ", emitted));
         return true;
+    }
+
+    private sealed record State(Dictionary<int, Byte> Memory, Dictionary<string, Byte[]> Registers, Dictionary<string, int> Addresses,
+        Dictionary<string, int> Holders, int Epoch, int ValueEpoch, HashSet<int> Escaped)
+    {
+        public State Copy() => new(new(Memory), new(Registers), new(Addresses), new(Holders), Epoch, ValueEpoch, new(Escaped));
     }
 
     private static bool Call(MethodAnalysisContext method, Arm64CallingConventionResolver resolver, Instruction call, HashSet<ulong> copies,
@@ -238,8 +451,15 @@ public static class ArgumentAggregateAssembly
             }
             else if (NativeIndirectValueArgumentRecovery.IsIndirectAggregate(parameter)) explained.Add(argument);   // read only
         }
-        if (!callee.IsStatic && managed.Length > 0 && managed[0] is Register { Name: var receiver } && stackAddress(new Register(null, receiver)) != null)
-            return false;   // a struct method's receiver: it may write anything of it
+        // a struct method's receiver: it may write anything of it. A constructor's receiver is afterwards, like a ref argument's
+        // referent, a value of its own (`new RenderTargetIdentifier(tex)` into a stack slot); any other method stops the run
+        if (!callee.IsStatic && managed.Length > 0 && managed[0] is Register { Name: var receiver } && stackAddress(new Register(null, receiver)) is { } receiverAddress)
+        {
+            if (callee.Name != ".ctor" || callee.DeclaringType is not { IsValueType: true, IsEnumType: false } receiverType || receiverType.HasAnyGenericParameters()
+                || TypeSizes.UnboxedSize(receiverType, 8) is not (var receiverSize and > 0 and <= 4096)) return false;
+            newRegion(new Register(null, SlotName(receiverAddress)), receiverAddress, receiverType, (int)receiverSize);
+            explained.Add(receiver);
+        }
         // a struct returned into a stack slot
         if (call.Destination is Register returned && Offset(returned, out var at)
             && (call.NativeReturnStorageSize > 0 ? call.NativeReturnStorageSize : resolver.ReturnStorageSize(callee)) is var bytes and > 0 and <= 4096

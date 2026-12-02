@@ -44,7 +44,10 @@ public static class StackFieldRecovery
             var first = call.OpCode == OpCode.CallVoid ? 1 : 2;
             if (!target.IsStatic && target.DeclaringType?.IsValueType == true && call.Operands.Count > first
                 && Address(call.Operands[first]) is AddressOf { Target: LocalVariable storage }
-                && storage.Type == target.DeclaringType && TryOffset(storage,out var offset))
+                // (BDSP gap-triage) SameType, not ==: one closed generic struct can have several equal instance contexts (a
+                // MoveNext bound through a different methodof than the first loop's: UIBag.OnChangeBagPanelSelectItem's second and
+                // third foreach read Current as the zero stored before the loop -> null -> NRE, the bag opening aborted)
+                && TrivialConstructorRecovery.SameType(storage.Type, target.DeclaringType) && TryOffset(storage,out var offset))
                 writers.Add(new(call,block,storage,offset));
             // (BDSP fork) a struct passed by address to an `out` (or `ref`) parameter: the callee writes it whole through the
             // pointer (GetTownMapPos(out zone, out Vector3 pos); then ldp s0, s1, [sp] reads pos.x and pos.y)
@@ -61,7 +64,7 @@ public static class StackFieldRecovery
                 writers.Add(new(call, block, byRefStorage, byRefOffset, attributes != System.Reflection.ParameterAttributes.Out));
             }
             if (call.Destination is LocalVariable result && result.Type?.IsValueType == true
-                && result.Type == target.ReturnType && TryOffset(result,out var resultOffset))
+                && TrivialConstructorRecovery.SameType(result.Type, target.ReturnType) && TryOffset(result,out var resultOffset))
                 writers.Add(new(call,block,result,resultOffset));
         }
         if (trace)
@@ -133,9 +136,13 @@ public static class StackFieldRecovery
                 if (!preceding) continue;
                 if (defined && writer.UndefinedOnly) continue;
                 if (defined && !KilledOnEveryPath(graph,local,block,instruction,writers.Where(w=>ReferenceEquals(w.Storage,writer.Storage) && !w.UndefinedOnly).Select(w=>w.Call))) continue;
-                if (!matches.Any(m=>m.Field == field && ReferenceEquals(m.Local,writer.Storage)))
+                // the same leaf through another writer of the same storage (a closed generic's field contexts are made per lookup:
+                // compare the leaf by name and offset, not by reference)
+                if (!matches.Any(m=>ReferenceEquals(m.Local,writer.Storage) && ChainOffset(m) == delta
+                        && (m.Field == field || m.Field.Name == field.Name && TrivialConstructorRecovery.SameType(m.Field.FieldType,field.FieldType))))
                     matches.Add(access ?? new(field,writer.Storage,delta));
             }
+            if (trace) Console.Error.WriteLine("read " + instruction + " slot " + local + " defined=" + defined + " matches=" + matches.Count);
             if (matches.Count != 1) continue;
             instruction.SetOperand(i,matches[0]); changed = true;
         }

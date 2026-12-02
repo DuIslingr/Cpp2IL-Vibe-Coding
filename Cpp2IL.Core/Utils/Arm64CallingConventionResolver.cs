@@ -19,7 +19,21 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
     public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx)
         => ReturnsViaHiddenBuffer(ctx) ? new Register(null, "X8") : null;
 
+    // (BDSP 2026-12-02) a method's return storage never changes once the model is built (its return type is fixed): remember the
+    // answers per method instead of resolving the return type's layout again at every call site of every caller (~20 GB of
+    // allocations per generation in HiddenStructReturnRecovery alone)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MethodAnalysisContext, System.Runtime.CompilerServices.StrongBox<bool>> HiddenBufferCache = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MethodAnalysisContext, System.Runtime.CompilerServices.StrongBox<long>> StorageSizeCache = new();
+
     public override bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx)
+    {
+        if (HiddenBufferCache.TryGetValue(ctx, out var known)) return known.Value;
+        var result = ComputeReturnsViaHiddenBuffer(ctx);
+        if (ctx.AppContext.HasFinishedInitializing) HiddenBufferCache.AddOrUpdate(ctx, new(result));   // the address table is complete
+        return result;
+    }
+
+    private bool ComputeReturnsViaHiddenBuffer(MethodAnalysisContext ctx)
     {
         if (ctx.IsVoid)
             return false;
@@ -37,8 +51,11 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
     public long ReturnStorageSize(MethodAnalysisContext method)
     {
+        if (StorageSizeCache.TryGetValue(method, out var known)) return known.Value;
         var size=TypeSizes.UnboxedSize(method.ReturnType,PtrSize);
-        return size>0?size:SharedGenericReturnLayout.TryGet(method)?.Size??0;
+        var result = size>0?size:SharedGenericReturnLayout.TryGet(method)?.Size??0;
+        if (method.AppContext.HasFinishedInitializing) StorageSizeCache.AddOrUpdate(method, new(result));
+        return result;
     }
 
     protected override (string[] Integer, string[] Float) RawRegisters(ApplicationAnalysisContext app)

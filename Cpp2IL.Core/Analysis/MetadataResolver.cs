@@ -292,8 +292,11 @@ public static class MetadataResolver
                 if (local.Type is CheckedUnboxRecovery.UnboxedReference && TypeSizes.IsScalarValueType(owner)) continue;
                 var nativeWidth=i==0 ? instruction.NativeWriteSize : i==1 ? instruction.NativeReadSize : 0;
                 // (BDSP fork) the full width at offset 0 through a ref is the whole referent (ldobj), not its first field
-                if (staticOwner == null && local.Type is ByRefTypeAnalysisContext && memory.Addend == 0 && nativeWidth > 16
-                    && owner.IsValueType && !owner.IsEnumType && TypeSizes.UnboxedSize(owner, 8) == nativeWidth) continue;
+                // (also a small struct of several fields read whole: `ldr w0, [x8]` of a Color32 through a select of two static
+                // field addresses, BoxItem.SetSearch)
+                if (staticOwner == null && local.Type is ByRefTypeAnalysisContext && memory.Addend == 0 && nativeWidth > 0
+                    && owner.IsValueType && !owner.IsEnumType && !TypeSizes.IsScalarValueType(owner) && TypeSizes.UnboxedSize(owner, 8) == nativeWidth
+                    && (nativeWidth > 16 || owner.Fields.Count(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0) > 1)) continue;
                 if (staticOwner == null && owner is GenericParameterTypeAnalysisContext parameter)
                 {
                     if (instruction.OpCode == OpCode.Move
@@ -376,6 +379,22 @@ public static class MetadataResolver
                 instruction.SetOperand(i, new FieldReference(field, local, (int)memory.Addend));
                 changed = true;
             }
+        }
+
+        // (BDSP fork) the address of a static field: static_fields + offset taken as a value (ldsflda), e.g. the receiver of a
+        // struct method on a static struct (GameController.analogStickR.Equals(..) in GMSInput.get_Analog): the storage load
+        // stayed an unmanaged read of the class's static_fields because its only use was this add
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable destination, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext { OwnerType: var staticType } } storage, Immediate { Value: >= 0 and <= int.MaxValue } offset] }
+                || staticType.GenericParameters.Count > 0) continue;
+            var fields = staticType.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+                && f.BackingData?.FieldOffset == offset.Value).ToArray();
+            if (fields.Length != 1) continue;
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(destination, new AddressOf(new FieldReference(fields[0], storage, (int)offset.Value)));
+            destination.Type = new ByRefTypeAnalysisContext(fields[0].FieldType);
+            changed = true;
         }
 
         return changed;
@@ -971,9 +990,11 @@ public static class MetadataResolver
                 // not a managed result definition. Never reuse it as the result.
                 if (!method.IsVoid && (resolved.IsVoid || !TrivialConstructorRecovery.SameType(method.ReturnType, resolved.ReturnType))
                     || resolver == null
-                    || resolver.ResolveForManaged(resolved).Any(o=>o is StackOffset)
-                    || resolved.Parameters.Any(p=>Arm64HfaLayout.Fields(p.ParameterType)!=null))
+                    || resolver.ResolveForManaged(resolved).Any(o=>o is StackOffset))
                     continue; // These ABI shapes require separate proven recovery.
+                // (BDSP gap-eh round 4) an HFA parameter (Graphic.set_color(Color) tail call: Color in s0..s3) is assembled by
+                // RemapRawArguments into a typed temp; when it cannot, the tail branch stays as it was
+                var originalOperands = instruction.Operands.ToList();
                 var operands = new List<IOperand>{resolved};
                 if (!resolved.IsVoid)
                 {
@@ -985,9 +1006,38 @@ public static class MetadataResolver
                 operands.AddRange(instruction.Operands.Skip(2));
                 instruction.SetOperands(operands);
                 instruction.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
+                if (resolved.Parameters.Any(p=>Arm64HfaLayout.Fields(p.ParameterType)!=null))
+                {
+                    // every float lane the parameters take must hold a value written after the last call before this branch
+                    // (a call clobbers V0..V7: an HFA returned by an earlier virtual call is not modelled in its lanes, so the
+                    // lane operand would name a stale earlier value - StaffrollRow.SetSpriteAlpha: get_color() then set_color)
+                    if (!HfaLanesFresh(method, instruction, resolved, originalOperands))
+                    {
+                        instruction.OpCode = OpCode.IndirectJump;
+                        instruction.SetOperands(originalOperands);
+                        if (tailResult != null) method.Locals.Remove(tailResult);
+                        continue;
+                    }
+                    // the remap only reads the native register layout (X0..X7, V0..V7 by name): it must be there before and
+                    // gone after (a late resolution sees renamed registers and would leave the lanes unassembled)
+                    var raw = resolver.HasRawArgumentLayout(instruction, method.AppContext);
+                    if (raw) resolver.RemapRawArguments(instruction, resolved, method);
+                    if (!raw || resolver.HasRawArgumentLayout(instruction, method.AppContext))
+                    {
+                        instruction.OpCode = OpCode.IndirectJump;
+                        instruction.SetOperands(originalOperands);
+                        if (tailResult != null) method.Locals.Remove(tailResult);
+                        continue;
+                    }
+                }
             }
             else
             {
+                // (BDSP gap-classmeta) the same lane proof for an ordinary virtual call with HFA parameters: without it
+                // `c = img.color; c.a = x; img.color = c` built the Color from lanes written before get_color (FieldWazaCutIn
+                // .<Play>b__36_0, NoteIcon.Create, ... set (0,0,0,a))
+                if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null)
+                    && !HfaLanesFresh(method, instruction, resolved, instruction.Operands.ToList())) continue;
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
             }
@@ -1024,6 +1074,71 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    // Every float lane the target's parameters take (V0.. in the raw snapshot `operands` of an IndirectJump/IndirectCall:
+    // pointer, result, X0..X7, V0..V7) holds a value written after the last call before the branch or call
+    private static bool HfaLanesFresh(MethodAnalysisContext method, Instruction call, MethodAnalysisContext target, List<IOperand> operands)
+    {
+        var lanes = target.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
+            ?? (p.ParameterType.FullName is "System.Single" or "System.Double" ? 1 : 0));
+        return lanes <= 8 && operands.Count == 2 + 16
+            && Enumerable.Range(0, lanes).All(lane => LaneWrittenSinceLastCall(method, call, operands[2 + 8 + lane]));
+    }
+
+    // (BDSP gap-eh round 4) `operand`, read by `branch`, was written after the last call on every path to the branch (through
+    // phis: each incoming value at the end of its edge); an operand with no writer is the method's incoming value, so no call
+    // may precede the branch
+    private static bool LaneWrittenSinceLastCall(MethodAnalysisContext method, Instruction branch, IOperand operand)
+    {
+        if (method.ControlFlowGraph is not { } cfg || operand is not LocalVariable lane) return false;
+        var block = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(branch));
+        return block != null && Fresh(cfg, lane, block, block.Instructions.IndexOf(branch), 0);
+    }
+
+    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall;
+
+    private static bool Fresh(ISILControlFlowGraph cfg, LocalVariable lane, Block end, int endIndex, int depth)
+    {
+        if (depth > 8) return false;
+        var writers = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, lane)).ToArray();
+        if (writers.Length > 1 || writers.Any(IsCallInstruction)) return false;
+        var writer = writers.FirstOrDefault();
+        var writerBlock = writer == null ? null : cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(writer));
+        if (writer != null && writerBlock == null) return false;
+        if (ReferenceEquals(writerBlock, end) && end.Instructions.IndexOf(writer!) is var w && w < endIndex)
+        {
+            if (end.Instructions.Skip(w + 1).Take(endIndex - w - 1).Any(IsCallInstruction)) return false;
+            return writer!.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth);
+        }
+        if (end.Instructions.Take(endIndex).Any(IsCallInstruction)) return false;
+        var seen = new HashSet<Block> { end };
+        var pending = new Queue<Block>(end.Predecessors);
+        while (pending.TryDequeue(out var current))
+        {
+            if (!seen.Add(current)) continue;
+            if (seen.Count > 256) return false;
+            if (ReferenceEquals(current, writerBlock))
+            {
+                if (current.Instructions.Skip(current.Instructions.IndexOf(writer!) + 1).Any(IsCallInstruction)) return false;
+                continue;
+            }
+            if (current.Instructions.Any(IsCallInstruction)) return false;
+            if (ReferenceEquals(current, cfg.EntryBlock)) { if (writer != null) return false; continue; }
+            foreach (var p in current.Predecessors) pending.Enqueue(p);
+        }
+        return writer == null || writer.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth);
+    }
+
+    private static bool PhiInputsFresh(ISILControlFlowGraph cfg, Instruction phi, Block block, int depth)
+    {
+        if (phi.Operands.Count - 1 != block.Predecessors.Count) return false;
+        for (var n = 1; n < phi.Operands.Count; n++)
+        {
+            var from = block.Predecessors[n - 1];
+            if (phi.Operands[n] is not LocalVariable input || !Fresh(cfg, input, from, from.Instructions.Count, depth + 1)) return false;
+        }
+        return true;
     }
 
     internal sealed record LateFieldVirtualWitness(LocalVariable Receiver, LocalVariable Klass,

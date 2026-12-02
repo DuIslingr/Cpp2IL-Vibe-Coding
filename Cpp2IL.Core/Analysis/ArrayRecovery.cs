@@ -235,6 +235,26 @@ public static class ArrayRecovery
     // Lower exact component ranges into an existing managed array address and
     // field reference. No new operand kind: ldelema + ldfld/stfld preserves the
     // actual element storage instead of silently updating a value-type copy.
+    private static bool MentionsArrayLocal(ISILControlFlowGraph cfg)
+    {
+        static bool Array(IOperand? operand) => operand switch
+        {
+            LocalVariable local => local.Type is SzArrayTypeAnalysisContext,
+            MemoryOperand memory => Array(memory.Base) || Array(memory.Index),
+            AddressOf address => Array(address.Target),
+            FieldReference field => Array(field.Local) || Array(field.Parent),
+            ArrayAccess access => Array(access.Array) || Array(access.Index),
+            ArrayLength length => Array(length.Array),
+            PointerAccess pointer => Array(pointer.Base) || Array(pointer.Index),
+            _ => false,
+        };
+        foreach (var block in cfg.Blocks)
+            foreach (var instruction in block.Instructions)
+                foreach (var operand in instruction.Operands)
+                    if (Array(operand)) return true;
+        return false;
+    }
+
     public static bool RecoverStructComponents(MethodAnalysisContext method) => RecoverStructComponents(method, false);
 
     public static bool RecoverStructComponents(MethodAnalysisContext method, bool soleFieldOfUntyped)
@@ -242,6 +262,10 @@ public static class ArrayRecovery
         var cfg = method.ControlFlowGraph!;
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         if (pointerSize != 8) return false;
+        // (BDSP 2026-12-02) every rewrite below needs an address term that is an SzArray-typed local, and every term is a local
+        // some operand names: with none in the graph nothing can change - return before building the definition maps (this
+        // runs in every iteration of the type fixpoint and was ~5% of all the generator's allocations)
+        if (!MentionsArrayLocal(cfg)) return false;
         var definitions = SingleDefinitions(cfg);
         var nextIndex = cfg.Instructions.Select(i => i.Index).DefaultIfEmpty(-1).Max() + 1;
         var changed = false;

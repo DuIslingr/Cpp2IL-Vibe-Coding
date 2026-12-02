@@ -323,8 +323,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (Definition != null)
         {
+            var t0 = Utils.StageClock.Allocated();
             InitCustomAttributeData();
+            Utils.StageClock.Count("method attributes", t0); t0 = Utils.StageClock.Allocated();
 
+            var parameterData = Definition.InternalParameterData!;
+            Utils.StageClock.Count("method parameter data", t0);
             for (var i = 0; i < Definition.InternalParameterData!.Length; i++)
             {
                 var parameterDefinition = Definition.InternalParameterData![i];
@@ -403,6 +407,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeFloatingLoadLeafExpansion.Run(this); _prof?.Mark();
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
+        SelectedStackAddressMerge.Run(this); _prof?.Mark();
+        HeapFieldStackCopy.Run(this); _prof?.Mark();
         InlineBoxedHfaRecovery.Run(this); _prof?.Mark();
         NativeNullableConstructorRecovery.PrepareStackReceivers(this); _prof?.Mark();
         NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
@@ -559,6 +565,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
+        PartialWholeCopyRefusal.Run(this); _prof?.Mark();
         SsaForm.Remove(this); _prof?.Mark();
         TraceAnalysis("ssa-removed"); _prof?.Mark();
 
@@ -638,16 +646,24 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SealedClassCastRecovery.Run(this); _prof?.Mark();
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
+        UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();
         SharedClassTestRecovery.Run(this); _prof?.Mark();
+        // (BDSP gap-classmeta) unbox of a value type with IL2CPP's inlined element_class test
+        InlineUnboxCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("class-tests"); _prof?.Mark();
         NullEdgeValueRecovery.Run(this); _prof?.Mark();
         MetadataResolver.ResolveLateFieldVirtualCalls(this); _prof?.Mark();
+        // (BDSP gap-classmeta) inlined virtual calls whose class read was typed before the receiver (array elements)
+        LateReceiverVirtualCallRecovery.Run(this); _prof?.Mark();
         CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
         AllocatedArrayElementClassRecovery.Run(this); _prof?.Mark();
         EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
+        // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
+        ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
+        TraceAnalysis("covariant-stores");
         AggregateMemoryReturnRecovery.Run(this); _prof?.Mark();
         SubFieldLoadRecovery.Run(this); _prof?.Mark();
         if (SsaFieldAddressRecovery.Run(this) > 0)
@@ -655,6 +671,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             MetadataResolver.ResolveFieldOffsets(this); _prof?.Mark();
             DeadCodeEliminator.Run(this); _prof?.Mark();
         }
+        // (BDSP gap-classmeta) static struct fields zeroed piecewise, static field addresses returned by ref
+        StaticFieldStorageRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
@@ -722,6 +740,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
         StructReturnSlotSplit.Run(this); _prof?.Mark();
+        ObjectFieldAddressRecovery.Run(this);
+        ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
+        HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
@@ -734,6 +755,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ConvertedIsil = null;
         ControlFlowGraph = null;
         DominatorInfo = null;
+    }
+
+    /// <summary>(BDSP 2026-12-02) After the method's own body is generated: its locals, parameter operands and warnings are not
+    /// read again (other methods use constructor templates extracted before the method stage), and over all methods they held
+    /// ~420 MB of the live heap until the output was written.</summary>
+    public void ReleaseGeneratedMethodData()
+    {
+        ReleaseAnalysisData();
+        Locals = [];
+        ParameterOperands = [];
+        ParameterLocals = [];
+        AnalysisWarnings = [];
+        NativeTryRegions = null;
     }
 
     public ConcreteGenericMethodAnalysisContext MakeGenericInstanceMethod(params IEnumerable<TypeAnalysisContext> methodGenericParameters)

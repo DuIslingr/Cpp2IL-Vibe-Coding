@@ -39,6 +39,15 @@ public static class PartialStructSlotRecovery
             if (instruction.NativeReadSize > 0 && left is LocalVariable { Type: { } scalar } && right is LocalVariable slot
                 && Leaf(slot, instruction.NativeReadSize, method) is { } read && SameScalar(read.Field.FieldType, scalar))
             { instruction.SetOperand(1, read); count++; continue; }
+            // (BDSP fork) read: a load as wide as the first field plus the padding after it (ldr x9 of an 8-byte half whose
+            // first 2 bytes are GET_FUNC_TABLE_ELEM.itemno): the value is that field, whatever the register was typed as
+            if (instruction.NativeReadSize > 0 && left is LocalVariable paddedTarget && right is LocalVariable paddedSlot
+                && !Offset(paddedTarget).HasValue && PaddedLeaf(paddedSlot, instruction.NativeReadSize, method) is { } padded)
+            {
+                instruction.SetOperand(1, padded);
+                paddedTarget.Type = padded.Field.FieldType;
+                count++; continue;
+            }
             // write: struct slot = scalar
             if (instruction.NativeWriteSize > 0 && left is LocalVariable target && right is LocalVariable { Type: { } stored }
                 && Leaf(target, instruction.NativeWriteSize, method) is { } write && SameScalar(write.Field.FieldType, stored))
@@ -55,6 +64,24 @@ public static class PartialStructSlotRecovery
         if (width >= size) return null;
         var leaf = NestedFieldAccess.Find(type, slot, 0, width, method);
         return leaf != null && TypeSizes.UnboxedSize(leaf.Field.FieldType, 8) == width ? leaf : null;
+    }
+
+    // the first field when it is a scalar narrower than `width` and only padding follows it within `width`
+    private static FieldReference? PaddedLeaf(LocalVariable slot, int width, MethodAnalysisContext method)
+    {
+        if (slot.Type is not { IsValueType: true } type || type.IsEnumType || TypeSizes.IsScalarValueType(type)
+            || type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext || !slot.Register.Name.StartsWith("stack_")) return null;
+        var size = TypeSizes.UnboxedSize(type, 8);
+        if (width >= size) return null;
+        foreach (var k in new[] { 4, 2, 1 })
+        {
+            if (k >= width || NestedFieldAccess.Find(type, slot, 0, k, method) is not { } leaf || leaf.Offset != 0 || leaf.Parent != null
+                || TypeSizes.UnboxedSize(leaf.Field.FieldType, 8) != k || !TypeSizes.IsScalarValueType(leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType! : leaf.Field.FieldType)) continue;
+            // nothing else lives in [k, width)
+            if (type.Fields.Any(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset >= k && f.Offset < width)) return null;
+            return leaf;
+        }
+        return null;
     }
 
     private static long? Offset(LocalVariable local)

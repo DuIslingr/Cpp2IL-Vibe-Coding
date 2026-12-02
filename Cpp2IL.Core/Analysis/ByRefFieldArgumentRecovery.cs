@@ -34,9 +34,14 @@ public static class ByRefFieldArgumentRecovery
             if (call.OpCode is not (OpCode.Call or OpCode.CallVoid)
                 || call.Operands.FirstOrDefault() is not MethodAnalysisContext callee) continue;
             var first = (call.OpCode == OpCode.CallVoid ? 1 : 2) + (callee.IsStatic ? 0 : 1);
-            for (var parameter = 0; parameter < callee.Parameters.Count && first + parameter < call.Operands.Count; parameter++)
+            // (BDSP fork) parameter -1: a struct method's receiver is a reference to the struct as well (StatueItemData.ToSaveData:
+            // this+0xC passed to Vector2Int.get_x is &this.pos, not a Vector2Int local holding an address)
+            for (var parameter = callee.IsStatic || callee.DeclaringType is not { IsValueType: true } ? 0 : -1;
+                 parameter < callee.Parameters.Count && first + parameter < call.Operands.Count; parameter++)
             {
-                if (callee.Parameters[parameter].ParameterType is not ByRefTypeAnalysisContext {ElementType: {} element}
+                var parameterType = parameter < 0 ? new ByRefTypeAnalysisContext(callee.DeclaringType!)
+                    : callee.Parameters[parameter].ParameterType;
+                if (parameterType is not ByRefTypeAnalysisContext {ElementType: {} element}
                     || element.HasAnyGenericParameters()
                     || call.Operands[first + parameter] is not LocalVariable pointer
                     || !writes.TryGetValue(pointer, out var addressWrites) || addressWrites.Length != 1
@@ -45,8 +50,10 @@ public static class ByRefFieldArgumentRecovery
                     || !Before(addressWrites[0], call)) continue;
                 var address = addressWrites[0];
                 var owner = rootType is ByRefTypeAnalysisContext {ElementType: {IsValueType: true} value} ? value : rootType;
+                // (BDSP fork) a struct method's own `this` is a reference to the struct, typed as the struct itself
+                var structThis = root.IsThis && ReferenceEquals(owner, rootType) && owner.IsValueType && !owner.IsEnumType;
                 if (owner.HasAnyGenericParameters()
-                    || (ReferenceEquals(owner, rootType) && (owner.IsValueType || owner.Type is not
+                    || (ReferenceEquals(owner, rootType) && !structThis && (owner.IsValueType || owner.Type is not
                         (Il2CppTypeEnum.IL2CPP_TYPE_CLASS or Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST or Il2CppTypeEnum.IL2CPP_TYPE_STRING)))) continue;
                 if (instructions.Any(i => i.ImplicitDefinition != null
                     && (Equals(i.ImplicitDefinition, root.Register) || Equals(i.ImplicitDefinition, pointer.Register)))) continue;
@@ -65,7 +72,8 @@ public static class ByRefFieldArgumentRecovery
                 if (field == null || !SameSlotType(field.Field.FieldType, element)) continue;
                 // (BDSP fork) an `in` parameter only reads through the reference: C# passes a readonly field's own address
                 // (BattleEnv.CopyFrom(in m_pSrcBattleEnv)), as the native code does
-                var readOnlyParameter = (callee.Parameters[parameter].Attributes & (ParameterAttributes.In | ParameterAttributes.Out)) == ParameterAttributes.In;
+                var readOnlyParameter = parameter >= 0
+                    && (callee.Parameters[parameter].Attributes & (ParameterAttributes.In | ParameterAttributes.Out)) == ParameterAttributes.In;
                 var writable = true;
                 for (var part = field; part != null; part = part.Parent)
                     writable &= (part.Field.Attributes & FieldAttributes.InitOnly) == 0;
