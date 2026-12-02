@@ -32,6 +32,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         Logger.InfoNewline($"Key function addresses found in {DateTime.Now.Subtract(start).TotalMilliseconds}ms");
 
         IlGenerator.InjectHelpersType(context);
+        BitCastValueRecovery.InjectPlayerCorlibMembers(context);
 
         return base.BuildAssemblies(context);
     }
