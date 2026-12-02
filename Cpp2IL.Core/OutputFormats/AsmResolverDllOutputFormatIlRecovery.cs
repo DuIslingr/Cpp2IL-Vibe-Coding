@@ -182,7 +182,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             instructions.Add(CilOpCodes.Throw);
         }
 
-        methodContext.ReleaseAnalysisData();
+        methodContext.ReleaseGeneratedMethodData();
     }
 
     // Explicit opt-in for native-backed framework methods only. A method

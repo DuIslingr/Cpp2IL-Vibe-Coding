@@ -31,7 +31,10 @@ public static class LibCpp2IlMain
     /// <summary>
     /// Initialize the metadata and binary from a pair of byte arrays, returning a context.
     /// </summary>
-    public static LibCpp2IlContext InitializeAsContext(byte[] binaryBytes, byte[] metadataBytes, UnityVersion unityVersion)
+    /// <summary>(BDSP) called with a stage name at the steps of loading (Cpp2IL's StageClock: time and memory per stage)</summary>
+    public static Action<string>? StageHook;
+
+        public static LibCpp2IlContext InitializeAsContext(byte[] binaryBytes, byte[] metadataBytes, UnityVersion unityVersion)
         => LibCpp2IlContextBuilder.Build(binaryBytes, metadataBytes, unityVersion);
 
     /// <summary>

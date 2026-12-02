@@ -232,6 +232,12 @@ public abstract class HasCustomAttributes(uint token, ApplicationAnalysisContext
                 Logger.WarnNewline("Failed to analyze custom attribute cache generator for " + this + " because " + e.Message, "CA Restore");
                 return;
             }
+            finally
+            {
+                // (BDSP 2026-12-02) nothing reads the generator's ISIL, graph or locals afterwards (the attributes below come from
+                // the metadata's type list): kept, they were ~300 MB of the live heap from here to the end of the run
+                CaCacheGeneratorAnalysis!.ReleaseGeneratedMethodData();
+            }
         }
 
         //Basically, extract actions from the analysis, and compare with the type list we have to resolve parameters and populate the CustomAttributes list.

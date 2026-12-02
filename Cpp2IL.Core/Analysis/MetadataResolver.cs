@@ -368,6 +368,22 @@ public static class MetadataResolver
             }
         }
 
+        // (BDSP fork) the address of a static field: static_fields + offset taken as a value (ldsflda), e.g. the receiver of a
+        // struct method on a static struct (GameController.analogStickR.Equals(..) in GMSInput.get_Analog): the storage load
+        // stayed an unmanaged read of the class's static_fields because its only use was this add
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable destination, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext { OwnerType: var staticType } } storage, Immediate { Value: >= 0 and <= int.MaxValue } offset] }
+                || staticType.GenericParameters.Count > 0) continue;
+            var fields = staticType.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+                && f.BackingData?.FieldOffset == offset.Value).ToArray();
+            if (fields.Length != 1) continue;
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(destination, new AddressOf(new FieldReference(fields[0], storage, (int)offset.Value)));
+            destination.Type = new ByRefTypeAnalysisContext(fields[0].FieldType);
+            changed = true;
+        }
+
         return changed;
     }
 

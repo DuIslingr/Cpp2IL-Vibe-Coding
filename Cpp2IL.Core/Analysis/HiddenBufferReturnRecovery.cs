@@ -1,0 +1,57 @@
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (BDSP fork) A struct returned through the caller's buffer (X8, AAPCS64 indirect result) is whatever the method wrote into that
+// buffer; X0 at the RET is not part of the result. The lifted RET still returns X0, which recovery sets to the value when it
+// proves one (a copied struct, *ref); otherwise X0 is just the last call's leftover (StatueItemData.ToSaveData returned
+// Vector2Int.get_y's int; "returns I4 from a V method"). When the returned local is not of the return type and the method
+// writes the buffer (its fields or the whole value), the method returns the buffer.
+public static class HiddenBufferReturnRecovery
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.ReturnType is not { IsValueType: true } returned || returned.IsEnumType) return 0;
+        var buffer = method.Locals.FirstOrDefault(l => l.IsReturnBuffer);
+        if (buffer == null || buffer.Type == null || !TrivialConstructorRecovery.SameType(buffer.Type, returned) && buffer.Type.FullName != returned.FullName) return 0;
+        bool IsBuffer(LocalVariable? l) => l != null && (l.IsReturnBuffer || ReferenceEquals(l, buffer) || l.Register.Name == buffer.Register.Name && l.Name == buffer.Name);
+        // (the buffer's uses may be other LocalVariable instances of the same storage: compare the flag, not the instance)
+        // (a field store's target is its operand 0; Destination does not report field references)
+        var written = graph.Instructions.Any(i => i.OpCode == OpCode.Move && i.Operands.Count > 0 && i.Operands[0] is FieldReference f && IsBuffer(Root(f))
+            || i.Destination is LocalVariable l && IsBuffer(l)
+            || i.Destination is MemoryOperand { Base: LocalVariable b } && IsBuffer(b)
+            || i.IsCall && i.Operands.Any(o => o is AddressOf { Target: LocalVariable a } && IsBuffer(a)));
+        if (!written) return 0;
+        buffer = graph.Instructions.Select(i => i.OpCode == OpCode.Move && i.Operands.Count > 0 && i.Operands[0] is FieldReference f ? Root(f) : i.Destination as LocalVariable)
+            .FirstOrDefault(IsBuffer) ?? buffer;
+        var count = 0;
+        foreach (var ret in graph.Instructions.Where(i => i.OpCode == OpCode.Return))
+        {
+            if (ret.Operands is not [LocalVariable value] || IsBuffer(value)) continue;
+            // a value of another type, or one typed only by this return: the result of a call that returns something else
+            var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToArray();
+            var leftover = value.Type == null || !TrivialConstructorRecovery.SameType(value.Type, returned)
+                || definitions.Length > 0 && definitions.All(d => d.IsCall && d.Operands[0] is MethodAnalysisContext callee
+                    && !TrivialConstructorRecovery.SameType(callee.ReturnType, returned));
+            if (!leftover) continue;
+            // the leftover was typed by this return only: give it back its own type
+            if (value.Type != null && TrivialConstructorRecovery.SameType(value.Type, returned) && definitions.Length > 0
+                && definitions[0].Operands[0] is MethodAnalysisContext producer
+                && definitions.All(d => d.Operands[0] is MethodAnalysisContext c && TrivialConstructorRecovery.SameType(c.ReturnType, producer.ReturnType)))
+                value.Type = producer.ReturnType;
+            ret.SetOperands(buffer);
+            buffer.IsReturn = true;
+            count++;
+        }
+        return count;
+    }
+
+    private static LocalVariable Root(FieldReference field)
+    {
+        var link = field;
+        while (link.Parent != null) link = link.Parent;
+        return link.Local;
+    }
+}
