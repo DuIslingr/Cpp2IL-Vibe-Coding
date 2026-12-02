@@ -1,13 +1,14 @@
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
 // (BDSP fork) A field resolved after the type fixpoint leaves its loaded value untyped, and the IL generator stores an
-// untyped local as `object` (verify: stores I4 into a O local). An untyped, non-parameter local whose ONLY definition is
-// a plain load of a value-type field (ldfld of the exact field) takes that field's type. Reference-typed loads are left
-// alone (object storage verifies; a narrower type could change later choices).
+// untyped local as `object` (verify: stores I4 into a O local; a reference compared with 0 is `O == I4`). An untyped,
+// non-parameter local whose ONLY definition is a load of a field of exactly the field's width (a reference: 8 bytes)
+// takes that field's type. It runs only right after a late field resolution.
 public static class LateFieldLoadTyping
 {
     public static int Run(MethodAnalysisContext method)
@@ -19,8 +20,8 @@ public static class LateFieldLoadTyping
         {
             if (group.Count() != 1 || method.ParameterLocals.Contains(group.Key)) continue;
             if (group.Single() is not { OpCode: OpCode.Move, Operands: [_, FieldReference field] } load
-                || field.Field.FieldType is not { IsValueType: true } type || type is GenericParameterTypeAnalysisContext
-                || load.NativeReadSize != 0 && load.NativeReadSize != Utils.TypeSizes.UnboxedSize(type.IsEnumType ? type.EnumUnderlyingType! : type, 8)
+                || field.Field.FieldType is not { } type || type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()
+                || load.NativeReadSize != 0 && load.NativeReadSize != (type.IsValueType ? Utils.TypeSizes.UnboxedSize(type.IsEnumType ? type.EnumUnderlyingType! : type, 8) : 8)
                 || graph.Instructions.Any(i => i.ImplicitDefinition is { } d && d.Number == group.Key.Register.Number && d.Name == group.Key.Register.Name))
                 continue;
             group.Key.Type = type;
