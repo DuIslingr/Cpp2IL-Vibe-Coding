@@ -96,7 +96,11 @@ public static class WholeStructInitializationRecovery
         }
         changed |= AddressedStackFieldStoreRecovery.Recover(graph,targets.Select(t=>(t.Storage,t.Type)))>0;
         foreach(var target in byValue)
+        {
+            // pieces of other stack values (SROA slices, a ref argument's referent) reassembled first
+            changed |= ArgumentAggregateAssembly.Run(method,target.Block,target.Call,target.Storage,target.Type);
             changed |= TypeArgumentCopy(method,target.Block,target.Call,target.Storage,target.Type);
+        }
         return changed;
     }
 
@@ -161,6 +165,8 @@ public static class WholeStructInitializationRecovery
                 if(written.Name!=storage.Name && Offset(written,out var piece) && instruction.NativeWriteSize>0
                     && !leaves.Any(l=>l.Offset<piece-basis+instruction.NativeWriteSize && piece-basis<l.Offset+l.Width)) continue;
                 if(written.Name!=storage.Name || instruction.NativeWriteSize!=0 && instruction.NativeWriteSize!=size) return false;
+                // a whole value written last: the copy has its type already (no redundant default before it)
+                if(covered.All(c=>!c) || instruction.Operands.Count>1 && instruction.Operands[1] is not DefaultStructValue) return false;
                 for(var k=0;k<size;k++) covered[k]=true;
                 earliest=i;earliestBlock=current; continue;
             }
