@@ -230,8 +230,7 @@ public static class Arm64AtomicCompareExchangeRecovery
                 if (staticMatches is not [var staticTarget]) return null;
                 var staticSize = !staticTarget.FieldType.IsValueType ? 8 : TypeSizes.UnboxedSize(staticTarget.FieldType, 8);
                 if (staticSize != 8 || staticTarget.Attributes.HasFlag(FieldAttributes.InitOnly)
-                    || staticTarget.Visibility != FieldAttributes.Public
-                        && !TrivialConstructorRecovery.SameType(staticTarget.DeclaringType, method.DeclaringType)) return null;
+                    || staticTarget.Visibility != FieldAttributes.Public && !Reachable(staticTarget, method)) return null;
                 return new AddressOf(new FieldReference(staticTarget, storage, (int)staticDisplacement.Value));
             }
             if (definition is not { OpCode: OpCode.Add, NativeReadSize: 0, NativeWriteSize: 0,
@@ -266,12 +265,18 @@ public static class Arm64AtomicCompareExchangeRecovery
             var target = matches[0];
             if (target.Attributes.HasFlag(FieldAttributes.InitOnly)
                 || target.Attributes.HasFlag(FieldAttributes.Literal)
-                || target.Visibility != FieldAttributes.Public
-                    && !TrivialConstructorRecovery.SameType(target.DeclaringType, method.DeclaringType)) return null;
+                || target.Visibility != FieldAttributes.Public && !Reachable(target, method)) return null;
             return new AddressOf(new FieldReference(target, receiver, offset));
         }
         return null;
     }
+
+    // (gap-calls r5) a non-public field the method may reach: its own type's, or (an inlined event accessor of another class of the
+    // same assembly: AIStateBase.AddAction's `action.OnFinish += ...` CAS loop on ActionModel's backing field) one of the same
+    // assembly - the harness's graft makes the game assembly's non-public members internal
+    private static bool Reachable(FieldAnalysisContext field, MethodAnalysisContext method)
+        => TrivialConstructorRecovery.SameType(field.DeclaringType, method.DeclaringType)
+           || field.DeclaringType?.DeclaringAssembly is { } fieldAssembly && ReferenceEquals(fieldAssembly, method.DeclaringType?.DeclaringAssembly);
 
     private static bool Compatible(IOperand value, TypeAnalysisContext type) => value switch
     {
