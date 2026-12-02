@@ -531,6 +531,18 @@ public static class IlGenerator
                     LoadOperand(length, method, locals, writeLine);
                     instructions.Add(CilOpCodes.Newarr, newArrayElement.ToTypeSignature().ToTypeDefOrRef());
                 }
+                // (gap-calls r3) new T[a, b, ...]: newobj instance void T[,]::.ctor(int32, int32, ...)
+                else if (instruction.Operands.Count >= 4 && instruction.Operands[1] is ArrayTypeAnalysisContext { Rank: var rank } mdArray
+                         && instruction.Operands.Count == 2 + rank)
+                {
+                    for (var dimension = 0; dimension < rank; dimension++)
+                        LoadOperand(instruction.Operands[2 + dimension], method, locals, writeLine, context.AppContext.SystemTypes.SystemInt32Type);
+                    var arraySignature = mdArray.ToTypeSignature();
+                    var constructor = new MemberReference(arraySignature.ToTypeDefOrRef(), ".ctor",
+                        MethodSignature.CreateInstance(module.CorLibTypeFactory.Void,
+                            Enumerable.Repeat<TypeSignature>(module.CorLibTypeFactory.Int32, rank)));
+                    instructions.Add(CilOpCodes.Newobj, constructor);
+                }
                 else
                     instructions.Add(CilOpCodes.Ldnull);
 
