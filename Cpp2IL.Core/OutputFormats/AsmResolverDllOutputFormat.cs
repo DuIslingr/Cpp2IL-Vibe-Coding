@@ -27,6 +27,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
     protected int SuccessfulMethodCount;
 
     private readonly ConcurrentDictionary<ModuleDefinition, object> _stubLocks = new();
+    private ConcurrentQueue<Exception>? _bigFailures;
 
     //TODO revert this once AsmResolver.CIL stops calling AsmResolver's Importer
     protected void FillMethodBodyWithStub(MethodDefinition methodDefinition)
@@ -37,8 +38,10 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             return;
         }
 
-        lock (_stubLocks.GetOrAdd(module, _ => new object()))
-            methodDefinition.ReplaceMethodBodyWithMinimalImplementation();
+        var gate = _stubLocks.GetOrAdd(module, _ => new object());
+        LibCpp2IL.LockProfiler.Enter(gate, "StubBody(module)");
+        try { methodDefinition.ReplaceMethodBodyWithMinimalImplementation(); }
+        finally { System.Threading.Monitor.Exit(gate); }
     }
 
     // (BDSP fork) the #GUID heap's first entry is the module's Mvid (the Module table's only row points at index 1)
@@ -165,8 +168,10 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 #else
         Logger.Verbose($"Building stub assemblies...", "DllOutput");
 #endif
+        StageClock.Mark("before stubs");
         List<AssemblyDefinition> ret = BuildStubAssemblies(context);
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
+        StageClock.Mark("stub assemblies");
 
         start = DateTime.Now;
         Logger.Verbose("Configuring inheritance and generics...", "DllOutput");
@@ -193,6 +198,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         start = DateTime.Now;
         Logger.Verbose("Adding custom attributes to all of the above...", "DllOutput");
         MiscUtils.ExecuteParallel(context.Assemblies, AsmResolverAssemblyPopulator.PopulateCustomAttributes);
+        StageClock.Mark("hierarchy, members, attributes");
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
@@ -200,7 +206,9 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         start = DateTime.Now;
         Logger.Verbose($"Filling method bodies (in parallel)...", "DllOutput");
         PrepareMethodBodies(context);
+        StageClock.Mark("prepare method bodies");
         FillAllMethodBodies(context);
+        StageClock.Mark("method bodies");
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
@@ -256,7 +264,75 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         }
 #endif
 
-        Parallel.ForEach(Partitioner.Create(work, true), FillOne);
+        // (BDSP fork) CPP2IL_WORKERS caps the workers. Methods over CPP2IL_ALONE_METHOD_BYTES (16 KB) run on dedicated threads with
+        // a 256 MB stack (a recursive walk over a straight-line method of tens of thousands of blocks must not overflow a pool
+        // thread's 1.5 MB and take the process down), largest first so the longest one does not start last:
+        //  - default: beside the parallel stage, on a quarter of the workers' count of such threads (at least one);
+        //  - budget mode (CPP2IL_METHOD_MEMORY_BUDGET_MB, phones): after the parallel stage, one at a time, each alone in the heap
+        //    and under the budget (Analysis.MethodBudget); over budget it becomes a marker body and generation goes on.
+        var threshold = Analysis.MethodBudget.AloneBytes;
+        var big = work.Where(p => p.Method.RawBytes.Length > threshold).OrderByDescending(p => p.Method.RawBytes.Length).ToList();
+        if (big.Count > 0)
+            work = work.Where(p => p.Method.RawBytes.Length <= threshold).ToList();
+        var budgetMode = Analysis.MethodBudget.Enabled;
+
+        void FillMeasured((TypeAnalysisContext Type, MethodAnalysisContext Method) pair, bool runAlone)
+        {
+            if (!runAlone && !Analysis.MethodBudget.Reporting)
+            {
+                FillOne(pair);
+                return;
+            }
+            var allocated = GC.GetAllocatedBytesForCurrentThread();
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            long peak = 0;
+            if (runAlone) peak = Analysis.MethodBudget.RunAlone(() => FillOne(pair));
+            else FillOne(pair);
+            if (Analysis.MethodBudget.Reporting)
+                Analysis.MethodBudget.Record(pair.Method, GC.GetAllocatedBytesForCurrentThread() - allocated, timer.Elapsed.TotalMilliseconds, peak,
+                    runAlone ? Analysis.MethodBudget.LastPeakLive : 0);
+        }
+
+        // big methods on big-stack threads; an exception there is rethrown here (FillOne already turns analysis failures into
+        // marker bodies, so this is only what would have failed the parallel loop too)
+        List<System.Threading.Thread> StartBigThreads(int count, bool alone)
+        {
+            var queue = new ConcurrentQueue<(TypeAnalysisContext Type, MethodAnalysisContext Method)>(big);
+            var failures = new ConcurrentQueue<Exception>();
+            var threads = new List<System.Threading.Thread>();
+            for (var n = 0; n < count; n++)
+            {
+                var thread = new System.Threading.Thread(() =>
+                {
+                    try { while (queue.TryDequeue(out var pair)) FillMeasured(pair, alone); }
+                    catch (Exception e) { failures.Enqueue(e); }
+                }, 256 * 1024 * 1024) { Name = "Cpp2IL big method " + n, IsBackground = true };
+                thread.Start();
+                threads.Add(thread);
+            }
+            _bigFailures = failures;
+            return threads;
+        }
+
+        var workers = Analysis.MethodBudget.Workers;
+        var cores = workers > 0 ? workers : Environment.ProcessorCount;
+        Logger.VerboseNewline($"Method stage: {work.Count} methods on {cores} workers, {big.Count} over {threshold} bytes"
+                              + (budgetMode ? " alone afterwards" : " beside them"), "DllOutput");
+        var bigThreads = !budgetMode && big.Count > 0 ? StartBigThreads(Math.Min(big.Count, Math.Max(1, cores / 4)), false) : [];
+        Parallel.ForEach(Partitioner.Create(work, true), new ParallelOptions { MaxDegreeOfParallelism = workers }, pair => FillMeasured(pair, false));
+        if (budgetMode && big.Count > 0)
+        {
+            bigThreads = StartBigThreads(1, true);
+            Logger.InfoNewline($"Budget mode: {big.Count} methods over {threshold} bytes run alone (budget {Analysis.MethodBudget.BudgetMb} MB)", "DllOutput");
+        }
+        foreach (var thread in bigThreads) thread.Join();
+        if (_bigFailures is { IsEmpty: false } bigFailures) throw new AggregateException(bigFailures);
+        if (budgetMode && big.Count > 0)
+        {
+            GC.Collect();
+            Logger.InfoNewline($"Budget mode: {Analysis.MethodBudget.ValveCollections} collections forced by the budget watchdog", "DllOutput");
+        }
+        Analysis.MethodBudget.WriteReport();
     }
 
     private List<AssemblyDefinition> BuildStubAssemblies(ApplicationAnalysisContext context)

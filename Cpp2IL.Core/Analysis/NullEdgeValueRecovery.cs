@@ -22,6 +22,12 @@ public static class NullEdgeValueRecovery
         var defs=graph.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!)
             .Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.Single());
         var changed=0;
+        // (BDSP 2026-12-02) proofs against indexes of the graph instead of whole-graph scans per null check (quadratic on
+        // huge methods). The rewrite below only replaces a plain local operand by 0, which changes none of them: no
+        // definition, no instruction position, no address-taken local.
+        var snapshot=new GraphSnapshot(graph);
+        var escaping=new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
+        foreach(var instruction in graph.Instructions)foreach(var operand in instruction.Operands)Escaping(operand,escaping);
         foreach(var guard in graph.Blocks)
         {
             if(guard.Successors.Count!=2||guard.Successors.Distinct().Count()!=2
@@ -43,9 +49,9 @@ public static class NullEdgeValueRecovery
                     or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_OBJECT or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_STRING
                     or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_ARRAY
                     or LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST)
-                ||!InlineClassTestRecovery.StableSource(method,source,guard)
-                ||graph.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,source))))continue;
-            if(defs.TryGetValue(source,out var sourceWrite)&&!ForwardNullCheckRecovery.DefinitionDominates(graph,sourceWrite,predicate))continue;
+                ||!InlineClassTestRecovery.StableSource(method,source,guard,snapshot)
+                ||escaping.Contains(source))continue;
+            if(defs.TryGetValue(source,out var sourceWrite)&&!snapshot.DefinitionDominates(sourceWrite,predicate))continue;
             var nullBranch=(predicate.OpCode==OpCode.CheckEqual)!=inverted;
             var nonnull=nullBranch?guard.Successors.Single(b=>!ReferenceEquals(b,target)):target;
             for(var n=0;n<guard.Instructions.Count-1;n++)
@@ -55,8 +61,8 @@ public static class NullEdgeValueRecovery
                     NativeRegisterCopySize:0,NativeIntegerSourceView:false,Operands:[LocalVariable output,LocalVariable input]}
                     ||!ReferenceEquals(input,source)||!Integral(output.Type)||ReferenceEquals(output,source)
                     ||copy.NativeArithmeticSize!=0||copy.NativeFloatingPointSize!=0
-                    ||graph.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,output))))continue;
-                if(sourceWrite!=null&&!ForwardNullCheckRecovery.DefinitionDominates(graph,sourceWrite,copy))continue;
+                    ||escaping.Contains(output))continue;
+                if(sourceWrite!=null&&!snapshot.DefinitionDominates(sourceWrite,copy))continue;
                 var tail=guard.Instructions.Skip(n+1).ToArray();
                 if(tail.Any(i=>Reads(i,output)||ReferenceEquals(i.Destination,output)))continue;
                 if(!DeadUntilKilled(nonnull,output,new HashSet<Block>(),new Dictionary<Block,bool>()))continue;
@@ -95,6 +101,30 @@ public static class NullEdgeValueRecovery
         LocalVariable v=>ReferenceEquals(v,l),MemoryOperand m=>(m.Base!=null&&Contains(m.Base,l))||(m.Index!=null&&Contains(m.Index,l)),
         FieldReference f=>ReferenceEquals(f.Local,l)||f.Parent!=null&&Contains(f.Parent,l),AddressOf a=>Contains(a.Target,l),
         ArrayAccess a=>ReferenceEquals(a.Array,l)||Contains(a.Index,l),ArrayLength a=>ReferenceEquals(a.Array,l),_=>false};
+    // every local l with AddressEscapes(o,l)
+    static void Escaping(IOperand? o,HashSet<LocalVariable> into)
+    {
+        switch(o)
+        {
+            case AddressOf a:Contained(a.Target,into);break;
+            case MemoryOperand m:Escaping(m.Base,into);Escaping(m.Index,into);break;
+            case FieldReference f:Escaping(f.Parent,into);break;
+            case ArrayAccess a:Escaping(a.Index,into);break;
+        }
+    }
+    // every local l with Contains(o,l)
+    static void Contained(IOperand? o,HashSet<LocalVariable> into)
+    {
+        switch(o)
+        {
+            case LocalVariable v:into.Add(v);break;
+            case MemoryOperand m:Contained(m.Base,into);Contained(m.Index,into);break;
+            case FieldReference f:if(f.Local is {} fl)into.Add(fl);Contained(f.Parent,into);break;
+            case AddressOf a:Contained(a.Target,into);break;
+            case ArrayAccess a:if(a.Array is LocalVariable av)into.Add(av);Contained(a.Index,into);break;
+            case ArrayLength a:if(a.Array is LocalVariable lv)into.Add(lv);break;
+        }
+    }
     static bool AddressEscapes(IOperand o,LocalVariable l)=>o switch {
         AddressOf a=>Contains(a.Target,l),MemoryOperand m=>(m.Base!=null&&AddressEscapes(m.Base,l))||(m.Index!=null&&AddressEscapes(m.Index,l)),
         FieldReference f=>f.Parent!=null&&AddressEscapes(f.Parent,l),ArrayAccess a=>AddressEscapes(a.Index,l),_=>false};

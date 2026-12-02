@@ -41,11 +41,13 @@ public static class CovariantArrayStoreRecovery
         // HoistedLength's; the pointer's add is then dead unless something else uses it)
         var cfgForLengths = method.ControlFlowGraph!;
         var lengths = 0;
+        // (BDSP 2026-12-02) every definition of each local, built once: HoistedLength asked the whole graph per 4/8-byte load
+        var definitionsOf = DefinitionsByDestination(cfgForLengths);
         foreach (var block in cfgForLengths.Blocks)
         foreach (var load in block.Instructions.ToArray())
         {
             if (load is { OpCode: OpCode.Move, NativeReadSize: 4, Operands: [LocalVariable lengthTarget, MemoryOperand lengthSource] }
-                && HoistedLength(cfgForLengths, lengthSource) is { } hoistedLength)
+                && HoistedLength(cfgForLengths, lengthSource, definitionsOf) is { } hoistedLength)
             {
                 load.SetOperand(1, hoistedLength);
                 lengthTarget.Type ??= app.SystemTypes.SystemInt32Type;
@@ -55,12 +57,14 @@ public static class CovariantArrayStoreRecovery
             // length widened - (long)array.Length (never negative, so either extension)
             else if (load is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [LocalVariable wideTarget, MemoryOperand wideSource] }
                 && wideTarget.Type?.FullName is null or "System.Int64" or "System.UInt64"
-                && HoistedLength(cfgForLengths, wideSource) is { } wideLength)
+                && HoistedLength(cfgForLengths, wideSource, definitionsOf) is { } wideLength)
             {
                 var name = "hoisted_length_" + load.Index;
                 var narrow = new LocalVariable(name, new Register(null, name), app.SystemTypes.SystemInt32Type);
                 method.Locals.Add(narrow);
-                block.Instructions.Insert(block.Instructions.IndexOf(load), new Instruction(load.Index, OpCode.Move, narrow, wideLength));
+                var narrowMove = new Instruction(load.Index, OpCode.Move, narrow, wideLength);
+                block.Instructions.Insert(block.Instructions.IndexOf(load), narrowMove);
+                definitionsOf[narrow] = [narrowMove];
                 wideTarget.Type ??= app.SystemTypes.SystemInt64Type;
                 load.OpCode = OpCode.NumericConvert;
                 load.SetOperands(wideTarget, wideTarget.Type, app.SystemTypes.SystemInt32Type, narrow);
@@ -69,9 +73,18 @@ public static class CovariantArrayStoreRecovery
             }
         }
         if (lengths > 0) DeadCodeEliminator.Run(method);
+        AnalysisProfiler.Here();
         var changes = 0;
-        foreach (var guard in method.ControlFlowGraph!.Blocks.ToArray())
-            if (TryRecover(method, guard)) changes++;
+        // (BDSP 2026-12-02) one index of the graph for all the guards, kept exact through each rewrite (quadratic before:
+        // every guard's proof scanned the whole graph a dozen times, and a 100 KB table constructor has a thousand guards)
+        _index = new GraphIndex(method.ControlFlowGraph!);
+        try
+        {
+            foreach (var guard in method.ControlFlowGraph!.Blocks.ToArray())
+                if (TryRecover(method, guard)) changes++;
+        }
+        finally { _index = null; }
+        AnalysisProfiler.Here();
         if (changes != 0)
         {
             method.ControlFlowGraph.RemoveUnreachableBlocks();
@@ -84,10 +97,16 @@ public static class CovariantArrayStoreRecovery
     public static bool TryRecover(MethodAnalysisContext method, Block guard)
     {
         var cfg = method.ControlFlowGraph!;
-        var defs = cfg.Instructions.Where(i => i.Destination is LocalVariable)
+        var calls = guard.Instructions.Where(i => i.IsCall).ToArray();
+        // (BDSP 2026-12-02) the whole-graph definition map only for a block that holds the helper call (it was built for every
+        // block: quadratic on 100 KB static constructors); the same refusal otherwise
+        if (calls.Length != 1 || calls[0] is not { OpCode: OpCode.Call,
+            Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable, _, _, ..] }) return Fail(72);
+        var graphIndex = Active(cfg);
+        IReadOnlyDictionary<LocalVariable, Instruction> defs = graphIndex != null ? graphIndex.Single : cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
             .ToDictionary(g => g.Key, g => g.Single());
-        var calls = guard.Instructions.Where(i => i.IsCall).ToArray();
+        AnalysisProfiler.Here();
         if (calls.Length != 1 || calls[0] is not { OpCode: OpCode.Call,
             Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable result, var value,
                 var elementClass, ..] } call
@@ -108,8 +127,11 @@ public static class CovariantArrayStoreRecovery
         // the runtime class load; do not guess a static element type or mutate
         // an unknown handle into a CIL isinst token. Contradictory known types
         // and multiply defined handles continue to fail closed.
-        if (cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
+        AnalysisProfiler.Here();
+        if (graphIndex != null ? graphIndex.UsedOutside(result, guard)
+            : cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
             !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && Contains(o, result)))) return Fail(79);
+        AnalysisProfiler.Here();
         // Even a local copy can make the tested result escape via a second
         // variable. Only the exact null predicate may consume the result.
         if (guard.Instructions.Where(i => !ReferenceEquals(i, call)).Any(i => i.Operands.Any(o => Contains(o, result))
@@ -127,12 +149,16 @@ public static class CovariantArrayStoreRecovery
                 if (i.Destination is LocalVariable destination
                     && i.Sources.Any(o => dependent.Any(local => Contains(o, local)))) grew |= dependent.Add(destination);
         } while (grew);
-        if (cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
+        AnalysisProfiler.Here();
+        if (graphIndex != null ? dependent.Any(local => graphIndex.UsedOutside(local, guard))
+            : cfg.Instructions.Where(i => !guard.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
             !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && dependent.Any(local => Contains(o, local))))) return Fail(98);
+        AnalysisProfiler.Here();
         if (!Branch(cfg, guard, defs, result, out var success, out var failure)
             // (BDSP fork) clang shares ONE ArrayTypeMismatch throw block between all the
             // element stores of an array initializer; only this guard's edge to it is removed.
             || !PlainThrow(cfg, failure, "System.ArrayTypeMismatchException")) return Fail(102);
+        AnalysisProfiler.Here();
 
         var visited = new HashSet<Block>();
         IOperand? boundsIndex = null;
@@ -202,11 +228,20 @@ public static class CovariantArrayStoreRecovery
             if (!PlainThrow(cfg, fail, "System.IndexOutOfRangeException")) return Fail(161);
             boundsIndex = index; boundsComparison = comparison; current = pass;
         }
+        AnalysisProfiler.Here();
         if (!found) return Fail(164);
+        var jump = guard.Instructions.Last();
+        var phis = failure.Instructions.Where(i => i.OpCode == OpCode.Phi).ToArray();
+        // (each instruction counted as often as the reachable blocks hold it, as the scans counted it)
+        var callTimes = graphIndex?.Forget(call) ?? 0; var jumpTimes = graphIndex?.Forget(jump) ?? 0;
+        var phiTimes = phis.Select(phi => graphIndex?.Forget(phi) ?? 0).ToArray();
         call.OpCode = OpCode.Nop; call.SetOperands();
-        guard.Instructions.Last().OpCode = OpCode.Jump;
-        guard.Instructions.Last().SetOperands(success);
+        jump.OpCode = OpCode.Jump;
+        jump.SetOperands(success);
         cfg.RemoveEdge(guard, failure); guard.CalculateBlockType();
+        graphIndex?.Learn(call, callTimes); graphIndex?.Learn(jump, jumpTimes);
+        for (var n = 0; n < phis.Length; n++) graphIndex?.Learn(phis[n], phiTimes[n]);
+        graphIndex?.CheckReachability(failure);
         return true;
     }
 
@@ -231,13 +266,14 @@ public static class CovariantArrayStoreRecovery
     {
         if(operand is not LocalVariable snapshot)return operand;
         if(width==4 && SameLength(cfg,snapshot) is { } same)return same;
-        var definitions=cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,snapshot)).ToArray();
+        var index=Active(cfg);
+        var definitions=index!=null?index.DefinitionsOf(snapshot).ToArray():cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,snapshot)).ToArray();
         if(definitions.Length!=1 || definitions[0] is not
             {OpCode:OpCode.Move,Operands:[_,var source]} load || load.NativeReadSize!=width
             || !block.Instructions.Contains(load))return null;
         var start=block.Instructions.IndexOf(load);var end=block.Instructions.IndexOf(consumer);
         if(end<=start || block.Instructions.Skip(start+1).Take(end-start-1).Any(i=>i.IsCall)
-            || cfg.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,snapshot))))return null;
+            || (index!=null?index.Escapes(snapshot):cfg.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,snapshot)))))return null;
         return width==4 && HoistedLength(cfg,source) is { } hoisted ? hoisted : source;
     }
 
@@ -245,10 +281,27 @@ public static class CovariantArrayStoreRecovery
     // through it: [p] is array.Length when every definition of p is `p = array + k` (one array local, one k,
     // k + addend = 24) and every redefinition of the array is followed in its block by p's re-derivation with no
     // read of p in between (so p always points into the CURRENT array).
-    private static ArrayLength? HoistedLength(ISILControlFlowGraph cfg,IOperand source)
+    private static Dictionary<LocalVariable,List<Instruction>> DefinitionsByDestination(ISILControlFlowGraph cfg)
+    {
+        var map=new Dictionary<LocalVariable,List<Instruction>>(ReferenceEqualityComparer.Instance);
+        foreach(var instruction in cfg.Instructions)
+            if(instruction.Destination is LocalVariable local)
+            {
+                if(!map.TryGetValue(local,out var list))map[local]=list=[];
+                list.Add(instruction);
+            }
+        return map;
+    }
+
+    private static ArrayLength? HoistedLength(ISILControlFlowGraph cfg,IOperand source,
+        Dictionary<LocalVariable,List<Instruction>>? definitionsOf=null)
     {
         if(source is not MemoryOperand { Base: LocalVariable pointer, Index: null, Scale: 0, Addend: var addend })return null;
-        var definitions=cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,pointer)).ToArray();
+        var index=Active(cfg);
+        var definitions=definitionsOf!=null
+            ? (definitionsOf.TryGetValue(pointer,out var known)?known.ToArray():[])
+            : index!=null ? index.DefinitionsOf(pointer).ToArray()
+            : cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,pointer)).ToArray();
         LocalVariable? array=null;
         foreach(var definition in definitions)
         {
@@ -259,7 +312,7 @@ public static class CovariantArrayStoreRecovery
         }
         if(array==null)return null;
         // (BDSP fork) an array defined once (or a parameter never written) is the only array any pointer from it can name
-        if(cfg.Instructions.Count(i=>ReferenceEquals(i.Destination,array))<=1)return new ArrayLength(array);
+        if((index!=null?index.DefinitionsOf(array).Count:cfg.Instructions.Count(i=>ReferenceEquals(i.Destination,array)))<=1)return new ArrayLength(array);
         foreach(var block in cfg.Blocks)
             for(var n=0;n<block.Instructions.Count;n++)
             {
@@ -283,11 +336,18 @@ public static class CovariantArrayStoreRecovery
     private static ArrayLength? SameLength(ISILControlFlowGraph cfg,LocalVariable snapshot)
     {
         LocalVariable? array=null;
-        foreach(var definition in cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,snapshot)))
+        var index=Active(cfg);
+        foreach(var definition in index!=null?index.DefinitionsOf(snapshot):cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,snapshot)))
         {
             if(definition is not {OpCode:OpCode.Move,Operands:[_,ArrayLength length],NativeReadSize:4 or 0}
                 || array!=null && !ReferenceEquals(array,length.Array))return null;
             array=length.Array;
+        }
+        if(index!=null)
+        {
+            if(array==null || index.DefinitionsOf(array).Count>1 || index.ImplicitlyDefined(snapshot) || index.ImplicitlyDefined(array)
+                || index.Escapes(snapshot) || index.Escapes(array))return null;
+            return new ArrayLength(array);
         }
         if(array==null || cfg.Instructions.Count(i=>ReferenceEquals(i.Destination,array))>1
             || cfg.Instructions.Any(i=>i.ImplicitDefinition is { } d && (d.Number==snapshot.Register.Number && d.Name==snapshot.Register.Name
@@ -307,18 +367,18 @@ public static class CovariantArrayStoreRecovery
     };
 
     private static bool PureBoundsCalculation(Instruction instruction,LocalVariable array,
-        ISILControlFlowGraph cfg,Block block,Dictionary<LocalVariable,Instruction> defs) => instruction switch
+        ISILControlFlowGraph cfg,Block block,IReadOnlyDictionary<LocalVariable,Instruction> defs) => instruction switch
     {
         {OpCode:OpCode.Move,Operands:[LocalVariable snapshot,ArrayLength length],NativeReadSize:4}
             => ReferenceEquals(length.Array,array) && (defs.TryGetValue(snapshot,out var definition)
                 && ReferenceEquals(definition,instruction)
-                && !cfg.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,snapshot)))
+                && !EscapesAnywhere(cfg,snapshot)
                 || SameLength(cfg,snapshot) is { } same && ReferenceEquals(same.Array,array)),
         // (BDSP fork) the same length read through a hoisted &array->max_length
         {OpCode:OpCode.Move,Operands:[LocalVariable hoistedSnapshot,MemoryOperand hoisted],NativeReadSize:4}
             => HoistedLength(cfg,hoisted) is { } hoistedLength && ReferenceEquals(hoistedLength.Array,array)
                 && defs.TryGetValue(hoistedSnapshot,out var hoistedDefinition) && ReferenceEquals(hoistedDefinition,instruction)
-                && !cfg.Instructions.Any(i=>i.Operands.Any(o=>AddressEscapes(o,hoistedSnapshot))),
+                && !EscapesAnywhere(cfg,hoistedSnapshot),
         // ... and that pointer's own computation
         {OpCode:OpCode.Add,NativeReadSize:0,NativeWriteSize:0,Operands:[LocalVariable,LocalVariable addressed,Immediate { Value: 24 }]}
             => ReferenceEquals(addressed,array),
@@ -348,7 +408,7 @@ public static class CovariantArrayStoreRecovery
     // ARM64 HI after CMP length,k is represented as (!C-borrow && !Z).
     // Require BOTH predicates and the identical array/constant: length>=k
     // and (length-k)!=0 imply length>k. Never accept a mere length!=k test.
-    private static bool TryCompoundBounds(Instruction? comparison,Dictionary<LocalVariable,Instruction> defs,
+    private static bool TryCompoundBounds(Instruction? comparison,IReadOnlyDictionary<LocalVariable,Instruction> defs,
         LocalVariable array,ISILControlFlowGraph cfg,Block block,out IOperand index,out bool negated)
     {
         index=new Immediate(0);
@@ -382,7 +442,7 @@ public static class CovariantArrayStoreRecovery
 
     // (BDSP) the store's 64-bit index is the sign-extension (through copies) of the bounds-checked Int32: after the unsigned
     // bounds check it is non-negative, so both name the same element
-    private static bool Widened(IOperand index, IOperand bounds, Dictionary<LocalVariable, Instruction> defs)
+    private static bool Widened(IOperand index, IOperand bounds, IReadOnlyDictionary<LocalVariable, Instruction> defs)
     {
         var current = index;
         for (var depth = 0; depth < 6 && current is LocalVariable local && defs.TryGetValue(local, out var d); depth++)
@@ -400,7 +460,7 @@ public static class CovariantArrayStoreRecovery
     }
 
     // (BDSP fork) zero-extensions keep the value: (uint)(ushort)i and (ulong)(ushort)i name the same element
-    private static bool SameZeroExtended(IOperand a, IOperand b, Dictionary<LocalVariable, Instruction> defs)
+    private static bool SameZeroExtended(IOperand a, IOperand b, IReadOnlyDictionary<LocalVariable, Instruction> defs)
     {
         IOperand Root(IOperand operand)
         {
@@ -426,12 +486,14 @@ public static class CovariantArrayStoreRecovery
 
     // (BDSP fork) two single-definition locals computing the same pure integer expression of the same unchanging
     // inputs (`i1 = pokeID & 255` for the bound check, `i2 = pokeID & 255` for the store): equal values
-    private static bool SameExpression(ISILControlFlowGraph cfg,IOperand a,IOperand b,Dictionary<LocalVariable,Instruction> defs)
+    private static bool SameExpression(ISILControlFlowGraph cfg,IOperand a,IOperand b,IReadOnlyDictionary<LocalVariable,Instruction> defs)
     {
         bool Stable(IOperand o) => o is Immediate || o is LocalVariable l
-            && (defs.ContainsKey(l) || !cfg.Instructions.Any(i=>ReferenceEquals(i.Destination,l)))
+            && (Active(cfg) is { } index
+                ? (defs.ContainsKey(l) || index.DefinitionsOf(l).Count==0) && !index.ImplicitlyDefined(l) && !index.Escapes(l)
+                : (defs.ContainsKey(l) || !cfg.Instructions.Any(i=>ReferenceEquals(i.Destination,l)))
             && !cfg.Instructions.Any(i=>i.ImplicitDefinition is { } d && d.Number==l.Register.Number && d.Name==l.Register.Name)
-            && !cfg.Instructions.Any(i=>i.Operands.Any(x=>AddressEscapes(x,l) || x is AddressOf { Target: LocalVariable t } && ReferenceEquals(t,l)));
+            && !cfg.Instructions.Any(i=>i.Operands.Any(x=>AddressEscapes(x,l) || x is AddressOf { Target: LocalVariable t } && ReferenceEquals(t,l))));
         bool Same(IOperand x,IOperand y) => ReferenceEquals(x,y) || x is Immediate p && y is Immediate q && p.Value==q.Value
             || x is TypeAnalysisContext tx && y is TypeAnalysisContext ty && tx.FullName==ty.FullName;
         if(a is not LocalVariable la || b is not LocalVariable lb || !defs.TryGetValue(la,out var da) || !defs.TryGetValue(lb,out var db)
@@ -459,7 +521,7 @@ public static class CovariantArrayStoreRecovery
         _ => false
     };
 
-    private static Instruction? ResolveFlag(IOperand operand, Dictionary<LocalVariable, Instruction> defs, ref bool invert)
+    private static Instruction? ResolveFlag(IOperand operand, IReadOnlyDictionary<LocalVariable, Instruction> defs, ref bool invert)
     {
         var seen = new HashSet<LocalVariable>();
         while (operand is LocalVariable local && seen.Add(local) && defs.TryGetValue(local, out var definition))
@@ -472,7 +534,7 @@ public static class CovariantArrayStoreRecovery
         return null;
     }
 
-    private static bool Branch(ISILControlFlowGraph cfg, Block guard, Dictionary<LocalVariable, Instruction> defs,
+    private static bool Branch(ISILControlFlowGraph cfg, Block guard, IReadOnlyDictionary<LocalVariable, Instruction> defs,
         LocalVariable result, out Block success, out Block failure)
     {
         success = failure = cfg.ExitBlock;
@@ -512,5 +574,232 @@ public static class CovariantArrayStoreRecovery
             && instructions is [{ OpCode: OpCode.Newobj, Operands: [LocalVariable exception, TypeAnalysisContext owner] },
                 { OpCode: OpCode.Throw, Operands: [var thrown] }]
             && owner.FullName == type && ReferenceEquals(exception, thrown);
+    }
+    [System.ThreadStatic] private static GraphIndex? _index;
+    private static GraphIndex? Active(ISILControlFlowGraph cfg) => _index is { } index && ReferenceEquals(index.Graph, cfg) ? index : null;
+
+    private static bool EscapesAnywhere(ISILControlFlowGraph cfg, LocalVariable local)
+        => Active(cfg) is { } index ? index.Escapes(local) : cfg.Instructions.Any(i => i.Operands.Any(o => AddressEscapes(o, local)));
+
+    // Every local Contains(o, local) finds in o.
+    private static void Contained(IOperand? operand, List<LocalVariable> into)
+    {
+        switch (operand)
+        {
+            case LocalVariable local: into.Add(local); break;
+            case MemoryOperand memory: Contained(memory.Base, into); Contained(memory.Index, into); break;
+            case ArrayAccess access: into.Add(access.Array); Contained(access.Index, into); break;
+            case ArrayLength length: into.Add(length.Array); break;
+            case FieldReference field: into.Add(field.Local); break;
+            case AddressOf address: Contained(address.Target, into); break;
+        }
+    }
+
+    // Every local AddressEscapes(o, local) finds in o.
+    private static void Escaping(IOperand? operand, List<LocalVariable> into)
+    {
+        switch (operand)
+        {
+            case AddressOf address: Contained(address.Target, into); break;
+            case MemoryOperand memory: Escaping(memory.Base, into); Escaping(memory.Index, into); break;
+            case ArrayAccess access: Escaping(access.Index, into); break;
+            case FieldReference field: Escaping(field.Parent, into); break;
+        }
+    }
+
+    /// <summary>
+    /// The answers TryRecover's proofs took from whole-graph scans of cfg.Instructions (the blocks reachable from the entry):
+    /// each local's definitions, its uses outside a destination position, the locals whose address escapes, the registers
+    /// implicitly defined. A rewrite reports the instructions it changes (Forget before, Learn after); when it changes which
+    /// blocks are reachable, everything is rebuilt.
+    /// </summary>
+    private sealed class GraphIndex
+    {
+        public readonly ISILControlFlowGraph Graph;
+        private readonly Dictionary<LocalVariable, List<Instruction>> _definitions = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<LocalVariable, List<Instruction>> _uses = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<LocalVariable, int> _escapes = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<(int, string?), int> _implicit = new();
+        private HashSet<Block> _reachable = new();
+        private readonly Dictionary<Instruction, int> _members = new(ReferenceEqualityComparer.Instance);
+        public readonly SingleView Single;
+
+        public GraphIndex(ISILControlFlowGraph graph)
+        {
+            Graph = graph;
+            Single = new SingleView(this);
+            Build();
+        }
+
+        private void Build()
+        {
+            _definitions.Clear(); _uses.Clear(); _escapes.Clear(); _implicit.Clear(); _members.Clear();
+            _reachable = Reachable();
+            foreach (var instruction in Graph.Instructions) Learn(instruction, 1);
+        }
+
+        private HashSet<Block> Reachable()
+        {
+            // the blocks cfg.Instructions walks
+            var seen = new HashSet<Block>();
+            var queue = new Queue<Block>();
+            queue.Enqueue(Graph.EntryBlock);
+            while (queue.Count > 0)
+            {
+                var block = queue.Dequeue();
+                if (!seen.Add(block)) continue;
+                foreach (var successor in block.Successors) if (!seen.Contains(successor)) queue.Enqueue(successor);
+            }
+            return seen;
+        }
+
+        private readonly Dictionary<Block, HashSet<Block>> _descendants = new();
+
+        /// <summary>After the edge into <paramref name="target"/> was removed. Reachability only shrinks, and only below
+        /// target: it is unchanged while target keeps a reachable predecessor that is not reachable from target itself (that
+        /// predecessor's paths never used the removed edge). Otherwise recount, and rebuild everything if it changed.</summary>
+        public void CheckReachability(Block target)
+        {
+            if (!_descendants.TryGetValue(target, out var below))
+            {
+                // blocks reachable from target (edges are only ever removed here, so this stays a superset)
+                below = new HashSet<Block>();
+                var queue = new Queue<Block>(target.Successors);
+                while (queue.Count > 0)
+                {
+                    var block = queue.Dequeue();
+                    if (!below.Add(block)) continue;
+                    foreach (var successor in block.Successors) queue.Enqueue(successor);
+                }
+                _descendants[target] = below;
+            }
+            foreach (var predecessor in target.Predecessors)
+                if (_reachable.Contains(predecessor) && !below.Contains(predecessor) && !ReferenceEquals(predecessor, target))
+                    return;
+            var now = Reachable();
+            if (!now.SetEquals(_reachable)) { Build(); _descendants.Clear(); }
+        }
+
+        /// <summary>Adds the instruction's facts the given number of times (its occurrences in the reachable blocks).</summary>
+        public void Learn(Instruction instruction, int times)
+        {
+            if (times <= 0) return;
+            _members[instruction] = _members.GetValueOrDefault(instruction) + times;
+            for (var n = 0; n < times; n++)
+            {
+                if (instruction.Destination is LocalVariable destination)
+                {
+                    if (!_definitions.TryGetValue(destination, out var list)) _definitions[destination] = list = [];
+                    list.Add(instruction);
+                }
+                foreach (var local in UsedLocals(instruction))
+                {
+                    if (!_uses.TryGetValue(local, out var list)) _uses[local] = list = [];
+                    list.Add(instruction);
+                }
+                foreach (var local in EscapingLocals(instruction))
+                    _escapes[local] = _escapes.GetValueOrDefault(local) + 1;
+                if (instruction.ImplicitDefinition is { } register)
+                    _implicit[(register.Number, register.Name)] = _implicit.GetValueOrDefault((register.Number, register.Name)) + 1;
+            }
+        }
+
+        /// <summary>Removes every occurrence's facts (before the instruction changes); returns how many there were.</summary>
+        public int Forget(Instruction instruction)
+        {
+            if (!_members.Remove(instruction, out var times)) return 0;
+            for (var n = 0; n < times; n++)
+            {
+                if (instruction.Destination is LocalVariable destination && _definitions.TryGetValue(destination, out var definitions))
+                    definitions.Remove(instruction);
+                foreach (var local in UsedLocals(instruction))
+                    if (_uses.TryGetValue(local, out var uses)) uses.Remove(instruction);
+                foreach (var local in EscapingLocals(instruction))
+                    _escapes[local]--;
+                if (instruction.ImplicitDefinition is { } register)
+                    _implicit[(register.Number, register.Name)]--;
+            }
+            return times;
+        }
+
+        private static List<LocalVariable> UsedLocals(Instruction instruction)
+        {
+            var found = new List<LocalVariable>();
+            foreach (var operand in instruction.Operands)
+                if (!(operand is LocalVariable && ReferenceEquals(operand, instruction.Destination)))
+                    Contained(operand, found);
+            return found;
+        }
+
+        private static List<LocalVariable> EscapingLocals(Instruction instruction)
+        {
+            var found = new List<LocalVariable>();
+            foreach (var operand in instruction.Operands) Escaping(operand, found);
+            return found;
+        }
+
+        private static readonly List<Instruction> None = [];
+        // CPP2IL_VERIFY_GRAPH_INDEX=1: every answer is also computed by the scan it replaces; a difference is printed
+        private static readonly bool Verify = System.Environment.GetEnvironmentVariable("CPP2IL_VERIFY_GRAPH_INDEX") == "1";
+        private void Check(bool indexed, bool scanned, string what)
+        {
+            if (indexed != scanned) System.Console.Error.WriteLine($"GRAPH INDEX MISMATCH {what}: index {indexed}, scan {scanned}");
+        }
+
+        public List<Instruction> DefinitionsOf(LocalVariable local)
+        {
+            var list = _definitions.TryGetValue(local, out var known) ? known : None;
+            if (Verify)
+            {
+                var scanned = Graph.Instructions.Where(i => ReferenceEquals(i.Destination, local)).ToList();
+                Check(scanned.Count == list.Count && scanned.All(i => list.Contains(i)), true, "definitions of " + local);
+            }
+            return list;
+        }
+
+        /// <summary>Some reachable instruction outside the block reads the local (not as its plain destination).</summary>
+        public bool UsedOutside(LocalVariable local, Block block)
+        {
+            var indexed = _uses.TryGetValue(local, out var uses) && uses.Any(i => !block.Instructions.Contains(i));
+            if (Verify)
+                Check(indexed, Graph.Instructions.Where(i => !block.Instructions.Contains(i)).Any(i => i.Operands.Any(o =>
+                    !(o is LocalVariable && ReferenceEquals(o, i.Destination)) && Contains(o, local))), "use of " + local);
+            return indexed;
+        }
+
+        public bool Escapes(LocalVariable local)
+        {
+            var indexed = _escapes.GetValueOrDefault(local) > 0;
+            if (Verify) Check(indexed, Graph.Instructions.Any(i => i.Operands.Any(o => AddressEscapes(o, local))), "escape of " + local);
+            return indexed;
+        }
+
+        public bool ImplicitlyDefined(LocalVariable local)
+        {
+            var indexed = _implicit.GetValueOrDefault((local.Register.Number, local.Register.Name)) > 0;
+            if (Verify) Check(indexed, Graph.Instructions.Any(i => i.ImplicitDefinition is { } d && d.Number == local.Register.Number
+                && d.Name == local.Register.Name), "implicit definition of " + local);
+            return indexed;
+        }
+
+        /// <summary>The single-definition map: a local with exactly one reachable definition.</summary>
+        public sealed class SingleView(GraphIndex index) : IReadOnlyDictionary<LocalVariable, Instruction>
+        {
+            public bool TryGetValue(LocalVariable key, out Instruction value)
+            {
+                var list = index.DefinitionsOf(key);
+                value = list.Count == 1 ? list[0] : null!;
+                return list.Count == 1;
+            }
+            public bool ContainsKey(LocalVariable key) => index.DefinitionsOf(key).Count == 1;
+            public Instruction this[LocalVariable key] => TryGetValue(key, out var value) ? value : throw new KeyNotFoundException();
+            private IEnumerable<KeyValuePair<LocalVariable, Instruction>> Pairs()
+                => index._definitions.Where(p => p.Value.Count == 1).Select(p => new KeyValuePair<LocalVariable, Instruction>(p.Key, p.Value[0]));
+            public IEnumerable<LocalVariable> Keys => Pairs().Select(p => p.Key);
+            public IEnumerable<Instruction> Values => Pairs().Select(p => p.Value);
+            public int Count => Pairs().Count();
+            public IEnumerator<KeyValuePair<LocalVariable, Instruction>> GetEnumerator() => Pairs().GetEnumerator();
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
     }
 }

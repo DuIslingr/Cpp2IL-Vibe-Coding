@@ -66,12 +66,22 @@ public static class FixedArrayPointerRecovery
                 untyped.Type = untypedElement.MakePointerType();
         // (BDSP fork 2026-12-02) a pointer merged with a null on another arm (`p = len != 0 ? &arr[0] : null`, then [p]): an untyped
         // local every definition of which is 0 or a copy of the same pointer type is that pointer (GetPersonalRnd's return [p])
+        // (BDSP 2026-12-02) each local's definitions from one index (only types change in this loop, never an instruction):
+        // a scan of the graph per untyped local was quadratic on huge methods
+        var definitionsOf = new System.Collections.Generic.Dictionary<LocalVariable, System.Collections.Generic.List<Instruction>>(
+            System.Collections.Generic.ReferenceEqualityComparer.Instance);
+        foreach (var instruction in graph.Instructions)
+            if (instruction.Destination is LocalVariable defined)
+            {
+                if (!definitionsOf.TryGetValue(defined, out var list)) definitionsOf[defined] = list = [];
+                list.Add(instruction);
+            }
         for (var grew = true; grew;)
         {
             grew = false;
             foreach (var local in graph.Instructions.Select(i => i.Destination).OfType<LocalVariable>().Where(l => l.Type == null).Distinct().ToList())
             {
-                var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, local)).ToList();
+                var defs = definitionsOf[local];
                 if (!defs.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: PointerTypeAnalysisContext }] }
                         or { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] })) continue;
                 var typed = defs.Select(d => d.Operands[1]).OfType<LocalVariable>().Select(src => src.Type).ToList();

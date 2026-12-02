@@ -125,11 +125,20 @@ public static class InlineClassTestRecovery
         return guard;
     }
 
-    internal static bool StableSource(MethodAnalysisContext method,LocalVariable source,Block consumer)
+    internal static bool StableSource(MethodAnalysisContext method,LocalVariable source,Block consumer,GraphSnapshot? snapshot=null)
     {
         if(source.Type is not {IsValueType:false}
             || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
             || method.ControlFlowGraph is not { } cfg)return false;
+        // (BDSP 2026-12-02) the same answers from a snapshot of the unchanged graph (a pass proving many candidates)
+        if(snapshot!=null)
+        {
+            var known=snapshot.DefinitionsOf(source);
+            if(method.ParameterLocals.Contains(source))return known.Count==0;
+            if(known.Count!=1 || !snapshot.SingleHome(known[0],out var home,out var at))return false;
+            if(ReferenceEquals(home,consumer))return at<consumer.Instructions.Count-1;
+            return snapshot.Dominance.Dominates(home,consumer);
+        }
         var writes=cfg.Instructions.Where(i=>ReferenceEquals(i.Destination,source)).ToArray();
         if(method.ParameterLocals.Contains(source))return writes.Length==0;
         if(writes.Length!=1)return false;

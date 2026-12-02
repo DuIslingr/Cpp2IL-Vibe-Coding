@@ -13,6 +13,8 @@ public static class GeneratorProfile
     public static string? KeyFunctionsPath;   // CPP2IL_KEY_FUNCTIONS
     public static string? NativeImportsPath;  // CPP2IL_NATIVE_IMPORTS
     public static string? EhHelpers;          // CPP2IL_EH_HELPERS
+    public static int? Workers;               // CPP2IL_WORKERS (Analysis.MethodBudget)
+    public static int? MethodMemoryBudgetMb;  // CPP2IL_METHOD_MEMORY_BUDGET_MB (Analysis.MethodBudget)
 
     internal static string? KeyFunctions => KeyFunctionsPath ?? Environment.GetEnvironmentVariable("CPP2IL_KEY_FUNCTIONS");
     internal static string? NativeImports => NativeImportsPath ?? Environment.GetEnvironmentVariable("CPP2IL_NATIVE_IMPORTS");
@@ -34,6 +36,8 @@ public static class InProcessGeneration
         public string NativeImportsPath = null!;
         public string EhHelpers = null!;
         public string UnityVersion = "2019.4.27f1";
+        public int? Workers;                     // method-stage workers (null: CPP2IL_WORKERS, else every core / 2 on a phone)
+        public int? MethodMemoryBudgetMb;        // null: CPP2IL_METHOD_MEMORY_BUDGET_MB, else off / 512 on a phone; 0 = off
         public Action<string, string>? Log;      // (level, message)
     }
 
@@ -51,6 +55,8 @@ public static class InProcessGeneration
             GeneratorProfile.KeyFunctionsPath = options.KeyFunctionsPath;
             GeneratorProfile.NativeImportsPath = options.NativeImportsPath;
             GeneratorProfile.EhHelpers = options.EhHelpers;
+            GeneratorProfile.Workers = options.Workers;
+            GeneratorProfile.MethodMemoryBudgetMb = options.MethodMemoryBudgetMb;
             try
             {
                 if (!_initialized)
@@ -86,6 +92,7 @@ public static class InProcessGeneration
             {
                 try { Cpp2IlApi.ResetInternalState(); } catch (Exception) { }
                 GeneratorProfile.KeyFunctionsPath = GeneratorProfile.NativeImportsPath = GeneratorProfile.EhHelpers = null;
+                GeneratorProfile.Workers = GeneratorProfile.MethodMemoryBudgetMb = null;
                 Logger.InfoLog -= info; Logger.WarningLog -= warn; Logger.ErrorLog -= error;
             }
         }
