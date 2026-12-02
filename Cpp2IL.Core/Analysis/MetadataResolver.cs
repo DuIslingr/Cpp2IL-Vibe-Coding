@@ -291,6 +291,9 @@ public static class MetadataResolver
                 // parameters retain their existing field/type inference path.
                 if (local.Type is CheckedUnboxRecovery.UnboxedReference && TypeSizes.IsScalarValueType(owner)) continue;
                 var nativeWidth=i==0 ? instruction.NativeWriteSize : i==1 ? instruction.NativeReadSize : 0;
+                // (BDSP fork) the full width at offset 0 through a ref is the whole referent (ldobj), not its first field
+                if (staticOwner == null && local.Type is ByRefTypeAnalysisContext && memory.Addend == 0 && nativeWidth > 16
+                    && owner.IsValueType && !owner.IsEnumType && TypeSizes.UnboxedSize(owner, 8) == nativeWidth) continue;
                 if (staticOwner == null && owner is GenericParameterTypeAnalysisContext parameter)
                 {
                     if (instruction.OpCode == OpCode.Move
