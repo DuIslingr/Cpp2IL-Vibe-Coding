@@ -21,7 +21,9 @@ public static class StackFieldRecovery
         "System.Int32","System.UInt32","System.Int64","System.UInt64","System.Single","System.Double",
         "System.IntPtr","System.UIntPtr"
     };
-    private sealed record Writer(Instruction Call, Block Block, LocalVariable Storage, int Offset);
+    // OutOnly: the storage is a by-ref argument the callee may leave partly untouched (a `ref` parameter): only an otherwise
+    // never-defined slot can be its field
+    private sealed record Writer(Instruction Call, Block Block, LocalVariable Storage, int Offset, bool UndefinedOnly = false);
 
     public static bool Run(MethodAnalysisContext method)
     {
@@ -39,6 +41,20 @@ public static class StackFieldRecovery
                 && call.Operands[first] is AddressOf { Target: LocalVariable storage }
                 && storage.Type == target.DeclaringType && TryOffset(storage,out var offset))
                 writers.Add(new(call,block,storage,offset));
+            // (BDSP fork) a struct passed by address to an `out` (or `ref`) parameter: the callee writes it whole through the
+            // pointer (GetTownMapPos(out zone, out Vector3 pos); then ldp s0, s1, [sp] reads pos.x and pos.y)
+            var parameterBase = first + (target.IsStatic ? 0 : 1);
+            for (var p = 0; p < target.Parameters.Count && parameterBase + p < call.Operands.Count; p++)
+            {
+                if (target.Parameters[p].ParameterType is not ByRefTypeAnalysisContext { ElementType: { IsValueType: true } referent }
+                    || call.Operands[parameterBase + p] is not AddressOf { Target: LocalVariable byRefStorage }
+                    || byRefStorage.Type is not { } storageType || !TrivialConstructorRecovery.SameType(storageType, referent)
+                    || TypeSizes.IsScalarValueType(storageType) || storageType.IsEnumType
+                    || !TryOffset(byRefStorage, out var byRefOffset)) continue;
+                var attributes = target.Parameters[p].Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out);
+                if ((attributes & System.Reflection.ParameterAttributes.In) != 0) continue;   // `in`: read only, writes nothing
+                writers.Add(new(call, block, byRefStorage, byRefOffset, attributes != System.Reflection.ParameterAttributes.Out));
+            }
             if (call.Destination is LocalVariable result && result.Type?.IsValueType == true
                 && result.Type == target.ReturnType && TryOffset(result,out var resultOffset))
                 writers.Add(new(call,block,result,resultOffset));
@@ -98,7 +114,8 @@ public static class StackFieldRecovery
                     ? block.Instructions.IndexOf(writer.Call) < block.Instructions.IndexOf(instruction)
                     : (dominance ??= new DominatorInfo(graph)).Dominates(writer.Block,block);
                 if (!preceding) continue;
-                if (defined && !KilledOnEveryPath(graph,local,block,instruction,writers.Where(w=>ReferenceEquals(w.Storage,writer.Storage)).Select(w=>w.Call))) continue;
+                if (defined && writer.UndefinedOnly) continue;
+                if (defined && !KilledOnEveryPath(graph,local,block,instruction,writers.Where(w=>ReferenceEquals(w.Storage,writer.Storage) && !w.UndefinedOnly).Select(w=>w.Call))) continue;
                 if (!matches.Any(m=>m.Field == field && ReferenceEquals(m.Local,writer.Storage)))
                     matches.Add(access ?? new(field,writer.Storage,delta));
             }
