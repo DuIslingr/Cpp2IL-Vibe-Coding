@@ -71,9 +71,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     public List<string> AnalysisWarnings = [];
 
     // (BDSP 2026-12-02) CPP2IL_MAX_METHOD_BYTES overrides (-1 = no cap): the game's ability / move function tables are filled in static
-    // constructors of 86-105 KB (Handler.Tokusei / Handler.Waza .cctor), which the 30 KB cap left as "No native instructions"
+    // constructors of 86-105 KB (Handler.Tokusei / Handler.Waza .cctor), which the 30 KB cap left as "No native instructions".
+    // With the analysis near-linear (gap-bigmethods) the default is 256 KB: it covers every game method of BDSP (the largest,
+    // BTL_STRID_SET .cctor, is 191 KB: ~6-12 s alone, ~100 MB live) and leaves out only Pml.DebugViewTable .cctor (540 KB, a debug
+    // UI table: ~40-50 s on one thread, ~300 MB live), which would be the long pole of a PC run and half of a phone's. The
+    // attribute generator keeps its own 30 KB cap (on BDSP it is a 23 MB span, not a method).
     public static int MaxAttributeGeneratorSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_ATTRIBUTE_GENERATOR_BYTES"), out var maxAg) ? maxAg : 30000;
-    public static int MaxMethodSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_METHOD_BYTES"), out var max) ? max : 30000;
+    public static int MaxMethodSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_METHOD_BYTES"), out var max) ? max : 262144;
 
     public List<ParameterAnalysisContext> Parameters = [];
 
