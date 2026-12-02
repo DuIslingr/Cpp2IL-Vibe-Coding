@@ -249,6 +249,7 @@ public static class IlGenerator
                     ? new List<CilInstruction> { definition.CilMethodBody!.Instructions.Add(CilOpCodes.Nop) }
                     : tryLayout.CaughtBy(instruction) != null ? StoreCaughtException(instruction, definition, locals, writeLine)
                     : GenerateInstructions(instruction, context, definition, locals, writeLine);
+                if (AnalysisProfiler.Active) AnalysisProfiler.HereAs("emit " + instruction.OpCode);
                 instructionMap.Add(instruction, generated);
 
                 if (!blockEntryMap.ContainsKey(block) && generated.Count > 0)
@@ -1136,7 +1137,10 @@ public static class IlGenerator
                 break;
         }
 
-        return instructions.ToList().GetRange(startIndex, instructions.Count - startIndex); // Return added IL
+        // Return added IL ((BDSP 2026-12-02) only those: copying the whole body per instruction was quadratic in its size)
+        var added = new List<CilInstruction>(instructions.Count - startIndex);
+        for (var i = startIndex; i < instructions.Count; i++) added.Add(instructions[i]);
+        return added;
     }
     
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;

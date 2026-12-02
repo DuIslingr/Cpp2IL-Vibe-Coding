@@ -47,6 +47,10 @@ public sealed class AnalysisProfiler
     /// <summary>A mark inside a pass (attributed to the caller's line), on the profiler of the method this thread analyses.</summary>
     public static void Here([CallerLineNumber] int lineNumber = 0, [CallerFilePath] string file = "") => _current?.Mark(lineNumber, file);
 
+    /// <summary>A mark under a key of the caller's choosing (e.g. per opcode), on the current profiler.</summary>
+    public static void HereAs(string key) => _current?.Mark(0, key);
+    public static bool Active => _current != null && !_current._budgetOnly;
+
     public static AnalysisProfiler? Start(MethodAnalysisContext method, string? label = null)
     {
         if (ThresholdMs < 0) return MethodBudget.Active ? new AnalysisProfiler(method) { _budgetOnly = true } : null;
@@ -61,7 +65,7 @@ public sealed class AnalysisProfiler
 
     public void Mark([CallerLineNumber] int lineNumber = 0, [CallerFilePath] string file = "")
     {
-        var line = System.IO.Path.GetFileNameWithoutExtension(file) + ":" + lineNumber;
+        var line = lineNumber == 0 ? file : System.IO.Path.GetFileNameWithoutExtension(file) + ":" + lineNumber;
         MethodBudget.ThrowIfExceeded();
         if (_budgetOnly) return;
         var now = Stopwatch.GetTimestamp();

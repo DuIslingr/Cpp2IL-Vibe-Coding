@@ -108,7 +108,8 @@ public class ISILControlFlowGraph
 
         // Get blocks reachable from entry
         var reachable = new List<Block>();
-        var visited = new List<Block> { EntryBlock };
+        // (BDSP 2026-12-02) a set (the list's Contains/Remove made this quadratic in the block count; same answers)
+        var visited = new HashSet<Block>(ReferenceEqualityComparer.Instance) { EntryBlock };
         reachable.Add(EntryBlock);
 
         var total = 0;
@@ -130,6 +131,7 @@ public class ISILControlFlowGraph
         var unreachable = Blocks.Where(block => !visited.Remove(block)).ToList();
 
         // Remove those
+        var detached = new List<Block>();
         foreach (var block in unreachable)
         {
             // Don't remove entry or exit
@@ -146,8 +148,9 @@ public class ISILControlFlowGraph
 
             block.Successors.Clear();
             block.Predecessors.Clear();
-            Blocks.Remove(block);
+            detached.Add(block);
         }
+        RemoveFirstOccurrences(Blocks, detached);
     }
 
     public void RemoveNops()
@@ -255,8 +258,23 @@ public class ISILControlFlowGraph
             }
         }
 
-        foreach (var block in toRemove)
-            Blocks.Remove(block);
+        RemoveFirstOccurrences(Blocks, toRemove);
+    }
+
+    // (BDSP 2026-12-02) what `foreach (b in toRemove) list.Remove(b)` does - each removes the first remaining occurrence -
+    // in one pass instead of one scan per removal (quadratic when thousands of blocks empty at once)
+    internal static void RemoveFirstOccurrences(List<Block> list, List<Block> toRemove)
+    {
+        if (toRemove.Count == 0) return;
+        if (toRemove.Count == 1) { list.Remove(toRemove[0]); return; }
+        var left = new Dictionary<Block, int>(ReferenceEqualityComparer.Instance);
+        foreach (var block in toRemove) left[block] = left.GetValueOrDefault(block) + 1;
+        list.RemoveAll(block =>
+        {
+            if (!left.TryGetValue(block, out var count) || count == 0) return false;
+            left[block] = count - 1;
+            return true;
+        });
     }
 
     private bool HasJumpOperandTo(Block block) =>
@@ -331,8 +349,7 @@ public class ISILControlFlowGraph
         }
 
         // Remove all merged blocks
-        foreach (var removed in toRemove)
-            Blocks.Remove(removed);
+        RemoveFirstOccurrences(Blocks, toRemove);
 
         foreach (var block in Blocks)
             block.CalculateBlockType();

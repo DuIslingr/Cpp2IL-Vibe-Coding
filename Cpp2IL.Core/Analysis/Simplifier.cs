@@ -33,18 +33,19 @@ public static class Simplifier
 
         public void Process()
         {
-            PopulateSourceCache();
+            PopulateSourceCache(); AnalysisProfiler.Here();
 
-            InlineLocals();
+            InlineLocals(); AnalysisProfiler.Here();
 
             // Repeat until no change
-            while (InlineConstantsSinglePass()) ;
+            while (InlineConstantsSinglePass()) AnalysisProfiler.Here();
+            AnalysisProfiler.Here();
 
             // More locals can now be inlined
-            InlineLocals();
+            InlineLocals(); AnalysisProfiler.Here();
 
-            _graph.RemoveNops();
-            _graph.RemoveEmptyBlocks();
+            _graph.RemoveNops(); AnalysisProfiler.Here();
+            _graph.RemoveEmptyBlocks(); AnalysisProfiler.Here();
         }
 
         private void PopulateSourceCache()
