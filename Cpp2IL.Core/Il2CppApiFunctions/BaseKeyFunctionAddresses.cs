@@ -67,6 +67,10 @@ public abstract class BaseKeyFunctionAddresses
     // name itself: CoreCLR's Type.GetType(string) searches the calling assembly on its own.
     public ulong il2cpp_codegen_type_append_assembly_name;
 
+    // (gap-calls r3) il2cpp_codegen_md_array_new? = GenArrayNew(Il2CppClass* arrayClass, il2cpp_array_size_t* lengths) -> Array*:
+    // `new T[a, b]` (BDSP 0x2AFB10: mov x2, xzr; b Array::NewFull(klass, lengths, lowerBounds = NULL)). MultiDimensionalArrayRecovery.
+    public ulong il2cpp_codegen_md_array_new;
+
     public IEnumerable<KeyValuePair<string, ulong>> Pairs => resolvedAddressMap;
 
     protected ApplicationAnalysisContext _appContext = null!; //Always initialized before used
@@ -454,6 +458,7 @@ public abstract class BaseKeyFunctionAddresses
         AddResolved(il2cpp_codegen_marshal_string);
         AddResolved(il2cpp_codegen_marshal_free);
         AddResolved(il2cpp_codegen_type_append_assembly_name);
+        AddResolved(il2cpp_codegen_md_array_new);
 
         void AddResolved(ulong address, [CallerArgumentExpression(nameof(address))] string name = "")
         {

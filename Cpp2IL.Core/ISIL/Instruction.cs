@@ -161,6 +161,18 @@ public class Instruction : IOperand
         ResetSources();
     }
 
+    // (gap-calls r3) an independent copy (own operand list and argument snapshots, every native fact kept) under a new index
+    public Instruction CloneWithIndex(int index)
+    {
+        var copy = (Instruction)MemberwiseClone();
+        copy.Index = index;
+        copy._operands = new List<IOperand>(_operands);
+        copy._arm64IndirectArgumentSnapshot = (IOperand[]?)_arm64IndirectArgumentSnapshot?.Clone();
+        copy._arm64DirectArgumentSnapshot = (IOperand[]?)_arm64DirectArgumentSnapshot?.Clone();
+        copy.ResetSources();
+        return copy;
+    }
+
     [MemberNotNull(nameof(_operands))]
     public void SetOperands(params List<IOperand> operands)
     {

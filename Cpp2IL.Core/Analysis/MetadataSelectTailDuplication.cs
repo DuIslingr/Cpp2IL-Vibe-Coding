@@ -1,0 +1,206 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (gap-calls r3) `switch (cmd) { case A: return new D(M_A); case B: return new D(M_B); ... }`: clang sinks the common
+// `new D(this, method)` into ONE returning tail and leaves each case only `adrp x21, slot; ldr x21, [x21, #lo]` - the GOT
+// slot of its MethodInfo variable - so the tail reads [x21] through a phi of ~200 different metadata usages, which no
+// resolver can name (BTL_CLIENT.dispatchServerCmdProc, MainModule.setup_comm_*: "Unmanaged memory load: [slot]").
+// Before SSA, that tail - a chain of blocks ending in a return, entered only at its head - is copied into each predecessor
+// edge when a register it reads before writing is, on EVERY incoming path, last written by a load of a GOT slot holding a
+// MethodInfo metadata usage, and those slots differ. Each copy then sees one exact usage. A copy of straight-line code that
+// returns changes no behaviour; nothing else is touched.
+public static class MetadataSelectTailDuplication
+{
+    private const int MaxTailInstructions = 48;
+    private const int MaxPredecessors = 512;
+
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary is not LibCpp2IL.NintendoSwitch.NsoFile) return 0;
+        var count = 0;
+        foreach (var head in graph.Blocks.ToArray())
+            if (Duplicate(method, graph, head)) count++;
+        return count;
+    }
+
+    private static bool Duplicate(MethodAnalysisContext method, ISILControlFlowGraph graph, Block head)
+    {
+        if (head == graph.EntryBlock || head == graph.ExitBlock || head.Predecessors.Count is < 2 or > MaxPredecessors
+            || head.Predecessors.Distinct().Count() != head.Predecessors.Count || head.Predecessors.Contains(head)) return false;
+        // the tail: head, then single-entry single-exit blocks, up to a return or to the block where paths meet again
+        // (MainModule.setup_comm_single builds the delegate, then goes on with the rest of the method)
+        var chain = new List<Block> { head };
+        var total = head.Instructions.Count;
+        for (var current = head; ;)
+        {
+            if (current.Instructions.LastOrDefault()?.OpCode is OpCode.ConditionalJump or OpCode.IndirectJump) return false;
+            if (current.Instructions.LastOrDefault()?.OpCode == OpCode.Return && current.Successors is [var exit] && exit == graph.ExitBlock) break;
+            if (current.Successors is not [var next] || next == graph.ExitBlock || chain.Contains(next) || next == head) return false;
+            if (next.Predecessors is not [var only] || only != current) break;   // a merge: the copies jump there
+            // a branching block is not copied: the copies jump to it, and it becomes the merge
+            if (next.Instructions.LastOrDefault()?.OpCode is OpCode.ConditionalJump or OpCode.IndirectJump) break;
+            chain.Add(next);
+            total += next.Instructions.Count;
+            if (total > MaxTailInstructions) return false;
+            current = next;
+        }
+        if (total > MaxTailInstructions || chain.SelectMany(b => b.Instructions).Any(i => i.OpCode is OpCode.IndirectJump or OpCode.Phi)) return false;
+        // registers the tail reads before it writes them
+        var written = new HashSet<string>();
+        var readFirst = new HashSet<string>();
+        foreach (var instruction in chain.SelectMany(b => b.Instructions))
+        {
+            foreach (var name in Reads(instruction)) if (!written.Contains(name)) readFirst.Add(name);
+            if (instruction.Destination is Register destination) written.Add(destination.Name);
+        }
+        // one of them selected per edge: a MethodInfo GOT slot load, different slots
+        var selector = readFirst.FirstOrDefault(name =>
+        {
+            var slots = new HashSet<ulong>();
+            foreach (var predecessor in head.Predecessors)
+            {
+                if (LastWrite(graph, predecessor, name) is not { } slot || !IsMethodUsageSlot(method, slot)) return false;
+                slots.Add(slot);
+            }
+            return slots.Count >= 2;
+        });
+        if (selector == null) return false;
+        // every predecessor reaches the head by a plain jump, a conditional jump or falling through
+        foreach (var predecessor in head.Predecessors)
+            if (predecessor.Instructions.LastOrDefault() is { OpCode: OpCode.IndirectJump or OpCode.Return })
+                return false;
+
+        var nextId = graph.Blocks.Max(b => b.ID) + 1;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var predecessor in head.Predecessors.ToArray())
+        {
+            var copies = chain.Select(original => new Block
+            {
+                ID = nextId++,
+                Instructions = original.Instructions.Select(i => i.CloneWithIndex(nextIndex++)).ToList(),
+            }).ToList();
+            for (var n = 0; n + 1 < copies.Count; n++)
+            {
+                copies[n].Successors = [copies[n + 1]];
+                copies[n + 1].Predecessors = [copies[n]];
+                RetargetJumps(copies[n], chain[n + 1], copies[n + 1]);
+            }
+            // the copy's end: the same return, or a jump to the same merge block
+            var end = chain[^1];
+            copies[^1].Successors = end.Successors.ToList();
+            foreach (var successor in end.Successors) successor.Predecessors.Add(copies[^1]);
+            if (end.Instructions.LastOrDefault()?.OpCode is not (OpCode.Return or OpCode.Jump))
+                AddJump(copies[^1], end.Successors[0], ref nextId, ref nextIndex, copies);
+            copies[0].Predecessors = [predecessor];
+            // the edge predecessor -> head now enters the copy
+            var last = predecessor.Instructions.LastOrDefault();
+            if (last is { OpCode: OpCode.Jump or OpCode.ConditionalJump } && last.Operands.Count > 0 && last.Operands[0] == head)
+                last.SetOperand(0, copies[0]);
+            else
+            {
+                // falling through (or a call ending the block): an explicit jump to the copy
+                for (var s = 0; s < predecessor.Successors.Count; s++)
+                    if (predecessor.Successors[s] == head) predecessor.Successors[s] = copies[0];
+                var trampoline = AddJump(predecessor, copies[0], ref nextId, ref nextIndex, copies);
+                if (trampoline != null) copies[0].Predecessors = [trampoline];
+            }
+            for (var s = 0; s < predecessor.Successors.Count; s++)
+                if (predecessor.Successors[s] == head) predecessor.Successors[s] = copies[0];
+            graph.Blocks.AddRange(copies);
+            foreach (var copy in copies) copy.CalculateBlockType();
+            predecessor.CalculateBlockType();
+        }
+        // the original tail is unreachable now
+        foreach (var original in chain)
+        {
+            graph.Blocks.Remove(original);
+            foreach (var successor in original.Successors) successor.Predecessors.Remove(original);
+        }
+        return true;
+    }
+
+    // an explicit jump from `block` to `target` (which `block` already lists as its successor, or replaces): appended, or - when
+    // the block ends with a call, which must stay last for call resolution - in a new block of its own (returned)
+    private static Block? AddJump(Block block, Block target, ref int nextId, ref int nextIndex, List<Block> added)
+    {
+        var last = block.Instructions.LastOrDefault();
+        var jump = new Instruction(nextIndex++, OpCode.Jump, target) { NativeAddress = last?.NativeAddress ?? 0 };
+        if (last is not { IsCall: true })
+        {
+            block.Instructions.Add(jump);
+            return null;
+        }
+        var trampoline = new Block { ID = nextId++, Instructions = [jump], Predecessors = [block], Successors = [target] };
+        for (var s = 0; s < block.Successors.Count; s++)
+            if (block.Successors[s] == target) block.Successors[s] = trampoline;
+        for (var p = 0; p < target.Predecessors.Count; p++)
+            if (target.Predecessors[p] == block) target.Predecessors[p] = trampoline;
+        added.Add(trampoline);
+        trampoline.CalculateBlockType();
+        return trampoline;
+    }
+
+    private static void RetargetJumps(Block block, Block from, Block to)
+    {
+        foreach (var instruction in block.Instructions)
+            if (instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump && instruction.Operands.Count > 0 && instruction.Operands[0] == from)
+                instruction.SetOperand(0, to);
+    }
+
+    private static IEnumerable<string> Reads(Instruction instruction)
+    {
+        var first = instruction.Destination != null ? 1 : 0;
+        for (var k = first; k < instruction.Operands.Count; k++)
+            foreach (var name in Registers(instruction.Operands[k])) yield return name;
+        // a destination that is memory reads its address registers
+        if (first == 1 && instruction.Operands[0] is MemoryOperand target)
+            foreach (var name in Registers(target)) yield return name;
+    }
+
+    private static IEnumerable<string> Registers(IOperand operand)
+    {
+        switch (operand)
+        {
+            case Register register: yield return register.Name; break;
+            case MemoryOperand memory:
+                if (memory.Base is Register b) yield return b.Name;
+                if (memory.Index is Register x) yield return x.Name;
+                break;
+        }
+    }
+
+    // the GOT slot address of the last write of `name` reaching the end of `block` (back through single-predecessor blocks), when
+    // that write is `Move name, [slot]`
+    private static ulong? LastWrite(ISILControlFlowGraph graph, Block block, string name)
+    {
+        for (var depth = 0; depth < 1024 && block != graph.EntryBlock; depth++)   // (a jump-table compare chain is one block per case)
+        {
+            for (var k = block.Instructions.Count - 1; k >= 0; k--)
+            {
+                var instruction = block.Instructions[k];
+                if (instruction.IsCall && name is not ("X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28"))
+                    return null;   // a call may clobber a caller-saved register
+                if (instruction.Destination is not Register destination || destination.Name != name) continue;
+                return instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: null, Index: null, Scale: 0 } slot] }
+                    ? unchecked((ulong)slot.Addend) : null;
+            }
+            if (block.Predecessors is not [var single]) return null;
+            block = single;
+        }
+        return null;
+    }
+
+    private static bool IsMethodUsageSlot(MethodAnalysisContext method, ulong slot)
+    {
+        var binary = method.AppContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(slot, out _)) return false;
+        var pointer = binary.ReadPointerAtVirtualAddress(slot);
+        return pointer != 0 && method.AppContext.LibCpp2IlContext.GetMethodGlobalByAddress(pointer)?.Type is MetadataUsageType.MethodDef or MetadataUsageType.MethodRef;
+    }
+}

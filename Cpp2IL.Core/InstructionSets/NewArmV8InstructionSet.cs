@@ -748,7 +748,16 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 // (BDSP fork) a C library import (CPP2IL_NATIVE_IMPORTS): the managed call its source made, with that method's own
                 // return / argument registers (a double comes back in V0, not X0); fmod / fmodf as a float Modulo. No
                 // NativeDirectCallTarget: the managed method is not at that address.
-                if (import.Managed is { } managed)
+                if (import is { SplitFraction: true, Managed: { } truncate })
+                {
+                    // (gap-calls r3) modf(V0, X0): whole = Math.Truncate(V0); [X0] = whole; V0 = V0 - whole
+                    var whole = new Register(null, "IMPORT_RESULT");
+                    var value = CallingConventions.ResolveForManaged(truncate).ToList()[0];
+                    Add(address, OpCode.Call, truncate, whole).AddOperands([value]);
+                    Add(address, OpCode.Move, new MemoryOperand(new Register(null, "X0")), whole).NativeWriteSize = 8;
+                    Add(address, OpCode.Subtract, CallingConventions.ReturnRegister(truncate), value, whole).NativeFloatingPointSize = 8;
+                }
+                else if (import.Managed is { } managed)
                 {
                     var types = context.AppContext.SystemTypes;
                     var arguments = CallingConventions.ResolveForManaged(managed).ToList();
@@ -787,6 +796,14 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     ? Add(address, OpCode.CallVoid, pinvoke)
                     : Add(address, OpCode.Call, pinvoke, CallingConventions.ReturnRegister(pinvoke));
                 call.AddOperands(CallingConventions.ResolveForManaged(pinvoke));
+            }
+            else if (Cpp2IL.Core.Analysis.NativeInlineCopyRecovery.For(context.AppContext, target) is { } original)
+            {
+                // (gap-calls r3) an out-of-line `_inline` copy of a managed method (same code): a call of that method
+                var call = original.IsVoid
+                    ? Add(address, OpCode.CallVoid, original)
+                    : Add(address, OpCode.Call, original, CallingConventions.ReturnRegister(original));
+                call.AddOperands(CallingConventions.ResolveForManaged(original));
             }
             else
             {
