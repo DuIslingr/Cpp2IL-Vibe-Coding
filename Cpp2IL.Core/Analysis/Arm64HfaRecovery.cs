@@ -468,10 +468,18 @@ public static class Arm64HfaRecovery
     private static bool Leaves(TypeAnalysisContext type, long baseOffset, List<(FieldAnalysisContext, long, int, TypeAnalysisContext)> list, int depth, bool nested)
     {
         if (depth > 4) return false;
-        foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
+        // (gap-calls r6) a closed generic struct: its proven per-instantiation layout (the definition's offsets are all zero)
+        IEnumerable<(FieldAnalysisContext Field, long Offset)> fields;
+        if (type is GenericInstanceTypeAnalysisContext)
+        {
+            if (Cpp2IL.Core.Utils.ClosedGenericValueLayout.Fields(type, 8) is not { } closed) return false;
+            fields = closed.Select(f => (f.Field, f.Offset));
+        }
+        else fields = type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).Select(f => (f, (long)f.Offset));
+        foreach (var (field, fieldOffset) in fields)
         {
             var fieldType = field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType! : field.FieldType;
-            var offset = baseOffset + field.Offset;
+            var offset = baseOffset + fieldOffset;
             int size;
             if (!fieldType.IsValueType) size = 8;
             else if (fieldType.FullName is "System.Boolean" or "System.Byte" or "System.SByte") size = 1;

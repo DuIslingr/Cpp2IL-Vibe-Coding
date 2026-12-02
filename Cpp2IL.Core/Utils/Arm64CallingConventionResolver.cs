@@ -137,6 +137,10 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
     // A struct passed in two X registers: not an HFA, a known non-generic size of 9..16 bytes; 0 otherwise.
     public static long PairSize(TypeAnalysisContext type)
     {
+        // (gap-calls r6) a closed generic struct with a proven layout and a non-floating leaf (so no HFA) is laid out the same
+        // way (ScriptPlayable<AkEventPlayableBehavior> { PlayableHandle }: X0:X1, the MethodInfo of its shared code in X2)
+        if (type is GenericInstanceTypeAnalysisContext && type.IsValueType && !type.IsEnumType && !type.HasAnyGenericParameters())
+            return ClosedGenericValueLayout.TryGet(type, PtrSize) is { Size: >= 9 and <= 16 } closed ? closed.Size : 0;
         if (!type.IsValueType || type.IsEnumType || IsFloatingPoint(type) || TypeSizes.IsScalarValueType(type)
             || type is GenericInstanceTypeAnalysisContext || type.HasAnyGenericParameters() || Arm64HfaLayout.Fields(type) != null) return 0;
         var size = TypeSizes.UnboxedSize(type, PtrSize);
