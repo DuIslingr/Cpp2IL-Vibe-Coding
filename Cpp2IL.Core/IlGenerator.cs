@@ -75,8 +75,11 @@ public static class IlGenerator
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         try { GenerateIlCore(context, definition); }
-        finally { _homes = null; }   // never keep a (possibly huge) graph alive past its method
+        finally { _homes = null; _deferredConstructors = null; }   // never keep a (possibly huge) graph alive past its method
     }
+
+    // (gap-calls r7) constructor calls that are their allocation's newobj (and that allocation itself, mapped to itself)
+    [System.ThreadStatic] private static Dictionary<Instruction, Instruction>? _deferredConstructors;
 
     private static void GenerateIlCore(MethodAnalysisContext context, MethodDefinition definition)
     {
@@ -197,6 +200,24 @@ public static class IlGenerator
                 || Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(ctor,allocatedType)==null) continue;
             if(!absorbedConstructors.Add(call))
                 throw new DecompilerException("ambiguous constructor allocation binding");
+        }
+        // (gap-calls r7) one allocation, its constructor call duplicated onto several exclusive paths (a shared native tail the
+        // analysis split per predecessor: `new Action(this, cond ? A : B)` with the csel of two method pointers became two
+        // Action..ctor calls). Nothing reads the object before its constructor on any path, so each call site is the allocation:
+        // `newobj` there with that call's own arguments, nothing at the native allocation. Unproven shapes stay refused.
+        _deferredConstructors=new Dictionary<Instruction,Instruction>();
+        foreach(var allocation in context.ControlFlowGraph.Instructions.Where(i=>i.OpCode==OpCode.Newobj))
+        {
+            if(allocation.Operands is not [LocalVariable allocatedLocal,TypeAnalysisContext allocatedType]
+                || FindConstructorCall(context,allocation)!=null) continue;
+            var (calls,viaAlias,usedBefore)=FindConstructorCalls(context,allocation);
+            if(calls.Count<2 || viaAlias || usedBefore
+                || calls.Any(c=>c.OpCode!=OpCode.CallVoid || absorbedConstructors.Contains(c) || _deferredConstructors.ContainsKey(c)
+                    || c.Operands is not [MethodAnalysisContext ctor,..] || !ReferenceEquals(c.Operands[1],allocatedLocal)
+                    || Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(ctor,allocatedType)==null))
+                continue;
+            foreach(var call in calls)_deferredConstructors[call]=allocation;
+            _deferredConstructors[allocation]=allocation;
         }
 
         // (BDSP 2026-11-30) native try regions: each try's blocks contiguous (span entry first), handlers after everything
@@ -649,6 +670,12 @@ public static class IlGenerator
                 break;
 
             case OpCode.Newobj:
+                // (gap-calls r7) allocated at each of its constructor calls instead
+                if (_deferredConstructors?.TryGetValue(instruction, out var self) == true && ReferenceEquals(self, instruction))
+                {
+                    instructions.Add(CilOpCodes.Nop);
+                    break;
+                }
                 // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
                 // If we can't, refuse (below).
                 if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext inlinedBase, _, ..] }
@@ -821,6 +848,21 @@ public static class IlGenerator
 
             case OpCode.Call:
             case OpCode.CallVoid:
+                if (_deferredConstructors?.TryGetValue(instruction, out var deferredAllocation) == true
+                    && !ReferenceEquals(deferredAllocation, instruction)
+                    && deferredAllocation.Operands is [_, TypeAnalysisContext deferredType]
+                    && instruction.Operands[0] is MethodAnalysisContext deferredCtor
+                    && Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(deferredCtor, deferredType) is { } deferredBound)
+                {
+                    var deferredArgs = instruction.Operands.Skip(2).Take(deferredBound.Parameters.Count).ToList();
+                    if (deferredArgs.Count != deferredBound.Parameters.Count)
+                        throw new DecompilerException("Deferred constructor call lacks arguments");
+                    for (var i = 0; i < deferredArgs.Count; i++)
+                        LoadOperand(deferredArgs[i], method, locals, writeLine, deferredBound.Parameters[i].ParameterType);
+                    instructions.Add(CilOpCodes.Newobj, deferredBound.ToMethodDescriptor());
+                    StoreToOperand(instruction.Operands[1], method, locals, writeLine);
+                    break;
+                }
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     if (instruction.Operands[0] is Immediate targetAddress)
@@ -1288,6 +1330,22 @@ public static class IlGenerator
     // Try find the follow up CallVoid for a constructor, after a Newobj.
     internal static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction newobj)
     {
+        var (matches,viaAlias,_)=FindConstructorCalls(context,newobj);
+        if(matches.Count!=1)return null;
+        // (gap-calls r7) a constructor reached only through a copy of the allocation (`x20 = new A; ... Base..ctor(x20, ..)`, the
+        // copy made where two switch cases share the native constructor tail) serves the inlined-constructor form only: there the
+        // call stays where it is; a fused newobj would load its arguments at the allocation instead
+        if(viaAlias && (newobj.Operands is not [_,TypeAnalysisContext allocated]
+            || matches[0].Operands is not [MethodAnalysisContext constructor,..]
+            || Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(constructor,allocated)!=null))
+            return null;
+        return matches[0];
+    }
+
+    // every constructor call that takes this allocation (or a copy of it made on the way) as its receiver, on any path from the
+    // allocation; whether one went through a copy; whether the allocation is used otherwise before its constructor
+    internal static (List<Instruction> Matches,bool ViaAlias,bool UsedBefore) FindConstructorCalls(MethodAnalysisContext context, Instruction newobj)
+    {
         var newObject = newobj.Operands[0];
 
         // A flattened BFS list interleaves mutually exclusive branches, and
@@ -1300,28 +1358,45 @@ public static class IlGenerator
         else if(_homes is var (homesGraph2,homes2) && ReferenceEquals(homesGraph2,graph) && !homes2.ContainsKey(newobj))
             origin=null;
         else origin=graph.Blocks.SingleOrDefault(b=>b.Instructions.Contains(newobj));
-        if(origin==null)return null;
-        var pending=new Queue<(Block Block,int Start)>();
-        var visited=new HashSet<(Block,int)>();
-        var matches=new HashSet<Instruction>();
-        pending.Enqueue((origin,origin.Instructions.IndexOf(newobj)+1));
+        var matches=new List<Instruction>();
+        if(origin==null)return (matches,false,false);
+        var pending=new Queue<(Block Block,int Start,IOperand[] Aliases)>();
+        var visited=new HashSet<(Block,int,string)>();
+        var viaAlias=false;var usedBefore=false;
+        static bool Mentions(IOperand operand,IOperand[] names)=>names.Any(n=>ReferenceEquals(operand,n))
+            || operand is MemoryOperand {Base:{ } memoryBase} && names.Any(n=>ReferenceEquals(memoryBase,n))
+            || operand is AddressOf {Target:{ } addressed} && names.Any(n=>ReferenceEquals(addressed,n));
+        pending.Enqueue((origin,origin.Instructions.IndexOf(newobj)+1,[newObject]));
         while(pending.Count>0)
         {
-            var (block,start)=pending.Dequeue();
-            if(!visited.Add((block,start)))continue;
+            var (block,start,aliases)=pending.Dequeue();
+            if(!visited.Add((block,start,string.Join(",",aliases.Select(a=>a.GetHashCode())))))continue;
             var stopped=false;
             for(var i=start;i<block.Instructions.Count;i++)
             {
                 var candidate=block.Instructions[i];
+                if(candidate is {OpCode:OpCode.Call or OpCode.CallVoid,Operands:[MethodAnalysisContext {Name:".ctor"},..]}
+                    && ConstructorReceiverIndex(candidate) is var receiver && candidate.Operands.Count>receiver
+                    && aliases.Any(a=>ReferenceEquals(candidate.Operands[receiver],a)))
+                {
+                    if(!matches.Contains(candidate))matches.Add(candidate);
+                    viaAlias|=!ReferenceEquals(candidate.Operands[receiver],newObject);
+                    stopped=true;break;
+                }
                 if(ReferenceEquals(candidate.Destination,newObject)){stopped=true;break;}
-                if(candidate is not {OpCode:OpCode.Call or OpCode.CallVoid,Operands:[MethodAnalysisContext {Name:".ctor"},..]})continue;
-                var receiver=ConstructorReceiverIndex(candidate);
-                if(candidate.Operands.Count<=receiver || !ReferenceEquals(candidate.Operands[receiver],newObject))continue;
-                matches.Add(candidate);stopped=true;break;
+                if(candidate is {OpCode:OpCode.Move,Operands:[LocalVariable copy,var copied]} && aliases.Any(a=>ReferenceEquals(copied,a)))
+                {
+                    if(!aliases.Any(a=>ReferenceEquals(a,copy)))aliases=[..aliases,copy];
+                    continue;
+                }
+                if(candidate.Destination is { } written && aliases.Any(a=>ReferenceEquals(a,written)))
+                    aliases=aliases.Where(a=>!ReferenceEquals(a,written)).ToArray();
+                for(var k=candidate.Destination!=null?1:0;k<candidate.Operands.Count;k++)
+                    if(Mentions(candidate.Operands[k],aliases)){usedBefore=true;break;}
             }
-            if(!stopped)foreach(var successor in block.Successors)pending.Enqueue((successor,0));
+            if(!stopped)foreach(var successor in block.Successors)pending.Enqueue((successor,0,aliases));
         }
-        return matches.Count==1?matches.Single():null;
+        return (matches,viaAlias,usedBefore);
     }
 
     internal static CilOpCode? EnumArithmeticConversion(IOperand operand, TypeAnalysisContext? expected)
