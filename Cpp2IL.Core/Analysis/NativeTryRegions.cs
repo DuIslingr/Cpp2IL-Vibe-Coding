@@ -251,6 +251,9 @@ public static class NativeTryRegions
             for (var k = 0; k < 6 && Ins(cursor) is { } n; k++, cursor += 4)
             {
                 if (n is { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register }) continue;
+                // (2026-12-02) a pad that only branches to such a pad (the __cxa_throw of a typed catch's rethrow)
+                if (n is { Mnemonic: Arm64Mnemonic.B, MnemonicConditionCode: Arm64ConditionCode.NONE or Arm64ConditionCode.AL } hop
+                    && at.ContainsKey(hop.BranchTarget) && hop.BranchTarget > cursor) { cursor = hop.BranchTarget - 4; continue; }
                 if (n is { Mnemonic: Arm64Mnemonic.BL } c && c.BranchTarget == end) continue;
                 return n is { Mnemonic: Arm64Mnemonic.BL } r && r.BranchTarget == resume;
             }
