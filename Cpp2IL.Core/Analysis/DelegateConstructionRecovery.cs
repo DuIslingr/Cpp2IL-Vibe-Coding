@@ -84,7 +84,8 @@ public static class DelegateConstructionRecovery
             count++;
         }
         if (count > 0) DeadCodeEliminator.Run(method);
-        if (virtualSlots > 0) VirtualDelegateRecovery.Run(method);
+        // (the fused delegate leaves the receiver's class read without a use)
+        if (virtualSlots > 0 && VirtualDelegateRecovery.Run(method) > 0) DeadCodeEliminator.Run(method);
         return count;
     }
 
