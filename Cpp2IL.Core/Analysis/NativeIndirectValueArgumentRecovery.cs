@@ -16,7 +16,8 @@ public static class NativeIndirectValueArgumentRecovery
     {
         if (method.ControlFlowGraph is not { } graph
             || !graph.Instructions.Any(i => i.IsCall && i.Operands[0] is MethodAnalysisContext
-                && i.Operands.Any(o => o is AddressOf { Target: LocalVariable { Type: not null } }))
+                && i.Operands.Any(o => o is AddressOf { Target: LocalVariable { Type: not null } }
+                    || o is LocalVariable { Type: { IsValueType: true } } p && method.ParameterLocals.Contains(p)))
             || !CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext)) return 0;
         return graph.Instructions.Sum(call => Rewrite(method, call, true));
     }
@@ -34,6 +35,18 @@ public static class NativeIndirectValueArgumentRecovery
         var changed = 0;
         for (var ordinal = 0; ordinal < target.Parameters.Count; ordinal++)
         {
+            // (BDSP fork) the reverse: this method's own by-value struct parameter (> 16 bytes, so its native register is the
+            // address of the caller's copy) handed on to a `ref`/`in` parameter of that type passes that address: ldarga
+            // (BattleViewSystem.PlaySequenceWaza: GetWazaSequencePath(ref param, ..) received the value)
+            if (call.Operands[first + ordinal] is LocalVariable { Type: { } passedType } parameterLocal
+                && method.ParameterLocals.Contains(parameterLocal) && !parameterLocal.IsThis && !parameterLocal.IsMethodInfo
+                && target.Parameters[ordinal].ParameterType is ByRefTypeAnalysisContext { ElementType: var referent }
+                && TrivialConstructorRecovery.SameType(passedType, referent) && IsIndirectAggregate(passedType))
+            {
+                call.SetOperand(first + ordinal, new AddressOf(parameterLocal));
+                changed++;
+                continue;
+            }
             if (call.Operands[first + ordinal] is not AddressOf { Target: LocalVariable local }
                 || local.Type is not { } type || !method.Locals.Contains(local)
                 || local.IsThis || local.IsMethodInfo || local.IsReturnBuffer
