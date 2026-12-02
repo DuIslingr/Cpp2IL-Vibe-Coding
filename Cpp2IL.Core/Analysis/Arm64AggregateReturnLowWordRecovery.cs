@@ -109,9 +109,59 @@ public static class Arm64AggregateReturnLowWordRecovery
                 || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
                 || !ProveReturnAliases(method, target, aliases) || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
                 || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) continue;
-            var uses = graph.Instructions.Where(i => !ReferenceEquals(i, not) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, result))).ToList();
-            var widths = uses.Select(u => u is { OpCode: OpCode.And, Operands: [_, LocalVariable masked, Immediate { Value: 0xFF or 0xFFFF } mask] }
-                && ReferenceEquals(masked, result) ? (mask.Value == 0xFF ? 1 : 2) : 0).Distinct().ToList();
+            // every use masks it (directly, or through a 32-bit conversion; the mask an immediate or a local holding one)
+            long? MaskValue(IOperand operand)
+            {
+                for (var depth = 0; depth < 4; depth++)
+                {
+                    if (operand is Immediate immediate) return immediate.Value;
+                    if (operand is not LocalVariable holder || !definitions.TryGetValue(holder, out var def) || def == null) return null;
+                    operand = def switch
+                    {
+                        { OpCode: OpCode.Move, Operands: [_, var source] } => source,
+                        { OpCode: OpCode.NumericConvert, Operands: [_, _, _, var source] } => source,
+                        _ => null!,
+                    };
+                    if (operand == null) return null;
+                }
+                return null;
+            }
+            List<Instruction> UsesOf(LocalVariable local) => graph.Instructions
+                .Where(i => !ReferenceEquals(i, not) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, local))).ToList();
+            int WidthOf(Instruction use, LocalVariable value, int depth)
+            {
+                if (use is { OpCode: OpCode.And, Operands: [_, var a, var b] })
+                {
+                    var other = a is LocalVariable la && ReferenceEquals(la, value) ? b : b is LocalVariable lb && ReferenceEquals(lb, value) ? a : null;
+                    return other != null && MaskValue(other) is { } mask ? mask switch { 0xFF => 1, 0xFFFF => 2, _ => 0 } : 0;
+                }
+                if (depth < 3 && use is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable copy, LocalVariable copied] }
+                    && ReferenceEquals(copied, value) && definitions.TryGetValue(copy, out var copyDef) && copyDef != null)
+                {
+                    var next = UsesOf(copy).Select(u => WidthOf(u, copy, depth + 1)).Distinct().ToList();
+                    return next is [var single] ? single : 0;
+                }
+                // `0 | x` (a bitfield insert into a cleared register) is x
+                if (depth < 3 && use is { OpCode: OpCode.Or, Operands: [LocalVariable merged, var p, var q] }
+                    && (p is Immediate { Value: 0 } && q is LocalVariable lq && ReferenceEquals(lq, value)
+                        || q is Immediate { Value: 0 } && p is LocalVariable lp && ReferenceEquals(lp, value))
+                    && definitions.TryGetValue(merged, out var mergedDef) && mergedDef != null)
+                {
+                    var next = UsesOf(merged).Select(u => WidthOf(u, merged, depth + 1)).Distinct().ToList();
+                    return next is [var single] ? single : 0;
+                }
+                if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LOWWORD") == method.UnderlyingPointer.ToString("X"))
+                    System.Console.Error.WriteLine($"  use {use}");
+                if (depth < 3 && use is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable { Type.FullName: "System.UInt32" or "System.Int32" } converted, _, _, LocalVariable convertedFrom] }
+                    && ReferenceEquals(convertedFrom, value))
+                {
+                    var next = UsesOf(converted).Select(u => WidthOf(u, converted, depth + 1)).Distinct().ToList();
+                    return next is [var single] ? single : 0;
+                }
+                return 0;
+            }
+            var uses = UsesOf(result);
+            var widths = uses.Select(u => WidthOf(u, result, 0)).Distinct().ToList();
             if (uses.Count == 0 || widths is not [var width and > 0]) continue;
             if (NestedFieldAccess.Find(type, root, 0, width, method) is not { Parent: null } narrow
                 || narrow.Field.IsStatic || narrow.Field.Offset != 0 || narrow.Field.BackingData == null
