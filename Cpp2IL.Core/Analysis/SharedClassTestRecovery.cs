@@ -25,12 +25,16 @@ public static class SharedClassTestRecovery
         if (method.ControlFlowGraph is not { } graph) return 0;
         var changes = 0;
         var automaticLoads = new HashSet<Instruction>();
+        // (BDSP 2026-12-02) which blocks hold each instruction, built once and again after a rewrite: every conditional
+        // block's resolver searched all blocks for its jump (quadratic on methods with a thousand bounds checks)
+        Dictionary<Instruction, (Block Block, int Blocks)>? homes = null;
         foreach (var depth in graph.Blocks.ToArray())
         {
             if (!graph.Blocks.Contains(depth) || depth.Successors.Count != 2
                 || depth.Successors.Distinct().Count() != 2
                 || depth.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump) continue;
-            var resolver = new Resolver(method);
+            homes ??= Homes(graph);
+            var resolver = new Resolver(method, homes);
             var test = resolver.Predicate(jump.Operands[1], jump);
             if (test is not { Definition.OpCode: OpCode.CheckLess or OpCode.CheckGreaterOrEqual } predicate
                 || predicate.Definition.Operands.Count != 3) continue;
@@ -74,6 +78,7 @@ public static class SharedClassTestRecovery
             graph.RemoveEdge(ancestor, success); graph.RemoveEdge(ancestor, failure);
             depth.Successors.Insert(0, success); success.Predecessors.Add(depth);
             graph.RemoveUnreachableBlocks(); depth.CalculateBlockType(); changes++;
+            homes = null;
         }
         if (changes > 0) Cleanup(graph, automaticLoads);
         return changes;
@@ -171,7 +176,16 @@ public static class SharedClassTestRecovery
         return true;
     }
 
-    private sealed class Resolver(MethodAnalysisContext method)
+    private static Dictionary<Instruction, (Block Block, int Blocks)> Homes(ISILControlFlowGraph graph)
+    {
+        var homes = new Dictionary<Instruction, (Block Block, int Blocks)>(ReferenceEqualityComparer.Instance);
+        foreach (var block in graph.Blocks)
+            foreach (var instruction in block.Instructions.Distinct(ReferenceEqualityComparer.Instance).Cast<Instruction>())
+                homes[instruction] = homes.TryGetValue(instruction, out var home) ? (home.Block, home.Blocks + 1) : (block, 1);
+        return homes;
+    }
+
+    private sealed class Resolver(MethodAnalysisContext method, Dictionary<Instruction, (Block Block, int Blocks)>? homes = null)
     {
         private readonly ISILControlFlowGraph _graph = method.ControlFlowGraph!;
         private readonly HashSet<(LocalVariable, Instruction)> _active = [];
@@ -184,7 +198,11 @@ public static class SharedClassTestRecovery
 
         private List<Instruction>? Definitions(LocalVariable local, Instruction use)
         {
-            var blocks = _graph.Blocks.Where(b => b.Instructions.Contains(use)).ToArray();
+            Block[] blocks;
+            if (homes != null)
+                blocks = homes.TryGetValue(use, out var home) && home.Blocks == 1 ? [home.Block] : [];
+            else
+                blocks = _graph.Blocks.Where(b => b.Instructions.Contains(use)).ToArray();
             if (blocks.Length != 1) return null;
             var definitions = new List<Instruction>(); var active = new HashSet<Block>(); var visits = 0;
             bool Walk(Block block, int before)

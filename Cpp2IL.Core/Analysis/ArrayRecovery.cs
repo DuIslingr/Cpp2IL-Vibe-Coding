@@ -601,6 +601,12 @@ public static class ArrayRecovery
 
     private static void RecoverAllocation(Instruction instruction)
     {
+        // (BDSP 2026-12-02) an array the lift itself allocates (an alloca'd int buffer, NewArmV8InstructionSet.FindAllocaArrays)
+        if (instruction is { OpCode: OpCode.NewArr, Operands: [LocalVariable { Type: null } allocated, SzArrayTypeAnalysisContext allocatedType, ..] })
+        {
+            allocated.Type = allocatedType;
+            return;
+        }
         // Call "SzArrayNew", result, typeof(T[]), length, ...
         if (!instruction.IsCall || instruction.Operands is not [StringLiteral { Value: var name }, LocalVariable result, TypeAnalysisContext type, { } length, ..]
             || !ArrayNewFunctions.Contains(name))

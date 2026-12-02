@@ -231,10 +231,13 @@ public static class InlineClassCastRecovery
         var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_CAST_RVA") == method.UnderlyingPointer.ToString("X");
         if (trace) foreach (var block in cfg.Blocks) Console.WriteLine("CAST_STAGE " + block);
         var changes = 0;
+        // (BDSP 2026-12-02) the single-definition map changes only with a rewrite: build it once and after each rewrite, not
+        // once per block (quadratic on huge methods)
+        Dictionary<LocalVariable, Instruction>? defs = null;
         foreach (var depth in cfg.Blocks.ToArray())
         {
             if (!cfg.Blocks.Contains(depth)) continue;
-            var defs = cfg.Blocks.SelectMany(b => b.Instructions).Where(i => i.Destination is LocalVariable)
+            defs ??= cfg.Blocks.SelectMany(b => b.Instructions).Where(i => i.Destination is LocalVariable)
                 .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
             var match = TryMatch(depth, defs);
             if (trace && match != null) Console.WriteLine($"CAST_MATCH {depth.ID} null={HasNullBypass(match, defs)} successPreds={match.Success.Predecessors.Count}");
@@ -301,6 +304,7 @@ public static class InlineClassCastRecovery
                     }
             depth.CalculateBlockType();
             changes++;
+            defs = null;
         }
         if (changes != 0)
         {

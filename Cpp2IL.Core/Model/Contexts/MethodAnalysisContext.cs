@@ -51,7 +51,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     /// <summary>
     /// All ISIL local variables.
     /// </summary>
-    public List<LocalVariable> Locals = [];
+    public LocalVariableList Locals = [];
 
     /// <summary>
     /// Operands used as parameters.
@@ -71,8 +71,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     public List<string> AnalysisWarnings = [];
 
     // (BDSP 2026-12-02) CPP2IL_MAX_METHOD_BYTES overrides (-1 = no cap): the game's ability / move function tables are filled in static
-    // constructors of 86-105 KB (Handler.Tokusei / Handler.Waza .cctor), which the 30 KB cap left as "No native instructions"
-    public static int MaxMethodSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_METHOD_BYTES"), out var max) ? max : 30000;
+    // constructors of 86-105 KB (Handler.Tokusei / Handler.Waza .cctor), which the 30 KB cap left as "No native instructions".
+    // With the analysis near-linear (gap-bigmethods) the default is 256 KB: it covers every game method of BDSP (the largest,
+    // BTL_STRID_SET .cctor, is 191 KB: ~6-12 s alone, ~100 MB live) and leaves out only Pml.DebugViewTable .cctor (540 KB, a debug
+    // UI table: ~40-50 s on one thread, ~300 MB live), which would be the long pole of a PC run and half of a phone's. The
+    // attribute generator keeps its own 30 KB cap (on BDSP it is a 23 MB span, not a method).
+    public static int MaxAttributeGeneratorSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_ATTRIBUTE_GENERATOR_BYTES"), out var maxAg) ? maxAg : 30000;
+    public static int MaxMethodSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_METHOD_BYTES"), out var max) ? max : 262144;
 
     public List<ParameterAnalysisContext> Parameters = [];
 
@@ -362,7 +367,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
                 foreach (var instruction in block.Instructions) Console.Error.WriteLine((instruction.NativeAddress != 0 ? instruction.NativeAddress.ToString("X") + " " : "") + instruction);
             }
         }
-        if (MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
+        // (BDSP 2026-12-02) the attribute generator keeps the 30 KB cap whatever CPP2IL_MAX_METHOD_BYTES says: on BDSP it is a
+        // 23 MB span, not a method (uncapped, it alone held a run for >10 min at 12 GB)
+        var cap = this is AttributeGeneratorMethodAnalysisContext ? MaxAttributeGeneratorSizeBytes : MaxMethodSizeBytes;
+        if (cap != -1 && RawBytes.Length > cap)
         {
             Logger.WarnNewline($"Method {FullName} is too big ({RawBytes.Length} bytes), skipping analysis.");
             ConvertedIsil = [];
@@ -378,134 +386,135 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             return;
         }
 
-        ConvertedIsil = AppContext.InstructionSet.GetIsilFromMethod(this);
-        ParameterOperands = AppContext.InstructionSet.GetParameterOperandsFromMethod(this);
+        var _prof = Cpp2IL.Core.Analysis.AnalysisProfiler.Start(this);
+        ConvertedIsil = AppContext.InstructionSet.GetIsilFromMethod(this); _prof?.Mark();
+        ParameterOperands = AppContext.InstructionSet.GetParameterOperandsFromMethod(this); _prof?.Mark();
 
         if (ConvertedIsil.Count == 0)
             return; //Nothing to do, empty function
 
-        ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
-        TraceAnalysis("raw");
-        Cpp2IL.Core.Analysis.NativeTryRegions.CheckEntryState(this);
+        ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil); _prof?.Mark();
+        TraceAnalysis("raw"); _prof?.Mark();
+        Cpp2IL.Core.Analysis.NativeTryRegions.CheckEntryState(this); _prof?.Mark();
 
         // Indirect jumps/calls should probably be resolved here before stack analysis
 
-        NativeStoreLeafExpansion.Run(this);
-        NativeFloatingLoadLeafExpansion.Run(this);
-        NativeIntegerLoadLeafExpansion.Run(this);
-        StackAnalyzer.Analyze(this);
-        InlineBoxedHfaRecovery.Run(this);
-        NativeNullableConstructorRecovery.PrepareStackReceivers(this);
-        NativeNullableAccessorRecovery.PrepareStackReceivers(this);
-        NativeScalarStoreRecovery.Run(this);
-        Arm64HfaRecovery.Run(this);
-        Arm64IntegerReturnCopyRecovery.Run(this);
-        HiddenStructReturnRecovery.Run(this);
-        WholeStackValueCopyRecovery.Run(this);
-        ByRefReturnCopyRecovery.Run(this);
-        WholeStructInitializationRecovery.Run(this);
-        AddressedStackFieldStoreRecovery.Run(this);
-        BoxAddressRecovery.Run(this);
+        NativeStoreLeafExpansion.Run(this); _prof?.Mark();
+        NativeFloatingLoadLeafExpansion.Run(this); _prof?.Mark();
+        NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
+        StackAnalyzer.Analyze(this); _prof?.Mark();
+        InlineBoxedHfaRecovery.Run(this); _prof?.Mark();
+        NativeNullableConstructorRecovery.PrepareStackReceivers(this); _prof?.Mark();
+        NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
+        NativeScalarStoreRecovery.Run(this); _prof?.Mark();
+        Arm64HfaRecovery.Run(this); _prof?.Mark();
+        Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
+        HiddenStructReturnRecovery.Run(this); _prof?.Mark();
+        WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
+        ByRefReturnCopyRecovery.Run(this); _prof?.Mark();
+        WholeStructInitializationRecovery.Run(this); _prof?.Mark();
+        AddressedStackFieldStoreRecovery.Run(this); _prof?.Mark();
+        BoxAddressRecovery.Run(this); _prof?.Mark();
         // (gap-calls r3) a returning tail shared by switch cases that each select a MethodInfo: one copy per case
-        MetadataSelectTailDuplication.Run(this);
-        StackAddressStoreRecovery.Run(this);
-        TraceAnalysis("stack-recovered");
+        MetadataSelectTailDuplication.Run(this); _prof?.Mark();
+        StackAddressStoreRecovery.Run(this); _prof?.Mark();
+        TraceAnalysis("stack-recovered"); _prof?.Mark();
 
         // Dominator info must be computed after stack analysis, which removes unreachable/empty
         // blocks and would otherwise leave the dominator tree out of sync with the graph SSA sees.
-        DominatorInfo = new DominatorInfo(ControlFlowGraph);
+        DominatorInfo = new DominatorInfo(ControlFlowGraph); _prof?.Mark();
 
         // Create locals
-        SsaForm.Build(this);
-        LocalVariables.CreateAll(this);
-        Cpp2IL.Core.Analysis.NativeTryRegions.TypeCaughtLocals(this);
-        TraceAnalysis("ssa-locals");
-        NativeWord32IdentityRecovery.Run(this);
+        SsaForm.Build(this); _prof?.Mark();
+        LocalVariables.CreateAll(this); _prof?.Mark();
+        Cpp2IL.Core.Analysis.NativeTryRegions.TypeCaughtLocals(this); _prof?.Mark();
+        TraceAnalysis("ssa-locals"); _prof?.Mark();
+        NativeWord32IdentityRecovery.Run(this); _prof?.Mark();
 
         // Fold the explicit per-comparison flag arithmetic back into single relational comparisons,
         // then eliminate the now-dead flag computations. Both run in SSA form, where each
         // flag/temporary has a single, version-stable definition.
-        FlagConditionRecovery.Run(this); TraceAnalysis("flag-conditions");
-        DeadCodeEliminator.Run(this);
+        FlagConditionRecovery.Run(this); TraceAnalysis("flag-conditions"); _prof?.Mark();
+        DeadCodeEliminator.Run(this); _prof?.Mark();
         // (BDSP fork) a null-tested register's phi input on its zero edge is the constant 0 (before typing)
-        NullEdgePhiConstant.Run(this);
+        NullEdgePhiConstant.Run(this); _prof?.Mark();
 
         // Resolve call targets, strings and getters, then run the combined type-propagation and
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
-        MetadataResolver.ResolveAll(this); TraceAnalysis("metadata-resolved");
+        MetadataResolver.ResolveAll(this); TraceAnalysis("metadata-resolved"); _prof?.Mark();
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
-        KeyFunctionRecovery.Run(this);
-        PInvokeStringMarshalRecovery.Run(this); TraceAnalysis("key-functions");
-        DeadCodeEliminator.Run(this);
+        KeyFunctionRecovery.Run(this); _prof?.Mark();
+        PInvokeStringMarshalRecovery.Run(this); TraceAnalysis("key-functions"); _prof?.Mark();
+        DeadCodeEliminator.Run(this); _prof?.Mark();
 
         // Delete any il2cpp_codegen_initialize_runtime_metadata/il2cpp_codegen_initialize_method
-        MetadataInitGuardRemover.Run(this); TraceAnalysis("init-guards");
-        MetadataInitForkRecovery.Run(ControlFlowGraph!); TraceAnalysis("init-forks");
+        MetadataInitGuardRemover.Run(this); TraceAnalysis("init-guards"); _prof?.Mark();
+        MetadataInitForkRecovery.Run(ControlFlowGraph!); TraceAnalysis("init-forks"); _prof?.Mark();
 
         // Delete inlined GC write barriers
-        WriteBarrierRecovery.Run(this);
+        WriteBarrierRecovery.Run(this); _prof?.Mark();
 
-        InjectedCheckRemover.Run(this); TraceAnalysis("injected-checks");
+        InjectedCheckRemover.Run(this); TraceAnalysis("injected-checks"); _prof?.Mark();
 
-        ArrayRecovery.RecoverAllocationsOnly(this);
-        InterfaceInvokerThunkRecovery.Run(this);
-        AllocatedObjectArrayHelperRecovery.TrimKnownHelperPadding(this);
-        AllocatedObjectArrayHelperRecovery.Run(this);
-        ForwardNullCheckRecovery.Run(this);
-        if(RuntimeHelperArgumentPaddingRecovery.Run(this)>0)DeadCodeEliminator.Run(this);
+        ArrayRecovery.RecoverAllocationsOnly(this); _prof?.Mark();
+        InterfaceInvokerThunkRecovery.Run(this); _prof?.Mark();
+        AllocatedObjectArrayHelperRecovery.TrimKnownHelperPadding(this); _prof?.Mark();
+        AllocatedObjectArrayHelperRecovery.Run(this); _prof?.Mark();
+        ForwardNullCheckRecovery.Run(this); _prof?.Mark();
+        if(RuntimeHelperArgumentPaddingRecovery.Run(this)>0)DeadCodeEliminator.Run(this); _prof?.Mark();
         // Preserve early dispatch binding before stale raw return registers
         // can acquire a managed type from a later use of the same native bank.
-        var interfaceDispatchState=InterfaceDispatchRecovery.RunWithState(this);
-        LocalVariables.ResolveTypesAndFields(this);
+        var interfaceDispatchState=InterfaceDispatchRecovery.RunWithState(this); _prof?.Mark();
+        LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         // Interface cleanup also needs the managed receiver/vtable identities:
         // a previous virtual call's MethodInfo can survive into its merge phis.
-        InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState);
-        LocalVariables.ResolveTypesAndFields(this);
-        if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
+        InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState); _prof?.Mark();
+        LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read
         // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
         // (foreach over a struct enumerator: Current read as null, the loop body folded away)
-        if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this);
-        TraceAnalysis("typed");
+        if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        TraceAnalysis("typed"); _prof?.Mark();
         // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
-        PackedStructLaneRecovery.Run(this);
+        PackedStructLaneRecovery.Run(this); _prof?.Mark();
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
-            LocalVariables.ResolveTypesAndFields(this);
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         // W0 is a scalar view of a metadata-proven small aggregate return;
         // do not let a whole managed struct reach a native-width comparison.
         if (Arm64AggregateReturnLowWordRecovery.Run(this) > 0)
-            LocalVariables.ResolveTypesAndFields(this);
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         // Optional full-FDE masked accessor evidence is receiver-sensitive;
         // never register these equivalent functions as global address aliases.
-        NativeMaskedAccessorRecovery.Run(this);
-        NativeIntegerAccessorRecovery.Run(this);
+        NativeMaskedAccessorRecovery.Run(this); _prof?.Mark();
+        NativeIntegerAccessorRecovery.Run(this); _prof?.Mark();
 
         // Managed signatures now type input arguments and resolved call results.
         // Revisit only the hash-proven outlined helpers while definitions are
         // still SSA; the first pass must decline those initially untyped values.
-        AllocatedObjectArrayHelperRecovery.Run(this);
-        ForwardNullCheckRecovery.Run(this);
+        AllocatedObjectArrayHelperRecovery.Run(this); _prof?.Mark();
+        ForwardNullCheckRecovery.Run(this); _prof?.Mark();
 
         // Boolean Not/copy wrappers cannot safely be followed until types are resolved.
-        InjectedCheckRemover.Run(this);
+        InjectedCheckRemover.Run(this); _prof?.Mark();
 
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
-        MetadataInitGuardRemover.RunRgctx(this);
+        MetadataInitGuardRemover.RunRgctx(this); _prof?.Mark();
 
-        MetadataInitGuardRemover.RewriteUnguardedInits(this);
+        MetadataInitGuardRemover.RewriteUnguardedInits(this); _prof?.Mark();
 
         // Needs type resolved for delegate locals
-        DelegateInvokeRecovery.Run(this);
-        BooleanFlagSimplifier.Run(this);
-        FloatingConditionRecovery.Run(this);
-        FloatingConditionRecovery.RunValues(this);
-        DeadCodeEliminator.Run(this);
+        DelegateInvokeRecovery.Run(this); _prof?.Mark();
+        BooleanFlagSimplifier.Run(this); _prof?.Mark();
+        FloatingConditionRecovery.Run(this); _prof?.Mark();
+        FloatingConditionRecovery.RunValues(this); _prof?.Mark();
+        DeadCodeEliminator.Run(this); _prof?.Mark();
 
         // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
         // make joins explicit, so forwarding a value is an unconditional global substitution.
@@ -513,204 +522,207 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         {
             // The per-edge reads did not exist during ResolveAll. Resolve exact
             // original metadata globals before their pointer phis are removed.
-            MetadataResolver.ResolveMetadataUsages(this);
-            LocalVariables.ResolveTypesAndFields(this);
+            MetadataResolver.ResolveMetadataUsages(this); _prof?.Mark();
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         }
-        TypedStructZeroRecovery.Run(this);
-        SsaSimplifier.Run(this);
+        TypedStructZeroRecovery.Run(this); _prof?.Mark();
+        SsaSimplifier.Run(this); _prof?.Mark();
 
-        BitCastConstantRecovery.Run(this);
+        BitCastConstantRecovery.Run(this); _prof?.Mark();
         // (gap-calls r3) fmov s, w / fmov d, x of a computed integer: BitConverter reinterpretation, not a conversion
-        if (BitCastValueRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
-        if (ClassInitFlagConstants.Run(this) > 0) SsaSimplifier.Run(this);
+        if (BitCastValueRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        if (ClassInitFlagConstants.Run(this) > 0) SsaSimplifier.Run(this); _prof?.Mark();
         // Folding a constant exposes more to propagate
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
-            SsaSimplifier.Run(this);
+            SsaSimplifier.Run(this); _prof?.Mark();
 
         // A proven vector zero may become an immediate only after these copy
         // folds. Recheck the same native byte-coverage/metadata-layout proof.
-        TypedStructZeroRecovery.Run(this);
+        TypedStructZeroRecovery.Run(this); _prof?.Mark();
 
         if (SsaFieldAddressRecovery.Run(this) > 0)
-            LocalVariables.ResolveTypesAndFields(this);
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (NativeScalarValueRecovery.Run(this) > 0)
-            LocalVariables.ResolveTypesAndFields(this);
-        InternalCallGuardRemover.Run(this);
-        KeyFunctionRecovery.Run(this);
-        if (BoxedVirtualCallRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        InternalCallGuardRemover.Run(this); _prof?.Mark();
+        KeyFunctionRecovery.Run(this); _prof?.Mark();
+        if (BoxedVirtualCallRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         // Type/copy resolution can expose pure loop-carried cycles which have
         // no path to any observable use. Eliminate them while still in SSA.
-        DeadCodeEliminator.Run(this);
+        DeadCodeEliminator.Run(this); _prof?.Mark();
 
         // Dispatch resolution and SSA cleanup can make a previously live
         // native helper return/pointer-loading chain dead. Recheck the SAME
         // fingerprint and next-callvirt proof before destroying SSA identities.
-        ForwardNullCheckRecovery.Run(this);
+        ForwardNullCheckRecovery.Run(this); _prof?.Mark();
 
-        if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
-        if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
-        SsaForm.Remove(this);
-        TraceAnalysis("ssa-removed");
+        if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        SsaForm.Remove(this); _prof?.Mark();
+        TraceAnalysis("ssa-removed"); _prof?.Mark();
 
         // Phi removal leaves a copy per merged version, most of which can share one local
-        CopyCoalescer.Run(this);
-        TraceAnalysis("copies-coalesced");
+        CopyCoalescer.Run(this); _prof?.Mark();
+        TraceAnalysis("copies-coalesced"); _prof?.Mark();
 
         // Now out of SSA: clean up the per-edge copies that phi removal introduced (a local can have
         // several definitions merging at a join here, so this pass propagates conservatively), then
         // drop dead locals.
-        Simplifier.Simplify(this);
+        Simplifier.Simplify(this); _prof?.Mark();
 
         // (BDSP) Unity 2019.4 class-init guards (has_cctor +0x12F bit 1, cctor_finished +0xE0, initialized +0x12E bit 0) whose two
         // sides each got a copy of the code after them - from the BDSP Cpp2IL fork, ClassInitGuardFolder
         ConstantBranchFolder.Run(this, prune: true);   // (BDSP) ClassInitFlagConstants leaves constant branches the guard folders must not see
-        ClassInitGuardFolder.Run(this);
-        TraceAnalysis("post-ssa-simplified");
-        MethodInitFlagRecovery.Run(this);
-        LateMetadataAllocationRecovery.Run(this);
+        ClassInitGuardFolder.Run(this); _prof?.Mark();
+        TraceAnalysis("post-ssa-simplified"); _prof?.Mark();
+        MethodInitFlagRecovery.Run(this); _prof?.Mark();
+        LateMetadataAllocationRecovery.Run(this); _prof?.Mark();
 
         // Fix float literals
-        ReadOnlyScalarRecovery.Run(this);
+        ReadOnlyScalarRecovery.Run(this); _prof?.Mark();
         // Split the complete native write before converting its low lane into
         // a floating literal. Otherwise a float-first packed store loses the
         // upper fields and no longer matches the bit-preserving splitter.
-        PackedScalarConstantStoreRecovery.Run(this);
-        FloatLiteralRecovery.Run(this);
-        PackedConstantFieldStoreRecovery.Run(this);
+        PackedScalarConstantStoreRecovery.Run(this); _prof?.Mark();
+        FloatLiteralRecovery.Run(this); _prof?.Mark();
+        PackedConstantFieldStoreRecovery.Run(this); _prof?.Mark();
 
         // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
-        ArrayRecovery.Run(this);
+        ArrayRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
-        ArrayElementAddressValueRecovery.Run(this);
+        ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
 
-        LocalVariables.TypeAddressedLocals(this);
+        LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
 
-        NativeWord32LoopRecovery.Run(this);
+        NativeWord32LoopRecovery.Run(this); _prof?.Mark();
 
-        NativeAggregateReturnRecovery.Run(this);
-        NativeLocalZeroInitializationRecovery.Run(this);
-        NativeByRefAggregateCopyRecovery.Run(this);
+        NativeAggregateReturnRecovery.Run(this); _prof?.Mark();
+        NativeLocalZeroInitializationRecovery.Run(this); _prof?.Mark();
+        NativeByRefAggregateCopyRecovery.Run(this); _prof?.Mark();
 
         // Copy/stack recovery can expose &DateTime (or another exact value
         // receiver) only now. Keep the identical FDE/type/accessor proof.
-        NativeMaskedAccessorRecovery.Run(this);
-        NativeIntegerAccessorRecovery.Run(this);
+        NativeMaskedAccessorRecovery.Run(this); _prof?.Mark();
+        NativeIntegerAccessorRecovery.Run(this); _prof?.Mark();
 
-        ConstantBranchFolder.Run(this);
+        ConstantBranchFolder.Run(this); _prof?.Mark();
 
         // Near-last, as it depends on the final block layout
-        EqualityBranchInverter.Run(this);
+        EqualityBranchInverter.Run(this); _prof?.Mark();
 
         // Every call that was going to resolve now has. Any argument registers it ended up
         // not using are just keeping their definitions alive, so drop them.
-        CallArgumentTrimmer.Run(this);
-        NativeMemoryBarrierRecovery.Run(this);
-        VirtualDelegateRecovery.Run(this);
-        HiddenBufferConstructorReturnRecovery.Run(this);
+        CallArgumentTrimmer.Run(this); _prof?.Mark();
+        NativeMemoryBarrierRecovery.Run(this); _prof?.Mark();
+        VirtualDelegateRecovery.Run(this); _prof?.Mark();
+        HiddenBufferConstructorReturnRecovery.Run(this); _prof?.Mark();
         // Native receivers still contain pointer copies during the early type
         // fixpoint. Copy propagation exposes &stack storage only later; recover
         // its independently named scalar reads before they become default IL
         // locals and before inlined constructor matching consumes those reads.
-        StackFieldRecovery.Run(this);
-        StackFieldZeroRecovery.Run(this);
-        PartialStructSlotRecovery.Run(this);
-        NativeIndirectValueArgumentRecovery.Run(this);
-        DeadCodeEliminator.Run(this);
+        StackFieldRecovery.Run(this); _prof?.Mark();
+        StackFieldZeroRecovery.Run(this); _prof?.Mark();
+        PartialStructSlotRecovery.Run(this); _prof?.Mark();
+        NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
+        DeadCodeEliminator.Run(this); _prof?.Mark();
 
         // Native argument padding and unused flags must be gone before proving
         // that the cast lookup/exception path has no escaping definitions.
-        LateClassInitRecovery.Run(this);
-        EquivalentEdgeCopyRecovery.Run(this);
-        InlineClassCastRecovery.Run(this);
-        RuntimeCheckedCastRecovery.Run(this);
-        NullBypassRuntimeCastRecovery.Run(this);
-          DominatedRuntimeCastRecovery.Run(this);
-        SealedClassCastRecovery.Run(this);
-        SelectClassTestRecovery.Run(this);
-        InlineClassTestRecovery.Run(this);
-        SharedClassTestRecovery.Run(this);
-        TraceAnalysis("class-tests");
-        NullEdgeValueRecovery.Run(this);
-        MetadataResolver.ResolveLateFieldVirtualCalls(this);
-        CovariantArrayStoreRecovery.Run(this);
-        AllocatedArrayElementClassRecovery.Run(this);
-        EmptyRuntimeGuardRecovery.Run(this);
-        ArrayRecovery.RecoverLateSplitLoads(this);
+        LateClassInitRecovery.Run(this); _prof?.Mark();
+        EquivalentEdgeCopyRecovery.Run(this); _prof?.Mark();
+        InlineClassCastRecovery.Run(this); _prof?.Mark();
+        RuntimeCheckedCastRecovery.Run(this); _prof?.Mark();
+        NullBypassRuntimeCastRecovery.Run(this); _prof?.Mark();
+          DominatedRuntimeCastRecovery.Run(this); _prof?.Mark();
+        SealedClassCastRecovery.Run(this); _prof?.Mark();
+        SelectClassTestRecovery.Run(this); _prof?.Mark();
+        InlineClassTestRecovery.Run(this); _prof?.Mark();
+        SharedClassTestRecovery.Run(this); _prof?.Mark();
+        TraceAnalysis("class-tests"); _prof?.Mark();
+        NullEdgeValueRecovery.Run(this); _prof?.Mark();
+        MetadataResolver.ResolveLateFieldVirtualCalls(this); _prof?.Mark();
+        CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
+        AllocatedArrayElementClassRecovery.Run(this); _prof?.Mark();
+        EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
+        ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
-        if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this);
-        AggregateMemoryReturnRecovery.Run(this);
-        SubFieldLoadRecovery.Run(this);
+        if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
+        AggregateMemoryReturnRecovery.Run(this); _prof?.Mark();
+        SubFieldLoadRecovery.Run(this); _prof?.Mark();
         if (SsaFieldAddressRecovery.Run(this) > 0)
         {
-            MetadataResolver.ResolveFieldOffsets(this);
-            DeadCodeEliminator.Run(this);
+            MetadataResolver.ResolveFieldOffsets(this); _prof?.Mark();
+            DeadCodeEliminator.Run(this); _prof?.Mark();
         }
-        FieldAddressValueRecovery.Run(this);
-        ZeroStructFieldRecovery.Run(this);
-        FixedArrayPointerRecovery.Run(this);
-        MultiDimensionalArrayRecovery.Run(this);
-        RodataTableRecovery.Run(this);
-        StructElementReceiverRecovery.Run(this);
-        StructArrayFieldRecovery.Run(this);
-        CounterTypeRecovery.Run(this);
-        WholeStructStoreRecovery.Run(this);
-        BitCastConstantRecovery.Run(this);
-        SmallStructMaskRecovery.Run(this);
-        NativeScalarStorageRecovery.Run(this);
-        SharedEnumDefaultReturnRecovery.Run(this);
+        FieldAddressValueRecovery.Run(this); _prof?.Mark();
+        ZeroStructFieldRecovery.Run(this); _prof?.Mark();
+        FixedArrayPointerRecovery.Run(this); _prof?.Mark();
+        MultiDimensionalArrayRecovery.Run(this); _prof?.Mark();
+        RodataTableRecovery.Run(this); _prof?.Mark();
+        StructElementReceiverRecovery.Run(this); _prof?.Mark();
+        StructArrayFieldRecovery.Run(this); _prof?.Mark();
+        CounterTypeRecovery.Run(this); _prof?.Mark();
+        WholeStructStoreRecovery.Run(this); _prof?.Mark();
+        BitCastConstantRecovery.Run(this); _prof?.Mark();
+        SmallStructMaskRecovery.Run(this); _prof?.Mark();
+        NativeScalarStorageRecovery.Run(this); _prof?.Mark();
+        SharedEnumDefaultReturnRecovery.Run(this); _prof?.Mark();
 
         // Only now have class-init guards and unused native argument padding
         // disappeared. The complete-copy proof must see the final live graph;
         // it must never ignore unclassified instructions to force a match.
         if (GenericUnboxFieldCopyRecovery.Run(this))
-            DeadCodeEliminator.Run(this);
+            DeadCodeEliminator.Run(this); _prof?.Mark();
         if (GenericUnboxArrayCopyRecovery.Run(this))
-            DeadCodeEliminator.Run(this);
+            DeadCodeEliminator.Run(this); _prof?.Mark();
 
         // Late field/copy and exact call binding can expose the immediate
         // managed dereference only now. Recheck NULL proofs only; do not
         // generalize bounds predicates or erase arbitrary application guards.
-        SharedGenericFieldGetterRecovery.Run(this);
-        SharedGenericFieldSetterRecovery.Run(this);
-        InjectedCheckRemover.RunNullOnly(this);
-        NativeArrayBoundsRecovery.Run(this);
-        PrimitiveByRefStorageRecovery.Run(this);
-        PackedPrimitiveFieldCopyRecovery.Run(this);
-        PackedScalarConstantStoreRecovery.Run(this);
-        NativePublicFieldAccessorRecovery.Run(this);
-        ValueGetterFieldRecovery.Run(this);
-        SingleDefinitionTypeRefinement.RunLate(this);
-        SelectedFieldOffsetRecovery.Run(this);
+        SharedGenericFieldGetterRecovery.Run(this); _prof?.Mark();
+        SharedGenericFieldSetterRecovery.Run(this); _prof?.Mark();
+        InjectedCheckRemover.RunNullOnly(this); _prof?.Mark();
+        NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
+        PrimitiveByRefStorageRecovery.Run(this); _prof?.Mark();
+        PackedPrimitiveFieldCopyRecovery.Run(this); _prof?.Mark();
+        PackedScalarConstantStoreRecovery.Run(this); _prof?.Mark();
+        NativePublicFieldAccessorRecovery.Run(this); _prof?.Mark();
+        ValueGetterFieldRecovery.Run(this); _prof?.Mark();
+        SingleDefinitionTypeRefinement.RunLate(this); _prof?.Mark();
+        SelectedFieldOffsetRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
-        PointerAccessRecovery.Run(this);
+        PointerAccessRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) zero-extending loads of signed small storage keep the unsigned value
-        UnsignedSmallLoadRecovery.Run(this);
+        UnsignedSmallLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
-        SingleFieldStructOperandRecovery.Run(this);
-        PackedStructArgumentRecovery.Run(this);
+        SingleFieldStructOperandRecovery.Run(this); _prof?.Mark();
+        PackedStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
-        DelegateConstructionRecovery.Run(this);
-        NativeStructCopyRecovery.Run(this);
-        PackedFieldConstantSplit.Run(this);
-        NativeValuePropertyRecovery.Run(this);
-        NativeAggregateFieldAccessorRecovery.Run(this);
-        NativeSelectorCloneRecovery.Run(this);
+        DelegateConstructionRecovery.Run(this); _prof?.Mark();
+        NativeStructCopyRecovery.Run(this); _prof?.Mark();
+        PackedFieldConstantSplit.Run(this); _prof?.Mark();
+        NativeValuePropertyRecovery.Run(this); _prof?.Mark();
+        NativeAggregateFieldAccessorRecovery.Run(this); _prof?.Mark();
+        NativeSelectorCloneRecovery.Run(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
-            NativeArrayBoundsRecovery.Run(this);
-        IntegerGroupTypeRecovery.Run(this);
+            NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
+        IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
         // Field/property and literal recovery may establish floating operands
         // only after the early SSA proof. Reapply the identical four-outcome
         // proof, retaining unique writes, dominance and escape rejection even
         // though SSA has been removed. Discard only newly dead flag producers.
-        var lateFloatingBranches = FloatingConditionRecovery.Run(this);
+        var lateFloatingBranches = FloatingConditionRecovery.Run(this); _prof?.Mark();
         if (FloatingConditionRecovery.RunValues(this) > 0 || lateFloatingBranches > 0)
-            DeadCodeEliminator.Run(this);
-        SignedConstantDivisionRecovery.Run(this);
-        FrameworkInternalStaticRecovery.Run(this);
-        StaleCallArgumentTrim.Run(this);
-        LocalVariables.RemoveUnused(this);
+            DeadCodeEliminator.Run(this); _prof?.Mark();
+        SignedConstantDivisionRecovery.Run(this); _prof?.Mark();
+        FrameworkInternalStaticRecovery.Run(this); _prof?.Mark();
+        StaleCallArgumentTrim.Run(this); _prof?.Mark();
+        // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
+        StructReturnSlotSplit.Run(this); _prof?.Mark();
+        LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
+        _prof?.Finish();
     }
 
     public void AddWarning(string warning) => AnalysisWarnings.Add(warning);

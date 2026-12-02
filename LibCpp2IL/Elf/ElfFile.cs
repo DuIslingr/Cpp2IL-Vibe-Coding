@@ -66,7 +66,8 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
 
     public bool TryGetUnwindFunctionLength(ulong address, out int length)
     {
-        lock (_unwindFunctionLengthsLock)
+        LockProfiler.Enter(_unwindFunctionLengthsLock, "ElfFile.UnwindFunctionLengths");
+        try
         {
         if (_unwindFunctionLengths == null)
         {
@@ -85,6 +86,7 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
             }
         }
         }
+        finally { System.Threading.Monitor.Exit(_unwindFunctionLengthsLock); }
         length = 0;
         if (!_unwindFunctionLengths.TryGetValue(address, out var candidate) || candidate <= 0) return false;
         var segments = _elfProgramHeaderEntries.Where(p => p.Type == ElfProgramEntryType.PT_LOAD

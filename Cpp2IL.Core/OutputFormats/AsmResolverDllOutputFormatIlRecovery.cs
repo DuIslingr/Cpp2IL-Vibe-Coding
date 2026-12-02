@@ -126,28 +126,30 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             if (!NativeExceptionHandlers.Disabled && !NativeTryRegions.Enabled && NativeExceptionHandlers.HasLandingPads(methodContext))
                 throw new DecompilerException("Native exception handlers (try/catch/finally landing pads) are not recovered");
 
-            methodContext.Analyze();
-            UnusedInstanceReceiverRecovery.Run(methodContext);
+            var _prof = Cpp2IL.Core.Analysis.AnalysisProfiler.Start(methodContext, "post");
+            methodContext.Analyze(); _prof?.Mark();
+            UnusedInstanceReceiverRecovery.Run(methodContext); _prof?.Mark();
 
-            InlinedConstructorRecovery.Run(methodContext);
-            StructuralConstructorRecovery.Run(methodContext);
-            TrivialConstructorRecovery.Run(methodContext);
-            ForwardedConstructorRecovery.Run(methodContext);
-            MergedAllocationRecovery.Run(methodContext);
-            ArgumentForwardingConstructorRecovery.Run(methodContext);
-            ConstantFieldConstructorRecovery.Run(methodContext);
-            ParameterizedBaseInitializerRecovery.Run(methodContext);
-            EmptyObjectBaseConstructorRecovery.Run(methodContext);
-            ConstructorPrologueRecovery.Run(methodContext);
-            ZeroStateConstructorRecovery.Run(methodContext);
+            InlinedConstructorRecovery.Run(methodContext); _prof?.Mark();
+            StructuralConstructorRecovery.Run(methodContext); _prof?.Mark();
+            TrivialConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ForwardedConstructorRecovery.Run(methodContext); _prof?.Mark();
+            MergedAllocationRecovery.Run(methodContext); _prof?.Mark();
+            ArgumentForwardingConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ConstantFieldConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ParameterizedBaseInitializerRecovery.Run(methodContext); _prof?.Mark();
+            EmptyObjectBaseConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ConstructorPrologueRecovery.Run(methodContext); _prof?.Mark();
+            ZeroStateConstructorRecovery.Run(methodContext); _prof?.Mark();
             // Constructor reconstruction consumes allocation-adjacent stores;
             // do not hide those stores behind setters before it has run.
-            InlinedFieldMethodRecovery.Run(methodContext);
+            InlinedFieldMethodRecovery.Run(methodContext); _prof?.Mark();
 
             if (methodContext.ConvertedIsil.Count == 0)
                 throw new DecompilerException("No native instructions were recovered.");
             else
-                IlGenerator.GenerateIl(methodContext, methodDefinition);
+                IlGenerator.GenerateIl(methodContext, methodDefinition); _prof?.Mark();
+            _prof?.Finish();
 
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
 

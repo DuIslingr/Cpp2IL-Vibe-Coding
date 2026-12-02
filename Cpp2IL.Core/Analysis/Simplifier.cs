@@ -33,18 +33,19 @@ public static class Simplifier
 
         public void Process()
         {
-            PopulateSourceCache();
+            PopulateSourceCache(); AnalysisProfiler.Here();
 
-            InlineLocals();
+            InlineLocals(); AnalysisProfiler.Here();
 
             // Repeat until no change
-            while (InlineConstantsSinglePass()) ;
+            while (InlineConstantsSinglePass()) AnalysisProfiler.Here();
+            AnalysisProfiler.Here();
 
             // More locals can now be inlined
-            InlineLocals();
+            InlineLocals(); AnalysisProfiler.Here();
 
-            _graph.RemoveNops();
-            _graph.RemoveEmptyBlocks();
+            _graph.RemoveNops(); AnalysisProfiler.Here();
+            _graph.RemoveEmptyBlocks(); AnalysisProfiler.Here();
         }
 
         private void PopulateSourceCache()
@@ -190,6 +191,9 @@ public static class Simplifier
             // shadow slot handed to the try marker, whose handler reads it; a ref argument)
             var addressTaken = _graph.Blocks.SelectMany(b => b.Instructions).SelectMany(i => i.Operands)
                 .OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>().ToHashSet();
+            // (BDSP 2026-12-02) the locals dropped here leave the method's list in one pass at the end (the same removals:
+            // List.Remove per inlined copy was quadratic on huge methods; nothing below reads the list meanwhile)
+            var dropped = new Dictionary<LocalVariable, int>(ReferenceEqualityComparer.Instance);
 
             var visited = new HashSet<Block>();
             var queue = new Queue<Block>(_method.ControlFlowGraph!.Blocks.Count);
@@ -230,7 +234,7 @@ public static class Simplifier
                             continue;
 
                         if (!_method.ParameterLocals.Contains(local))
-                            _method.Locals.Remove(local);
+                            dropped[local] = dropped.GetValueOrDefault(local) + 1;
 
                         // Change that move to nop
                         instruction.OpCode = OpCode.Nop;
@@ -245,6 +249,7 @@ public static class Simplifier
                         queue.Enqueue(successor);
                 }
             }
+            _method.Locals.RemoveEach(dropped);
         }
 
         // Counts how many instructions define each local. A local with more than one definition is not in
@@ -276,10 +281,10 @@ public static class Simplifier
             IOperand replacement, bool stopAtJoins, int replacementReadSize = 0)
         {
             var visited = new HashSet<Block>();
-            var remaining = new Stack<(Block, int)>(_graph.Blocks.Count);
+            var remaining = new Stack<(Block, int)>(); // (BDSP 2026-12-02) not sized to the graph: these walks run per copy and mostly stop early
 
 #if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
+            // (BDSP 2026-12-02) no EnsureCapacity(blocks) per walk: O(blocks) per copy
 #endif
 
             visited.Add(startBlock);
@@ -378,10 +383,10 @@ public static class Simplifier
         private bool IsLocalUsedAfterInstruction(Block startBlock, int startIndex, LocalVariable local, out bool usedByMemory)
         {
             var visited = new HashSet<Block>();
-            var remaining = new Stack<(Block, int)>(_graph.Blocks.Count);
+            var remaining = new Stack<(Block, int)>(); // (BDSP 2026-12-02) not sized to the graph: these walks run per copy and mostly stop early
 
 #if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
+            // (BDSP 2026-12-02) no EnsureCapacity(blocks) per walk: O(blocks) per copy
 #endif
 
             visited.Add(startBlock);

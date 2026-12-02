@@ -31,6 +31,8 @@ public class SsaForm
     public static void Build(ISILControlFlowGraph graph, DominatorInfo dominatorInfo)
     {
         var ssa = new SsaForm();
+        // (BDSP 2026-12-02) the frontier is lazy now: take it from the graph as it is on entry, as before
+        _ = dominatorInfo.DominanceFrontier;
         ssa.FindAddressedStackStorage(graph);
         ssa.FindClobberingAddressTakes(graph);
 

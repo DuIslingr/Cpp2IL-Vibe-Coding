@@ -37,7 +37,8 @@ public static class NativeExceptionHandlers
 
     private static Dictionary<ulong, List<CallSite>> Tables(Il2CppBinary binary)
     {
-        lock (Cache)
+        LibCpp2IL.LockProfiler.Enter(Cache, "NativeExceptionHandlers.Cache");
+        try
         {
             if (Cache.TryGetValue(binary, out var tables))
                 return tables;
@@ -54,6 +55,7 @@ public static class NativeExceptionHandlers
             Cache.Add(binary, tables);
             return tables;
         }
+        finally { System.Threading.Monitor.Exit(Cache); }
     }
 
     private sealed class Reader(Il2CppBinary binary)
