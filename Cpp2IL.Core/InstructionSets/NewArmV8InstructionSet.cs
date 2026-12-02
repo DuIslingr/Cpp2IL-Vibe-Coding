@@ -752,6 +752,17 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         .NativeFloatingPointSize = import.Single ? 4 : 8;
                 }
             }
+            else if (Cpp2IL.Core.Analysis.PInvokeStringMarshalRecovery.For(context.AppContext, target) is { } wrapper)
+            {
+                // (BDSP fork) the native function of a string-marshalling P/Invoke (its wrapper inlined here): a call of the
+                // P/Invoke with its own registers; PInvokeStringMarshalRecovery.Run folds the inlined marshal_string / free.
+                // No NativeDirectCallTarget: the managed method is not at that address.
+                var pinvoke = wrapper.Method;
+                var call = pinvoke.IsVoid
+                    ? Add(address, OpCode.CallVoid, pinvoke)
+                    : Add(address, OpCode.Call, pinvoke, CallingConventions.ReturnRegister(pinvoke));
+                call.AddOperands(CallingConventions.ResolveForManaged(pinvoke));
+            }
             else
             {
                 // Not a managed method, so we don't know its signature, preserve all argument registers
