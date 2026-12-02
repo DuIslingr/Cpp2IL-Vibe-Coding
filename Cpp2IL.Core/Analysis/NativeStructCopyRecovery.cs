@@ -26,6 +26,7 @@ public static class NativeStructCopyRecovery
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
             .ToDictionary(g => g.Key, g => g.Single());
         var count = 0;
+        var partial = new List<(Block Block, Instruction Call)>();
         foreach (var block in graph.Blocks)
         foreach (var call in block.Instructions)
         {
@@ -36,7 +37,11 @@ public static class NativeStructCopyRecovery
             var destination = Storage(call.Operands[first], definitions, method, size.Value);
             var source = Storage(call.Operands[first + 1], definitions, method, size.Value);
             if (destination == null || source == null
-                || !TrivialConstructorRecovery.SameType(destination.Value.Type, source.Value.Type)) continue;
+                || !TrivialConstructorRecovery.SameType(destination.Value.Type, source.Value.Type))
+            {
+                partial.Add((block, call));
+                continue;
+            }
             LocalVariable? result = call.OpCode == OpCode.Call ? call.Operands[1] as LocalVariable : null;
             if (destination.Value.Operand is LocalVariable { IsReturnBuffer: true })
             {
@@ -57,8 +62,154 @@ public static class NativeStructCopyRecovery
             block.CalculateBlockType();
             count++;
         }
+        count += Partial(method, graph, definitions, partial);
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // (BDSP fork) A partial struct copy: clang splits `data = obj.f; ...; obj.f = data` into memcpy of a leading run of fields
+    // through an untyped stack buffer plus field-wise loads and stores of the rest (PlayReportManager.AddMoney: memcpy(buf,
+    // &obj._saveData.playReportData, 0xa8) ... memcpy(&obj2._saveData.playReportData, buf, 0xa8)). Each copy is lowered to one
+    // move per scalar leaf field of the TYPED side, the range tiling whole leaves exactly (padding may stay uncopied); an untyped
+    // buffer becomes one local per leaf - only when every use of that buffer is such a copy with the very same leaves.
+    internal sealed record Leaf(long Offset, int Width, TypeAnalysisContext Type);
+    private sealed record Range(LocalVariable? Buffer, Func<Leaf, IOperand>? Access, Leaf[]? Leaves);
+
+    private static int Partial(MethodAnalysisContext method, ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction> definitions,
+        List<(Block Block, Instruction Call)> calls)
+    {
+        var plans = new List<(Block Block, Instruction Call, Range Destination, Range Source, Leaf[] Leaves)>();
+        foreach (var (block, call) in calls)
+        {
+            var first = call.OpCode == OpCode.Call ? 2 : 1;
+            var size = (int)((Immediate)call.Operands[first + 2]).Value;
+            if (call.OpCode == OpCode.Call && call.Operands[1] is LocalVariable result
+                && graph.Instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => ReferenceEquals(o, result)))) continue;
+            var destination = TypedRange(call.Operands[first], definitions, method, size);
+            var source = TypedRange(call.Operands[first + 1], definitions, method, size);
+            if (destination == null || source == null) continue;
+            var leaves = destination.Leaves ?? source.Leaves;
+            if (leaves == null) continue;   // two untyped buffers
+            if (destination.Leaves != null && source.Leaves != null && !SameLeaves(destination.Leaves, source.Leaves)) continue;
+            // memmove: overlapping ranges of one object would need an ordered copy
+            if (destination.Buffer != null && ReferenceEquals(destination.Buffer, source.Buffer)) continue;
+            plans.Add((block, call, destination, source, leaves));
+        }
+        // every use of an untyped buffer must be a planned copy, all with the same leaves
+        var buffers = plans.SelectMany(p => new[] { p.Destination.Buffer, p.Source.Buffer }).OfType<LocalVariable>().Distinct().ToList();
+        var rejected = new HashSet<LocalVariable>();
+        foreach (var buffer in buffers)
+        {
+            var mine = plans.Where(p => ReferenceEquals(p.Destination.Buffer, buffer) || ReferenceEquals(p.Source.Buffer, buffer)).ToList();
+            var planned = new HashSet<Instruction>(mine.Select(p => p.Call), ReferenceEqualityComparer.Instance);
+            if (mine.Skip(1).Any(p => !SameLeaves(p.Leaves, mine[0].Leaves))
+                || !mine.Any(p => ReferenceEquals(p.Destination.Buffer, buffer))
+                || graph.Instructions.Any(i => !planned.Contains(i) && Uses(i, buffer)))
+                rejected.Add(buffer);
+        }
+        var leafLocals = new Dictionary<(LocalVariable, long), LocalVariable>();
+        LocalVariable LeafLocal(LocalVariable buffer, Leaf leaf)
+        {
+            if (!leafLocals.TryGetValue((buffer, leaf.Offset), out var local))
+            {
+                var name = $"{buffer.Name}_leaf{leaf.Offset:X}";
+                local = new LocalVariable(name, new Register(null, name), leaf.Type);
+                method.Locals.Add(local); leafLocals[(buffer, leaf.Offset)] = local;
+            }
+            return local;
+        }
+        IOperand Operand(Range range, Leaf leaf) => range.Buffer != null ? LeafLocal(range.Buffer, leaf) : range.Access!(leaf);
+        var count = 0;
+        foreach (var (block, call, destination, source, leaves) in plans)
+        {
+            if (destination.Buffer is { } d && rejected.Contains(d) || source.Buffer is { } s && rejected.Contains(s)) continue;
+            var index = block.Instructions.IndexOf(call);
+            if (index < 0) continue;
+            var moves = new List<Instruction>();
+            var temporaries = new List<(Leaf Leaf, LocalVariable Value)>();
+            // read every source leaf first (memmove semantics), then write
+            foreach (var leaf in leaves)
+            {
+                var name = $"copy_leaf_{call.Index}_{leaf.Offset:X}";
+                var value = new LocalVariable(name, new Register(null, name), leaf.Type);
+                method.Locals.Add(value);
+                moves.Add(new Instruction(call.Index, OpCode.Move, value, Operand(source, leaf)));
+                temporaries.Add((leaf, value));
+            }
+            foreach (var (leaf, value) in temporaries)
+                moves.Add(new Instruction(call.Index, OpCode.Move, Operand(destination, leaf), value));
+            block.Instructions.RemoveAt(index);
+            block.Instructions.InsertRange(index, moves);
+            block.CalculateBlockType();
+            count++;
+        }
+        return count;
+    }
+
+    private static bool Uses(Instruction instruction, LocalVariable local)
+        => instruction.Operands.Any(o => ReferenceEquals(o, local) || o is AddressOf { Target: var t } && ReferenceEquals(t, local)
+            || o is FieldReference f && ReferenceEquals(f.Local, local) || o is MemoryOperand m && (ReferenceEquals(m.Base, local) || ReferenceEquals(m.Index, local)));
+
+    private static bool SameLeaves(Leaf[] a, Leaf[] b)
+        => a.Length == b.Length && a.Zip(b).All(p => p.First.Offset == p.Second.Offset && p.First.Width == p.Second.Width
+            && TrivialConstructorRecovery.SameType(p.First.Type, p.Second.Type));
+
+    // the copied range: an untyped stack buffer (its address, nothing known of it), or typed storage whose scalar leaves tile it
+    private static Range? TypedRange(IOperand operand, Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method, int size)
+    {
+        switch (operand)
+        {
+            case AddressOf { Target: LocalVariable buffer } when buffer.Type == null || buffer.Type is { IsValueType: true } && !buffer.Type.IsEnumType
+                && !TypeSizes.IsScalarValueType(buffer.Type) && !buffer.Type.HasAnyGenericParameters():
+                if (buffer.Type == null) return new Range(buffer, null, null);
+                return Leaves(buffer.Type, buffer, 0, size, method) is { } own
+                    ? new Range(null, leaf => NestedFieldAccess.Find(buffer.Type, buffer, leaf.Offset, leaf.Width, method)!, own) : null;
+            case LocalVariable pointer when definitions.TryGetValue(pointer, out var address)
+                && address is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: { } rootType } root, Immediate { Value: >= 0 and <= int.MaxValue } offset] }:
+            {
+                var owner = rootType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } element } ? element : rootType;
+                if (owner.IsValueType && rootType is not ByRefTypeAnalysisContext) return null;
+                var start = offset.Value;
+                return Leaves(owner, root, start, size, method) is { } leaves
+                    ? new Range(null, leaf => NestedFieldAccess.Find(owner, root, start + leaf.Offset, leaf.Width, method)!, leaves) : null;
+            }
+            default:
+                return null;
+        }
+    }
+
+    // scalar/reference leaves (offset relative to start) tiling [start, start+size): no leaf may straddle an end of the range;
+    // bytes no leaf covers are padding (not copied)
+    internal static Leaf[]? Leaves(TypeAnalysisContext owner, LocalVariable root, long start, int size, MethodAnalysisContext method)
+    {
+        var leaves = new List<Leaf>();
+        FieldReference? At(long offset, int width)
+            => NestedFieldAccess.Find(owner, root, offset, width, method) is { } f && ChainOffset(f) == offset
+                && (TypeSizes.IsScalarValueType(f.Field.FieldType) || f.Field.FieldType.IsEnumType || !f.Field.FieldType.IsValueType)
+                && (f.Field.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.Field.FieldType, 8) == width : width == 8) ? f : null;
+        for (var p = 0; p < size;)
+        {
+            var found = false;
+            foreach (var width in new[] { 8, 4, 2, 1 })
+                if (p + width <= size && At(start + p, width) is { } leaf)
+                { leaves.Add(new Leaf(p, width, leaf.Field.FieldType)); p += width; found = true; break; }
+            if (found) continue;
+            // a byte no leaf starts at: padding, unless a leaf starting before it covers it (or straddles the range's end)
+            for (var back = 1; back < 8; back++)
+                foreach (var width in new[] { 8, 4, 2 })
+                    if (width > back && At(start + p - back, width) != null) return null;
+            foreach (var width in new[] { 8, 4, 2 })
+                if (p + width > size && At(start + p, width) != null) return null;
+            p++;
+        }
+        return leaves.Count > 0 ? leaves.ToArray() : null;
+    }
+
+    private static long ChainOffset(FieldReference access)
+    {
+        long total = 0;
+        for (var link = access; link != null; link = link.Parent) total += link.Offset;
+        return total;
     }
 
     private static (IOperand Operand, TypeAnalysisContext Type)? Storage(IOperand operand,
@@ -95,7 +246,7 @@ public static class NativeStructCopyRecovery
     }
 
     private static HashSet<ulong>? _copies;
-    private static HashSet<ulong> CopyAddresses()
+    internal static HashSet<ulong> CopyAddresses()
     {
         if (_copies != null) return _copies;
         var set = new HashSet<ulong>();

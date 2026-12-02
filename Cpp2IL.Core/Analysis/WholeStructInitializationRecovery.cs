@@ -28,6 +28,7 @@ public static class WholeStructInitializationRecovery
             }
         }
         var targets=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();
+        var byValue=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();
         foreach(var block in graph.Blocks)
         foreach(var call in block.Instructions)
         {
@@ -39,7 +40,7 @@ public static class WholeStructInitializationRecovery
             var resolver=method.AppContext.InstructionSet.CallingConventionResolver!;
             var raw=resolver.HasRawArgumentLayout(call,method.AppContext);
             var managed=raw?resolver.ResolveForManaged(callee):null;
-            void AddTarget(int index,TypeAnalysisContext type)
+            void AddTarget(int index,TypeAnalysisContext type,bool value=false)
             {
                 if(!type.IsValueType) return;
                 IOperand? operand=null;
@@ -57,12 +58,21 @@ public static class WholeStructInitializationRecovery
                     Register pointer=>HiddenStructReturnRecovery.ResolveStackAddress(block,block.Instructions.IndexOf(call),pointer),
                     _=>(Register?)null
                 };
-                if(storage is { } slot && Offset(slot,out _)) targets.Add((slot,type,block,call));
+                if(storage is { } slot && Offset(slot,out _))
+                {
+                    targets.Add((slot,type,block,call));
+                    if(value) byValue.Add((slot,type,block,call));
+                }
             }
             if(!callee.IsStatic && callee.DeclaringType is {IsValueType:true} receiver) AddTarget(0,receiver);
             for(var p=0;p<callee.Parameters.Count;p++)
                 if(callee.Parameters[p].ParameterType is ByRefTypeAnalysisContext {ElementType:{IsValueType:true} referenced})
                     AddTarget(p+(callee.IsStatic?0:1),referenced);
+                // (BDSP fork) a struct of more than 16 bytes passed by value goes through the address of the caller's copy
+                // (AAPCS64 B.4): that copy is storage of the parameter's type too (TvWork.AddTvWatchCount: memcpy of 136 bytes
+                // into the copy, then stores of its tail fields - independent slots, dropped as dead, without this)
+                else if(NativeIndirectValueArgumentRecovery.IsIndirectAggregate(callee.Parameters[p].ParameterType))
+                    AddTarget(p+(callee.IsStatic?0:1),callee.Parameters[p].ParameterType,true);
         }
         if(trace)foreach(var target in targets)System.Console.Error.WriteLine("Typed struct target: "+target.Storage+" "+target.Type.FullName);
         DominatorInfo? dominance=null;
@@ -85,7 +95,90 @@ public static class WholeStructInitializationRecovery
             }
         }
         changed |= AddressedStackFieldStoreRecovery.Recover(graph,targets.Select(t=>(t.Storage,t.Type)))>0;
+        foreach(var target in byValue)
+            changed |= TypeArgumentCopy(method,target.Block,target.Call,target.Storage,target.Type);
         return changed;
+    }
+
+    // (BDSP fork) The caller's copy of a by-value struct argument, built in the call's block by field stores ([slot+off] after
+    // AddressedStackFieldStoreRecovery), memcpy of a leading run and/or a whole-value move, is a local of the parameter's type:
+    // `slot = default(T)` before its first write types it, so the field stores bind and the copy is passed by value. Only when
+    // those writes cover every scalar leaf of T and nothing else touches the slot's bytes there (a store left unconverted - an
+    // unaligned piece - would otherwise be lost silently).
+    private static bool TypeArgumentCopy(MethodAnalysisContext method,Block block,Instruction call,Register storage,TypeAnalysisContext type)
+    {
+        if(!Offset(storage,out var basis) || type.HasAnyGenericParameters()) return false;
+        var size=(int)TypeSizes.UnboxedSize(type,8);
+        if(size is <=16 or >4096) return false;
+        var proof=new LocalVariable("layout-proof",storage,type);
+        if(NativeStructCopyRecovery.Leaves(type,proof,0,size,method) is not { } leaves) return false;
+        var copies=NativeStructCopyRecovery.CopyAddresses();
+        var covered=new bool[size];
+        var at=block.Instructions.IndexOf(call);
+        var earliest=-1;Block? earliestBlock=null;
+        bool Inside(Register r)=>Offset(r,out var o) && o>=basis && o<basis+size;
+        bool Complete()=>leaves.All(l=>Enumerable.Range((int)l.Offset,l.Width).All(k=>covered[k]));
+        // back through the call's block and its straight-line predecessors (a call ends its block: memcpy, then the stores)
+        var current=block;
+        for(var hop=0;hop<8;hop++)
+        {
+        for(var i=(hop==0?at:current.Instructions.Count)-1;i>=0 && !Complete();i--)
+        {
+            var instruction=current.Instructions[i];
+            var block_=current;
+            if(instruction.OpCode is OpCode.Nop or OpCode.Jump) continue;
+            if(instruction.IsCall)
+            {
+                if(instruction.Operands[0] is Immediate target && copies.Contains(target.UnsignedValue)
+                    && HiddenStructReturnRecovery.ResolveStackAddress(block_,i,new Register(null,"X0")) is { } destination && destination.Name==storage.Name
+                    && ConstantBefore(block_,i,"X2") is { } n && n>0 && n<=size)
+                {
+                    for(var k=0;k<n;k++) covered[k]=true;
+                    earliest=i;earliestBlock=current; continue;
+                }
+                // any other call must not see the copy (its address goes to the consumer only)
+                if(instruction.Operands.Any(o=>o is AddressOf {Target:Register r} && Inside(r))) return false;
+                continue;
+            }
+            if(instruction.Destination is MemoryOperand {Base:Register b,Index:null} store && b.Name==storage.Name)
+            {
+                var w=instruction.NativeWriteSize;
+                if(w<=0 || store.Addend<0 || store.Addend+w>size) return false;
+                for(var k=0;k<w;k++) covered[store.Addend+k]=true;
+                earliest=i;earliestBlock=current; continue;
+            }
+            if(instruction.Destination is Register written && Inside(written))
+            {
+                // the whole value at once, a store into padding only (clang copies the tail padding too), or a piece
+                // AddressedStackFieldStoreRecovery could not tie to a field
+                if(written.Name!=storage.Name && Offset(written,out var piece) && instruction.NativeWriteSize>0
+                    && !leaves.Any(l=>l.Offset<piece-basis+instruction.NativeWriteSize && piece-basis<l.Offset+l.Width)) continue;
+                if(written.Name!=storage.Name || instruction.NativeWriteSize!=0 && instruction.NativeWriteSize!=size) return false;
+                for(var k=0;k<size;k++) covered[k]=true;
+                earliest=i;earliestBlock=current; continue;
+            }
+            if(instruction.Sources.Any(o=>o is Register r && Inside(r) || o is AddressOf {Target:Register a} && Inside(a) && a.Name!=storage.Name
+                    || o is MemoryOperand {Base:Register mb} && Inside(mb))) return false;
+        }
+        if(Complete() || current.Predecessors.Count!=1 || current.Predecessors[0].Successors.Count!=1) break;
+        current=current.Predecessors[0];
+        }
+
+        if(earliest<0 || leaves.Any(l=>Enumerable.Range((int)l.Offset,l.Width).Any(k=>!covered[k]))) return false;
+        // the copy's bytes are read nowhere else (they would be independent slots no longer written)
+        foreach(var other in method.ControlFlowGraph!.Blocks)
+        foreach(var instruction in other.Instructions)
+            if(instruction.Sources.Any(o=>o is Register r && Inside(r) && r.Name!=storage.Name)) return false;
+        earliestBlock!.Instructions.Insert(earliest,new Instruction(-1,OpCode.Move,storage,new DefaultStructValue(type)));
+        return true;
+    }
+
+    private static long? ConstantBefore(Block block,int before,string name)
+    {
+        for(var i=before-1;i>=0;i--)
+            if(block.Instructions[i].Destination is Register r && r.Name==name)
+                return block.Instructions[i] is {OpCode:OpCode.Move,Operands:[_,Immediate value]} ? value.Value : null;
+        return null;
     }
 
     // Keep byte coverage even if a shared generic return's managed type can
