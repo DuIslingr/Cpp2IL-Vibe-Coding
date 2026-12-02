@@ -343,7 +343,10 @@ public class DominatorInfo
 
                 while (runner != ImmediateDominators[block] && runner != null)
                 {
-                    DominanceFrontier[runner].Add(block);
+                    // (BDSP 2026-12-02) already there: an earlier walk for this block passed here and went on up to its idom,
+                    // so the rest of this walk adds nothing (a throw block shared by thousands of bounds checks made this
+                    // blocks x depth)
+                    if (!DominanceFrontier[runner].Add(block)) break;
                     runner = ImmediateDominators[runner];
                 }
             }
