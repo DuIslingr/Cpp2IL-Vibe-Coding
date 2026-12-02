@@ -116,7 +116,10 @@ public static class NativeTryRegions
 
     private static HashSet<ulong> Quiet()
         => (Cpp2IL.Core.Api.GeneratorProfile.Eh ?? "").Split(',').Skip(3)
-            .Select(p => Convert.ToUInt64(p.Trim(), 16)).ToHashSet();
+            .Select(p => Convert.ToUInt64(p.Trim(), 16))
+            // (2026-12-02) the C library's memory primitives (named by CPP2IL_NATIVE_IMPORTS): they never unwind, so a call to
+            // one inside a try is not a site of another handler (il2cpp copies a struct array element with memmove)
+            .Concat(NativeImportRecovery.AddressesNamed("memcpy", "memmove", "memset", "memcmp")).ToHashSet();
 
     public static bool Enabled => Helpers() != null;
 
