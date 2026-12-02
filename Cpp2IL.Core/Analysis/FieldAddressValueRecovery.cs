@@ -43,8 +43,17 @@ public static class FieldAddressValueRecovery
             if (add is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable local, LocalVariable root, Immediate { Value: > 0 and <= int.MaxValue } offset] }
                 || root.Type is not { IsValueType: false } owner || owner is SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
                     or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
-                || owner.HasAnyGenericParameters()
                 || defs.TryGetValue(root, out var rootDefs) && rootDefs.Count != 1) continue;
+            // (BDSP fork 2026-12-02) a generic class's own body, recovered from one instantiation's code
+            // (TaskValueControl<TValue>.OnDispose at TaskValueControl<float>'s address: Mem.Del(ref _onUpdate) passes this+0x78):
+            // the field every instantiation registered at this address has at that offset, as the definition's field
+            if (owner.HasAnyGenericParameters())
+            {
+                if (OpenGenericFieldAt(method, owner, offset.Value) is { } open
+                    && !(NullTested(root, graph) && !NonNullAt(root, add, graph, defs)))
+                    cands[add] = (new FieldReference(open, root, (int)offset.Value), null);
+                continue;
+            }
             // already typed `ref T` (a ref return): the (possibly nested) field of exactly T at that offset
             var field = local.Type is ByRefTypeAnalysisContext { ElementType: { } wanted }
                 && NestedFieldAccess.FindAddress(owner, root, offset.Value, (int)(wanted.IsValueType ? TypeSizes.UnboxedSize(wanted, 8) : 8), method) is { } nested
@@ -193,6 +202,29 @@ public static class FieldAddressValueRecovery
         return false;
     }
 
+    private static FieldAnalysisContext? OpenGenericFieldAt(MethodAnalysisContext method, TypeAnalysisContext owner, long offset)
+    {
+        var definition = owner is GenericInstanceTypeAnalysisContext g ? g.GenericType : owner;
+        if (definition.GenericParameters.Count == 0 || method.UnderlyingPointer == 0
+            || !method.AppContext.MethodsByAddress.TryGetValue(method.UnderlyingPointer, out var registered)) return null;
+        FieldAnalysisContext? found = null;
+        var instances = 0;
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_FIELDADDR") == method.UnderlyingPointer.ToString("X");
+        foreach (var candidate in registered)
+        {
+            if (trace) System.Console.Error.WriteLine($"fieldaddr open {owner} ({owner.GetType().Name}) cand {candidate.DeclaringType} ({candidate.DeclaringType?.GetType().Name}) "
+                + (candidate.DeclaringType is GenericInstanceTypeAnalysisContext gi ? $"same={ReferenceEquals(gi.GenericType, definition)} open={gi.HasAnyGenericParameters()} at={GenericInstanceFieldLayout.FindInheritedFieldAtOffset(gi, offset)}" : ""));
+            if (candidate.DeclaringType is not GenericInstanceTypeAnalysisContext instance
+                || !ReferenceEquals(instance.GenericType, definition) || instance.HasAnyGenericParameters()) continue;
+            if (GenericInstanceFieldLayout.FindInheritedFieldAtOffset(instance, offset) is not { } at) return null;
+            var original = at is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : at;
+            if (!ReferenceEquals(original.DeclaringType, definition) || found != null && !ReferenceEquals(found, original)) return null;
+            found = original;
+            instances++;
+        }
+        return instances > 0 ? found : null;
+    }
+
     // the one instance field of the object (or a base class) that starts exactly at offset
     private static FieldReference? FieldAt(TypeAnalysisContext owner, LocalVariable root, long offset, MethodAnalysisContext method)
     {
@@ -233,12 +265,13 @@ public static class FieldAddressValueRecovery
                 && (slot == 1 ? instruction.NativeReadSize : instruction.NativeWriteSize) is var width && (width == size || width == 0 && size == 8)) continue;
             // the receiver of an instance method of the field's own value type (struct calls take `ref this`: ldflda; call),
             // or a ref/in argument of exactly that type
+            // (BDSP fork) a reference-typed field passed to a `ref T` parameter too (Mem.Del<Action<T>>(ref _onUpdate))
             if (instruction.OpCode is OpCode.Call or OpCode.CallVoid && instruction.Operands[0] is MethodAnalysisContext callee
-                && operand is LocalVariable && fieldType.IsValueType)
+                && operand is LocalVariable)
             {
                 var first = instruction.OpCode == OpCode.Call ? 2 : 1;
                 var ordinal = slot - first - (callee.IsStatic ? 0 : 1);
-                if (!callee.IsStatic && slot == first && TrivialConstructorRecovery.SameType(callee.DeclaringType, fieldType)) continue;
+                if (fieldType.IsValueType && !callee.IsStatic && slot == first && TrivialConstructorRecovery.SameType(callee.DeclaringType, fieldType)) continue;
                 if (ordinal >= 0 && ordinal < callee.Parameters.Count
                     && callee.Parameters[ordinal].ParameterType is ByRefTypeAnalysisContext { ElementType: { } byRefParam }
                     && TrivialConstructorRecovery.SameType(byRefParam, fieldType)) continue;

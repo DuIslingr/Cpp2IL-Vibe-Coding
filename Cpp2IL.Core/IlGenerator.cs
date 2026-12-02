@@ -763,7 +763,16 @@ public static class IlGenerator
 
                 if (!targetMethod.IsStatic) // Load 'this' param
                 {
-                    if ((instruction.Operands.Count - 1) >= thisParamIndex)
+                    // (BDSP fork 2026-12-02) a struct method takes `ref this`: a receiver held as the struct VALUE (a large struct
+                    // parameter the native code got by address - AnimatorStateInfo.shortNameHash of OnStateEnter's stateInfo) is
+                    // that storage's address, not a copy on the stack (`call` on a value: verify "struct method called on V")
+                    if ((instruction.Operands.Count - 1) >= thisParamIndex
+                        && targetMethod.DeclaringType is { IsValueType: true } receiverStruct && !receiverStruct.IsEnumType
+                        && !TypeSizes.IsScalarValueType(receiverStruct) && !receiverStruct.HasAnyGenericParameters()
+                        && instruction.Operands[thisParamIndex] is LocalVariable { Type: { } heldType } heldStruct
+                        && TrivialConstructorRecovery.SameType(heldType, receiverStruct))
+                        LoadLocalAddress(heldStruct, method, locals);
+                    else if ((instruction.Operands.Count - 1) >= thisParamIndex)
                         LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
                     else
                     {
@@ -782,6 +791,16 @@ public static class IlGenerator
                 for (var i = 0; i < targetMethod.Parameters.Count; i++)
                 {
                     var parameterType = targetMethod.Parameters[i].ParameterType;
+
+                    // (BDSP fork 2026-12-02) a by-value argument the native code passed as the address of a caller-made copy,
+                    // whose copy was recovered as some other local (only its first field: `ldloca V_string` for OpenTalk's
+                    // MsgOpenParam, `ldloca V_transform` for List<ShadowCastObject>.Add): the address of a local of another
+                    // type, or of a reference, is never that value - CoreCLR's JIT crashed on it. Refuse the body.
+                    if (i < availableArgs && instruction.Operands[callParamIndex + i] is AddressOf { Target: LocalVariable { Type: { } copiedType } }
+                        && parameterType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                        && parameterType.FullName is not ("System.IntPtr" or "System.UIntPtr")
+                        && (!copiedType.IsValueType || parameterType.IsValueType && !TrivialConstructorRecovery.SameType(copiedType, parameterType)))
+                        throw new DecompilerException($"By-value argument {i} of {targetMethod.Name} is the address of a {copiedType.Name} copy, not a {parameterType.Name}");
 
                     if (i < availableArgs)
                         LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
