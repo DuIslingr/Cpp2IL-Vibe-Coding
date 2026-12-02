@@ -848,9 +848,56 @@ public static class IlGenerator
                 break;
 
             case OpCode.Return:
+                // (BDSP 2026-12-02) a small struct returned in X0/X1 that the native code built from integers (Factory():
+                // `mov w0, #0xff`): rebuild the struct from its packed bits, leaf by leaf (Arm64SmallStructReturn)
+                if (!context.IsVoid && instruction.Operands.Count is 1 or 2 && Arm64SmallStructReturn.Leaves(context) is { } leaves
+                    && instruction.Operands.All(o => o is Immediate || DestinationType(o) is { IsValueType: true } t && TypeSizes.IsScalarValueType(t) && !t.IsEnumType)
+                    && (Arm64SmallStructReturn.Size(context) <= 8 || instruction.Operands.Count == 2))
+                {
+                    var structType = context.ReturnType.ToTypeSignature();
+                    var built = new CilLocalVariable(structType);
+                    method.CilMethodBody!.LocalVariables.Add(built);
+                    instructions.Add(CilOpCodes.Ldloca, built);
+                    instructions.Add(CilOpCodes.Initobj, structType.ToTypeDefOrRef());
+                    var u64 = context.AppContext.SystemTypes.SystemUInt64Type;
+                    // all zero: the default value (initobj alone)
+                    foreach (var leaf in instruction.Operands.All(IsZeroConstant) ? [] : leaves)
+                    {
+                        instructions.Add(CilOpCodes.Ldloca, built);
+                        foreach (var outer in leaf.Path.Take(leaf.Path.Length - 1))
+                            instructions.Add(CilOpCodes.Ldflda, outer.ToFieldDescriptor());
+                        var packed = instruction.Operands[(int)(leaf.Offset / 8)];
+                        if (packed is Immediate { Value: var bits })
+                            instructions.Add(CilOpCodes.Ldc_I8, (long)((ulong)bits >> (int)(leaf.Offset % 8 * 8)));
+                        else
+                        {
+                            LoadOperandCore(packed, method, locals, writeLine, u64, coerceIntegral: true);
+                            instructions.Add(CilOpCodes.Conv_U8);
+                            if (leaf.Offset % 8 != 0)
+                            {
+                                instructions.Add(CilOpCodes.Ldc_I4, (int)(leaf.Offset % 8 * 8));
+                                instructions.Add(CilOpCodes.Shr_Un);
+                            }
+                        }
+                        var leafType = leaf.Type.IsEnumType ? leaf.Type.EnumUnderlyingType ?? leaf.Type : leaf.Type;
+                        var signed = leafType.FullName is "System.SByte" or "System.Int16" or "System.Int32" or "System.Int64";
+                        instructions.Add(leafType.FullName is "System.IntPtr" ? CilOpCodes.Conv_I : leafType.FullName is "System.UIntPtr" ? CilOpCodes.Conv_U : leaf.Size switch
+                        {
+                            1 => signed ? CilOpCodes.Conv_I1 : CilOpCodes.Conv_U1,
+                            2 => signed ? CilOpCodes.Conv_I2 : CilOpCodes.Conv_U2,
+                            4 => signed ? CilOpCodes.Conv_I4 : CilOpCodes.Conv_U4,
+                            _ => CilOpCodes.Conv_I8,
+                        });
+                        instructions.Add(CilOpCodes.Stfld, leaf.Path[^1].ToFieldDescriptor());
+                    }
+                    instructions.Add(CilOpCodes.Ldloc, built);
+                    instructions.Add(CilOpCodes.Ret);
+                    break;
+                }
                 if (!context.IsVoid)
                 {
-                    if (instruction.Operands.Count == 1)
+                    // (a second operand is a small struct's X1, used only by the rebuild above)
+                    if (instruction.Operands.Count is 1 or 2)
                         LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType);
                     else
                         instructions.Add(CilOpCodes.Ldnull); // ret still pops a value even if we lost track of it
