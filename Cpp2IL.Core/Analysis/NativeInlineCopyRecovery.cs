@@ -13,7 +13,7 @@ namespace Cpp2IL.Core.Analysis;
 // SequenceCameraObject.CalcPseudoTarget(in Vector3, in Vector3) next to BattleViewSystem's code, with its own method-init
 // flag reached through the GOT). A call to an unknown native function is a call of managed method M when their bodies are
 // the same code: equal length within 16 instructions, the same instruction sequence with immediates/addresses masked, every
-// difference inside the first 16 instructions (the method-init guard: flag address, cbnz/tbnz, usage index), and the same
+// difference inside the first 32 instructions (frame saves and the method-init guard: flag address, cbnz/tbnz, usage index), and the same
 // call targets in the same order outside the init call. M must be the only method at its address. Same code, same ABI.
 public static class NativeInlineCopyRecovery
 {
@@ -40,6 +40,8 @@ public static class NativeInlineCopyRecovery
             var copyCalls = Calls(copy, initMethod);
             if (copyCalls.Count == 0) return null;
             var length = copy.Count;
+            if (Environment.GetEnvironmentVariable("CPP2IL_INLINE_COPY_DEBUG") == "1")
+                Console.Error.WriteLine($"INLINE_COPY {target:X}: {length} instructions, {copyCalls.Count} calls");
             var callsHash = Hash(copyCalls);
             var index = Index.GetOrAdd(app, a => new Lazy<List<(ulong, int, int)>>(() =>
             {
@@ -58,11 +60,15 @@ public static class NativeInlineCopyRecovery
             MethodAnalysisContext? found = null;
             foreach (var (start, count, calls) in index)
             {
+                if (Environment.GetEnvironmentVariable("CPP2IL_INLINE_COPY_DEBUG") == "1" && app.MethodsByAddress[start][0].Name == Environment.GetEnvironmentVariable("CPP2IL_INLINE_COPY_NAME"))
+                    Console.Error.WriteLine($"INLINE_COPY candidate {start:X} count {count} calls {calls} want {callsHash}");
                 if (calls != callsHash || Math.Abs(count - length) > 16) continue;
                 var methods = app.MethodsByAddress[start];
                 var candidate = Body(app, start, starts);
                 if (candidate == null || !Calls(candidate, initMethod).SequenceEqual(copyCalls)) continue;
                 if (!SameCode(copy, candidate)) continue;
+                if (Environment.GetEnvironmentVariable("CPP2IL_INLINE_COPY_DEBUG") == "1")
+                    Console.Error.WriteLine($"INLINE_COPY {target:X} ({length}) matches {start:X} {methods[0].FullName} ({candidate.Count})");
                 if (found != null && !ReferenceEquals(found, methods[0])) return null;   // ambiguous
                 found = methods[0];
             }
@@ -130,6 +136,6 @@ public static class NativeInlineCopyRecovery
         // skip the common suffix, then the rest must fit in the prologue window
         int i = x.Length - 1, j = y.Length - 1;
         while (i >= 0 && j >= 0 && x[i] == y[j]) { i--; j--; }
-        return i < 16 && j < 16;
+        return i < 32 && j < 32;   // (the frame saves, the method-init guard and its class init: up to ~30 instructions)
     }
 }
