@@ -981,6 +981,8 @@ public static class MetadataResolver
             }
             else
             {
+                // (BDSP gap-classmeta) the same clobber proof for HFA arguments of an ordinary virtual call
+                if (!FreshFloatLanes(method, instruction, resolved)) continue;
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
             }
@@ -1021,9 +1023,10 @@ public static class MetadataResolver
 
     // (BDSP gap-classmeta) The raw V0-V7 operands of a call snapshot are SSA uses of the last WRITES of those registers, but a
     // call before it clobbers them without defining them (only X0 is its result): after `c = img.get_color(); c.a = x;
-    // img.set_color(c)` (blr; mov v3, v8; br) V0-V2 would name values from before get_color. So the float lanes a tail call's
-    // HFA/float parameters take must each be written in the branch's own block after its last call; otherwise refuse.
-    private static bool FreshFloatLanes(MethodAnalysisContext method, Instruction jump, MethodAnalysisContext target)
+    // img.set_color(c)` (blr; mov v3, v8; br) V0-V2 would name values from before get_color - a wrong body. So the float lanes
+    // that HFA/float parameters take must reach the call from their definitions (or the method's entry) on no path through
+    // another call. Only checked when an HFA parameter makes the lanes matter as a struct.
+    internal static bool FreshFloatLanes(MethodAnalysisContext method, Instruction call, MethodAnalysisContext target)
     {
         var lanes = 0;
         var hfa = false;
@@ -1033,31 +1036,32 @@ public static class MetadataResolver
             else if (BaseCallingConventionResolver.IsFloatingPoint(parameter.ParameterType)) lanes++;
         }
         if (!hfa) return true;
-        if (lanes > 8 || jump.Operands.Count != 2 + 8 + 8) return false;
-        var block = method.ControlFlowGraph!.Blocks.FirstOrDefault(b => b.Instructions.Contains(jump));
-        if (block == null) return false;
+        var argBase = call.OpCode is OpCode.CallVoid ? 1 : 2;
+        if (lanes > 8 || call.Operands.Count != argBase + 8 + 8) return false;
+        var graph = method.ControlFlowGraph!;
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
+        if (home == null) return false;
         for (var lane = 0; lane < lanes; lane++)
         {
-            if (jump.Operands[2 + 8 + lane] is not LocalVariable value) return false;
-            // backwards from the branch through straight-line predecessors (a call ends its block until MergeCallBlocks): the
-            // lane's definition must come before any call does
-            var current = block;
-            var at = block.Instructions.IndexOf(jump);
-            var found = false;
-            for (var hops = 0; hops < 8 && !found; hops++)
+            if (call.Operands[argBase + 8 + lane] is not LocalVariable value) return false;
+            // backwards from the call over every path: stop at the definition; a call on the way clobbered the register
+            var work = new Stack<(Block Block, int End)>();
+            var seen = new HashSet<Block>();
+            work.Push((home, home.Instructions.IndexOf(call)));
+            while (work.Count > 0)
             {
-                for (var n = at - 1; n >= 0; n--)
+                var (block, end) = work.Pop();
+                var defined = false;
+                for (var n = end - 1; n >= 0; n--)
                 {
-                    var i = current.Instructions[n];
-                    if (ReferenceEquals(i.Destination, value)) { found = true; break; }
+                    var i = block.Instructions[n];
+                    if (ReferenceEquals(i.Destination, value)) { defined = true; break; }
                     if (i.IsCall || i.OpCode is OpCode.IndirectCall) return false;
                 }
-                if (found) break;
-                if (current.Predecessors is not [var previous] || previous.Successors.Count != 1) return false;
-                current = previous;
-                at = current.Instructions.Count;
+                if (defined) continue;
+                foreach (var previous in block.Predecessors)
+                    if (seen.Add(previous)) work.Push((previous, previous.Instructions.Count));
             }
-            if (!found) return false;
         }
         return true;
     }

@@ -148,12 +148,17 @@ public static class VirtualDelegateRecovery
             {
                 var at = block.Instructions.IndexOf(ordered[n]);
                 if (at > index || at >= 0 && at == index && ReferenceEquals(ordered[n], ordered[n - 1])) { index = at; break; }
-                if (at >= 0 || hops >= 8 || block.Successors is not [var next] || next.Predecessors.Count != 1) return false;
+                // (a null check's edge to a throw does not leave the path)
+                if (at >= 0 || hops >= 8 || block.Successors.Where(b => !Throws(b)).ToArray() is not [var next]
+                    || next.Predecessors.Count != 1) return false;
                 block = next; index = -1;
             }
         }
         return true;
     }
+
+    private static bool Throws(Cpp2IL.Core.Graphs.Block block)
+        => block.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray() is [.., { OpCode: OpCode.Throw }] && block.Successors.Count <= 1;
 
     // CPP2IL_TRACE_VIRTUAL_DELEGATE=1: why each IntPtr read from a class was not taken (the refusing line)
     private static readonly bool TraceOn = Environment.GetEnvironmentVariable("CPP2IL_TRACE_VIRTUAL_DELEGATE") == "1";
@@ -180,6 +185,10 @@ public static class VirtualDelegateRecovery
     private static bool AddressEscapes(IOperand operand, params LocalVariable[] values)
         => operand switch
         {
+            // (BDSP gap-classmeta) the address of a field of the object a reference-typed local points to (ldflda for an
+            // Interlocked event accessor) does not alias the local itself
+            AddressOf { Target: FieldReference { Parent: null, Local: { Type: { IsValueType: false } } owner } field }
+                when values.Contains(owner) && !values.Any(v => !ReferenceEquals(v, owner) && Uses(field, v)) => false,
             AddressOf address => values.Any(v => Uses(address.Target, v)),
             MemoryOperand memory => memory.Base != null && AddressEscapes(memory.Base, values)
                 || memory.Index != null && AddressEscapes(memory.Index, values),
