@@ -87,6 +87,9 @@ public static class IlGenerator
                 .CreateTypeReference("System", "Console")
                 .CreateMemberReference("WriteLine", MethodSignature.CreateStatic(factory.Void, [factory.String]));
 
+        // (BDSP fork) copies into locals nothing reads (a coalesced register that only receives) are not emitted
+        UnreadCopyRemoval.Run(context);
+
         // Change branch targets to instructions
         foreach (var instruction in context.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
         {
@@ -530,6 +533,34 @@ public static class IlGenerator
                     throw new DecompilerException("Unresolved partial managed-byref load");
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
+                    // (BDSP fork 2026-12-02) an integer constant stored whole into a struct field whose instance fields are all
+                    // integers within the constant's bytes (NpDateTime's year/month/.../isNotNever packed into one `str x8` of
+                    // 0x13B3...): store each field its own little-endian slice - a constant is never the struct itself
+                    if (instruction.Operands[1] is Immediate packed && field.Field.FieldType is { IsValueType: true, IsEnumType: false } holder
+                        && !TypeSizes.IsScalarValueType(holder) && !holder.HasAnyGenericParameters()
+                        && holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList() is { Count: > 0 } parts
+                        && TypeSizes.UnboxedSize(holder, 8) is var holderSize and > 0 and <= 8
+                        && parts.All(f => (f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType : f.FieldType) is { } storage
+                            && TypeSizes.IsScalarValueType(storage) && storage.FullName is not ("System.Single" or "System.Double")
+                            && f.Offset - parts.Min(p => p.Offset) + TypeSizes.UnboxedSize(storage, 8) <= holderSize))
+                    {
+                        var first = parts.Min(p => p.Offset);
+                        foreach (var part in parts)
+                        {
+                            if (field.Field.IsStatic) instructions.Add(CilOpCodes.Ldsflda, field.Field.ToFieldDescriptor());
+                            else
+                            {
+                                LoadFieldReceiver(field, method, locals);
+                                instructions.Add(CilOpCodes.Ldflda, field.Field.ToFieldDescriptor());
+                            }
+                            var storage = part.FieldType.IsEnumType ? part.FieldType.EnumUnderlyingType! : part.FieldType;
+                            var width = TypeSizes.UnboxedSize(storage, 8);
+                            var slice = (long)(((ulong)packed.Value >> (int)(8 * (part.Offset - first))) & (width == 8 ? ulong.MaxValue : (1UL << (8 * (int)width)) - 1));
+                            LoadOperand(new Immediate(slice), method, locals, writeLine, storage);
+                            instructions.Add(CilOpCodes.Stfld, part.ToFieldDescriptor());
+                        }
+                        break;
+                    }
                     if (!field.Field.IsStatic)
                         LoadFieldReceiver(field, method, locals);
 
@@ -789,6 +820,20 @@ public static class IlGenerator
                         && instruction.Operands[thisParamIndex] is LocalVariable { Type: { } heldType } heldStruct
                         && TrivialConstructorRecovery.SameType(heldType, receiverStruct))
                         LoadLocalAddress(heldStruct, method, locals);
+                    // the same through an outer struct whose first field is the receiver's struct (giftData.commonData.IsReceiveOnce:
+                    // the address of giftData is that of its first field)
+                    else if ((instruction.Operands.Count - 1) >= thisParamIndex
+                        && targetMethod.DeclaringType is { IsValueType: true } innerStruct && !innerStruct.IsEnumType
+                        && !TypeSizes.IsScalarValueType(innerStruct) && !innerStruct.HasAnyGenericParameters()
+                        && instruction.Operands[thisParamIndex] is LocalVariable { Type: { IsValueType: true, IsEnumType: false } outerType } outerStruct
+                        && !outerType.HasAnyGenericParameters()
+                        && outerType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0)
+                            .OrderBy(f => f.Offset).FirstOrDefault() is { } firstField
+                        && TrivialConstructorRecovery.SameType(firstField.FieldType, innerStruct))
+                    {
+                        LoadLocalAddress(outerStruct, method, locals);
+                        instructions.Add(CilOpCodes.Ldflda, firstField.ToFieldDescriptor());
+                    }
                     else if ((instruction.Operands.Count - 1) >= thisParamIndex)
                         LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
                     else
