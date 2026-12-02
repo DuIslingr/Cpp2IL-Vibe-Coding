@@ -525,14 +525,16 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         var internalAddresses = insns.Select(instruction => instruction.Address).ToHashSet();
 
         var markers = new HashSet<Instruction>();
-        void EmitPlanned(List<Instruction> planned, ulong address)
+        // (2026-12-02) a replacement is the lift of the native instruction it stands for and keeps its address (a typed catch's
+        // test at the start of a try inside the handler: the try's first block); prefixes (markers, shadow stores) have none
+        void EmitPlanned(List<Instruction> planned, ulong address, bool replacement = false)
         {
             foreach (var p in planned)
             {
                 p.Index = instructions.Count;
                 instructions.Add(p);
                 addresses.Add(address);
-                if (p.OpCode != OpCode.Nop) markers.Add(p);
+                if (p.OpCode != OpCode.Nop && !replacement) markers.Add(p);
             }
         }
 
@@ -559,7 +561,12 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             if (tryPlan != null)
             {
                 if (tryPlan.Prefix.TryGetValue(insns[i].Address, out var prefix)) EmitPlanned(prefix, insns[i].Address);
-                if (tryPlan.Replace.TryGetValue(insns[i].Address, out var replacement)) { EmitPlanned(replacement, insns[i].Address); continue; }
+                if (tryPlan.Replace.TryGetValue(insns[i].Address, out var replacement))
+                {
+                    // (the handler's caught marker and jump, which also replace a native instruction, stay markers)
+                    EmitPlanned(replacement, insns[i].Address, replacement: !replacement.Any(p => p.Operands.FirstOrDefault() is StringLiteral));
+                    continue;
+                }
             }
             if (!tables.TryGetValue(i, out var table))
             {

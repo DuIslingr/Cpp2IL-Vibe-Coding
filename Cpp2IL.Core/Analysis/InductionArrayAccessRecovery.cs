@@ -259,7 +259,10 @@ public static class InductionArrayAccessRecovery
                 { if (step != 0 && step != by2.Value) { ok = false; break; } step = by2.Value; steppers.Add(tempDefs[0]); }
                 else { ok = false; break; }
             }
-            if (!ok || array == null || step == 0 || defs.TryGetValue(array, out var arrayDefs) && arrayDefs.Count != 1) continue;
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INDUCTION") == method.UnderlyingPointer.ToString("X"))
+                System.Console.Error.WriteLine($"induction pointer {pointer} ok={ok} array={array} start={start} step={step} defs={list.Count}");
+            if (!ok || array == null || step == 0 || defs.TryGetValue(array, out var arrayDefs) && arrayDefs.Count != 1
+                    && !NotRedefinedAfter(graph, list.Where(d => d.Operands[1] is LocalVariable { Type: SzArrayTypeAnalysisContext }), arrayDefs)) continue;
             var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
             var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
             // (BDSP fork) struct elements too: P as the element's address (receiver / ref / in argument) or [P + A] on one field
@@ -267,7 +270,10 @@ public static class InductionArrayAccessRecovery
                 && !element.HasAnyGenericParameters() && element is not GenericInstanceTypeAnalysisContext;
             if (scalar == null || element.IsValueType && !TypeSizes.IsScalarValueType(scalar) && !isStruct) continue;
             var size = isStruct ? TypeSizes.UnboxedSize(element, 8) : element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
-            if (size <= 0 || step != size || (start - 0x20) % size != 0) continue;
+            // (BDSP fork) a struct pointer may start INSIDE element 0 (`p = &arr[0].AudioInstance; p += sizeof`): its uses
+            // [P + A] are at byte A + inner0 of the element P's counter names
+            var inner0 = isStruct && start >= 0x20 ? (start - 0x20) % size : 0;
+            if (size <= 0 || step != size || (start - 0x20) % size != inner0) continue;
             // every other use: a full-width access through it
             var accesses = new List<(Instruction Instruction, int Slot, long Addend)>();
             var structUses = new List<(Instruction Instruction, int Slot, FieldAnalysisContext? Field, long Addend)>();
@@ -285,14 +291,14 @@ public static class InductionArrayAccessRecovery
                         && instruction.OpCode == OpCode.Move && slot < 2
                         && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) is var width and > 0)
                     {
-                        var inner = sm.Addend % size;
+                        var inner = (sm.Addend + inner0) % size;
                         var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
                         if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
-                        { structUses.Add((instruction, slot, only, sm.Addend - inner)); continue; }
+                        { structUses.Add((instruction, slot, only, sm.Addend + inner0 - inner)); continue; }
                         ok = false; break;
                     }
-                    if (isStruct && ReferenceEquals(operand, pointer) && instruction.OpCode is OpCode.Call or OpCode.CallVoid
+                    if (isStruct && inner0 == 0 && ReferenceEquals(operand, pointer) && instruction.OpCode is OpCode.Call or OpCode.CallVoid
                         && instruction.Operands[0] is MethodAnalysisContext callee)
                     {
                         var first = instruction.OpCode == OpCode.Call ? 2 : 1;
@@ -307,6 +313,8 @@ public static class InductionArrayAccessRecovery
                 }
                 if (!ok) break;
             }
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INDUCTION") == method.UnderlyingPointer.ToString("X"))
+                System.Console.Error.WriteLine($"induction pointer {pointer} uses ok={ok} accesses={accesses.Count} struct={structUses.Count} inner0={inner0}");
             if (!ok || accesses.Count == 0 && structUses.Count == 0) continue;
             var nameC = "pointer_counter_" + nextIndex;
             var counter = new LocalVariable(nameC, new Register(null, nameC), system.SystemInt32Type);
@@ -315,7 +323,7 @@ public static class InductionArrayAccessRecovery
             {
                 var home = graph.Blocks.First(b => b.Instructions.Contains(d));
                 var update = d.Operands[1] is LocalVariable { Type: SzArrayTypeAnalysisContext }
-                    ? new Instruction(nextIndex++, OpCode.Move, counter, new Immediate((start - 0x20) / size))
+                    ? new Instruction(nextIndex++, OpCode.Move, counter, new Immediate((start - 0x20 - inner0) / size))
                     : new Instruction(nextIndex++, OpCode.Add, counter, counter, new Immediate(1));
                 home.Instructions.Insert(home.Instructions.IndexOf(d) + 1, update);
             }
@@ -364,12 +372,42 @@ public static class InductionArrayAccessRecovery
                 {
                     instruction.SetOperand(slot, new FieldReference(field, elementRef, field.Offset));
                     if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+                    // (BDSP fork) the value loaded through the pointer was untyped at the type fixpoint: it is the field's
+                    // (a reference compared against 0 is a null test, not an int)
+                    if (slot == 1 && instruction.Destination is LocalVariable { Type: null } loaded
+                        && defs.TryGetValue(loaded, out var loadedDefs) && loadedDefs.Count == 1)
+                        loaded.Type = field.FieldType;
                 }
             }
             count++;
         }
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // (BDSP fork) a coalesced array local (`_se_datas` loaded again for a second loop) is still the pointer's array when none
+    // of its definitions can run after the pointer's start: the pointer and every use of it live only where the starts reach
+    private static bool NotRedefinedAfter(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, IEnumerable<Instruction> starts, List<Instruction> arrayDefs)
+    {
+        var reached = new HashSet<Cpp2IL.Core.Graphs.Block>();
+        var pending = new Queue<Cpp2IL.Core.Graphs.Block>();
+        foreach (var start in starts)
+        {
+            var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(start));
+            if (home == null) return false;
+            // a definition after the start in its own block
+            var at = home.Instructions.IndexOf(start);
+            if (arrayDefs.Any(d => home.Instructions.IndexOf(d) > at)) return false;
+            foreach (var successor in home.Successors) pending.Enqueue(successor);
+        }
+        while (pending.Count > 0)
+        {
+            var block = pending.Dequeue();
+            if (!reached.Add(block)) continue;
+            if (arrayDefs.Any(d => block.Instructions.Contains(d))) return false;
+            foreach (var successor in block.Successors) pending.Enqueue(successor);
+        }
+        return true;
     }
 
     // (BDSP fork) out of SSA a strength-reduced offset is often a GROUP of locals: `off = 0` before the loop, `t = off + 16`

@@ -80,7 +80,7 @@ internal sealed class TryRegionLayout
             var real = item.Handler.Instructions.Where(x => x.OpCode != OpCode.Nop).ToArray();
             if (real.Length < 2 || !ReferenceEquals(real[0], item.CaughtCall) || real[^1].OpCode != OpCode.Jump
                 || real[1..^1].Any(x => !IsPlain(x) || x.Operands.Contains(item.CaughtCall.Operands.ElementAtOrDefault(1)))
-                || real.Length > 2 && region.HandlerEntry == region.Catch
+                || real.Length > 2 && region.HandlerEntry == region.Catch && region.Shadows == null
                 || item.Handler.Predecessors.Any(p => !ReferenceEquals(p, item.Entry)) || item.CaughtCall.Operands.Count < 2
                 || item.CaughtCall.Operands[1] is not LocalVariable)
                 throw new DecompilerException($"Native exception handlers: handler of span 0x{region.Start:X} reshaped by analysis");

@@ -44,6 +44,29 @@ public static class LateScalarTypeRecovery
         _ => false
     };
 
+    private static bool Scalar(TypeAnalysisContext? type) => Integral(type) || type?.FullName == "System.Boolean"
+        || type is { IsEnumType: true, EnumUnderlyingType: var underlying } && Integral(underlying);
+
+    private static int StackWidth(TypeAnalysisContext? type)
+    {
+        if (type is { IsEnumType: true }) type = type.EnumUnderlyingType;
+        return type?.FullName is "System.Int64" or "System.UInt64" ? 8 : Scalar(type) ? 4 : 0;
+    }
+
+    // (BDSP fork) the native width of an integer operation. The lift records it for ADD/SUB/MUL only; a bitwise And/Or/Xor
+    // without it (the eor/and of a signed-compare's overflow flag over a W subtraction) never widens, so it is the one
+    // stack width all its typed operands share (constants must fit it)
+    private static int ArithmeticWidth(Instruction instruction)
+    {
+        if (instruction.NativeArithmeticSize != 0 || instruction.OpCode is not (OpCode.And or OpCode.Or or OpCode.Xor)
+            || instruction.Operands is not [_, var left, var right]) return instruction.NativeArithmeticSize;
+        var widths = new[] { left, right }.OfType<LocalVariable>().Select(l => StackWidth(l.Type)).Distinct().ToArray();
+        if (widths is not [var width and (4 or 8)]) return 0;
+        foreach (var immediate in new[] { left, right }.OfType<Immediate>())
+            if (width == 4 && (immediate.Value < int.MinValue || immediate.Value > uint.MaxValue)) return 0;
+        return width;
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
@@ -77,9 +100,12 @@ public static class LateScalarTypeRecovery
             => homes.TryGetValue(definition, out var a) && homes.TryGetValue(use, out var b)
                 && (ReferenceEquals(a.b, b.b) ? a.n < b.n : dominance.Dominates(a.b, b.b));
         bool Clobbered(LocalVariable local) => implicitWrites.Contains((local.Register.Number, local.Register.Name));
+        // (BDSP fork) locals the merged pass typed: every definition agreed on that type, so any use sees it
+        var mergedTyped = new HashSet<LocalVariable>();
         bool StableAt(LocalVariable local, Instruction use)
         {
             if (Clobbered(local)) return false;
+            if (mergedTyped.Contains(local)) return true;
             if (!definitions.TryGetValue(local, out var values)) return method.ParameterLocals.Contains(local);
             return values.Length == 1 && Dominates(values[0], use);
         }
@@ -103,6 +129,10 @@ public static class LateScalarTypeRecovery
         }
 
         var changes = 0;
+        // (BDSP fork) a value typed by the merged pass (a loop sum `n += x`) types the single-definition arithmetic over it
+        // (`n * 100 / d`): alternate the two until neither grows
+        for (var pass = 0; pass < 4; pass++)
+        {
         var changed = true;
         while (changed)
         {
@@ -111,21 +141,22 @@ public static class LateScalarTypeRecovery
             {
                 if (instruction.Destination is not LocalVariable {Type: null} result) continue;
                 TypeAnalysisContext? type = null;
-                if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide
                         // (BDSP fork) the bitwise/shift forms too: `len & 0xFFFFFFFF` (UXTW) of a late Length
                         or OpCode.And or OpCode.Or or OpCode.Xor
                         or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
-                    && instruction.NativeArithmeticSize is 4 or 8 && instruction.NativeFloatingPointSize == 0
+                    && ArithmeticWidth(instruction) is 4 or 8 && instruction.NativeFloatingPointSize == 0
                     && instruction.Operands is [_, var left, var right])
                 {
+                    // (BDSP fork) an enum or Boolean operand is its integral storage too (`id - 7` of a late AffinityID element)
                     bool Known(IOperand operand) => operand is LocalVariable local
-                        && Integral(local.Type) && StableAt(local, instruction);
+                        && Scalar(local.Type) && StableAt(local, instruction);
                     if ((Known(left) || Known(right))
                         && (Known(left) || left is Immediate) && (Known(right) || right is Immediate))
                         // W writes clear the upper half of X. Retain unsigned
                         // storage here so a later I8 use cannot sign-extend bit31.
                         // Signed managed consumers still request their own view.
-                        type = instruction.NativeArithmeticSize == 4
+                        type = ArithmeticWidth(instruction) == 4
                             ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
                 }
                 else if (instruction is {OpCode: OpCode.Move, Operands: [_, LocalVariable source]}
@@ -160,7 +191,12 @@ public static class LateScalarTypeRecovery
                 changes++;
             }
         }
-        return boxed + changes + RunMerged(method, instructions, definitions, Clobbered, StableAt);
+        var merged = RunMerged(method, instructions, definitions, Clobbered, StableAt, mergedTyped);
+        changes += merged;
+        if (merged == 0) break;
+        safeResults.Clear();
+        }
+        return boxed + changes;
     }
 
     // (BDSP fork) A value with SEVERAL definitions (a loop counter `n += cond`, a select `x = c ? len - 4 : 0`, a loaded
@@ -170,7 +206,7 @@ public static class LateScalarTypeRecovery
     // element/field/length load of exact width); its uses must not take it as an address.
     private static int RunMerged(MethodAnalysisContext method, Instruction[] instructions,
         Dictionary<LocalVariable, Instruction[]> definitions, System.Func<LocalVariable, bool> clobbered,
-        System.Func<LocalVariable, Instruction, bool> stableAt)
+        System.Func<LocalVariable, Instruction, bool> stableAt, HashSet<LocalVariable> mergedTyped)
     {
         var system = method.AppContext.SystemTypes;
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
@@ -193,14 +229,14 @@ public static class LateScalarTypeRecovery
                         && (Integral(known.Type) || known.Type?.FullName == "System.Boolean"
                             || known.Type is { IsEnumType: true, EnumUnderlyingType: var u } && Integral(u))
                         && stableAt(known, write);
-                    if (write.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor
+                    if (write.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.And or OpCode.Or or OpCode.Xor
                             or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
-                        && write.NativeArithmeticSize is 4 or 8 && write.NativeFloatingPointSize == 0
+                        && ArithmeticWidth(write) is 4 or 8 && write.NativeFloatingPointSize == 0
                         && write.Operands is [_, var left, var right])
                     {
                         if (!(Known(left) || Self(left) || left is Immediate) || !(Known(right) || Self(right) || right is Immediate)) { ok = false; break; }
                         if (Known(left) || Known(right))
-                            type = write.NativeArithmeticSize == 4 ? system.SystemUInt32Type : system.SystemInt64Type;
+                            type = ArithmeticWidth(write) == 4 ? system.SystemUInt32Type : system.SystemInt64Type;
                         else neutral = true;
                     }
                     else if (write is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [_, Immediate] }) neutral = true;
@@ -229,6 +265,7 @@ public static class LateScalarTypeRecovery
                 if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_LATE_SCALAR") == method.UnderlyingPointer.ToString("X"))
                     System.Console.Error.WriteLine($"late-scalar merged {local} -> {agreed.FullName} defs={writes.Length}");
                 local.Type = agreed;
+                mergedTyped.Add(local);
                 grew = true;
                 changes++;
             }

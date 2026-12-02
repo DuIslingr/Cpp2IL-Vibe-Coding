@@ -50,6 +50,11 @@ public static class FieldAddressValueRecovery
                 && NestedFieldAccess.FindAddress(owner, root, offset.Value, (int)(wanted.IsValueType ? TypeSizes.UnboxedSize(wanted, 8) : 8), method) is { } nested
                 && TrivialConstructorRecovery.SameType(nested.Field.FieldType, wanted)
                 ? nested : FieldAt(owner, root, offset.Value, method) ?? LeafAt(owner, root, offset.Value, method);
+            // (BDSP fork 2026-12-02) ldflda dereferences its object where the native add does not: `p = data + 0x20` computed
+            // BEFORE `if (data != null)` (Array.Find's result) must not become ldflda there - only for a root that is
+            // provably non-null at the add (this, a new object, or one this block already dereferenced) when the method itself
+            // tests it against null (the native code expects a null there)
+            if (field != null && NullTested(root, graph) && !NonNullAt(root, add, graph, defs)) continue;
             if (field != null) cands[add] = (field, LeafAt(owner, root, offset.Value, method));
         }
         if (cands.Count == 0) return 0;
@@ -82,7 +87,16 @@ public static class FieldAddressValueRecovery
             {
                 if (option == null) continue;
                 var type = option[0].Field.FieldType;
-                if (option.Any(f => !TrivialConstructorRecovery.SameType(f.Field.FieldType, type))) continue;
+                // (BDSP fork) an enum and its underlying integer are the same storage (`cond ? ref c.turnType : ref data.DestTurnType`
+                // with an enum on one side and an int on the other): the set is a ref to that integer
+                static TypeAnalysisContext Storage(TypeAnalysisContext t) => t.IsEnumType ? t.EnumUnderlyingType ?? t : t;
+                if (option.Any(f => !TrivialConstructorRecovery.SameType(f.Field.FieldType, type)))
+                {
+                    var storage = Storage(type);
+                    if (!TypeSizes.IsScalarValueType(storage)
+                        || option.Any(f => !TrivialConstructorRecovery.SameType(Storage(f.Field.FieldType), storage))) continue;
+                    type = storage;
+                }
                 var width = type.IsValueType ? TypeSizes.UnboxedSize(type, 8) : 8;
                 if (!graph.Instructions.All(i => UsesAllowed(i, setMembers, width, method, type))) continue;
                 chosen = option; fieldType = type; size = width; break;
@@ -104,6 +118,79 @@ public static class FieldAddressValueRecovery
             count++;
         }
         return count;
+    }
+
+    private static bool NullTested(LocalVariable root, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+        => graph.Instructions.Any(i => i is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var x, var y] }
+            && (x is LocalVariable a && ReferenceEquals(a, root) && y is Immediate { Value: 0 }
+                || y is LocalVariable b && ReferenceEquals(b, root) && x is Immediate { Value: 0 }));
+
+    // (BDSP fork) the root cannot be null at the add: it is `this` or a new object (through single-definition copies), or an
+    // instruction that dereferences it (a field/memory access, Length, an instance call on it) runs before the add on every
+    // path - earlier in the add's block or in a block dominating it
+    private static bool NonNullAt(LocalVariable root, Instruction add, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph,
+        Dictionary<LocalVariable, List<Instruction>> defs)
+    {
+        var aliases = new HashSet<LocalVariable> { root };
+        for (var origin = root; ;)
+        {
+            if (origin.IsThis) return true;
+            if (!defs.TryGetValue(origin, out var originDefs) || originDefs.Count != 1) break;
+            if (originDefs[0].OpCode == OpCode.Newobj) return true;
+            if (originDefs[0] is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] } || !aliases.Add(source)) break;
+            origin = source;
+        }
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(add));
+        if (home == null) return false;
+        bool Dereferences(IOperand o) => o is FieldReference { Parent: null } f && aliases.Contains(f.Local)
+            || o is MemoryOperand { Base: LocalVariable b } && aliases.Contains(b) || o is ArrayLength l && l.Array is LocalVariable a && aliases.Contains(a);
+        bool DereferencingInstruction(Instruction instruction) => instruction.Operands.Any(Dereferences)
+            || instruction is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { IsStatic: false }, ..] } call
+                && call.Operands.Skip(call.OpCode == OpCode.CallVoid ? 1 : 2).FirstOrDefault() is LocalVariable receiver && aliases.Contains(receiver);
+        foreach (var instruction in home.Instructions)
+        {
+            if (ReferenceEquals(instruction, add)) break;
+            if (DereferencingInstruction(instruction)) return true;
+        }
+        var dominance = new Cpp2IL.Core.Graphs.DominatorInfo(graph);
+        if (graph.Blocks.Any(b => !ReferenceEquals(b, home) && dominance.Dominates(b, home) && b.Instructions.Any(DereferencingInstruction)))
+            return true;
+        // or the add sits behind the non-null edge of the method's own test (`if (r == null) goto out; p = r + 0x18`)
+        foreach (var test in graph.Blocks)
+        {
+            if (test.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [var targetOperand, LocalVariable condition] }
+                || test.Successors.Count != 2) continue;
+            var target = targetOperand as Cpp2IL.Core.Graphs.Block
+                ?? test.Successors.FirstOrDefault(b => targetOperand is Instruction t && b.Instructions.FirstOrDefault() == t);
+            if (target == null || !test.Successors.Contains(target)) continue;
+            var fallthrough = test.Successors.First(b => !ReferenceEquals(b, target));
+            // takenMeansNull: the jump is taken exactly when the root is null
+            bool? takenMeansNull = null;
+            var current = condition;
+            for (var depth = 0; depth < 4 && takenMeansNull == null; depth++)
+            {
+                var definition = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, current));
+                if (definition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var x, var y] }
+                    && (x is LocalVariable xl && aliases.Contains(xl) && y is Immediate { Value: 0 } || y is LocalVariable yl && aliases.Contains(yl) && x is Immediate { Value: 0 }))
+                    takenMeansNull = definition.OpCode == OpCode.CheckEqual;
+                else if (definition is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] })
+                {
+                    var innerAnswer = (bool?)null;
+                    current = inner;
+                    var innerDefinition = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, current));
+                    if (innerDefinition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var c] }
+                        && (a is LocalVariable al && aliases.Contains(al) && c is Immediate { Value: 0 } || c is LocalVariable cl && aliases.Contains(cl) && a is Immediate { Value: 0 }))
+                        innerAnswer = innerDefinition.OpCode != OpCode.CheckEqual;
+                    takenMeansNull = innerAnswer;
+                    break;
+                }
+                else break;
+            }
+            if (takenMeansNull == null) continue;
+            var nonNull = takenMeansNull.Value ? fallthrough : target;
+            if (nonNull.Predecessors.Count == 1 && (ReferenceEquals(nonNull, home) || dominance.Dominates(nonNull, home))) return true;
+        }
+        return false;
     }
 
     // the one instance field of the object (or a base class) that starts exactly at offset
@@ -156,6 +243,12 @@ public static class FieldAddressValueRecovery
                     && callee.Parameters[ordinal].ParameterType is ByRefTypeAnalysisContext { ElementType: { } byRefParam }
                     && TrivialConstructorRecovery.SameType(byRefParam, fieldType)) continue;
             }
+            // (BDSP fork) `return *p` folded into the return: a full-width load of the method's (same-storage) return value
+            if (instruction.OpCode == OpCode.Return && operand is MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }
+                && method.ReturnType is { IsValueType: true } valueReturn
+                && TrivialConstructorRecovery.SameType(valueReturn.IsEnumType ? valueReturn.EnumUnderlyingType : valueReturn,
+                    fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)
+                && instruction.NativeReadSize is var returnWidth && (returnWidth == 0 || returnWidth == size)) continue;
             // the method's ref return
             if (instruction.OpCode == OpCode.Return && operand is LocalVariable
                 && method.ReturnType is ByRefTypeAnalysisContext { ElementType: { } returned } && TrivialConstructorRecovery.SameType(returned, fieldType)) continue;

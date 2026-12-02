@@ -45,6 +45,13 @@ public static class NativeImportRecovery
         return _imports.TryGetValue(address, out var name) ? name : null;
     }
 
+    // the PLT stubs of these imported functions
+    public static IEnumerable<ulong> AddressesNamed(params string[] names)
+    {
+        ImportAt(0);
+        return _imports!.Where(p => names.Contains(p.Value)).Select(p => p.Key);
+    }
+
     private static Dictionary<ulong, string> Load()
     {
         var result = new Dictionary<ulong, string>();
