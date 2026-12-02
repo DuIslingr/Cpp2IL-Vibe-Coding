@@ -30,6 +30,11 @@ public static class StackFieldRecovery
         var graph = method.ControlFlowGraph!;
         var definitions = new HashSet<LocalVariable>(graph.Instructions.Select(i=>i.Destination).OfType<LocalVariable>());
         var writers = new List<Writer>();
+        // (BDSP fork) in SSA (the early run) the address reaches the call through a register copy: r = &S; call(r)
+        var addressCopies = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1 && g.Single() is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable }] })
+            .ToDictionary(g => g.Key, g => (AddressOf)g.Single().Operands[1]);
+        IOperand Address(IOperand operand) => operand is LocalVariable copy && addressCopies.TryGetValue(copy, out var address) ? address : operand;
         var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_CONSTRUCTOR_RVAS")?.Split(',')
             .Any(r => string.Equals(r.Trim(),method.UnderlyingPointer.ToString("X"),StringComparison.OrdinalIgnoreCase)) == true;
         foreach (var block in graph.Blocks)
@@ -38,7 +43,7 @@ public static class StackFieldRecovery
             if (!call.IsCall || call.Operands[0] is not MethodAnalysisContext target) continue;
             var first = call.OpCode == OpCode.CallVoid ? 1 : 2;
             if (!target.IsStatic && target.DeclaringType?.IsValueType == true && call.Operands.Count > first
-                && call.Operands[first] is AddressOf { Target: LocalVariable storage }
+                && Address(call.Operands[first]) is AddressOf { Target: LocalVariable storage }
                 && storage.Type == target.DeclaringType && TryOffset(storage,out var offset))
                 writers.Add(new(call,block,storage,offset));
             // (BDSP fork) a struct passed by address to an `out` (or `ref`) parameter: the callee writes it whole through the
@@ -47,7 +52,7 @@ public static class StackFieldRecovery
             for (var p = 0; p < target.Parameters.Count && parameterBase + p < call.Operands.Count; p++)
             {
                 if (target.Parameters[p].ParameterType is not ByRefTypeAnalysisContext { ElementType: { IsValueType: true } referent }
-                    || call.Operands[parameterBase + p] is not AddressOf { Target: LocalVariable byRefStorage }
+                    || Address(call.Operands[parameterBase + p]) is not AddressOf { Target: LocalVariable byRefStorage }
                     || byRefStorage.Type is not { } storageType || !TrivialConstructorRecovery.SameType(storageType, referent)
                     || TypeSizes.IsScalarValueType(storageType) || storageType.IsEnumType
                     || !TryOffset(byRefStorage, out var byRefOffset)) continue;
@@ -89,7 +94,19 @@ public static class StackFieldRecovery
                 if (delta <= 0) continue;
                 FieldAnalysisContext field;
                 FieldReference? access = null;
-                if (writer.Storage.Type is GenericInstanceTypeAnalysisContext closed)
+                // (BDSP fork) an untyped slot (the early run, before uses typed it) read by a plain load of a known width:
+                // the leaf of exactly that width, which must be a reference or a scalar
+                var readWidth = local.Type == null && i == 1 && instruction is { OpCode: OpCode.Move, NativeReadSize: 1 or 2 or 4 or 8 }
+                    ? instruction.NativeReadSize : 0;
+                if (local.Type == null && readWidth > 0)
+                {
+                    if (NestedFieldAccess.Find(writer.Storage.Type!,writer.Storage,delta,readWidth,method) is not { } leaf
+                        || ChainOffset(leaf) != delta || leaf.Field.FieldType.IsValueType && !leaf.Field.FieldType.IsEnumType
+                            && !Scalars.Contains(leaf.Field.FieldType.FullName)
+                        || leaf.Field.FieldType is GenericParameterTypeAnalysisContext) continue;
+                    field = leaf.Field; access = leaf;
+                }
+                else if (writer.Storage.Type is GenericInstanceTypeAnalysisContext closed)
                 {
                     // Closed generic values carry all-zero metadata offsets; use the
                     // validated per-instantiation layout and an exact-width leaf.

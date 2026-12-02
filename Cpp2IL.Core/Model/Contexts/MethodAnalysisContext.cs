@@ -458,6 +458,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState);
         LocalVariables.ResolveTypesAndFields(this);
         if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this);
+        // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read
+        // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
+        // (foreach over a struct enumerator: Current read as null, the loop body folded away)
+        if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this);
         TraceAnalysis("typed");
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
