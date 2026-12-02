@@ -18,6 +18,15 @@ public static class SingleFieldStructOperandRecovery
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
         {
+            if (instruction is { OpCode: OpCode.Move, Operands: [var target, var source] })
+            {
+                // (BDSP fork) the other way round: an 8-byte copy at offset 0 of a single-field struct is the struct AND its field;
+                // metadata resolution chose the field (pSickCont.raw = MakeNull(); desc.sickCont = sickCont.raw) where the other
+                // side is the whole struct (BTL_SICKCONT { long raw }): copy the struct
+                if (Whole(source, TypeOf(target)) is { } wholeSource) { instruction.SetOperand(1, wholeSource); count++; }
+                else if (Whole(target, TypeOf(source)) is { } wholeTarget) { instruction.SetOperand(0, wholeTarget); count++; }
+                continue;
+            }
             if (instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.Not
                     or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckGreater
@@ -42,5 +51,31 @@ public static class SingleFieldStructOperandRecovery
             }
         }
         return count;
+    }
+
+    private static TypeAnalysisContext? TypeOf(IOperand operand) => operand switch
+    {
+        LocalVariable local => local.Type,
+        FieldReference field => field.Field.FieldType,
+        _ => null,
+    };
+
+    // `struct.onlyField` read or written where a whole `struct` is wanted: the struct storage itself (its parent field, the
+    // struct-typed local, or the referent of a ref to it)
+    private static IOperand? Whole(IOperand operand, TypeAnalysisContext? wanted)
+    {
+        if (wanted is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(wanted)
+            || operand is not FieldReference { Offset: 0 } field || field.Field.IsStatic
+            || field.Field.DeclaringType is not { } owner || !TrivialConstructorRecovery.SameType(owner, wanted)
+            || owner.HasAnyGenericParameters() || owner is GenericInstanceTypeAnalysisContext
+            || owner.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList() is not [var only]
+            || !ReferenceEquals(only, field.Field) || only.FieldType.IsValueType && !TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType ?? only.FieldType : only.FieldType)) return null;
+        if (field.Parent is { } parent) return TrivialConstructorRecovery.SameType(parent.Field.FieldType, owner) ? parent : null;
+        return field.Local.Type switch
+        {
+            { } t when TrivialConstructorRecovery.SameType(t, owner) => field.Local,
+            ByRefTypeAnalysisContext { ElementType: { } referent } when TrivialConstructorRecovery.SameType(referent, owner) => new MemoryOperand(field.Local),
+            _ => null,
+        };
     }
 }

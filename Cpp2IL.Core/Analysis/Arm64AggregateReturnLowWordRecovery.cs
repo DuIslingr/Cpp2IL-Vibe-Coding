@@ -59,7 +59,67 @@ public static class Arm64AggregateReturnLowWordRecovery
                 changed++;
             }
         }
+        changed += RecoverReferenceArguments(method, graph, definitions);
         return changed;
+    }
+
+    // (BDSP fork) An X0:X1 aggregate (9..16 bytes, not HFA) whose X0 is passed on as a call argument where the callee
+    // takes one integer register - a reference parameter or receiver: the register is the aggregate's first eight
+    // bytes, i.e. its reference field at offset 0 (Macro.ParseBool(macro.GetValue(n)) inlined: IsNullOrEmpty(value.Name)
+    // passes GetValue's X0 straight on). The whole struct there is no CIL (a struct where a string is wanted).
+    private static int RecoverReferenceArguments(MethodAnalysisContext method, ISILControlFlowGraph graph,
+        Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        var changed = 0;
+        foreach (var call in graph.Instructions.ToArray())
+        {
+            if (!call.IsCall || call.Operands.Count < 2 || call.Operands[0] is not MethodAnalysisContext callee) continue;
+            var first = call.OpCode == OpCode.CallVoid ? 1 : 2;
+            for (var slot = first; slot < call.Operands.Count; slot++)
+            {
+                var position = slot - first;
+                TypeAnalysisContext? wanted;
+                if (!callee.IsStatic) wanted = position == 0 ? callee.DeclaringType : position - 1 < callee.Parameters.Count ? callee.Parameters[position - 1].ParameterType : null;
+                else wanted = position < callee.Parameters.Count ? callee.Parameters[position].ParameterType : null;
+                if (wanted == null || wanted.IsValueType || wanted is GenericParameterTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                    || call.Operands[slot] is not LocalVariable value
+                    || value.Type is not { IsValueType: true } aggregate || TypeSizes.IsScalarValueType(aggregate)
+                    || !TryResolveRegisterView(graph, definitions, call, value, out var root, out var origin, out var offset)
+                    || offset != 0 || root.Type is not { } type || !TrivialConstructorRecovery.SameType(type, aggregate)
+                    || type.IsGenericInstance || type.HasAnyGenericParameters() || type.Definition?.RawSizes == null
+                    || TypeSizes.UnboxedSize(type, 8) is <= 8 or > 16
+                    || Arm64HfaLayout.Fields(type) != null) continue;
+                if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false,
+                        Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
+                    || !ReferenceEquals(returned, root) || root.Register.Name != "X0"
+                    || target.Definition == null || target.UnderlyingPointer == 0
+                    || origin.NativeDirectCallTarget != target.UnderlyingPointer
+                    || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
+                    || !ProveReturnAliases(method, target, aliases)
+                    || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
+                    || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) continue;
+                if (NestedFieldAccess.Find(type, root, 0, 8, method) is not { Parent: null } field
+                    || field.Field.IsStatic || field.Field.Offset != 0 || field.Field.FieldType.IsValueType
+                    || field.Field.Attributes.HasFlag(FieldAttributes.Literal)
+                    || (field.Field.Visibility != FieldAttributes.Public
+                        && !TrivialConstructorRecovery.SameType(field.Field.DeclaringType, method.DeclaringType))
+                    || !ReferenceAssignable(field.Field.FieldType, wanted)) continue;
+                call.SetOperand(slot, field);
+                changed++;
+            }
+        }
+        return changed;
+    }
+
+    // a reference of `type` is a `wanted` without a cast: the same type, object, or a strict base class
+    private static bool ReferenceAssignable(TypeAnalysisContext type, TypeAnalysisContext wanted)
+    {
+        if (wanted.FullName == "System.Object" || TrivialConstructorRecovery.SameType(type, wanted)) return true;
+        if (type.IsInterface || wanted.IsInterface) return false;
+        var current = type.BaseType;
+        for (var depth = 0; current != null && depth < 32; depth++, current = current.BaseType)
+            if (TrivialConstructorRecovery.SameType(current, wanted)) return true;
+        return false;
     }
 
     // Trace native storage, not inferred managed spelling. Never retag a
