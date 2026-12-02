@@ -60,7 +60,9 @@ public static class IlGenerator
         var helpersType = appContext.InjectTypeIntoAllAssemblies(
             HelpersNamespace,
             HelpersTypeName,
-            null,
+            // (BDSP 2026-12-02) System.Object as the parent: with none, CoreCLR throws TypeLoadException in every method that calls the
+            // marker (2,248 in the game assembly) - the editor and a whole-assembly player load them, not only spliced bodies
+            appContext.SystemTypes.SystemObjectType,
             TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Abstract | TypeAttributes.Sealed);
 
         helpersType.InjectMethodToAllAssemblies(
@@ -335,6 +337,34 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning));
             instructions.Add(CilOpCodes.Call, writeLine);
         }
+
+        // (BDSP fork 2026-12-02) A body with a decompiler issue is not recovered: its placeholders (`ldc.i4.0; conv.i` for an
+        // unmanaged load stored into a struct field, a dropped store's `pop`, a nop'd branch) are ill-typed or wrong, and a
+        // runtime that loads the whole assembly (the editor, a whole-assembly player) JITs it: CoreCLR's JIT crashed on such
+        // bodies (genCodeForCpBlkUnroll) and ran the rest. The body now starts by noting every issue (the harness reads them as
+        // the reason) and throwing; the partial IL stays after the throw, unreachable - the JIT imports only reachable code, and
+        // the harness still matches compiler-generated members by it. CPP2IL_KEEP_MARKER_BODIES=1 leaves the body as it was.
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_KEEP_MARKER_BODIES") != "1"
+            && instructions.Any(i => i.OpCode.Code == CilCode.Call && ReferenceEquals(i.Operand, writeLine)))
+        {
+            var notes = instructions.Select((i, n) => (i, n))
+                .Where(p => p.i.OpCode.Code == CilCode.Ldstr && p.i.Operand is string && p.n + 1 < instructions.Count
+                    && instructions[p.n + 1].OpCode.Code == CilCode.Call && ReferenceEquals(instructions[p.n + 1].Operand, writeLine))
+                .Select(p => (string)p.i.Operand!).Distinct().ToList();
+            var notSupported = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "NotSupportedException")
+                .CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.String]));
+            var prefix = new List<CilInstruction>();
+            foreach (var note in notes)
+            {
+                prefix.Add(new CilInstruction(CilOpCodes.Ldstr, note));
+                prefix.Add(new CilInstruction(CilOpCodes.Call, writeLine));
+            }
+            prefix.Add(new CilInstruction(CilOpCodes.Ldstr, "Cpp2IL: body not recovered (decompiler issues noted above)"));
+            prefix.Add(new CilInstruction(CilOpCodes.Newobj, notSupported));
+            prefix.Add(new CilInstruction(CilOpCodes.Throw));
+            for (var n = prefix.Count - 1; n >= 0; n--) instructions.Insert(0, prefix[n]);
+            body.MaxStack = (ushort)System.Math.Max((int)body.MaxStack, 2);
+        }
     }
 
     internal static bool TryFinalizeMaxStack(CilMethodBody body)
@@ -433,9 +463,14 @@ public static class IlGenerator
                 if (numericSource.FullName is "System.UInt32" or "System.UInt64"
                     && numericTarget.FullName is "System.Single" or "System.Double")
                     instructions.Add(CilOpCodes.Conv_R_Un);
-                instructions.Add(numericTarget.FullName switch
+                // (gap-calls) an enum target converts as its underlying integer
+                var numericTargetName = numericTarget.IsEnumType && numericTarget.EnumUnderlyingType is { } underlyingTarget
+                    ? underlyingTarget.FullName : numericTarget.FullName;
+                instructions.Add(numericTargetName switch
                 {
                     "System.SByte" => CilOpCodes.Conv_I1,
+                    // (gap-calls) char is an unsigned 16-bit integer
+                    "System.Char" => CilOpCodes.Conv_U2,
                     "System.Byte" => CilOpCodes.Conv_U1,
                     "System.Int16" => CilOpCodes.Conv_I2,
                     "System.UInt16" => CilOpCodes.Conv_U2,
@@ -620,8 +655,24 @@ public static class IlGenerator
             case OpCode.IsInst:
                 if (instruction.Operands is not [_, TypeAnalysisContext testedType, var testedValue])
                     throw new DecompilerException("Unresolved IsInst operands");
+                // (BDSP fork) isinst !!0 yields an object reference (a box when T is a struct): kept in a T-typed local it was
+                // compared with default(T) by ceq and stored by stobj !!0 - CoreCLR's JIT crashed compiling such bodies
+                // (DOTweenAnimationExtensions.IsSameOrSubclassOf<T>, UnmanagedMemoryManager.ReadObject<T>). Refuse.
+                if (testedType is GenericParameterTypeAnalysisContext possiblyValue
+                    && (possiblyValue.Attributes & System.Reflection.GenericParameterAttributes.ReferenceTypeConstraint) == 0
+                    // `where T : SomeClass` makes T a reference type too
+                    && !possiblyValue.ConstraintTypes.Any(c => c is { IsValueType: false, IsInterface: false }
+                        && c.FullName is not ("System.ValueType" or "System.Enum" or "System.Object"))
+                    && instruction.Operands[0] is LocalVariable { Type: { } isInstResult }
+                    && TrivialConstructorRecovery.SameType(isInstResult, testedType))
+                    throw new DecompilerException("isinst of a generic parameter that may be a struct, kept as that parameter");
                 LoadOperand(testedValue, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
                 instructions.Add(CilOpCodes.Isinst, testedType.ToTypeSignature().ToTypeDefOrRef());
+                // (BDSP 2026-12-02) into a local of a generic parameter T that may be a value type: isinst leaves an object
+                // (a boxed T), not a T - unbox.any T, which for the reference-type instance IL2CPP's shared code is (__Canon)
+                // keeps the reference, null included (ReadObject<T>'s `isinst !!0; stloc T` crashed CoreCLR's JIT)
+                if (DestinationType(instruction.Operands[0]) is GenericParameterTypeAnalysisContext isinstTarget && !IsReferenceTypeParameter(isinstTarget))
+                    instructions.Add(CilOpCodes.Unbox_Any, isinstTarget.ToTypeSignature().ToTypeDefOrRef());
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -841,6 +892,35 @@ public static class IlGenerator
                     && instruction.Operands.Skip(1).Any(o => DestinationType(o) is { IsValueType: true } t
                         && !TypeSizes.IsScalarValueType(t) && !t.HasAnyGenericParameters()))
                     throw new DecompilerException("Unresolved native aggregate comparison; scalar payload/getter proof required");
+
+                // (BDSP 2026-12-02) equality on a value of a generic parameter T that may be a value type: IL2CPP's shared body is
+                // the reference-type (__Canon) instance, so the native test compares object pointers (`obj is T` result == null,
+                // two T references). ceq on two T values is invalid CIL for a struct T (UnmanagedMemoryManager.ReadObject<T>
+                // crashed CoreCLR's JIT): compare them boxed - the same pointer test for a reference T, and for a struct T a box
+                // is never null, as `is T` never yields null there.
+                if (instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual && instruction.Operands.Count == 3
+                    && (instruction.Operands.Skip(1).Any(o => DestinationType(o) is GenericParameterTypeAnalysisContext g && !IsReferenceTypeParameter(g))
+                        || ComparisonStackType(instruction) is GenericParameterTypeAnalysisContext c && !IsReferenceTypeParameter(c)))
+                {
+                    foreach (var compared in instruction.Operands.Skip(1))
+                    {
+                        if (IsZeroConstant(compared)) { instructions.Add(CilOpCodes.Ldnull); continue; }
+                        var comparedType = DestinationType(compared);
+                        if (comparedType is { IsValueType: true } and not GenericParameterTypeAnalysisContext)
+                            throw new DecompilerException("Equality of a generic-parameter value with a value-type operand");
+                        LoadOperandCore(compared, method, locals, writeLine, comparedType, coerceIntegral: false);
+                        if (comparedType is GenericParameterTypeAnalysisContext boxed)
+                            instructions.Add(CilOpCodes.Box, boxed.ToTypeSignature().ToTypeDefOrRef());
+                    }
+                    instructions.Add(CilOpCodes.Ceq);
+                    if (instruction.OpCode == OpCode.CheckNotEqual)
+                    {
+                        instructions.Add(CilOpCodes.Ldc_I4_0);
+                        instructions.Add(CilOpCodes.Ceq);
+                    }
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
 
                 // (BDSP fork) a native integer division (SDIV/UDIV, marked by the lift): ARM never traps - x / 0 is 0 and, signed,
                 // MIN / -1 is MIN - and IL2CPP adds no divide-by-zero checks by default, so the game never throws here; CIL div does.

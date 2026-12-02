@@ -70,7 +70,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
     public List<string> AnalysisWarnings = [];
 
-    public static int MaxMethodSizeBytes = 30000; // 30KB
+    // (BDSP 2026-12-02) CPP2IL_MAX_METHOD_BYTES overrides (-1 = no cap): the game's ability / move function tables are filled in static
+    // constructors of 86-105 KB (Handler.Tokusei / Handler.Waza .cctor), which the 30 KB cap left as "No native instructions"
+    public static int MaxMethodSizeBytes = int.TryParse(System.Environment.GetEnvironmentVariable("CPP2IL_MAX_METHOD_BYTES"), out var max) ? max : 30000;
 
     public List<ParameterAnalysisContext> Parameters = [];
 

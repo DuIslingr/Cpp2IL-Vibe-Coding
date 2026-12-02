@@ -60,6 +60,13 @@ public static class KeyFunctionRecovery
                 RewriteTypeObject(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
                 RewriteInternalCallResolve(instruction, method);
+            else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_codegen_type_append_assembly_name)
+                     && instruction is { OpCode: OpCode.Call, Operands: [_, var qualified, var typeName, ..] })
+            {
+                // (gap-calls) the assembly-qualified lookup name of Type.GetType(string): the type name (see BaseKeyFunctionAddresses)
+                instruction.OpCode = OpCode.Move;
+                instruction.SetOperands(qualified, typeName);
+            }
         }
         foreach (var unbox in unboxes) RewriteUnbox(unbox, method);
     }

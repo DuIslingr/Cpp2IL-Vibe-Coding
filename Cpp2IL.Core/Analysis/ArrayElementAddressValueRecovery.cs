@@ -60,23 +60,33 @@ public static class ArrayElementAddressValueRecovery
     {
         var writes = graph.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
-        // element address candidates: `p = array + constant` of a value-type array defined once (or a parameter)
-        var candidates = new Dictionary<Instruction, (ArrayAccess Target, TypeAnalysisContext Element)>();
+        // element address candidates: `p = array + constant` of a value-type array defined once (or a parameter). (BDSP fork
+        // 2026-12-02) Also the address of one scalar/reference FIELD inside a struct element (`p = colors + 0x20 + k*16 + 4`:
+        // &colors[k].g), and elements of a sealed reference type (string[]: ldelema cannot hit an array-covariance mismatch)
+        var candidates = new Dictionary<Instruction, (ArrayAccess Target, FieldAnalysisContext? Field, TypeAnalysisContext Type, LocalVariable Array, long K)>();
         foreach (var def in graph.Instructions)
         {
             if (def is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable { Type: null }, LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Immediate { Value: >= 32 } offset] }
-                || !arrayType.ElementType.IsValueType || arrayType.ElementType.HasAnyGenericParameters()
+                || arrayType.ElementType.HasAnyGenericParameters() || arrayType.ElementType is GenericInstanceTypeAnalysisContext
+                || !arrayType.ElementType.IsValueType && !(arrayType.ElementType.IsSealed && !arrayType.ElementType.IsInterface)
                 || (writes.TryGetValue(array, out var arrayWrites) ? arrayWrites.Count != 1 : !method.ParameterLocals.Contains(array))) continue;
-            var size = TypeSizes.UnboxedSize(arrayType.ElementType, 8);
-            if (size <= 0 || (offset.Value - 32) % size != 0 || (offset.Value - 32) / size > int.MaxValue) continue;
-            // ldelema checks the bounds where the native add does not: only where the same element was already accessed earlier
-            // in the block (the unrolled loop reads a[k] before it selects &a[k]), so the check cannot fire there
+            var element = arrayType.ElementType;
+            var size = element.IsValueType ? TypeSizes.UnboxedSize(element, 8) : 8;
+            if (size <= 0 || (offset.Value - 32) / size > int.MaxValue) continue;
             var k = (offset.Value - 32) / size;
-            var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
-            if (home == null || !home.Instructions.Take(home.Instructions.IndexOf(def)).Any(i => i.Operands.Any(o =>
-                    (o is AddressOf { Target: ArrayAccess a } ? a : o as ArrayAccess) is { Index: Immediate { Value: var seen } } access
-                    && ReferenceEquals(access.Array, array) && seen == k))) continue;
-            candidates[def] = (new ArrayAccess(array, new Immediate(k)), arrayType.ElementType);
+            var inner = (offset.Value - 32) % size;
+            FieldAnalysisContext? field = null;
+            var type = element;
+            if (inner != 0)
+            {
+                if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element)) continue;
+                var at = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
+                if (at is not [var only]) continue;
+                var storage = only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType : only.FieldType;
+                if (storage == null || storage.IsValueType && !TypeSizes.IsScalarValueType(storage)) continue;
+                field = only; type = only.FieldType;
+            }
+            candidates[def] = (new ArrayAccess(array, new Immediate(k)), field, type, array, k);
         }
         if (candidates.Count == 0) return 0;
         static bool IsCopy(Instruction d) => d is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable] };
@@ -96,26 +106,87 @@ public static class ArrayElementAddressValueRecovery
         foreach (var local in members)
             foreach (var d in writes[local].Where(IsCopy)) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
         var changed = 0;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         foreach (var set in members.GroupBy(Find))
         {
             var setMembers = set.ToHashSet();
             var adds = candidates.Where(c => setMembers.Contains((LocalVariable)c.Key.Destination!)).ToList();
             if (adds.Count == 0) continue;
-            var element = adds[0].Value.Element;
-            if (adds.Any(a => !TrivialConstructorRecovery.SameType(a.Value.Element, element))) continue;
-            var width = TypeSizes.UnboxedSize(element, 8);
+            var type = adds[0].Value.Type;
+            if (adds.Any(a => !TrivialConstructorRecovery.SameType(a.Value.Type, type))) continue;
+            var storage = type.IsEnumType ? type.EnumUnderlyingType! : type;
+            var width = type.IsValueType ? TypeSizes.UnboxedSize(storage, 8) : 8;
             if (!graph.Instructions.All(i => UseAllowed(i, setMembers, width))) continue;
-            foreach (var (add, (target, _)) in adds)
+            // ldelema checks the bounds where the native add does not: only where that element is accessed anyway before
+            // anything observable happens - earlier in the block (the unrolled loop reads a[k] before it selects &a[k]), or on
+            // every path from the add a dereference through the set / an access of a[k] comes before any other memory access,
+            // call or store (the native code dereferences it there; the original indexing checked the bounds first)
+            if (adds.Any(a => !AccessedEarlier(graph, a.Key, a.Value.Array, a.Value.K)
+                    && !DereferencedFirst(graph, a.Key, setMembers, a.Value.Array, a.Value.K))) continue;
+            foreach (var (add, (target, field, _, _, _)) in adds)
             {
                 add.OpCode = OpCode.Move;
-                add.SetOperands(add.Destination!, new AddressOf(target));
                 add.NativeArithmeticSize = 0;
+                if (field == null) { add.SetOperands(add.Destination!, new AddressOf(target)); continue; }
+                var name = "selected_element_" + nextIndex;
+                var elementRef = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(field.DeclaringType));
+                method.Locals.Add(elementRef);
+                var home = graph.Blocks.First(b => b.Instructions.Contains(add));
+                home.Instructions.Insert(home.Instructions.IndexOf(add), new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(target)));
+                add.SetOperands(add.Destination!, new AddressOf(new FieldReference(field, elementRef, field.Offset)));
             }
-            var byref = new ByRefTypeAnalysisContext(element);
+            var byref = new ByRefTypeAnalysisContext(type);
             foreach (var member in setMembers) member.Type = byref;
             changed++;
         }
         return changed;
+    }
+
+    private static bool AccessedEarlier(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction def, LocalVariable array, long k)
+    {
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
+        return home != null && home.Instructions.Take(home.Instructions.IndexOf(def)).Any(i => i.Operands.Any(o => SameElement(o, array, k)));
+    }
+
+    private static bool SameElement(IOperand o, LocalVariable array, long k)
+        => (o is AddressOf { Target: ArrayAccess a } ? a : o as ArrayAccess) is { Index: Immediate { Value: var seen } } access
+            && ReferenceEquals(access.Array, array) && seen == k;
+
+    private static bool DereferencedFirst(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction def, HashSet<LocalVariable> set, LocalVariable array, long k)
+    {
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
+        if (home == null) return false;
+        // per block: null while being walked (a loop back to it proves nothing), else its answer
+        var memo = new Dictionary<Cpp2IL.Core.Graphs.Block, bool?>();
+        bool Walk(Cpp2IL.Core.Graphs.Block block, int from)
+        {
+            for (var n = from; n < block.Instructions.Count; n++)
+            {
+                var instruction = block.Instructions[n];
+                if (instruction.Operands.Any(o => o is MemoryOperand { Base: LocalVariable b } && set.Contains(b) || SameElement(o, array, k))) return true;
+                if (instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) continue;
+                if (instruction.OpCode is not (OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or
+                        or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.Not or OpCode.Negate
+                        or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckLessOrEqual
+                        or OpCode.CheckGreaterOrEqual)
+                    || instruction.Operands.Any(o => o is not (LocalVariable or Immediate))) return false;
+            }
+            if (block.Successors.Count == 0) return false;
+            foreach (var successor in block.Successors)
+            {
+                if (memo.TryGetValue(successor, out var known))
+                {
+                    if (known != true) return false;
+                    continue;
+                }
+                memo[successor] = null;
+                var result = Walk(successor, 0);
+                memo[successor] = result;
+                if (!result) return false;
+            }
+            return true;
+        }
+        return Walk(home, home.Instructions.IndexOf(def) + 1);
     }
 
     private static bool UseAllowed(Instruction instruction, HashSet<LocalVariable> set, long width)
