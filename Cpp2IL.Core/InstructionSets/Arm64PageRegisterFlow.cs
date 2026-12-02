@@ -57,7 +57,7 @@ internal static class Arm64PageRegisterFlow
 
     // the page registers at the entry of every block leader (address -> state); straight-line code is not listed
     public static Dictionary<ulong, Dictionary<string, ulong>> EntryStates(IReadOnlyList<Arm64Instruction> insns,
-        IEnumerable<ulong[]> tableTargets, ISet<ulong> noReturnCalls, System.Func<Arm64Register, string> normalize)
+        IEnumerable<(int BranchIndex, ulong[] Targets)> tables, ISet<ulong> noReturnCalls, System.Func<Arm64Register, string> normalize)
     {
         var result = new Dictionary<ulong, Dictionary<string, ulong>>();
         if (insns.Count == 0) return result;
@@ -66,10 +66,23 @@ internal static class Arm64PageRegisterFlow
 
         // leaders and edges
         var leaders = new SortedSet<int> { 0 };
-        var opaque = new HashSet<int>(); // reached from a place the analysis does not model
-        foreach (var targets in tableTargets)
+        // a jump table's targets are reached from its indirect branch: edges from that branch's block (a table whose branch
+        // is not known leaves its targets with nothing known)
+        var tableEdges = new Dictionary<int, List<int>>();
+        var opaque = new HashSet<int>();
+        foreach (var (branchIndex, targets) in tables)
             foreach (var t in targets)
-                if (indexOf.TryGetValue(t, out var ti)) { leaders.Add(ti); opaque.Add(ti); }
+                if (indexOf.TryGetValue(t, out var ti))
+                {
+                    leaders.Add(ti);
+                    if (branchIndex >= 0 && branchIndex < insns.Count)
+                    {
+                        if (!tableEdges.TryGetValue(branchIndex, out var list)) tableEdges[branchIndex] = list = new List<int>();
+                        list.Add(ti);
+                        if (branchIndex + 1 < insns.Count) leaders.Add(branchIndex + 1);
+                    }
+                    else opaque.Add(ti);
+                }
         for (var i = 0; i < insns.Count; i++)
         {
             var n = insns[i];
@@ -94,6 +107,8 @@ internal static class Arm64PageRegisterFlow
             {
                 if (indexOf.TryGetValue(target, out var ti)) successors[b].Add(blockOf[ti]);
             }
+            if (tableEdges.TryGetValue(last, out var tableTargets))
+                foreach (var ti in tableTargets) successors[b].Add(blockOf[ti]);
             var fallsThrough = !Unconditional(n) && !(n.Mnemonic is Arm64Mnemonic.BL && noReturnCalls.Contains(n.BranchTarget));
             if (fallsThrough && last + 1 < insns.Count) successors[b].Add(blockOf[last + 1]);
         }

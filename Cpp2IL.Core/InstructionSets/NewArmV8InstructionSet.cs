@@ -711,7 +711,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         var flowKeys = context.AppContext.GetOrCreateKeyFunctionAddresses();
         var raisesForFlow = new HashSet<ulong> { flowKeys.il2cpp_raise_exception, flowKeys.il2cpp_vm_exception_raise, flowKeys.il2cpp_codegen_raise_exception };
         raisesForFlow.Remove(0);
-        var pageEntries = Arm64PageRegisterFlow.EntryStates(insns, tables.Values.Select(t => t.Targets), raisesForFlow, NormalizeRegister);
+        var pageEntries = Arm64PageRegisterFlow.EntryStates(insns, tables.Values.Select(t => (t.BranchIndex, t.Targets)), raisesForFlow, NormalizeRegister);
         for (var i = 0; i < insns.Count; i++)
         {
             if (pageEntries.TryGetValue(insns[i].Address, out var pageEntry))
