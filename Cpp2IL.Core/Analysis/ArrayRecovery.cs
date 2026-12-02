@@ -378,21 +378,36 @@ public static class ArrayRecovery
                         // only what the later passes model exactly: a constant store (byte lanes), or a zero-extending load
                         // inside ONE integral leaf (sub-field load); never a packed multi-field register value
                         var constantStore = slot == 0 && instruction.Operands[1] is Immediate;
+                        (long Offset, long Size) leafRange = default;
                         if (!constantStore)
                         {
                             if (slot != 1 || ConstantStoreLaneRecovery.LeafRanges(element) is not { } leafRanges
                                 || leafRanges.Where(r => r.Offset < component + width && component < r.Offset + r.Size).ToList()
-                                    is not [var leafRange] || leafRange.Offset > component || component + width > leafRange.Offset + leafRange.Size
-                                || width >= leafRange.Size || !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
+                                    is not [var only] || only.Offset > component || component + width > only.Offset + only.Size
+                                || width >= only.Size || !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
+                            leafRange = only;
                         }
                         if (index is LocalVariable { Type: null }
                             || terms.Where(t => t.Value != 0).Any(t => !StableFullWidthTerm(t.Key, instruction))
                             || !FullWidthAddressStable(memory.Base, instruction) || !FullWidthAddressStable(memory.Index, instruction)) return false;
                         var elementName = "arrayElementAddress" + nextIndex;
                         var elementAddress = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
-                        prefixes.Add(new Instruction(nextIndex++, OpCode.Move, elementAddress, new AddressOf(new ArrayAccess(array, index))));
+                        var addressOf = new Instruction(nextIndex++, OpCode.Move, elementAddress, new AddressOf(new ArrayAccess(array, index)));
                         method.Locals.Add(elementAddress);
-                        instruction.SetOperand(slot, new MemoryOperand(elementAddress, null, component, 0));
+                        if (constantStore)
+                        {
+                            prefixes.Add(addressOf);
+                            instruction.SetOperand(slot, new MemoryOperand(elementAddress, null, component, 0));
+                            changed = true;
+                            return true;
+                        }
+                        // the narrow read here and now: field resolution would take the whole wider field at its start
+                        if (NestedFieldAccess.Find(element, elementAddress, leafRange.Offset, (int)leafRange.Size, method) is not { } leaf
+                            || TypeTailRecovery.NarrowFieldLoad(method, instruction, leaf, component - leafRange.Offset, width, ref nextIndex,
+                                out var narrowPart, out var narrowPartType) is not { } narrowPrefix) { method.Locals.Remove(elementAddress); return false; }
+                        prefixes.Add(addressOf);
+                        prefixes.AddRange(narrowPrefix);
+                        TypeTailRecovery.ConvertLoad(method, instruction, narrowPart!, narrowPartType!);
                         changed = true;
                         return true;
                     }

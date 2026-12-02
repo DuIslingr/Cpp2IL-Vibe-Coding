@@ -164,10 +164,63 @@ public static class TypeTailRecovery
         return prefix;
     }
 
+    // A zero-extending load of `width` bytes at byte `inner` of an integral field (little-endian): the field's value shifted and
+    // narrowed - the prefix computing it into a new local. The load is then ConvertLoad'ed (or its source replaced when the
+    // load feeds a store directly).
+    public static List<Instruction>? NarrowFieldLoad(MethodAnalysisContext method, Instruction load, FieldReference field,
+        long inner, int width, ref int nextIndex, out LocalVariable? part, out TypeAnalysisContext? narrowType)
+    {
+        part = null; narrowType = null;
+        var system = method.AppContext.SystemTypes;
+        var storage = field.Field.FieldType.IsEnumType ? field.Field.FieldType.EnumUnderlyingType : field.Field.FieldType;
+        TypeAnalysisContext? unsignedType = storage?.FullName switch
+        {
+            "System.Int16" or "System.UInt16" or "System.Char" => system.SystemUInt16Type,
+            "System.Int32" or "System.UInt32" => system.SystemUInt32Type,
+            "System.Int64" or "System.UInt64" => system.SystemUInt64Type,
+            _ => null,
+        };
+        if (storage == null || unsignedType == null || width is not (1 or 2 or 4) || inner < 0
+            || inner + width > TypeSizes.UnboxedSize(unsignedType, 8) || !UnsignedLoad(method.AppContext, load.NativeAddress)) return null;
+        if (load.Operands[0] is LocalVariable destination && destination.Type != null && destination.Type.FullName is not ("System.Byte"
+                or "System.UInt16" or "System.UInt32" or "System.Int32" or "System.Int64" or "System.UInt64" or "System.SByte"
+                or "System.Int16" or "System.Boolean")) return null;
+        var counter = nextIndex;
+        LocalVariable Temp(string stem, TypeAnalysisContext type)
+        {
+            var name = stem + counter;
+            var local = new LocalVariable(name, new Register(null, name), type);
+            method.Locals.Add(local);
+            return local;
+        }
+        var prefix = new List<Instruction>();
+        var whole = Temp("narrowFieldWhole", storage);
+        prefix.Add(new Instruction(counter++, OpCode.Move, whole, field));
+        var bits = Temp("narrowFieldBits", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, bits, unsignedType, storage, whole));
+        IOperand shifted = bits;
+        if (inner > 0)
+        {
+            var s = Temp("narrowFieldShifted", unsignedType);
+            prefix.Add(new Instruction(counter++, OpCode.ShiftRightUnsigned, s, bits, new Immediate(inner * 8)));
+            shifted = s;
+        }
+        narrowType = width switch { 1 => system.SystemByteType, 2 => system.SystemUInt16Type, _ => system.SystemUInt32Type };
+        part = Temp("narrowFieldPart", narrowType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, part, narrowType, unsignedType, shifted));
+        nextIndex = counter;
+        return prefix;
+    }
+
     // the load becomes destination = (T)part (zero extension, as ldrb/ldrh/ldr w do)
     public static void ConvertLoad(MethodAnalysisContext method, Instruction load, LocalVariable part, TypeAnalysisContext narrowType)
     {
-        var destination = (LocalVariable)load.Operands[0];
+        if (load.Operands[0] is not LocalVariable destination)
+        {
+            load.SetOperand(1, part);
+            load.NativeReadSize = 0;
+            return;
+        }
         var target = destination.Type ?? method.AppContext.SystemTypes.SystemUInt32Type;
         destination.Type ??= target;
         load.OpCode = OpCode.NumericConvert;
