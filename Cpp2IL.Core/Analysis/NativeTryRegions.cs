@@ -402,12 +402,37 @@ public static class NativeTryRegions
         {
             // the last try: each waiting group's throwing calls as clusters entered separately, every cluster its own handler
             var graph = Graph();
-            foreach (var group in drafts.ToList())
-                if (Clusters(group, graph) is { Count: > 1 } clusters)
+            // (2026-12-02) then, when those do not form, each pad's call sites as a cluster: separate IL try regions whose identical
+            // handlers clang merged, entered on different paths (if / else) with an unprotected call between them that the
+            // forward-reachability clusters join across (an `if (IsUrl) try {A} catch ... else if (File.Exists) try {B} catch ...`
+            // then a try {C} after both). A try per call site catches exactly what the native code catches.
+            // Neighbouring pads (in address order) share one try while that try still forms.
+            void Rollback(int before) { foreach (var r in regions.Skip(before).ToList()) { regions.Remove(r); paths.Remove(r.Id); memberSets.Remove(r.Id); } }
+            string? FormMerged(List<List<NativeExceptionHandlers.CallSite>> padClusters)
+            {
+                var current = padClusters[0];
+                foreach (var next in padClusters.Skip(1))
                 {
+                    var candidate = current.Concat(next).ToList();
+                    var mark = regions.Count;
+                    if (Form(candidate, graph, perPad: true) == null) { Rollback(mark); current = candidate; continue; }
+                    if (Form(current, graph, perPad: true) is { } why) return why;
+                    current = next;
+                }
+                return Form(current, graph, perPad: true);
+            }
+            foreach (var group in drafts.ToList())
+                for (var attempt = 0; attempt < 2; attempt++)
+                {
+                    var clusters = attempt == 0 ? Clusters(group, graph)
+                        : group.GroupBy(s => s.LandingPad).OrderBy(p => p.Min(s => s.Start)).Select(p => p.ToList()).ToList();
+                    if (clusters is not { Count: > 1 }) continue;
                     var before = regions.Count;
-                    if (clusters.All(c => Form(c, graph, perPad: true) == null)) drafts.Remove(group);
-                    else { foreach (var r in regions.Skip(before).ToList()) { regions.Remove(r); paths.Remove(r.Id); memberSets.Remove(r.Id); } }
+                    string? why = null;
+                    if (attempt == 0 ? clusters.All(c => (why = Form(c, graph, perPad: true)) == null) : (why = FormMerged(clusters)) == null)
+                    { drafts.Remove(group); break; }
+                    reasons[group] = (reasons.GetValueOrDefault(group) ?? "") + $"; as clusters: {why}";
+                    Rollback(before);
                 }
         }
         if (drafts.Count > 0)
