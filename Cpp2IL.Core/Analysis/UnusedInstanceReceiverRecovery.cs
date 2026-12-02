@@ -86,23 +86,22 @@ public static class UnusedInstanceReceiverRecovery
         return false;
     }
 
-    // every value the local can hold is null or of the owner's type (its definitions: copies of such locals, allocations, calls
-    // and field loads of that type); a leftover of another value (an int result, another class) is not
+    // false only when the local provably holds a VALUE at times (an int result left in X0, copied into the receiver slot's
+    // local): such a body is not even valid IL. A receiver of some other class (a `this`, a loaded reference) is left alone.
     private static bool HoldsOnly(ISILControlFlowGraph graph,LocalVariable local,TypeAnalysisContext owner)
     {
-        if(!AssignableTo(local.Type,owner))return false;
+        if(local.IsThis)return true;
+        if(local.Type is {IsValueType:true})return false;
         foreach(var definition in graph.Instructions.Where(i=>ReferenceEquals(i.Destination,local)))
         {
-            var ok=definition switch
+            var value=definition switch
             {
-                {OpCode:OpCode.Move,Operands:[_,LocalVariable source]}=>AssignableTo(source.Type,owner),
-                {OpCode:OpCode.Move,Operands:[_,Immediate{Value:0}]}=>true,
-                {OpCode:OpCode.Move,Operands:[_,FieldReference field]}=>AssignableTo(field.Field.FieldType,owner),
-                {OpCode:OpCode.Newobj,Operands:[_,TypeAnalysisContext created,..]}=>AssignableTo(created,owner),
-                {OpCode:OpCode.Call,Operands:[MethodAnalysisContext callee,..]}=>AssignableTo(callee.ReturnType,owner),
+                {OpCode:OpCode.Move,Operands:[_,LocalVariable{Type:{IsValueType:true}}]}=>true,
+                {OpCode:OpCode.Move,Operands:[_,Immediate{Value:not 0}]}=>true,
+                {OpCode:OpCode.Call,Operands:[MethodAnalysisContext{ReturnType.IsValueType:true},..]}=>true,
                 _=>false,
             };
-            if(!ok)return false;
+            if(value)return false;
         }
         return true;
     }
