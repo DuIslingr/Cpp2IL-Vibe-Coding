@@ -320,6 +320,9 @@ public static class Arm64JumpTableRecovery
                        && i.Op1Reg is Arm64Register.W31 or Arm64Register.X31 or >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31)
                 && i.Op0Reg is >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31)
             {scheduledMoves.Add(i);continue;}
+            // (gap-calls r3) ... and a plain store (str x21, [sp, #0x20] - AssetManager.ProcessRequestItem): it writes no register;
+            // lifted in order (before the load) or as scheduled work (after it)
+            if(PlainStore(i))continue;
             // (gap-calls) ... and another page address (adrp x9, page) for a later use once the table's own page is known
             if(page!=null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30
                 && i.Op0Reg!=page.Value.Op0Reg)
@@ -341,7 +344,13 @@ public static class Arm64JumpTableRecovery
         var index=copied!=Arm64Register.INVALID?copied:selector;
         var registers=new[]{page.Value.Op0Reg,target,entryReg,index};
         if(registers.Distinct().Count()!=registers.Length || selector==page.Value.Op0Reg || selector==target){if(trace)Console.Error.WriteLine(" regs");return null;}
-        if(scheduledMoves.Any(m=>registers.Contains(X(m.Op0Reg)) || X(m.Op0Reg)==selector)){if(trace)Console.Error.WriteLine(" scheduled move");return null;}
+        // (gap-calls r3) scheduled work may write a dispatch register only BEFORE the dispatch defines it (ldr x9, [x0, #0xb8];
+        // ldr x20, [x9, #0x10]; adrp x9, table: EvDataManager.EvCmdSeedSetWater); the selector never
+        var pageReg=page.Value.Op0Reg;var copyAt=copyIndex;var pageAt=page.Value.Address;var adrAt=baseAdr.Value.Address;
+        ulong Definition(Arm64Register r)=>r==pageReg?pageAt:r==target?adrAt:r==entryReg?load.Address
+            :copyAt>=0?body[copyAt].Address:cmp.Address;
+        if(scheduledMoves.Any(m=>registers.Contains(X(m.Op0Reg)) && m.Address>Definition(X(m.Op0Reg)) || X(m.Op0Reg)==selector))
+        {if(trace)Console.Error.WriteLine(" scheduled move");return null;}
         var wideSelector=cmp.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30;
         if(copied==Arm64Register.INVALID && !wideSelector && !ZeroExtendedSeed(body,start,cmp.Op0Reg)){if(trace)Console.Error.WriteLine(" seed");return null;}
         var branch=body[branchIndex];var nativeAddresses=body.Select(i=>i.Address).ToHashSet();
