@@ -1190,6 +1190,13 @@ public static class IlGenerator
                 ? CilOpCodes.Conv_Ovf_U_Un : CilOpCodes.Conv_Ovf_I);
     }
 
+    // A generic parameter every instantiation of which is a reference type: `class` constraint or a class-type constraint (other
+    // than object / ValueType / Enum, which a struct satisfies too)
+    private static bool IsReferenceTypeParameter(GenericParameterTypeAnalysisContext parameter)
+        => (parameter.Attributes & GenericParameterAttributes.ReferenceTypeConstraint) != 0
+           || parameter.ConstraintTypes.Any(c => !c.IsInterface && c is not GenericParameterTypeAnalysisContext
+                                                 && c.FullName is not ("System.Object" or "System.ValueType" or "System.Enum"));
+
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
         TypeAnalysisContext? expectedType = null)
@@ -1210,6 +1217,20 @@ public static class IlGenerator
         {
             instructions.Add(CilOpCodes.Ldc_I4_0);
             instructions.Add(CilOpCodes.Conv_U);
+            return;
+        }
+        // (BDSP 2026-12-02) a zero for a generic parameter that may be a value type is default(T), not null: IL2CPP's shared code
+        // the body comes from is the reference-type (__Canon) instance, where default(T) is a null pointer, but the IL method also
+        // runs for struct arguments. Mem.Del<T>(ref T p) { p = default; } came out as `ldnull; stloc T` - Del<CameraData> (a struct)
+        // made CoreCLR's JIT crash (SIGSEGV in libclrjit) when it compiled that instantiation in battle (tests 07, s_trainers_01).
+        if (expectedType is GenericParameterTypeAnalysisContext genericParameter && IsZeroConstant(operand)
+            && !IsReferenceTypeParameter(genericParameter))
+        {
+            var defaultValue = new CilLocalVariable(genericParameter.ToTypeSignature());
+            method.CilMethodBody!.LocalVariables.Add(defaultValue);
+            instructions.Add(CilOpCodes.Ldloca, defaultValue);
+            instructions.Add(CilOpCodes.Initobj, genericParameter.ToTypeSignature().ToTypeDefOrRef());
+            instructions.Add(CilOpCodes.Ldloc, defaultValue);
             return;
         }
         if (expectedType is { IsValueType: false } && IsZeroConstant(operand))
