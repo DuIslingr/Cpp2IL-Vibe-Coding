@@ -403,6 +403,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WholeStructInitializationRecovery.Run(this);
         AddressedStackFieldStoreRecovery.Run(this);
         BoxAddressRecovery.Run(this);
+        // (gap-calls r3) a returning tail shared by switch cases that each select a MethodInfo: one copy per case
+        MetadataSelectTailDuplication.Run(this);
         TraceAnalysis("stack-recovered");
 
         // Dominator info must be computed after stack analysis, which removes unreachable/empty
