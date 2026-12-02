@@ -358,8 +358,11 @@ public static class NativeTryRegions
         // handlers: two foreach loops disposing the same enumerator slot). Regions are formed in rounds: one whose nested
         // regions are not formed yet waits for them, and every formed region adds its exceptional edge (try entry -> handler
         // path -> continuation) to the native graph the next round works on.
-        bool Throws(Arm64Instruction n) => n.Mnemonic == Arm64Mnemonic.BLR
-            || n.Mnemonic == Arm64Mnemonic.BL && !quiet.Contains(n.BranchTarget) && n.BranchTarget != begin && n.BranchTarget != end
+        // (2026-12-02) a call in no call-site entry of the table (not even a pad-0 one) is one the compiler proved never unwinds
+        // (the personality would call std::terminate there): sqrtf, the C library's memory primitives
+        bool Listed(ulong address) => sites.Any(s => address >= s.Start && address < s.Start + s.Length);
+        bool Throws(Arm64Instruction n) => (n.Mnemonic == Arm64Mnemonic.BLR
+            || n.Mnemonic == Arm64Mnemonic.BL && !quiet.Contains(n.BranchTarget) && n.BranchTarget != begin && n.BranchTarget != end) && Listed(n.Address)
             || n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL && !at.ContainsKey(n.BranchTarget);
         var raises = Raises(method);
         var shadowCount = 0;
