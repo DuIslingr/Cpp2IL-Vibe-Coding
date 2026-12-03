@@ -52,6 +52,8 @@ public static class NullEdgePhiConstant
             or "System.Int64" or "System.UInt64");
         bool ReturnedAsScalar(Instruction phi) => scalarReturn && phi.Destination is LocalVariable merged
             && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
+        bool ReturnedValue(Instruction phi) => phi.Destination is LocalVariable merged && method.ReturnType is { IsValueType: false }
+            && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
         var count = 0;
         DominatorInfo? dominance = null;
         foreach (var guard in graph.Blocks.ToList())
@@ -107,7 +109,12 @@ public static class NullEdgePhiConstant
                     // only where the register was reused for an INTEGER: another input is provably narrow (a 32-bit register
                     // copy, a load of at most 4 bytes, 32-bit arithmetic, a non-zero constant). A phi of the same object on
                     // every edge (null bypass + cast success) is a cast kernel's shape and stays as it is.
-                    if (!phi.Operands.Skip(1).Where((_, n) => n + 1 != slot).Any(o => Narrow(o, 0)) && !ReturnedAsScalar(phi)) continue;
+                    // (gap-classmeta r6) or the merged value is returned and no other edge carries the tested object (not a cast
+                    // kernel's shape): AkBank.get_valueGuid `if (data == null) return null; ... return guid.ToByteArray()` - the
+                    // null-tested field read (an AK.Wwise.Bank) is the method's null result there, and as a phi input it typed
+                    // the field read byte[] (its virtual call then read Il2CppClass<byte[]> vtable slots)
+                    if (!phi.Operands.Skip(1).Where((_, n) => n + 1 != slot).Any(o => Narrow(o, 0)) && !ReturnedAsScalar(phi)
+                        && !(ReturnedValue(phi) && phi.Operands.Skip(1).Where((_, n) => n + 1 != slot).All(o => !ReferenceEquals(Root(o), root)))) continue;
                     phi.SetOperand(slot, new Immediate(0));
                     count++;
                 }
