@@ -140,6 +140,13 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 {
                     var hints = methodContext.ByValueCallHints ?? new Dictionary<ulong, MethodAnalysisContext>();
                     hints[copy.CallSite] = copy.Target;
+                    // every other resolved call taking a > 16-byte struct by value too (BoxWindow..cctor: 33 List<ValueTuple`5>.Add),
+                    // so one more attempt covers them all
+                    if (methodContext.ControlFlowGraph is { } failedGraph)
+                        foreach (var other in failedGraph.Instructions)
+                            if (other.IsCall && other.NativeAddress != 0 && other.Operands.Count > 0 && other.Operands[0] is MethodAnalysisContext resolvedTarget
+                                && resolvedTarget.Parameters.Any(p => Cpp2IL.Core.Analysis.NativeIndirectValueArgumentRecovery.IsIndirectAggregate(p.ParameterType)))
+                                hints.TryAdd(other.NativeAddress, resolvedTarget);
                     methodContext.ReleaseGeneratedMethodData();
                     methodContext.ByValueCallHints = hints;
                     methodDefinition.CilMethodBody = new();
