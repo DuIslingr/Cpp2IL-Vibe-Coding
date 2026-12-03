@@ -67,7 +67,16 @@ public static class DeadCodeEliminator
     internal static bool HasManagedReadOrArithmeticEffect(Instruction instruction)
     {
         if(instruction.OpCode is OpCode.Divide or OpCode.Modulo)return true;
-        if(instruction is not {OpCode:OpCode.Move,Operands:[_,var source]})return false;
+        // (gap-classmeta r7) a numeric conversion (never checked: conv.*, not conv.ovf.*) reads its source like a move
+        IOperand source;
+        if(instruction is {OpCode:OpCode.Move,Operands:[_,var moved]})source=moved;
+        else if(instruction is {OpCode:OpCode.NumericConvert,Operands:[_,_,_,var converted]})source=converted;
+        else return false;
+        // (gap-classmeta r7) an instance field of a struct VALUE local (ldloca; ldfld) cannot throw: the packed halves of a
+        // returned pair (Guid._d.._k of NewGuid() / get_Guid()) left dead once the pair is used whole - reads of BCL private
+        // fields the player without access checks rejects
+        if(source is FieldReference {Field.IsStatic:false,Local.Type:{IsValueType:true} valueType}
+            && valueType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext))return false;
         if(source is ArrayLength or ArrayAccess or AddressOf {Target:ArrayAccess})return true;
         if(source is AddressOf {Target:FieldReference addressField}
             && (addressField.Field.BackingData!=null || addressField.Field.DeclaringType is InjectedTypeAnalysisContext))return true;
@@ -274,7 +283,8 @@ public static class DeadCodeEliminator
                 or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                 or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
-                or OpCode.Not or OpCode.Negate or OpCode.Absolute=> true,
+                or OpCode.Not or OpCode.Negate or OpCode.Absolute
+                or OpCode.NumericConvert => true,
             >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual => true,
             _ => false
         };
