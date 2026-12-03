@@ -130,6 +130,7 @@ public static class StackFieldRecovery
                 // from this read reaches a writer before any definition of the slot.
                 var defined = definitions.Contains(local);
                 var matches = new List<FieldReference>();
+                var matchWriters = new List<Writer>();
                 foreach (var writer in writers)
                 {
                     // Field zero is indistinguishable from an entire struct value at
@@ -186,7 +187,22 @@ public static class StackFieldRecovery
                     // compare the leaf by name and offset, not by reference)
                     if (!matches.Any(m=>ReferenceEquals(m.Local,writer.Storage) && ChainOffset(m) == delta
                             && (m.Field == field || m.Field.Name == field.Name && TrivialConstructorRecovery.SameType(m.Field.FieldType,field.FieldType))))
+                    {
                         matches.Add(access ?? new(field,writer.Storage,delta));
+                        matchWriters.Add(writer);
+                    }
+                }
+                // (gap-typetail r8) writers of different occupants of one frame slot (its webs, split by type): a writer that
+                // precedes another matching writer which itself precedes the read was overwritten by it on every path
+                if (matches.Count > 1)
+                {
+                    bool Before(Writer a, Writer b) => a.Block == b.Block
+                        ? a.Block.Instructions.IndexOf(a.Call) < a.Block.Instructions.IndexOf(b.Call)
+                        : (dominance ??= new DominatorInfo(graph)).Dominates(a.Block, b.Block);
+                    var keep = Enumerable.Range(0, matches.Count).Where(k => !matchWriters.Any(other => !ReferenceEquals(other, matchWriters[k])
+                        && !ReferenceEquals(other.Storage, matchWriters[k].Storage) && !other.UndefinedOnly && Before(matchWriters[k], other)
+                        && !ReachesAvoiding(matchWriters[k], other, block, instruction))).ToList();
+                    if (keep.Count == 1) { matches = [matches[keep[0]]]; }
                 }
                 if (trace) Console.Error.WriteLine("read " + instruction + " slot " + local + " defined=" + defined + " matches=" + matches.Count);
                 if (matches.Count != 1) continue;
@@ -238,6 +254,30 @@ public static class StackFieldRecovery
             method.Locals.Remove(temp);
         }
         return changed;
+    }
+
+    // (gap-typetail r8) whether `read` is reachable from right after `from`'s call without passing `through`'s call
+    private static bool ReachesAvoiding(Writer from, Writer through, Block readBlock, Instruction read)
+    {
+        var pending = new Stack<(Block Block, int Start)>();
+        var seen = new HashSet<Block>();
+        pending.Push((from.Block, from.Block.Instructions.IndexOf(from.Call) + 1));
+        while (pending.Count > 0)
+        {
+            var (block, start) = pending.Pop();
+            var stopped = false;
+            for (var i = start; i < block.Instructions.Count; i++)
+            {
+                var instruction = block.Instructions[i];
+                if (ReferenceEquals(instruction, through.Call)) { stopped = true; break; }
+                if (ReferenceEquals(instruction, read)) return true;
+            }
+            if (stopped) continue;
+            if (seen.Count > 4096) return true;
+            foreach (var successor in block.Successors)
+                if (seen.Add(successor)) pending.Push((successor, 0));
+        }
+        return false;
     }
 
     // (gap-memory r9) A struct handed to a `ref` parameter (SeqComFunc_CalcPokeDir(..., ref rot, ...)) whose lanes clang keeps in
