@@ -458,6 +458,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // then eliminate the now-dead flag computations. Both run in SSA form, where each
         // flag/temporary has a single, version-stable definition.
         FlagConditionRecovery.Run(this); TraceAnalysis("flag-conditions"); _prof?.Mark();
+        // (gap-typetail r8) a frame slot reused for structs of different types: one local per occupant, before typing
+        Cpp2IL.Core.Analysis.FrameSlotOccupancy.SplitEarly(this); _prof?.Mark();
         DeadCodeEliminator.Run(this); _prof?.Mark();
         // (BDSP fork) a null-tested register's phi input on its zero edge is the constant 0 (before typing)
         NullEdgePhiConstant.Run(this); _prof?.Mark();

@@ -65,6 +65,14 @@ public static class LateReceiverVirtualCallRecovery
                 (receiverType, narrowed) = proof;
             }
             var target = MetadataResolver.ResolveVTableSlot(method.AppContext, receiverType, (int)(offset / 16));
+            // (gap-typetail r8) a slot past the static class's vtable (an Object-typed receiver calling a Texture2D virtual), on the
+            // taken arm of an exact class test of the receiver: the slot is the sealed class's
+            if (target == null && narrowed == null && ExactClassArm(graph, block, receiver, writes, ref dominance) is { } exactArm
+                && klass.Type is null or RuntimeClassTypeAnalysisContext && IsSelfOrBase(receiverType, exactArm.Type))
+            {
+                (receiverType, narrowed) = exactArm;
+                target = MetadataResolver.ResolveVTableSlot(method.AppContext, receiverType, (int)(offset / 16));
+            }
             if (target == null || target.IsStatic || target.GenericParameters.Count != 0 || !SimpleAbi(target)) continue;
             if (target.IsVoid && call.Operands[1] is LocalVariable stale
                 && instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => Mentions(o, stale)))) continue;
