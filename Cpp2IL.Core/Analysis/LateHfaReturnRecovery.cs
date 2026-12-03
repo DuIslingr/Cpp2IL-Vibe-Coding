@@ -22,15 +22,9 @@ public static class LateHfaReturnRecovery
     {
         if (method.AppContext.InstructionSet is not InstructionSets.NewArmV8InstructionSet
             || method.ControlFlowGraph is not { } graph) return 0;
-        var system = method.AppContext.SystemTypes;
-        // (gap-classmeta r7) also a scalar float / double result (S0/D0): a virtual getter's result is lifted as X0, and the
-        // `fmov s9, s0` after it read the V0 value from before the call (HpBar.SetHp compared the ratio with (float)(hp - min),
-        // unassigned on the other path, instead of barSlider.value)
-        bool Scalar(TypeAnalysisContext type) => type == system.SystemSingleType || type == system.SystemDoubleType;
         var calls = graph.Instructions.Where(i => i is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext, LocalVariable, ..] }
             && (Arm64HfaLayout.Fields(((MethodAnalysisContext)i.Operands[0]).ReturnType) != null
-                || PairSize(((MethodAnalysisContext)i.Operands[0]).ReturnType) > 0
-                || Scalar(((MethodAnalysisContext)i.Operands[0]).ReturnType))).ToArray();
+                || PairSize(((MethodAnalysisContext)i.Operands[0]).ReturnType) > 0)).ToArray();
         if (calls.Length == 0) return 0;
         var homes = new Dictionary<Instruction, Block>();
         foreach (var block in graph.Blocks)
@@ -47,10 +41,8 @@ public static class LateHfaReturnRecovery
             var result = (LocalVariable)call.Operands[1];
             // HFA: lane i is V<i> at the lane's offset. X0:X1 struct (9..16 bytes, not HFA): X1 holds bytes 8..15.
             var hfa = Arm64HfaLayout.Fields(target.ReturnType);
-            var scalar = hfa == null && Scalar(target.ReturnType);
             var lanes = hfa?.Select(l => ("V", l.Offset, (int?)(l.FieldType == method.AppContext.SystemTypes.SystemSingleType ? 4 : 8), l.FieldType)).ToArray()
-                ?? (scalar ? [("V", 0L, (int?)(target.ReturnType == system.SystemSingleType ? 4 : 8), target.ReturnType)]
-                    : [("X", 8L, (int?)null, (TypeAnalysisContext?)null)]);
+                ?? [("X", 8L, (int?)null, (TypeAnalysisContext?)null)];
             if (!homes.TryGetValue(call, out var callBlock) || definitions.GetValueOrDefault(result) != 1) continue;
             // The region the call's lanes reach: forward from the call, stopping at the next call.
             var reached = new HashSet<Instruction>(); var beyond = new HashSet<Instruction>();
@@ -100,16 +92,6 @@ public static class LateHfaReturnRecovery
                     // X1: the width is the reader's - a 4/8-byte store of it, or a whole single 8-byte field at offset 8
                     int Width(Instruction use) => laneWidth ?? (use is { OpCode: OpCode.Move, NativeWriteSize: 4 or 8 } && ReferenceEquals(use.Operands[1], stale)
                         ? use.NativeWriteSize : 8);
-                    if (scalar)
-                    {
-                        // the call's own result is the value: typed as the return type already, else left alone
-                        if (result.Type == null || !TrivialConstructorRecovery.SameType(result.Type, target.ReturnType)) continue;
-                        foreach (var use in after)
-                        foreach (var slot in slotsByUse[use]!)
-                            use.SetOperand(slot, result);
-                        changedHere = true;
-                        continue;
-                    }
                     if (after.Any(u => NestedFieldAccess.Find(target.ReturnType, result, laneOffset, Width(u), method) is null)) continue;
                     if (result.Type == null || !TrivialConstructorRecovery.SameType(result.Type, target.ReturnType))
                     {

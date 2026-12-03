@@ -841,6 +841,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch) X-register logic chains typed 32-bit with a 64-bit operand are 64-bit
+        IntegerGroupTypeRecovery.WidenWideLogic(this); _prof?.Mark();
         // (gap-dispatch) element addresses whose index terms are typed only by the late scalar typing (&hits[i] with a 64-bit
         // counter, the receiver of RaycastHit.get_transform)
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();

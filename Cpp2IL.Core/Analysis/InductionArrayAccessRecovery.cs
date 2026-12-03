@@ -1082,6 +1082,7 @@ public static class InductionArrayAccessRecovery
                 count++;
             }
         }
+        count += AddressedElementAccesses(method, ref nextIndex);
         return count;
     }
 
@@ -1116,6 +1117,106 @@ public static class InductionArrayAccessRecovery
             readAt = def; current = next; first = at;
         }
         return null;
+    }
+
+    // (gap-dispatch) [P + A] with P = arr + (i << log2(size)) (an untyped element-row address, the add defined once in the access's
+    // block, the array not rewritten in between): element i + (A - 0x20)/size. A scalar/reference element read or written at its
+    // width, or a struct element whose one instance field at that offset has the access's width (BTL_ACTION_PARAM.raw written
+    // whole: `add x8, x25, x26, lsl #3; str x9, [x8, #0x20]` in BTL_CLIENT.SubProc_AI_SelectAction) through &arr[i].
+    private static int AddressedElementAccesses(MethodAnalysisContext method, ref int nextIndex)
+    {
+        var graph = method.ControlFlowGraph!;
+        var system = method.AppContext.SystemTypes;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var access in block.Instructions.ToArray())
+        {
+            if (access is not { OpCode: OpCode.Move, Operands.Count: 2 }) continue;
+            for (var slot = 0; slot < 2; slot++)
+            {
+                if (access.Operands[slot] is not MemoryOperand { Base: LocalVariable { Type: null } p, Index: null, Scale: 0 } memory) continue;
+                var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
+                if (width <= 0) continue;
+                if (graph.Instructions.Where(d => ReferenceEquals(d.Destination, p)).ToList() is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable left, LocalVariable right] } add])
+                    continue;
+                var addBlock = graph.Blocks.First(b => b.Instructions.Contains(add));
+                var addAt = addBlock.Instructions.IndexOf(add);
+                var (array, offset) = left.Type is SzArrayTypeAnalysisContext ? (left, right) : right.Type is SzArrayTypeAnalysisContext ? (right, left) : (null, null);
+                if (array == null || offset == null || array.Type is not SzArrayTypeAnalysisContext arrayType) continue;
+                // the array the address was formed from is the one the access names: no write of it between the add and the access
+                // in one block, or (the add elsewhere, P defined once) an array local written at most once
+                if (ReferenceEquals(addBlock, block))
+                {
+                    var position = block.Instructions.IndexOf(access);
+                    if (addAt > position) continue;
+                    var arrayRewritten = false;
+                    for (var k = addAt + 1; k < position; k++)
+                        if (ReferenceEquals(block.Instructions[k].Destination, array)) arrayRewritten = true;
+                    if (arrayRewritten) continue;
+                }
+                else if (graph.Instructions.Count(d => ReferenceEquals(d.Destination, array)) > 1) continue;
+                var element = arrayType.ElementType;
+                var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
+                if (scalar == null) continue;
+                long size; FieldAnalysisContext? structField = null;
+                var rel = memory.Addend - 0x20;
+                if (!element.IsValueType || TypeSizes.IsScalarValueType(scalar))
+                {
+                    size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
+                    if (size <= 0 || width != size || rel < 0 || rel % size != 0) continue;
+                    if (slot == 0 && !element.IsValueType) continue;   // reference stores: the covariant-store passes
+                }
+                else
+                {
+                    if (element is GenericInstanceTypeAnalysisContext || element.HasAnyGenericParameters()) continue;
+                    size = TypeSizes.UnboxedSize(element, 8);
+                    if (size <= 0 || rel < 0) continue;
+                    var fieldOffset = rel % size;
+                    var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+                    if (fields.Where(f => f.Offset == fieldOffset).ToList() is not [var only]) continue;
+                    var ft = only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType : only.FieldType;
+                    if (ft == null || !TypeSizes.IsScalarValueType(ft) || TypeSizes.UnboxedSize(ft, 8) != width) continue;
+                    structField = only;
+                }
+                if (ScaledRoot(addBlock, addAt, offset) is not var (root, factor, readAt) || factor != size
+                    || root.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
+                var stem = "addressed_" + nextIndex + "_"; var temps = 0;
+                LocalVariable Temp(TypeAnalysisContext type) { var n = stem + temps++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+                var prefix = new List<Instruction>();
+                LocalVariable index;
+                if (root.Type!.FullName == "System.Int32")
+                {
+                    index = Temp(system.SystemInt32Type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, index, root, new Immediate(rel / size)));
+                }
+                else
+                {
+                    var wide = Temp(system.SystemInt64Type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, wide, root, new Immediate(rel / size)));
+                    index = Temp(system.SystemInt32Type);
+                    prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, index, system.SystemInt32Type, system.SystemInt64Type, wide));
+                }
+                addBlock.Instructions.InsertRange(addBlock.Instructions.IndexOf(readAt), prefix);
+                foreach (var branch in graph.Instructions)
+                for (var s = 0; s < branch.Operands.Count; s++)
+                    if (ReferenceEquals(branch.Operands[s], readAt)) branch.SetOperand(s, prefix[0]);
+                IOperand replacement = new ArrayAccess(array, index);
+                if (structField != null)
+                {
+                    var elementRef = Temp(new ByRefTypeAnalysisContext(element));
+                    var take = new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, index)));
+                    block.Instructions.Insert(block.Instructions.IndexOf(access), take);
+                    foreach (var branch in graph.Instructions)
+                    for (var s = 0; s < branch.Operands.Count; s++)
+                        if (ReferenceEquals(branch.Operands[s], access)) branch.SetOperand(s, take);
+                    replacement = new FieldReference(structField, elementRef, (int)structField.Offset);
+                }
+                access.SetOperand(slot, replacement);
+                if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
+                count++;
+            }
+        }
+        return count;
     }
 
     private static int ReturnWidth(MethodAnalysisContext method)
