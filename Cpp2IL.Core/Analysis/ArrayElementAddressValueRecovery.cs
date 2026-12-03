@@ -26,8 +26,9 @@ public static class ArrayElementAddressValueRecovery
             // (BDSP fork) or a sealed reference element (ref GRights g = ref arr[i]: ldelema cannot hit an array-covariance mismatch)
             if (add is not { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } wanted } } result, _, _] }
                 || !wanted.IsValueType && !((wanted.IsSealed || !HasDerivedTypes(wanted)) && !wanted.IsInterface && !wanted.HasAnyGenericParameters()
-                    && wanted is not GenericInstanceTypeAnalysisContext)
-                || definitions.GetValueOrDefault(result) == null) continue;
+                    && wanted is not GenericInstanceTypeAnalysisContext)) continue;
+            // (gap-dispatch r5) the result may have other definitions (`return ref ok ? ref arr[i] : ref this.Dummy`: GetBallDeco):
+            // this add alone becomes &arr[i], the other paths keep theirs
             var terms = new List<(IOperand Term, long Factor)>();
             long constant = 0;
             if (!Flatten(add.Operands[1], 1, terms, ref constant, definitions, 0)
@@ -51,6 +52,7 @@ public static class ArrayElementAddressValueRecovery
             changed++;
         }
         changed += RunSelected(method, graph);
+        changed += RunMerged(method, graph);
         if (changed > 0) DeadCodeEliminator.Run(method);
         return changed;
     }
@@ -66,9 +68,14 @@ public static class ArrayElementAddressValueRecovery
         // element address candidates: `p = array + constant` of a value-type array defined once (or a parameter). (BDSP fork
         // 2026-12-02) Also the address of one scalar/reference FIELD inside a struct element (`p = colors + 0x20 + k*16 + 4`:
         // &colors[k].g), and elements of a sealed reference type (string[]: ldelema cannot hit an array-covariance mismatch)
-        var candidates = new Dictionary<Instruction, (ArrayAccess Target, FieldAnalysisContext? Field, TypeAnalysisContext Type, LocalVariable Array, long K)>();
+        var candidates = new Dictionary<Instruction, (ArrayAccess Target, FieldAnalysisContext? Field, TypeAnalysisContext Type, LocalVariable Array, IOperand K)>();
+        var definitions = writes.ToDictionary(p => p.Key, p => p.Value.Count == 1 ? p.Value[0] : null);
         foreach (var def in graph.Instructions)
         {
+            // (gap-dispatch r5) a variable element: `p = array + (i << log2(size)) + 0x20` (ldr w8, [x20, #0x20]! after
+            // add x20, x25, x21, lsl #2 keeps the element address for a later store: ZukanWork.UpdatePersonalRnd) - one array of a
+            // value/sealed element type, one 32-bit index scaled by exactly the element size, the elements offset; nothing else
+            if (VariableElement(def, definitions, writes, method) is { } variable) { candidates[def] = variable; continue; }
             if (def is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable { Type: null }, LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Immediate { Value: >= 32 } offset] }
                 || arrayType.ElementType.HasAnyGenericParameters() || arrayType.ElementType is GenericInstanceTypeAnalysisContext
                 || !arrayType.ElementType.IsValueType && !(arrayType.ElementType.IsSealed && !arrayType.ElementType.IsInterface)
@@ -89,7 +96,7 @@ public static class ArrayElementAddressValueRecovery
                 if (storage == null || storage.IsValueType && !TypeSizes.IsScalarValueType(storage)) continue;
                 field = only; type = only.FieldType;
             }
-            candidates[def] = (new ArrayAccess(array, new Immediate(k)), field, type, array, k);
+            candidates[def] = (new ArrayAccess(array, new Immediate(k)), field, type, array, new Immediate(k));
         }
         if (candidates.Count == 0) return 0;
         static bool IsCopy(Instruction d) => d is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable] };
@@ -159,17 +166,166 @@ public static class ArrayElementAddressValueRecovery
         return changed;
     }
 
-    private static bool AccessedEarlier(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction def, LocalVariable array, long k)
+    // (gap-dispatch r5) an array local that one path sets to an array and another to an ELEMENT address of an array of the same
+    // element type (`x8 = cond ? this.a : this.b + (i << 2)` then one `ldr w1, [x8, #0x20]` in the shared tail:
+    // SeqComFunc_GetTargetCharaVPos), read only as elements: each definition also records its (array, element number) pair -
+    // (L, 0) for an array, (b, i) for b + i*size - and every element access L[k] becomes A[I + k]. The element sum itself goes
+    // (A = b; I = i). Refused when anything else reads the local on a path from an element sum, or the index is not a whole
+    // element number of the same element type.
+    private static int RunMerged(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
     {
-        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
-        return home != null && home.Instructions.Take(home.Instructions.IndexOf(def)).Any(i => i.Operands.Any(o => SameElement(o, array, k)));
+        var writes = graph.Instructions.Where(i => i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        var definitions = writes.ToDictionary(p => p.Key, p => p.Value.Count == 1 ? p.Value[0] : null);
+        var changed = 0;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var (local, defs) in writes)
+        {
+            if (local.Type is not SzArrayTypeAnalysisContext arrayType || method.ParameterLocals.Contains(local) || defs.Count < 2) continue;
+            var element = arrayType.ElementType;
+            if (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext
+                || !element.IsValueType && !(element.IsSealed && !element.IsInterface)) continue;
+            var size = element.IsValueType ? TypeSizes.UnboxedSize(element, 8) : 8;
+            if (size <= 0) continue;
+            // element sums: L = b + i*size (b an array of the same element type, i a whole element number)
+            var sums = new Dictionary<Instruction, (LocalVariable Array, LocalVariable Index)>();
+            var ok = true;
+            foreach (var def in defs)
+            {
+                if (def.OpCode != OpCode.Add) continue;
+                var terms = new List<(IOperand Term, long Factor)>();
+                long constant = 0;
+                if (def is not { NativeArithmeticSize: 8, Operands: [_, var left, var right] }
+                    || !Flatten(left, 1, terms, ref constant, definitions, 0) || !Flatten(right, 1, terms, ref constant, definitions, 0)
+                    || constant != 0 || terms is not [_, _]
+                    || terms.Where(t => t.Term is LocalVariable { Type: SzArrayTypeAnalysisContext }).ToList() is not
+                        [{ Factor: 1, Term: LocalVariable { Type: SzArrayTypeAnalysisContext otherType } other }]
+                    || !TrivialConstructorRecovery.SameType(otherType.ElementType, element)
+                    || terms.Single(t => !ReferenceEquals(t.Term, other)) is not { Term: LocalVariable index, Factor: var factor }
+                    || factor != size || ReferenceEquals(other, local) || ReferenceEquals(index, local)) { ok = false; break; }
+                sums[def] = (other, index);
+            }
+            if (!ok || sums.Count == 0) continue;
+            // the other definitions are plain array values (a load, a copy, a call result), never arithmetic
+            if (defs.Any(d => !sums.ContainsKey(d) && (d.OpCode is not (OpCode.Move or OpCode.Call or OpCode.NewArr or OpCode.CastClass or OpCode.IsInst) || d.Operands.Count < 2))) continue;
+            // every instruction reading the local on a path from an element sum (before the local is written again) reads an
+            // element through it with a constant element number
+            static bool ElementRead(IOperand o, LocalVariable l) => o is ArrayAccess { Index: Immediate } a && ReferenceEquals(a.Array, l);
+            static bool Mentions(IOperand o, LocalVariable l) => o switch
+            {
+                LocalVariable v => ReferenceEquals(v, l),
+                ArrayAccess a => ReferenceEquals(a.Array, l) || Mentions(a.Index, l),
+                MemoryOperand m => m.Base is { } mb && Mentions(mb, l) || m.Index is { } mi && Mentions(mi, l),
+                FieldReference f => ReferenceEquals(f.Local, l) || f.Parent is { } fp && Mentions(fp, l),
+                AddressOf ao => Mentions(ao.Target, l),
+                PointerAccess pa => ReferenceEquals(pa.Base, l) || Mentions(pa.Index, l),
+                _ => false,
+            };
+            bool Clean(Instruction i, bool destinationToo) => i.Operands.Select((o, n) => (o, n))
+                .All(p => (p.n == 0 && i.Destination is LocalVariable && !destinationToo) || !Mentions(p.o, local) || ElementRead(p.o, local));
+            foreach (var sum in sums.Keys)
+            {
+                var home = graph.Blocks.First(b => b.Instructions.Contains(sum));
+                var seen = new HashSet<Cpp2IL.Core.Graphs.Block>();
+                bool Walk(Cpp2IL.Core.Graphs.Block block, int from)
+                {
+                    for (var n = from; n < block.Instructions.Count; n++)
+                    {
+                        var i = block.Instructions[n];
+                        if (!Clean(i, false)) return false;
+                        if (ReferenceEquals(i.Destination, local)) return true;
+                    }
+                    foreach (var next in block.Successors)
+                        if (seen.Add(next) && !Walk(next, 0)) return false;
+                    return true;
+                }
+                if (!Walk(home, home.Instructions.IndexOf(sum) + 1)) { ok = false; break; }
+            }
+            if (!ok) continue;
+            var arrayLocal = new LocalVariable("merged_array_" + nextIndex, new Register(null, "merged_array_" + nextIndex), arrayType);
+            var indexLocal = new LocalVariable("merged_index_" + nextIndex, new Register(null, "merged_index_" + nextIndex),
+                method.AppContext.SystemTypes.SystemInt32Type);
+            method.Locals.Add(arrayLocal); method.Locals.Add(indexLocal);
+            foreach (var def in defs)
+            {
+                var home = graph.Blocks.First(b => b.Instructions.Contains(def));
+                var at = home.Instructions.IndexOf(def);
+                if (sums.TryGetValue(def, out var pair))
+                {
+                    def.OpCode = OpCode.Move;
+                    def.NativeArithmeticSize = 0;
+                    def.SetOperands(arrayLocal, pair.Array);
+                    home.Instructions.Insert(at + 1, new Instruction(nextIndex++, OpCode.Move, indexLocal, pair.Index));
+                    continue;
+                }
+                home.Instructions.Insert(at + 1, new Instruction(nextIndex++, OpCode.Move, arrayLocal, local));
+                home.Instructions.Insert(at + 2, new Instruction(nextIndex++, OpCode.Move, indexLocal, new Immediate(0)));
+            }
+            foreach (var block in graph.Blocks)
+                for (var n = 0; n < block.Instructions.Count; n++)
+                {
+                    var i = block.Instructions[n];
+                    for (var slot = 0; slot < i.Operands.Count; slot++)
+                    {
+                        if (i.Operands[slot] is not ArrayAccess { Index: Immediate { Value: var k } } access || !ReferenceEquals(access.Array, local)) continue;
+                        IOperand position = indexLocal;
+                        if (k != 0)
+                        {
+                            var shifted = new LocalVariable("merged_index_" + nextIndex, new Register(null, "merged_index_" + nextIndex),
+                                method.AppContext.SystemTypes.SystemInt32Type);
+                            method.Locals.Add(shifted);
+                            block.Instructions.Insert(n++, new Instruction(nextIndex++, OpCode.Add, shifted, indexLocal, new Immediate(k)) { NativeArithmeticSize = 4 });
+                            position = shifted;
+                        }
+                        i.SetOperand(slot, new ArrayAccess(arrayLocal, position));
+                    }
+                }
+            changed++;
+        }
+        return changed;
     }
 
-    private static bool SameElement(IOperand o, LocalVariable array, long k)
-        => (o is AddressOf { Target: ArrayAccess a } ? a : o as ArrayAccess) is { Index: Immediate { Value: var seen } } access
-            && ReferenceEquals(access.Array, array) && seen == k;
+    private static bool AccessedEarlier(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction def, LocalVariable array, IOperand k)
+    {
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
+        if (home == null) return false;
+        var before = home.Instructions.Take(home.Instructions.IndexOf(def)).ToList();
+        // the latest access of that element, with neither the array nor a variable index written again between it and the sum
+        for (var n = before.Count - 1; n >= 0; n--)
+        {
+            if (before[n].Destination is LocalVariable written && (ReferenceEquals(written, array) || ReferenceEquals(written, k))) return false;
+            if (before[n].Operands.Any(o => SameElement(o, array, k))) return true;
+        }
+        return false;
+    }
 
-    private static bool DereferencedFirst(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction def, HashSet<LocalVariable> set, LocalVariable array, long k)
+    private static bool SameElement(IOperand o, LocalVariable array, IOperand k)
+        => (o is AddressOf { Target: ArrayAccess a } ? a : o as ArrayAccess) is { } access && ReferenceEquals(access.Array, array)
+            && (access.Index is Immediate { Value: var seen } && k is Immediate { Value: var wanted } ? seen == wanted
+                : access.Index is LocalVariable && ReferenceEquals(access.Index, k));
+
+    private static (ArrayAccess, FieldAnalysisContext?, TypeAnalysisContext, LocalVariable, IOperand)? VariableElement(Instruction def,
+        Dictionary<LocalVariable, Instruction?> definitions, Dictionary<LocalVariable, List<Instruction>> writes, MethodAnalysisContext method)
+    {
+        if (def is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable { Type: null }, var left, var right] }
+            || left is Immediate && right is Immediate) return null;
+        var terms = new List<(IOperand Term, long Factor)>();
+        long constant = 0;
+        if (!Flatten(left, 1, terms, ref constant, definitions, 0) || !Flatten(right, 1, terms, ref constant, definitions, 0)) return null;
+        if (constant != 32 || terms is not [_, _]
+            || terms.Where(t => t.Term is LocalVariable { Type: SzArrayTypeAnalysisContext }).ToList() is not [{ Factor: 1, Term: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array }]
+            || terms.Single(t => !ReferenceEquals(t.Term, array)) is not { Term: LocalVariable index, Factor: var factor }
+            || !Narrow(index.Type)) return null;
+        var element = arrayType.ElementType;
+        if (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext
+            || !element.IsValueType && !(element.IsSealed && !element.IsInterface)
+            || (writes.TryGetValue(array, out var arrayWrites) ? arrayWrites.Count != 1 : !method.ParameterLocals.Contains(array))) return null;
+        var size = element.IsValueType ? TypeSizes.UnboxedSize(element, 8) : 8;
+        if (size <= 0 || factor != size) return null;
+        return (new ArrayAccess(array, index), null, element, array, index);
+    }
+
+    private static bool DereferencedFirst(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction def, HashSet<LocalVariable> set, LocalVariable array, IOperand k)
     {
         var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
         if (home == null) return false;
@@ -181,6 +337,8 @@ public static class ArrayElementAddressValueRecovery
             {
                 var instruction = block.Instructions[n];
                 if (instruction.Operands.Any(o => o is MemoryOperand { Base: LocalVariable b } && set.Contains(b) || SameElement(o, array, k))) return true;
+                // a variable index (or the array) written again: a later a[i] is another element
+                if (instruction.Destination is LocalVariable rewritten && (ReferenceEquals(rewritten, array) || ReferenceEquals(rewritten, k))) return false;
                 if (instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) continue;
                 if (instruction.OpCode is not (OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or
                         or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.Not or OpCode.Negate

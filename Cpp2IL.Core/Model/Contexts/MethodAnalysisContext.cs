@@ -87,6 +87,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     // (gap-calls r11) call sites (native address) whose target is known only from an earlier attempt's late resolution (a virtual
     // call, a shared generic address): the by-value copy assembly before SSA takes them as direct calls of that method
     public Dictionary<ulong, MethodAnalysisContext>? ByValueCallHints;
+    // (gap-typetail r5) class elements the pointer inductions typed after the type fixpoint (InductionArrayAccessRecovery)
+    public HashSet<Cpp2IL.Core.ISIL.LocalVariable>? LateTypedElements;
 
     /// <summary>
     /// Does this method return void?
@@ -512,6 +514,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // new Color(r, g, b, 0f) - resolved only after SsaSimplifier, their returned lanes were the stale entry V0/V2)
         if (SsaFieldAddressRecovery.Run(this, receiversOnly: true) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
+        // (gap-dispatch r5) flag conditions whose arithmetic IL cannot hold (mixed widths, references), folded now types are known
+        FlagConditionRecovery.RunTyped(this); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
         // (gap-classmeta) ... also the lanes of direct calls the lifter shaped by signature (no raw remap recorded them)
@@ -607,6 +611,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-rejects r10) the float argument lanes of virtual calls resolved since the typed stage (their raw slots remapped
         // late) are checked too: repaired from the last call's result, or refused when proven stale
         if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-rejects r11) a null-tested reference register passed on the zero edge where an integer / bool is wanted: 0
+        NullEdgePhiConstant.RunCallArguments(this); _prof?.Mark();
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
@@ -648,6 +654,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
 
         LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
+        LocalVariables.TypeStringLiteralLocals(this); _prof?.Mark();
 
         NativeWord32LoopRecovery.Run(this); _prof?.Mark();
 
@@ -715,6 +722,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
             CovariantArrayStoreRecovery.Run(this);
+            // (gap-typetail r5) class elements loaded into locals typed only now: the fields read through them (a chain)
+            InductionArrayAccessRecovery.ResolveThroughTypedElements(this);
             // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
             ArrayRecovery.RecoverSplitAccesses(this);
         }
@@ -851,6 +860,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
         // (gap-memory r10) a struct local zeroed leaf by leaf (non-public engine/BCL fields): local = default(T)
         WholeZeroLeafStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
+        SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();

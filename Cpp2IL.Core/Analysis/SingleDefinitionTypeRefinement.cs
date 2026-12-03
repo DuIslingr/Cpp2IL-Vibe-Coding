@@ -41,6 +41,10 @@ public static class SingleDefinitionTypeRefinement
                 TypeAnalysisContext? source = d switch
                 {
                     { OpCode: OpCode.Move, Operands: [_, FieldReference f] } => f.Field.FieldType,
+                    // (gap-typetail r5) an element of a typed array, as RunLate does - early, so the type fixpoint still resolves
+                    // what is read through it (KairikiPushObject: e = entities[i] typed UnityEngine.Object by op_Equality; the
+                    // e.EventParams.NearObject[j] chain needs the array recovery, which does not run late)
+                    { OpCode: OpCode.Move, Operands: [_, ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array }] } => array.ElementType,
                     { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable { Type: { } t }] } => t,
                     _ => null,
                 };
