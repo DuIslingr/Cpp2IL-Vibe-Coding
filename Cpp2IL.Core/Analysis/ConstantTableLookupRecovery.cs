@@ -30,7 +30,7 @@ public static class ConstantTableLookupRecovery
         foreach (var access in block.Instructions.ToArray())
         {
             int slot, width;
-            if (access is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand] }) { slot = 1; width = access.NativeReadSize; }
+            if (access is { OpCode: OpCode.Move, Operands: [LocalVariable or FieldReference, MemoryOperand] }) { slot = 1; width = access.NativeReadSize; }
             else if (access is { OpCode: OpCode.Return, Operands: [MemoryOperand] }) { slot = 0; width = ReturnWidth(method); }
             else continue;
             if (width is not (1 or 2 or 4)) continue;
@@ -47,15 +47,19 @@ public static class ConstantTableLookupRecovery
             if (nso.ReadOnlyMappedData((ulong)table, n * width) is not { } bytes) continue;
             var unsigned = width < 4 ? TypeTailRecovery.UnsignedLoad(method.AppContext, access.NativeAddress) : false;
             // the element type: what the read is stored into, else the load's own width / extension
-            var destinationType = slot == 1 ? ((LocalVariable)access.Operands[0]).Type : method.ReturnType;
+            var destinationType = slot == 1 ? access.Operands[0] switch { LocalVariable l => l.Type, FieldReference f => f.Field.FieldType, _ => null }
+                : method.ReturnType;
             var scalar = destinationType is { IsEnumType: true } ? destinationType.EnumUnderlyingType : destinationType;
+            // (a float table: ldr s0 / a 4-byte read into a float field)
+            var floats = width == 4 && scalar?.FullName == "System.Single";
             TypeAnalysisContext element = width switch
             {
-                4 => scalar?.FullName == "System.UInt32" ? system.SystemUInt32Type : system.SystemInt32Type,
+                4 => floats ? system.SystemSingleType : scalar?.FullName == "System.UInt32" ? system.SystemUInt32Type : system.SystemInt32Type,
                 2 => unsigned ? system.SystemUInt16Type : system.SystemInt16Type,
                 _ => unsigned ? system.SystemByteType : system.SystemSByteType,
             };
-            if (scalar != null && TypeSizes.IsScalarValueType(scalar) && scalar.FullName is "System.Single" or "System.Double" or "System.Boolean") continue;
+            if (scalar != null && TypeSizes.IsScalarValueType(scalar) && !floats && scalar.FullName is "System.Single" or "System.Double" or "System.Boolean") continue;
+            if (scalar != null && !scalar.IsValueType) continue;
             if (slot == 1 && width < 4 && scalar != null && TypeSizes.UnboxedSize(scalar, 8) != width) continue;   // a widened narrow load
             var name = "constant_table_" + nextIndex;
             var arrayType = element.MakeSzArrayType();
@@ -70,7 +74,8 @@ public static class ConstantTableLookupRecovery
                     2 => unsigned ? BitConverter.ToUInt16(bytes, k * 2) : BitConverter.ToInt16(bytes, k * 2),
                     _ => unsigned ? bytes[k] : (sbyte)bytes[k],
                 };
-                prefix.Add(new Instruction(nextIndex++, OpCode.Move, new ArrayAccess(tableLocal, new Immediate(k)), new Immediate(entry)));
+                IOperand value = floats ? new FloatLiteral(BitConverter.ToSingle(bytes, k * 4)) : new Immediate(entry);
+                prefix.Add(new Instruction(nextIndex++, OpCode.Move, new ArrayAccess(tableLocal, new Immediate(k)), value));
             }
             block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
             foreach (var branch in graph.Instructions)
@@ -209,7 +214,7 @@ public static class ConstantTableLookupRecovery
             return determined[local] = bits;
         }
         var needed = Math.Max(Determined(index), Determined(condition));
-        if (root != null && needed > MaxBits) return null;
+        if (root != null && needed > MaxBits) return Pieces(root, index, condition, polarity, definitions);
         var values = new HashSet<long>();
         var domain = root == null ? 1 : 1L << needed;
         for (long r = 0; r < domain; r++)
@@ -222,6 +227,103 @@ public static class ConstantTableLookupRecovery
             var i = Evaluate(index, cache, definitions);
             if (i == null) return null;
             values.Add(i.Value);
+        }
+        return values;
+    }
+
+    // (BDSP fork) a wide root (an Int32 enum: sub w8, w0, #1; cmp w8, #0x19; b.hs) where every value on the way is root + b
+    // (constant adds, conversions) and the condition combines comparisons of those with constants: the condition is constant
+    // between breakpoints (each compared constant - b, + 1, and each type boundary a conversion of root + b crosses), so it is
+    // evaluated on every piece (both ends must agree) and the index enumerated on the pieces that pass (at most 4096 values)
+    private static HashSet<long>? Pieces(LocalVariable root, LocalVariable index, LocalVariable condition, bool polarity,
+        Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        if (root.Type is not { } rootType || Width(rootType) is not (8 or 16 or 32 or 64) || Width(rootType) == 64 && Unsigned(rootType)) return null;
+        long rootMin, rootMax;
+        var w = Width(rootType);
+        if (Unsigned(rootType)) { rootMin = 0; rootMax = (1L << w) - 1; }
+        else { rootMin = w == 64 ? long.MinValue : -(1L << (w - 1)); rootMax = w == 64 ? long.MaxValue : (1L << (w - 1)) - 1; }
+        var breaks = new HashSet<long> { rootMin };
+        void Break(System.Numerics.BigInteger at) { if (at > rootMin && at <= rootMax) breaks.Add((long)at); }
+        void Bounds(TypeAnalysisContext? type, long b)
+        {
+            if (type == null || Width(type) is not (8 or 16 or 32 or 64) is var bad && bad) return;
+            Widths(Width(type), b);
+        }
+        // both readings' wrap points of a value root + b seen at a width: 0, 2^(w-1) and 2^w (and -2^(w-1))
+        void Widths(int tw, long b)
+        {
+            var half = System.Numerics.BigInteger.One << (tw - 1);
+            foreach (var at in new[] { System.Numerics.BigInteger.Zero, half, -half, half * 2 }) Break(at - b);
+        }
+        var offsets = new Dictionary<LocalVariable, long>();
+        // root + b for an affine node, null otherwise
+        long? Offset(IOperand operand, int depth)
+        {
+            if (depth > 40 || operand is not LocalVariable local) return null;
+            if (ReferenceEquals(local, root)) return 0;
+            if (offsets.TryGetValue(local, out var known)) return known;
+            if (definitions.GetValueOrDefault(local) is not { } d) return null;
+            long? result = d switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable s] } => Offset(s, depth + 1),
+                { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext t, TypeAnalysisContext f, LocalVariable s] }
+                    when Offset(s, depth + 1) is { } o => Mark(o, f, t),
+                { OpCode: OpCode.Add, Operands: [_, LocalVariable s, Immediate k] } when Offset(s, depth + 1) is { } o => o + k.Value,
+                { OpCode: OpCode.Add, Operands: [_, Immediate k, LocalVariable s] } when Offset(s, depth + 1) is { } o => o + k.Value,
+                { OpCode: OpCode.Subtract, Operands: [_, LocalVariable s, Immediate k] } when Offset(s, depth + 1) is { } o => o - k.Value,
+                _ => null,
+            };
+            if (result is { } r) { Bounds(local.Type, r); offsets[local] = r; }
+            return result;
+            long Mark(long o, TypeAnalysisContext from, TypeAnalysisContext to) { Bounds(from, o); Bounds(to, o); return o; }
+        }
+        // a predicate: comparisons of affine nodes with constants, and boolean combinations of predicates
+        var predicates = new HashSet<LocalVariable>();
+        bool Predicate(IOperand operand, int depth)
+        {
+            if (depth > 40) return false;
+            if (operand is Immediate { Value: 0 or 1 }) return true;
+            if (operand is not LocalVariable local || definitions.GetValueOrDefault(local) is not { } d) return false;
+            if (predicates.Contains(local)) return true;
+            bool ok;
+            if (d.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckLessOrEqual
+                or OpCode.CheckGreaterOrEqual && d.Operands is [_, var a, var b])
+            {
+                if (a is LocalVariable la && b is Immediate k && Offset(a, 0) is { } o)
+                { Break((System.Numerics.BigInteger)k.Value - o); Break((System.Numerics.BigInteger)k.Value - o + 1); Widths(32, o); Widths(64, o); ok = true; }
+                else if (b is LocalVariable && a is Immediate k2 && Offset(b, 0) is { } o2)
+                { Break((System.Numerics.BigInteger)k2.Value - o2); Break((System.Numerics.BigInteger)k2.Value - o2 + 1); Widths(32, o2); Widths(64, o2); ok = true; }
+                else ok = d.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual && Predicate(a, depth + 1) && Predicate(b, depth + 1);
+            }
+            else if (d.OpCode is OpCode.Not or OpCode.Move) ok = Predicate(d.Operands[1], depth + 1);
+            else if (d.OpCode is OpCode.And or OpCode.Or or OpCode.Xor) ok = Predicate(d.Operands[1], depth + 1) && Predicate(d.Operands[2], depth + 1);
+            else ok = false;
+            if (ok) predicates.Add(local);
+            return ok;
+        }
+        if (Offset(index, 0) == null || !Predicate(condition, 0)) return null;
+        var sorted = breaks.OrderBy(x => x).ToList();
+        var values = new HashSet<long>();
+        long? Run(long r, LocalVariable what)
+        {
+            var cache = new Dictionary<LocalVariable, long> { [root] = r };
+            return Evaluate(what, cache, definitions);
+        }
+        for (var n = 0; n < sorted.Count; n++)
+        {
+            var start = sorted[n];
+            var end = n + 1 < sorted.Count ? sorted[n + 1] - 1 : rootMax;
+            if (Run(start, condition) is not { } c1 || Run(end, condition) is not { } c2 || c1 != c2) return null;
+            if ((c1 != 0) != polarity) continue;
+            if ((System.Numerics.BigInteger)end - start >= 4096) return null;
+            for (var r = start; ; r++)
+            {
+                if (Run(r, condition) is not { } c || (c != 0) != polarity) return null;
+                if (Run(r, index) is not { } i) return null;
+                values.Add(i);
+                if (r == end) break;
+            }
         }
         return values;
     }
@@ -314,7 +416,16 @@ public static class ConstantTableLookupRecovery
                     OpCode.CheckLessOrEqual => unsigned ? (ulong)x <= (ulong)y : x <= y,
                     _ => unsigned ? (ulong)x >= (ulong)y : x >= y,
                 };
-                // every reading of the operands gives the same answer, or no proof
+                // typed operands: what IL does (clt / clt.un per the instruction, at the operands' width); otherwise every
+                // reading of the operands must give the same answer, or no proof
+                var widths = d.Operands.Skip(1).Select(o => o switch { Immediate => 0, LocalVariable { Type: { } t } => Width(t), _ => -1 }).ToList();
+                if (widths.All(x => x >= 0) && widths.Max() is 32 or 64 or 16 or 8)
+                {
+                    var narrow = widths.Max() <= 32;
+                    result = (narrow ? (d.UnsignedComparison ? Compare((uint)a, (uint)b, true) : Compare((int)a, (int)b, false))
+                        : Compare(a, b, d.UnsignedComparison)) ? 1 : 0;
+                    break;
+                }
                 var readings = new[]
                 {
                     Compare(a, b, false), Compare(a, b, true),
