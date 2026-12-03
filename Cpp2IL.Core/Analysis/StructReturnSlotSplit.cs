@@ -32,7 +32,10 @@ public static class StructReturnSlotSplit
         {
             { Operands: [MethodAnalysisContext { Name: ".ctor", IsStatic: false, DeclaringType: { IsValueType: true } } ctor, ..] } when i.IsCall => ctor.DeclaringType,
             { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, ..] } => target.ReturnType,
-            { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } t }] } => t,
+            // (gap-typetail) not a NARROWER read of a struct local (one float lane of a Vector3 in a V register): that is a part,
+            // not a value of the struct's type
+            { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } t }] } when !(i.NativeReadSize > 0 && t.IsValueType && !t.IsEnumType
+                && !Utils.TypeSizes.IsScalarValueType(t) && i.NativeReadSize < Utils.TypeSizes.UnboxedSize(t, 8)) => t,
             { OpCode: OpCode.Move, Operands: [_, FieldReference f] } => f.Field.FieldType,
             { OpCode: OpCode.Move, Operands: [_, DefaultStructValue zero] } => zero.Type,   // (BDSP fork) the slot zeroed for a constructor
             _ => null,

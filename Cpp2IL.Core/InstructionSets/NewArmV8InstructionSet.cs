@@ -1273,6 +1273,11 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         copied.NativeBitCast = 4;
                     else if (instruction.Op0Reg is >= Arm64Register.D0 and <= Arm64Register.D31 && instruction.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X31)
                         copied.NativeBitCast = 8;
+                    // (gap-rejects r9) the other way: fmov w, s / fmov x, d put a float's BITS in an integer register
+                    else if (instruction.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W31 && instruction.Op1Reg is >= Arm64Register.S0 and <= Arm64Register.S31)
+                        copied.NativeBitCast = -4;
+                    else if (instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31 && instruction.Op1Reg is >= Arm64Register.D0 and <= Arm64Register.D31)
+                        copied.NativeBitCast = -8;
                 }
                 if (instruction.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ
                     && copied.Operands[1] is Immediate { Value: 0 }
