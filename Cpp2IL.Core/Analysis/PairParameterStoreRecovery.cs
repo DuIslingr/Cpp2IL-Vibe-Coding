@@ -218,7 +218,7 @@ public static class PairParameterStoreRecovery
             var type = method.Parameters[p].ParameterType;
             var ordinal = p + (method.IsStatic ? 0 : 1);
             if (incoming.Length <= ordinal) yield break;
-            if (Arm64CallingConventionResolver.PairSize(type) is var pairSize and > 0)
+            if (Arm64CallingConventionResolver.PairSize(type, generic: true) is var pairSize and > 0)
             {
                 if (incoming[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_", StringComparison.Ordinal))
                 {

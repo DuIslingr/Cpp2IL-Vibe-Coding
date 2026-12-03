@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
@@ -37,20 +38,27 @@ public static class Arm64HfaRecovery
         foreach(var pair in Pairs(method,incoming,generic:true))
             entry.AddRange(PackPair(method,pair,ref serial));
         // (gap-calls r15) a pair parameter with nested struct fields (KeyValuePair<TypeAndSize, int>: TypeAndSize's three ints and
-        // the int value): its halves projected from its leaves too - X[n+1] read raw was never assigned (UgPokeLottery
-        // .<GetFilteredListWithTypeAndSize>b__1: x2 >> 32 = x.Value lost, list[0] added). The projections count as the entry
-        // registers themselves for EntryCopyOf (the parameter passed on whole stays whole)
+        // the int value): a half the body reads as a value (not only hands on whole to a call) is projected from its leaves - X[n+1]
+        // read raw was never assigned (UgPokeLottery.<GetFilteredListWithTypeAndSize>b__1: x2 >> 32 = x.Value lost, list[0] added).
+        // Only leaves the method may read (no framework type's non-public field: Mono's, not .NET's - KeyValuePair.key, so that
+        // lambda stays refused); the projections count as the entry registers for EntryCopyOf
         foreach(var (storage,first) in UnlanedPairs(method,incoming,generic:true).ToList())
         {
             TypeAnalysisContext? type=null;
             for(var p=0;p<method.Parameters.Count;p++)
                 if(incoming.Length>p+(method.IsStatic?0:1) && incoming[p+(method.IsStatic?0:1)] is Register {Name:var own} && own==storage.Name) type=method.Parameters[p].ParameterType;
-            if(type==null || NestedPairLeaves(type) is not { } leaves) continue;
-            var packed=PackPair(method,new Pair(storage,type,first,leaves),ref serial).ToList();
-            foreach(var instruction in packed)
-                if(instruction is {OpCode:OpCode.Move,Operands:[Register {Name:var half},_]} && (half=="X"+first || half=="X"+(first+1)))
-                    EntryHalves.AddOrUpdate(instruction,half);
-            entry.AddRange(packed);
+            if(type==null || NestedPairLeaves(type,method) is not { } leaves) continue;
+            for(var half=0;half<2;half++)
+            {
+                if(!EntryHalfRead(graph,"X"+(first+half))) continue;
+                var mine=leaves.Where(l=>l.Offset/8==half).ToList();
+                if(mine.Any(l=>!l.Accessible)) continue;
+                var packed=PackPair(method,new Pair(storage,type,first,leaves.Select(l=>(l.Field,l.Offset,l.Size,l.Type)).ToArray()),ref serial,onlyHalf:half).ToList();
+                foreach(var instruction in packed)
+                    if(instruction is {OpCode:OpCode.Move,Operands:[Register {Name:var projectedHalf},_]} && projectedHalf=="X"+(first+half))
+                        EntryHalves.AddOrUpdate(instruction,projectedHalf);
+                entry.AddRange(packed);
+            }
         }
         if(entry.Count>0)
         {
@@ -503,29 +511,71 @@ public static class Arm64HfaRecovery
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, string> EntryHalves = new();
 
     // (gap-calls r15) a pair's leaves through nested non-generic structs (each a scalar, a reference or a float inside one 8-byte
-    // half), a closed generic pair by its per-instantiation top fields; null otherwise
-    internal static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? NestedPairLeaves(TypeAnalysisContext type)
+    // half), a closed generic pair by its per-instantiation top fields; null otherwise. Accessible: every field on the leaf's path
+    // public, declared in the reading method's assembly, or not a framework type's (null method: not checked)
+    internal sealed record PairLeaf(FieldAnalysisContext Field, long Offset, int Size, TypeAnalysisContext Type, bool Accessible);
+
+    internal static List<PairLeaf>? NestedPairLeaves(TypeAnalysisContext type, MethodAnalysisContext? reader = null)
     {
-        var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
+        bool Open(FieldAnalysisContext field)
+        {
+            if (reader == null) return true;
+            var declared = field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : field;
+            if ((declared.Attributes & System.Reflection.FieldAttributes.FieldAccessMask) == System.Reflection.FieldAttributes.Public
+                || ReferenceEquals(declared.DeclaringType?.DeclaringAssembly, reader.DeclaringType?.DeclaringAssembly)) return true;
+            // a framework type's non-public field is Mono 2019's, not .NET's (graft diffscan's bclfield): never read
+            var assembly = declared.DeclaringType?.DeclaringAssembly.Definition.AssemblyName.Name ?? "";
+            return !(assembly == "mscorlib" || assembly == "netstandard" || assembly.StartsWith("System", StringComparison.Ordinal));
+        }
+        var list = new List<PairLeaf>();
+        bool Add(FieldAnalysisContext field, TypeAnalysisContext declaredType, long offset, bool open, int depth)
+        {
+            var fieldType = declaredType.IsEnumType ? declaredType.EnumUnderlyingType! : declaredType;
+            if (fieldType.IsValueType && !TypeSizes.IsScalarValueType(fieldType))
+            {
+                if (depth > 4 || fieldType is GenericInstanceTypeAnalysisContext || fieldType.HasAnyGenericParameters() || Arm64HfaLayout.Fields(fieldType) != null) return false;
+                foreach (var inner in fieldType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
+                    if (!Add(inner, inner.FieldType, offset + inner.Offset, open && Open(inner), depth + 1)) return false;
+                return true;
+            }
+            var size = !fieldType.IsValueType ? 8 : (int)TypeSizes.UnboxedSize(fieldType, 8);
+            if (size is not (1 or 2 or 4 or 8) || fieldType.FullName == "System.Double" || offset / 8 != (offset + size - 1) / 8 || offset + size > 16) return false;
+            list.Add(new PairLeaf(field, offset, size, fieldType, open));
+            return true;
+        }
+        if (!type.IsValueType || type.IsEnumType || Arm64HfaLayout.Fields(type) != null) return null;
         if (type is GenericInstanceTypeAnalysisContext)
         {
-            if (!type.IsValueType || Arm64HfaLayout.Fields(type) != null || ClosedGenericValueLayout.Fields(type, 8) is not { } fields) return null;
+            if (ClosedGenericValueLayout.Fields(type, 8) is not { } fields) return null;
             foreach (var field in fields)
-            {
-                var fieldType = field.Field.FieldType.IsEnumType ? field.Field.FieldType.EnumUnderlyingType! : field.Field.FieldType;
-                if (fieldType.IsValueType && !TypeSizes.IsScalarValueType(fieldType))
-                {
-                    if (fieldType is GenericInstanceTypeAnalysisContext || fieldType.HasAnyGenericParameters()
-                        || !Leaves(fieldType, field.Offset, list, 1, true, allowFloat: true)) return null;
-                    continue;
-                }
-                var size = !fieldType.IsValueType ? 8 : (int)TypeSizes.UnboxedSize(fieldType, 8);
-                if (size is not (1 or 2 or 4 or 8) || fieldType.FullName == "System.Double" || field.Offset / 8 != (field.Offset + size - 1) / 8 || field.Offset + size > 16) return null;
-                list.Add((field.Field, field.Offset, size, fieldType));
-            }
+                if (!Add(field.Field, field.Field.FieldType, field.Offset, Open(field.Field), 1)) return null;
         }
-        else if (!Leaves(type, 0, list, 0, true, allowFloat: true)) return null;
-        return list.Count > 0 ? list.OrderBy(l => l.Item2).ToArray() : null;
+        else
+        {
+            if (type.HasAnyGenericParameters()) return null;
+            foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
+                if (!Add(field, field.FieldType, field.Offset, Open(field), 1)) return null;
+        }
+        return list.Count > 0 ? list.OrderBy(l => l.Offset).ToList() : null;
+    }
+
+    // (gap-calls r15) the entry value of `register` read by something other than a call (a pair handed on whole to a call is
+    // WholePair's) or a plain register copy
+    private static bool EntryHalfRead(ISILControlFlowGraph graph, string register)
+    {
+        foreach (var block in graph.Blocks)
+            for (var k = 0; k < block.Instructions.Count; k++)
+            {
+                var instruction = block.Instructions[k];
+                if (instruction.IsCall || instruction.OpCode is OpCode.IndirectJump) continue;
+                if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register], NativeWriteSize: 0 }) continue;
+                foreach (var operand in instruction.Operands.Skip(instruction.Destination is Register ? 1 : 0))
+                {
+                    var name = operand switch { Register r => r.Name, MemoryOperand { Base: Register b } => b.Name, _ => null };
+                    if (name != null && name.StartsWith('X') && EntryCopyOf(block, k, name, []) == register) return true;
+                }
+            }
+        return false;
     }
 
     // (gap-calls r15) for PairParameterStoreRecovery: the entry register a register holds at (block, index), null when not one
