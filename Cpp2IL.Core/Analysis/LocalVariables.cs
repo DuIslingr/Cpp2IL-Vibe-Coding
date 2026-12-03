@@ -445,7 +445,8 @@ public static class LocalVariables
             if (!calledMethod.IsStatic && firstArg < instruction.Operands.Count
                 && instruction.Operands[firstArg] is AddressOf { Target: LocalVariable receiver }
                 && calledMethod.DeclaringType is { IsValueType: true } declaringType)
-                changed |= SetTypeIfUnknown(receiver, declaringType);
+                changed |= SetTypeIfUnknown(receiver, receiver.Type == null && WholeStructHeld(method, receiver) is { } receiverHolder
+                    && FirstFieldIs(receiverHolder, declaringType) ? receiverHolder : declaringType);
 
             var paramOffset = firstArg + (calledMethod.IsStatic ? 0 : 1);
 
@@ -457,12 +458,38 @@ public static class LocalVariables
 
                 if (instruction.Operands[i] is AddressOf { Target: LocalVariable referenced }
                     && calledMethod.Parameters[parameterIndex].ParameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType })
-                    changed |= SetTypeIfUnknown(referenced, referencedType);
+                {
+                    // (gap-calls r15) a local that also holds a whole struct (a pair parameter spilled whole into its frame slot) whose
+                    // first field is the referent: the ref is to that field (IlGenerator's ldflda), the local is the struct
+                    if (referenced.Type == null && WholeStructHeld(method, referenced) is { } holderType && FirstFieldIs(holderType, referencedType))
+                        changed |= SetTypeIfUnknown(referenced, holderType);
+                    else
+                        changed |= SetTypeIfUnknown(referenced, referencedType);
+                }
             }
         }
 
         return changed;
     }
+
+    // (gap-calls r15) the struct type a local is given whole by a width-less move from a typed struct local (null if none, or several)
+    private static TypeAnalysisContext? WholeStructHeld(MethodAnalysisContext method, LocalVariable local)
+    {
+        TypeAnalysisContext? found = null;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable to, LocalVariable { Type: { IsValueType: true, IsEnumType: false } held }] }
+                && ReferenceEquals(to, local) && !TypeSizes.IsScalarValueType(held))
+            {
+                if (found != null && !ReferenceEquals(found, held)) return null;
+                found = held;
+            }
+        return found;
+    }
+
+    private static bool FirstFieldIs(TypeAnalysisContext holder, TypeAnalysisContext referent)
+        => holder is not GenericInstanceTypeAnalysisContext && !holder.HasAnyGenericParameters() && !TrivialConstructorRecovery.SameType(holder, referent)
+           && holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).FirstOrDefault() is { Offset: 0 } head
+           && TrivialConstructorRecovery.SameType(head.FieldType, referent);
 
     // Fills in a local's type only when it is currently unknown, keeping propagation monotonic (a
     // type, once set, is never changed) so the fixpoint terminates. Returns whether it set anything.
@@ -483,6 +510,43 @@ public static class LocalVariables
         return true;
     }
 
+    // the one class whose handle every definition of the local is (typeof(C), directly or through phis / copies), or null
+    private static TypeAnalysisContext? ClassHandleOf(Graphs.ISILControlFlowGraph cfg, LocalVariable local, HashSet<LocalVariable> seen)
+    {
+        if (!seen.Add(local) || seen.Count > 16) return null;
+        TypeAnalysisContext? found = null;
+        var any = false;
+        foreach (var definition in cfg.Instructions)
+        {
+            if (!ReferenceEquals(definition.Destination, local)) continue;
+            any = true;
+            TypeAnalysisContext? here = definition switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext klass] } => klass,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var represented } }] } => represented,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] } => ClassHandleOf(cfg, copied, seen),
+                { OpCode: OpCode.Phi } => definition.Operands.Skip(1).All(o => o is LocalVariable) ? PhiHandle(cfg, definition, seen) : null,
+                _ => null
+            };
+            if (here == null || found != null && !ReferenceEquals(found, here) && found.FullName != here.FullName) return null;
+            found = here;
+        }
+        return any ? found : null;
+    }
+
+    private static TypeAnalysisContext? PhiHandle(Graphs.ISILControlFlowGraph cfg, Instruction phi, HashSet<LocalVariable> seen)
+    {
+        TypeAnalysisContext? found = null;
+        foreach (LocalVariable input in phi.Operands.Skip(1))
+        {
+            if (seen.Contains(input)) continue;   // a loop back to a value already being proven
+            var here = input.Type is RuntimeClassTypeAnalysisContext { RepresentedType: var represented } ? represented : ClassHandleOf(cfg, input, seen);
+            if (here == null || found != null && found.FullName != here.FullName) return null;
+            found = here;
+        }
+        return found;
+    }
+
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)
     {
         var staticFieldsOffset = RuntimeMetadataLayout.For(method).StaticFields;
@@ -499,7 +563,13 @@ public static class LocalVariables
             if (instruction.Operands[1] is not MemoryOperand { Index: null, Scale: 0 } memory || memory.Addend != staticFieldsOffset)
                 continue;
 
-            if (memory.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var owner } })
+            TypeAnalysisContext? owner = memory.Base is LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var typed } } ? typed : null;
+            // (gap-classmeta) a class pointer the class-init check left in a register shared with other values: a local (or a phi of
+            // locals) every definition of which is the handle of one class C, typed by its other lives (this, a stale argument) -
+            // still C's class, so [it + static_fields] is C's static storage (SecretBaseController.OnUpdate: GameController)
+            if (owner == null && memory.Base is LocalVariable untyped)
+                owner = ClassHandleOf(method.ControlFlowGraph!, untyped, new HashSet<LocalVariable>());
+            if (owner == null)
                 continue;
 
             destination.Type = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
@@ -930,7 +1000,9 @@ public static class LocalVariables
                 && Addressed(instruction.Operands[thisParamIndex]) is { } addressedReceiver
                 && calledMethod.DeclaringType is { IsValueType: true } valueType)
             {
-                changed |= SetTypeIfUnknown(addressedReceiver, valueType);
+                // (gap-calls r15) a local holding a whole struct whose first field is the receiver: the struct (see TypeAddressedLocals)
+                changed |= SetTypeIfUnknown(addressedReceiver, addressedReceiver.Type == null && WholeStructHeld(method, addressedReceiver) is { } receiverHolder
+                    && FirstFieldIs(receiverHolder, valueType) ? receiverHolder : valueType);
             }
 
             // Remaining arguments map positionally onto the callee's declared parameters.
@@ -949,7 +1021,9 @@ public static class LocalVariables
                 if (parameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType }
                     && Addressed(instruction.Operands[i]) is { } referenced)
                 {
-                    changed |= SetTypeIfUnknown(referenced, referencedType);
+                    // (gap-calls r15) the whole struct the local holds, when the ref is to its first field (see TypeAddressedLocals)
+                    changed |= SetTypeIfUnknown(referenced, referenced.Type == null && WholeStructHeld(method, referenced) is { } holderType
+                        && FirstFieldIs(holderType, referencedType) ? holderType : referencedType);
                     continue;
                 }
 

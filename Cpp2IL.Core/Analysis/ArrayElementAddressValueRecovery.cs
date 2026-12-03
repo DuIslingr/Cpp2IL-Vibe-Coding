@@ -22,8 +22,11 @@ public static class ArrayElementAddressValueRecovery
             .GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.Count() == 1 ? g.Single() : null);
         var changed = 0;
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_ELEMADDR") == method.UnderlyingPointer.ToString("X");
         foreach (var add in graph.Instructions.ToArray())
         {
+            if (trace && add.OpCode == OpCode.Add && add.Operands[0] is LocalVariable { Type: { IsValueType: true } tv } tl)
+                System.Console.Error.WriteLine($"ELEMADDR {add} single={definitions.GetValueOrDefault(tl) != null} receiver={OnlyReceiver(graph, tl, tv)}");
             // (gap-dispatch r7) a result typed as the element VALUE but used only as the receiver of that value type's instance
             // methods is its address (Byte.CompareTo(ref bytes[i], b), RaycastHit.get_transform on &hits[i]): ref T
             var receiverOnly = add is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: { IsValueType: true } valueType } valueResult, _, _] }
@@ -39,8 +42,9 @@ public static class ArrayElementAddressValueRecovery
             // this add alone becomes &arr[i], the other paths keep theirs
             var terms = new List<(IOperand Term, long Factor)>();
             long constant = 0;
-            if (!Flatten(add.Operands[1], 1, terms, ref constant, definitions, 0)
-                || !Flatten(add.Operands[2], 1, terms, ref constant, definitions, 0)) continue;
+            var flat = Flatten(add.Operands[1], 1, terms, ref constant, definitions, 0) && Flatten(add.Operands[2], 1, terms, ref constant, definitions, 0);
+            if (trace) System.Console.Error.WriteLine($"ELEMADDR flat={flat} wanted={wanted} terms {string.Join(", ", terms.Select(t => t.Term + "*" + t.Factor))} +{constant}");
+            if (!flat) continue;
             var arrays = terms.Where(t => t.Term is LocalVariable { Type: SzArrayTypeAnalysisContext }).ToList();
             if (arrays is not [{ Factor: 1, Term: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array }]
                 || !TrivialConstructorRecovery.SameType(arrayType.ElementType, wanted)) continue;
@@ -51,6 +55,7 @@ public static class ArrayElementAddressValueRecovery
             var rest = terms.Where(t => !ReferenceEquals(t.Term, array)).ToList();
             IOperand index;
             var delta = constant - 32;
+            if (trace) System.Console.Error.WriteLine($"ELEMADDR terms {string.Join(", ", terms.Select(t => t.Term + "*" + t.Factor))} +{constant} size={size}");
             if (rest.Count == 0 && delta >= 0 && delta % size == 0 && delta / size <= int.MaxValue) index = new Immediate(delta / size);
             else if (rest is [{ Factor: var factor, Term: LocalVariable narrow }] && factor == size && delta == 0) index = narrow;
             else continue;

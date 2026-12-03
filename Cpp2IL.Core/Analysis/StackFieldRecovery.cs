@@ -25,8 +25,13 @@ public static class StackFieldRecovery
     // never-defined slot can be its field
     private sealed record Writer(Instruction Call, Block Block, LocalVariable Storage, int Offset, bool UndefinedOnly = false);
 
-    public static bool Run(MethodAnalysisContext method)
+    public static bool Run(MethodAnalysisContext method) => Run(method, out _);
+
+    // pointerLeaves: slots used as pointers that became a reference leaf of a writer (their arrays / objects are read through
+    // them: the caller re-runs the array recovery)
+    public static bool Run(MethodAnalysisContext method, out int pointerLeaves)
     {
+        pointerLeaves = 0;
         var graph = method.ControlFlowGraph!;
         var definitions = new HashSet<LocalVariable>(graph.Instructions.Select(i=>i.Destination).OfType<LocalVariable>());
         var writers = new List<Writer>();
@@ -83,78 +88,125 @@ public static class StackFieldRecovery
         // parameter) must reach the lanes too - SSA otherwise resolves a lane read to a stale store of another path
         foreach (var writer in writers.ToList())
                 changed |= FoldLanes(method, graph, writer, ref dominance, trace);
-        foreach (var block in graph.Blocks)
-        foreach (var instruction in block.Instructions)
-        for (var i=0;i<instruction.Operands.Count;i++)
+        void ResolveReads()
         {
-            if (instruction.Operands[i] is not LocalVariable local
-                || ReferenceEquals(instruction.Destination,local) || !TryOffset(local,out var offset)) continue;
-            // A defined slot (typically the zeroing of the whole struct before a
-            // by-address call) is still the writer's field when every path back
-            // from this read reaches a writer before any definition of the slot.
-            var defined = definitions.Contains(local);
-            var matches = new List<FieldReference>();
-            foreach (var writer in writers)
+            foreach (var block in graph.Blocks)
+            foreach (var instruction in block.Instructions)
+            for (var i=0;i<instruction.Operands.Count;i++)
             {
-                // Field zero is indistinguishable from an entire struct value at
-                // the same address. Do not project it without width evidence.
-                var delta = offset - writer.Offset;
-                if (delta <= 0) continue;
-                FieldAnalysisContext field;
-                FieldReference? access = null;
-                // (BDSP fork) an untyped slot (the early run, before uses typed it) read by a plain load of a known width:
-                // the leaf of exactly that width, which must be a reference or a scalar
-                var readWidth = local.Type == null && i == 1 && instruction is { OpCode: OpCode.Move, NativeReadSize: 1 or 2 or 4 or 8 }
-                    ? instruction.NativeReadSize : 0;
-                if (local.Type == null && readWidth > 0)
+                if (instruction.Operands[i] is not LocalVariable local
+                    || ReferenceEquals(instruction.Destination,local) || !TryOffset(local,out var offset)) continue;
+                // A defined slot (typically the zeroing of the whole struct before a
+                // by-address call) is still the writer's field when every path back
+                // from this read reaches a writer before any definition of the slot.
+                var defined = definitions.Contains(local);
+                var matches = new List<FieldReference>();
+                foreach (var writer in writers)
                 {
-                    if (NestedFieldAccess.Find(writer.Storage.Type!,writer.Storage,delta,readWidth,method) is not { } leaf
-                        || ChainOffset(leaf) != delta || leaf.Field.FieldType.IsValueType && !leaf.Field.FieldType.IsEnumType
-                            && !Scalars.Contains(leaf.Field.FieldType.FullName)
-                        || leaf.Field.FieldType is GenericParameterTypeAnalysisContext) continue;
-                    field = leaf.Field; access = leaf;
+                    // Field zero is indistinguishable from an entire struct value at
+                    // the same address. Do not project it without width evidence.
+                    var delta = offset - writer.Offset;
+                    if (delta <= 0) continue;
+                    FieldAnalysisContext field;
+                    FieldReference? access = null;
+                    // (BDSP fork) an untyped slot (the early run, before uses typed it) read by a plain load of a known width:
+                    // the leaf of exactly that width, which must be a reference or a scalar
+                    var readWidth = local.Type == null && i == 1 && instruction is { OpCode: OpCode.Move, NativeReadSize: 1 or 2 or 4 or 8 }
+                        ? instruction.NativeReadSize : 0;
+                    if (local.Type == null && readWidth > 0)
+                    {
+                        if (NestedFieldAccess.Find(writer.Storage.Type!,writer.Storage,delta,readWidth,method) is not { } leaf
+                            || ChainOffset(leaf) != delta || leaf.Field.FieldType.IsValueType && !leaf.Field.FieldType.IsEnumType
+                                && !Scalars.Contains(leaf.Field.FieldType.FullName)
+                            || leaf.Field.FieldType is GenericParameterTypeAnalysisContext) continue;
+                        field = leaf.Field; access = leaf;
+                    }
+                    else if (writer.Storage.Type is GenericInstanceTypeAnalysisContext closed)
+                    {
+                        // Closed generic values carry all-zero metadata offsets; use the
+                        // validated per-instantiation layout and an exact-width leaf.
+                        var reference = local.Type is { IsValueType: false } && local.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext);
+                        if (local.Type == null || !reference && !Scalars.Contains(local.Type.FullName) && !local.Type.IsEnumType
+                            || NestedFieldAccess.Find(closed,writer.Storage,delta,reference ? 8 : (int)TypeSizes.UnboxedSize(local.Type,8),method)
+                                is not { } nested || ChainOffset(nested) != delta) continue;
+                        // (a nested leaf - enumerator.current.value - keeps its parent chain)
+                        field = nested.Field; access = nested;
+                        // (gap-dispatch r3b) a field of the method's own generic parameter T that is a reference in every instance
+                        // sharing this body (List<T>.Enumerator.current in shared code): an 8-byte pointer, read as whatever
+                        // reference type its use gave the slot
+                        if (field.FieldType.FullName != local.Type.FullName
+                            && !(reference && !field.FieldType.IsValueType && field.FieldType is not GenericParameterTypeAnalysisContext
+                                 && DerivesFrom(field.FieldType,local.Type))
+                            && !(reference && SharedGenericContext.IsReferenceShared(method, field.FieldType))) continue;
+                    }
+                    else
+                    {
+                        var fields = writer.Storage.Type!.Fields.Where(f=>!f.IsStatic && f.Offset == delta).ToArray();
+                        if (fields.Length != 1 || fields[0].FieldType.IsValueType && !fields[0].FieldType.IsEnumType
+                            && !Scalars.Contains(fields[0].FieldType.FullName)) continue;
+                        field = fields[0];
+                        if (local.Type != null && local.Type != field.FieldType) continue;
+                    }
+                    var preceding = writer.Block == block
+                        ? block.Instructions.IndexOf(writer.Call) < block.Instructions.IndexOf(instruction)
+                        : (dominance ??= new DominatorInfo(graph)).Dominates(writer.Block,block);
+                    if (!preceding) continue;
+                    if (defined && writer.UndefinedOnly) continue;
+                    if (defined && !KilledOnEveryPath(graph,local,block,instruction,writers.Where(w=>ReferenceEquals(w.Storage,writer.Storage) && !w.UndefinedOnly).Select(w=>w.Call))) continue;
+                    // the same leaf through another writer of the same storage (a closed generic's field contexts are made per lookup:
+                    // compare the leaf by name and offset, not by reference)
+                    if (!matches.Any(m=>ReferenceEquals(m.Local,writer.Storage) && ChainOffset(m) == delta
+                            && (m.Field == field || m.Field.Name == field.Name && TrivialConstructorRecovery.SameType(m.Field.FieldType,field.FieldType))))
+                        matches.Add(access ?? new(field,writer.Storage,delta));
                 }
-                else if (writer.Storage.Type is GenericInstanceTypeAnalysisContext closed)
-                {
-                    // Closed generic values carry all-zero metadata offsets; use the
-                    // validated per-instantiation layout and an exact-width leaf.
-                    var reference = local.Type is { IsValueType: false } && local.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext);
-                    if (local.Type == null || !reference && !Scalars.Contains(local.Type.FullName) && !local.Type.IsEnumType
-                        || NestedFieldAccess.Find(closed,writer.Storage,delta,reference ? 8 : (int)TypeSizes.UnboxedSize(local.Type,8),method)
-                            is not { } nested || ChainOffset(nested) != delta) continue;
-                    // (a nested leaf - enumerator.current.value - keeps its parent chain)
-                    field = nested.Field; access = nested;
-                    // (gap-dispatch r3b) a field of the method's own generic parameter T that is a reference in every instance
-                    // sharing this body (List<T>.Enumerator.current in shared code): an 8-byte pointer, read as whatever
-                    // reference type its use gave the slot
-                    if (field.FieldType.FullName != local.Type.FullName
-                        && !(reference && !field.FieldType.IsValueType && field.FieldType is not GenericParameterTypeAnalysisContext
-                             && DerivesFrom(field.FieldType,local.Type))
-                        && !(reference && SharedGenericContext.IsReferenceShared(method, field.FieldType))) continue;
-                }
-                else
-                {
-                    var fields = writer.Storage.Type!.Fields.Where(f=>!f.IsStatic && f.Offset == delta).ToArray();
-                    if (fields.Length != 1 || fields[0].FieldType.IsValueType && !fields[0].FieldType.IsEnumType
-                        && !Scalars.Contains(fields[0].FieldType.FullName)) continue;
-                    field = fields[0];
-                    if (local.Type != null && local.Type != field.FieldType) continue;
-                }
-                var preceding = writer.Block == block
-                    ? block.Instructions.IndexOf(writer.Call) < block.Instructions.IndexOf(instruction)
-                    : (dominance ??= new DominatorInfo(graph)).Dominates(writer.Block,block);
-                if (!preceding) continue;
-                if (defined && writer.UndefinedOnly) continue;
-                if (defined && !KilledOnEveryPath(graph,local,block,instruction,writers.Where(w=>ReferenceEquals(w.Storage,writer.Storage) && !w.UndefinedOnly).Select(w=>w.Call))) continue;
-                // the same leaf through another writer of the same storage (a closed generic's field contexts are made per lookup:
-                // compare the leaf by name and offset, not by reference)
-                if (!matches.Any(m=>ReferenceEquals(m.Local,writer.Storage) && ChainOffset(m) == delta
-                        && (m.Field == field || m.Field.Name == field.Name && TrivialConstructorRecovery.SameType(m.Field.FieldType,field.FieldType))))
-                    matches.Add(access ?? new(field,writer.Storage,delta));
+                if (trace) Console.Error.WriteLine("read " + instruction + " slot " + local + " defined=" + defined + " matches=" + matches.Count);
+                if (matches.Count != 1) continue;
+                instruction.SetOperand(i,matches[0]); changed = true;
             }
-            if (trace) Console.Error.WriteLine("read " + instruction + " slot " + local + " defined=" + defined + " matches=" + matches.Count);
-            if (matches.Count != 1) continue;
-            instruction.SetOperand(i,matches[0]); changed = true;
+        }
+        ResolveReads();
+        // (gap-typetail r5b) an undefined untyped slot used as a POINTER (a memory base, a pointer add) is read whole (8 bytes)
+        // into a temp first, so that read can become the writer's reference leaf (InterviewWork.Check: get_tvData into [sp],
+        // then [sp + 0x48] - MyTopic.int_data - used as the array base); reverted below where no leaf takes it
+        var pointerReads = new List<(Block Block, Instruction Read, Instruction Use, LocalVariable Slot, LocalVariable Temp)>();
+        foreach (var block in graph.Blocks)
+            for (var n = 0; n < block.Instructions.Count; n++)
+            {
+                var use = block.Instructions[n];
+                LocalVariable? slot = null;
+                foreach (var operand in use.Operands.Skip(use.IsAssignment ? 1 : 0).Concat(use.Destination is MemoryOperand ? [use.Operands[0]] : []))
+                {
+                    // (a pointer add only: 64-bit integer arithmetic whose result is untyped or an integer/pointer and whose other
+                    // operand is an integer - never float arithmetic reading a float leaf of the slot, which the loop below resolves)
+                    var candidate = operand is MemoryOperand { Base: LocalVariable b } ? b
+                        : use.OpCode is OpCode.Add or OpCode.Subtract && operand is LocalVariable l && PointerAdd(use, l) ? l : null;
+                    if (candidate is { Type: null } && !definitions.Contains(candidate) && TryOffset(candidate, out _)) { slot = candidate; break; }
+                }
+                if (slot == null) continue;
+                var name = "slotPointer" + n + "_" + pointerReads.Count;
+                var temp = new LocalVariable(name, new Register(null, name));
+                var read = new Instruction(-1, OpCode.Move, temp, slot) { NativeReadSize = 8 };
+                for (var k = 0; k < use.Operands.Count; k++)
+                    if (use.Operands[k] is MemoryOperand { Base: LocalVariable mb } m && ReferenceEquals(mb, slot))
+                        use.SetOperand(k, new MemoryOperand(temp, m.Index, m.Addend, m.Scale));
+                    else if (use.OpCode is OpCode.Add or OpCode.Subtract && k >= 1 && ReferenceEquals(use.Operands[k], slot))
+                        use.SetOperand(k, temp);
+                block.Instructions.Insert(n, read);
+                method.Locals.Add(temp);
+                pointerReads.Add((block, read, use, slot, temp));
+                n++;
+            }
+        if (pointerReads.Count > 0) ResolveReads();
+        foreach (var (block, read, use, slot, temp) in pointerReads)
+        {
+            if (read.Operands[1] is FieldReference leaf) { temp.Type ??= leaf.Field.FieldType; pointerLeaves++; continue; }
+            // no leaf: the slot back in place, the temp gone
+            for (var k = 0; k < use.Operands.Count; k++)
+                if (use.Operands[k] is MemoryOperand { Base: LocalVariable mb } m && ReferenceEquals(mb, temp))
+                    use.SetOperand(k, new MemoryOperand(slot, m.Index, m.Addend, m.Scale));
+                else if (ReferenceEquals(use.Operands[k], temp)) use.SetOperand(k, slot);
+            block.Instructions.Remove(read);
+            method.Locals.Remove(temp);
         }
         return changed;
     }
@@ -322,6 +374,16 @@ public static class StackFieldRecovery
         for (var current = type; current != null && seen.Add(current) && seen.Count <= 64; current = current.BaseType)
             if (TrivialConstructorRecovery.SameType(current,target) || current.FullName == target.FullName) return true;
         return false;
+    }
+
+    private static bool PointerAdd(Instruction add, LocalVariable slot)
+    {
+        static bool Integer(TypeAnalysisContext? t) => t?.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr"
+            or "System.Int32" or "System.UInt32";
+        if (add.Operands is not [LocalVariable destination, var left, var right]) return false;
+        if (destination.Type != null && !Integer(destination.Type) && destination.Type is not PointerTypeAnalysisContext) return false;
+        var other = ReferenceEquals(left, slot) ? right : left;
+        return other is Immediate || other is LocalVariable { Type: var t } && Integer(t);
     }
 
     private static bool TryOffset(LocalVariable local,out int offset)

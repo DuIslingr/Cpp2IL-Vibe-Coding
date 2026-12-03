@@ -263,6 +263,39 @@ public static class MetadataResolver
     public static bool ResolveFieldOffsets(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, List<Instruction>>? definitions = null;
+        var handles = new Dictionary<LocalVariable, bool>();
+        // (gap-classmeta r6) a local every definition of which is a class's handle (typeof(C), through copies and phis) is that
+        // class, whatever type a use gave it: EvDataManager.NeckRotateHero's X0 holds EntityManager's class after its class-init
+        // check and is also the (never read) receiver of CalcNeckRotateAngle, so it was typed EvDataManager and
+        // [x0 + static_fields] read as the instance field at 0xB8 (_isInitFirstMap) - a class handle has no object fields
+        bool ClassHandle(LocalVariable local)
+        {
+            if (handles.TryGetValue(local, out var known)) return known;
+            definitions ??= method.ControlFlowGraph!.Instructions.Where(x => x.Destination is LocalVariable)
+                .GroupBy(x => (LocalVariable)x.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+            var seen = new HashSet<LocalVariable>();
+            var pending = new Stack<LocalVariable>();
+            pending.Push(local);
+            var result = true;
+            while (pending.Count > 0 && result)
+            {
+                var current = pending.Pop();
+                if (!seen.Add(current)) continue;
+                if (seen.Count > 32 || !definitions.TryGetValue(current, out var defs)) { result = false; break; }
+                foreach (var definition in defs)
+                {
+                    if (definition is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] }
+                        || definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext }] }) continue;
+                    if (definition is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copied] }) { pending.Push(copied); continue; }
+                    if (definition.OpCode == OpCode.Phi && definition.Operands.Skip(1).All(o => o is LocalVariable))
+                    { foreach (var input in definition.Operands.Skip(1)) pending.Push((LocalVariable)input); continue; }
+                    result = false; break;
+                }
+            }
+            handles[local] = result;
+            return result;
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -291,6 +324,9 @@ public static class MetadataResolver
                 // parameters retain their existing field/type inference path.
                 if (local.Type is CheckedUnboxRecovery.UnboxedReference && TypeSizes.IsScalarValueType(owner)) continue;
                 var nativeWidth=i==0 ? instruction.NativeWriteSize : i==1 ? instruction.NativeReadSize : 0;
+                if (staticOwner == null && local.Type is { IsValueType: false } and not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                        or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) && !local.IsThis
+                    && !method.ParameterLocals.Contains(local) && ClassHandle(local)) continue;
                 // (BDSP fork) the full width at offset 0 through a ref is the whole referent (ldobj), not its first field
                 // (also a small struct of several fields read whole: `ldr w0, [x8]` of a Color32 through a select of two static
                 // field addresses, BoxItem.SetSearch)
@@ -374,6 +410,12 @@ public static class MetadataResolver
                         field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
                             && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
                             && f.BackingData?.FieldOffset == memory.Addend);
+                    // (gap-dispatch) an explicit-layout union (FloatBits: float fp, int bits, uint ubits all at 0): the field whose
+                    // storage class matches the native register the value moves through - FP (V*) for float/double, general
+                    // (X*/W*) or an immediate for integral - of the access's exact width
+                    if (field != null && staticOwner == null && nativeWidth > 0 && instruction.OpCode == OpCode.Move && instruction.Operands.Count == 2
+                        && UnionFieldByRegisterClass(field, memory.Addend, nativeWidth, instruction.Operands[1 - i]) is { } unionField)
+                        field = unionField;
                 }
 
                 if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
@@ -1549,5 +1591,31 @@ public static class MetadataResolver
 
             instr.SetOperand(0, new FieldReference(field, local, (int)memory.Addend));
         }
+    }
+
+    // (gap-dispatch) see the union note at the plain field lookup: null unless the owner has several instance fields at this offset
+    private static FieldAnalysisContext? UnionFieldByRegisterClass(FieldAnalysisContext first, long offset, int width, IOperand other)
+    {
+        var siblings = first.DeclaringType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+            && f.BackingData?.FieldOffset == offset).ToList();
+        if (siblings.Count < 2) return null;
+        bool? wantFloat = other switch
+        {
+            Immediate => false,
+            LocalVariable { Register.Name: { Length: > 0 } reg } when reg[0] == 'V' => true,
+            LocalVariable { Register.Name: { Length: > 0 } reg } when reg[0] is 'X' or 'W' => false,
+            _ => null,
+        };
+        if (wantFloat == null) return null;
+        static bool IsFloat(TypeAnalysisContext t) => t.FullName is "System.Single" or "System.Double";
+        static bool IsIntegral(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType : t)?.FullName is "System.Int32" or "System.UInt32"
+            or "System.Int64" or "System.UInt64" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte";
+        static long Width(TypeAnalysisContext t) => TypeSizes.UnboxedSize(t.IsEnumType ? t.EnumUnderlyingType ?? t : t, 8);
+        var matching = siblings.Where(f => f.FieldType.IsValueType && (wantFloat.Value ? IsFloat(f.FieldType) : IsIntegral(f.FieldType))
+            && Width(f.FieldType) == width).ToList();
+        if (matching.Count == 0 || matching.Contains(first)) return null;
+        // the exact type of the value when it is known (uint -> ubits), else the first of the class
+        var exact = other is LocalVariable { Type: { } valueType } ? matching.FirstOrDefault(f => TrivialConstructorRecovery.SameType(f.FieldType, valueType)) : null;
+        return exact ?? matching[0];
     }
 }

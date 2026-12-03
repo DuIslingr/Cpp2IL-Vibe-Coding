@@ -26,12 +26,15 @@ public static class Arm64HfaRecovery
         }
         var changed=false;
         var entry=new List<Instruction>();
-        var incoming=resolver.ResolveForManaged(method);
+        // (gap-e2e) this method's own parameters: closed generic pairs included
+        var incoming=resolver is Arm64CallingConventionResolver arm64Own?arm64Own.ResolveForOwnParameters(method):resolver.ResolveForManaged(method);
         changed |= RecoverIncomingStackHfas(method, incoming);
+        // (gap-calls r15) a pair parameter stored or spilled as its two register halves: one whole store, before the halves are projected
+        changed |= PairParameterStoreRecovery.Run(method, incoming);
         foreach(var item in Parameters(method,incoming))
             for(var lane=0;lane<item.Fields.Length;lane++)
                 entry.Add(LaneMove(new Register(null,"V"+(item.FirstLane+lane)),new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),item.Fields[lane]));
-        foreach(var pair in Pairs(method,incoming))
+        foreach(var pair in Pairs(method,incoming,generic:true))
             entry.AddRange(PackPair(method,pair,ref serial));
         if(entry.Count>0)
         {
@@ -330,14 +333,14 @@ public static class Arm64HfaRecovery
     internal sealed record Pair(Register Storage, TypeAnalysisContext Type, int FirstRegister, (FieldAnalysisContext Field, long Offset, int Size, TypeAnalysisContext Storage)[] Fields);
 
     // the pair arguments Pairs() cannot project (PairFields null), with their first X register
-    private static IEnumerable<(Register Storage, int First)> UnlanedPairs(MethodAnalysisContext method, IOperand[] operands, bool all = false)
+    private static IEnumerable<(Register Storage, int First)> UnlanedPairs(MethodAnalysisContext method, IOperand[] operands, bool all = false, bool generic = false)
     {
         var integer = method.IsStatic ? 0 : 1;
         for (var p = 0; p < method.Parameters.Count && integer < 8; p++)
         {
             var type = method.Parameters[p].ParameterType;
             var ordinal = p + (method.IsStatic ? 0 : 1);
-            if (Arm64CallingConventionResolver.PairSize(type) > 0)
+            if (Arm64CallingConventionResolver.PairSize(type, generic) > 0)
             {
                 if (operands.Length > ordinal && operands[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_")
                     && (all || PairFields(type) == null))
@@ -483,10 +486,13 @@ public static class Arm64HfaRecovery
         var low = EntryCopyOf(block, callIndex, "X" + first, []);
         var high = EntryCopyOf(block, callIndex, "X" + (first + 1), []);
         if (low is not { } l || high is not { } h || l == "" || h == "") return null;
-        foreach (var (storage, register) in UnlanedPairs(method, incoming, all: true))
+        foreach (var (storage, register) in UnlanedPairs(method, incoming, all: true, generic: true))
             if (l == "X" + register && h == "X" + (register + 1)) return storage;
         return null;
     }
+
+    // (gap-calls r15) for PairParameterStoreRecovery: the entry register a register holds at (block, index), null when not one
+    internal static string? EntryCopyOfAt(Block block, int index, string name) => EntryCopyOf(block, index, name, []) is { Length: > 0 } entry ? entry : null;
 
     // the entry register whose value `name` holds at (block, index), following register-to-register moves back through every
     // predecessor; "" for a path that only loops back; null when any path writes it otherwise, or a call clobbers it (X0-X18)
@@ -603,14 +609,14 @@ public static class Arm64HfaRecovery
         return new MemoryOperand(lo.Base, addend: lo.Addend);
     }
 
-    private static IEnumerable<Pair> Pairs(MethodAnalysisContext method, IOperand[] operands)
+    private static IEnumerable<Pair> Pairs(MethodAnalysisContext method, IOperand[] operands, bool generic = false)
     {
         var integer = method.IsStatic ? 0 : 1;
         for (var p = 0; p < method.Parameters.Count && integer < 8; p++)
         {
             var type = method.Parameters[p].ParameterType;
             var ordinal = p + (method.IsStatic ? 0 : 1);
-            if (Arm64CallingConventionResolver.PairSize(type) > 0)
+            if (Arm64CallingConventionResolver.PairSize(type, generic) > 0)
             {
                 if (operands.Length > ordinal && operands[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_")
                     && PairFields(type) is { } fields)
@@ -624,8 +630,13 @@ public static class Arm64HfaRecovery
     // the direct scalar fields of a 9..16-byte struct (argument pairs: a nested struct is left to UnlanedPairs' whole-struct loads)
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? PairFields(TypeAnalysisContext type)
     {
+        // (gap-e2e) a closed generic pair argument: laid out per instantiation
+        if (type is GenericInstanceTypeAnalysisContext) return GenericReturnPairFields(type);
+        // (gap-classmeta r5) a float field travels as its bits in the integer half (UnionSaveData {bool, int, float} passed to
+        // set_unionSaveData in X0:X1: the caller's `and x1, x1, #0xffffffff` keeps penartyTime's bits) - packed with
+        // SingleToInt32Bits, unpacked with Int32BitsToSingle
         var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
-        return Leaves(type, 0, list, 0, false) && list.Count > 0 ? list.ToArray() : null;
+        return Leaves(type, 0, list, 0, false, allowFloat: true) && list.Count > 0 ? list.ToArray() : null;
     }
 
     // (BDSP fork) a returned pair: nested structs flattened at their summed offsets, so X1 after the call is the result's upper
@@ -719,7 +730,7 @@ public static class Arm64HfaRecovery
                 var narrow = new Register(null, "pair_narrow_" + serial);
                 if (storage.FullName == "System.Single")
                 {
-                    if (BitCastValueRecovery.SingleBits(method.AppContext) is not { } toBits) return [];
+                    var toBits = BitCastValueRecovery.SingleBits(method.AppContext) ?? throw new System.InvalidOperationException("pair float field: BitConverter.SingleToInt32Bits missing");
                     var bits = new Register(null, "pair_fbits_" + serial);
                     list.Add(new Instruction(serial++, OpCode.Call, toBits, bits, lane));
                     list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, 4), method.AppContext.SystemTypes.SystemInt32Type, bits));
@@ -770,7 +781,16 @@ public static class Arm64HfaRecovery
             var narrow = new Register(null, "pair_part_" + serial);
             list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, size), u64, shifted));
             IOperand value = narrow;
-            if (storage.FullName is not ("System.Boolean" or "System.Char") && storage.FullName != Unsigned(method, size).FullName)
+            if (storage.FullName == "System.Single")
+            {
+                var toSingle = BitCastValueRecovery.Int32BitsSingle(method.AppContext) ?? throw new System.InvalidOperationException("pair float field: BitConverter.Int32BitsToSingle missing");
+                var asInt = new Register(null, "pair_ibits_" + serial);
+                list.Add(new Instruction(serial++, OpCode.NumericConvert, asInt, method.AppContext.SystemTypes.SystemInt32Type, Unsigned(method, 4), narrow));
+                var single = new Register(null, "pair_float_" + serial);
+                list.Add(new Instruction(serial++, OpCode.Call, toSingle, single, asInt));
+                value = single;
+            }
+            else if (storage.FullName is not ("System.Boolean" or "System.Char") && storage.FullName != Unsigned(method, size).FullName)
             {
                 var typed = new Register(null, "pair_value_" + serial);
                 list.Add(new Instruction(serial++, OpCode.NumericConvert, typed, storage, Unsigned(method, size), narrow));

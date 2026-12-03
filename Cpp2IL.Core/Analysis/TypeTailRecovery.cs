@@ -69,7 +69,11 @@ public static class TypeTailRecovery
                 if (instruction.Operands[slot] is not MemoryOperand { Base: LocalVariable { Type: { } type } root } memory
                     || root.IsThis || FirstReferenceField(type) is not { } field) continue;
                 var size = TypeSizes.UnboxedSize(type, 8);
-                if (size <= 0 || memory.Addend < Math.Max(8, size)) continue;
+                // (r7) or an INDEXED access through an 8-byte wrapper (strb wzr, [x0, x20] over _FIELDOBJ_SAVE { FIELD_OBJ_SAVE_DATA[] }
+                // in x0, x20 an induction byte offset: FieldObjWork.Clear): a struct that small never travels by address, so the
+                // register used as a base is its reference
+                var indexed = size == 8 && memory.Index is LocalVariable { Type: null or { FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64" } };
+                if (size <= 0 || memory.Addend < Math.Max(8, size) && !indexed) continue;
                 var name = "wrappedReference" + nextIndex;
                 var reference = new LocalVariable(name, new Register(null, name), field.FieldType);
                 method.Locals.Add(reference);
@@ -212,6 +216,88 @@ public static class TypeTailRecovery
         return prefix;
     }
 
+    // (gap-typetail r7) A store of the low `width` bytes of an integer register at byte `inner` of a wider integral field (str w9,
+    // [elem + 0x20] into BTL_ACTION_PARAM.raw, a long): the other bytes keep their value - field = (field & ~(mask << 8*inner)) |
+    // ((ulong)(narrow)value << 8*inner), computed in front of the store, which then writes the whole field.
+    public static List<Instruction>? NarrowFieldStore(MethodAnalysisContext method, Instruction store, FieldReference field,
+        long inner, int width, ref int nextIndex)
+        => NarrowStore(method, store, () => new FieldReference(field.Field, field.Local, field.Offset) { Parent = field.Parent },
+            field.Field.FieldType, inner, width, ref nextIndex, []);
+
+    // the same into an array element of an integral type, or into the sole integral field of a wrapper element (arr[i].raw)
+    public static List<Instruction>? NarrowElementStore(MethodAnalysisContext method, Instruction store, LocalVariable array,
+        TypeAnalysisContext element, IOperand index, long inner, int width, ref int nextIndex)
+    {
+        if (element.IsEnumType || TypeSizes.IsScalarValueType(element))
+            return NarrowStore(method, store, () => new ArrayAccess(array, index), element, inner, width, ref nextIndex, []);
+        if (!element.IsValueType || element.HasAnyGenericParameters()
+            || element.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray() is not [{ Offset: 0 } sole]
+            || !(sole.FieldType.IsEnumType || TypeSizes.IsScalarValueType(sole.FieldType))) return null;
+        var name = "narrowStoreElement" + nextIndex;
+        var elementRef = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
+        var head = new List<Instruction> { new(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, index))) };
+        var result = NarrowStore(method, store, () => new FieldReference(sole, elementRef, 0), sole.FieldType, inner, width, ref nextIndex, head);
+        if (result != null) method.Locals.Add(elementRef);
+        return result;
+    }
+
+    private static List<Instruction>? NarrowStore(MethodAnalysisContext method, Instruction store, Func<IOperand> target,
+        TypeAnalysisContext fieldType, long inner, int width, ref int nextIndex, List<Instruction> head)
+    {
+        var system = method.AppContext.SystemTypes;
+        var storage = fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType;
+        TypeAnalysisContext? unsignedType = storage?.FullName switch
+        {
+            "System.Int16" or "System.UInt16" or "System.Char" => system.SystemUInt16Type,
+            "System.Int32" or "System.UInt32" => system.SystemUInt32Type,
+            "System.Int64" or "System.UInt64" => system.SystemUInt64Type,
+            _ => null,
+        };
+        if (storage == null || unsignedType == null || width is not (1 or 2 or 4) || inner < 0
+            || inner + width > TypeSizes.UnboxedSize(unsignedType, 8)
+            || store.Operands[1] is not LocalVariable { Type: { } valueType } value
+            || valueType.FullName is not ("System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Int32"
+                or "System.UInt32" or "System.Int64" or "System.UInt64")) return null;
+        var counter = nextIndex;
+        LocalVariable Temp(string stem, TypeAnalysisContext type)
+        {
+            var name = stem + counter;
+            var local = new LocalVariable(name, new Register(null, name), type);
+            method.Locals.Add(local);
+            return local;
+        }
+        var narrowType = width switch { 1 => system.SystemByteType, 2 => system.SystemUInt16Type, _ => system.SystemUInt32Type };
+        var bitsWide = TypeSizes.UnboxedSize(unsignedType, 8) * 8;
+        var mask = (width == 8 ? ulong.MaxValue : (1UL << (width * 8)) - 1) << (int)(inner * 8);
+        var keep = bitsWide == 64 ? ~mask : ~mask & ((1UL << (int)bitsWide) - 1);
+        var prefix = new List<Instruction>(head);
+        var whole = Temp("narrowStoreWhole", storage);
+        prefix.Add(new Instruction(counter++, OpCode.Move, whole, target()));
+        var bits = Temp("narrowStoreBits", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, bits, unsignedType, storage, whole));
+        var kept = Temp("narrowStoreKept", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.And, kept, bits, new Immediate(unchecked((long)keep))));
+        var part = Temp("narrowStorePart", narrowType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, part, narrowType, valueType, value));
+        var widened = Temp("narrowStoreWide", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, widened, unsignedType, narrowType, part));
+        IOperand placed = widened;
+        if (inner > 0)
+        {
+            var moved = Temp("narrowStoreShifted", unsignedType);
+            prefix.Add(new Instruction(counter++, OpCode.ShiftLeft, moved, widened, new Immediate(inner * 8)));
+            placed = moved;
+        }
+        var merged = Temp("narrowStoreMerged", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.Or, merged, kept, placed));
+        var result = Temp("narrowStoreValue", storage);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, result, storage, unsignedType, merged));
+        store.SetOperands(target(), result);
+        store.NativeWriteSize = 0;
+        nextIndex = counter;
+        return prefix;
+    }
+
     // the load becomes destination = (T)part (zero extension, as ldrb/ldrh/ldr w do)
     public static void ConvertLoad(MethodAnalysisContext method, Instruction load, LocalVariable part, TypeAnalysisContext narrowType)
     {
@@ -294,6 +380,16 @@ public static class TypeTailRecovery
             ArrayLength a => ReferenceEquals(a.Array, local),
             _ => false,
         };
+        // (r5c) only a frame COPY of another struct local (S = data: the stack copy of a by-value parameter) is a piece source of
+        // its own here; a struct built field by field and stored whole in pieces (S.f = ..; arr[k] = S) is
+        // ArrayElementPiecewiseCopyRecovery's whole-element store, which stays its job
+        bool FrameCopyOfLocal(LocalVariable struct_)
+        {
+            var writes = graph.Instructions.Where(i => ReferenceEquals(i.Destination, struct_)
+                || i.Operands.Count > 0 && i.Operands[0] is FieldReference f && ReferenceEquals(f.Local, struct_)).ToList();
+            return writes is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } copiedType } copied] }]
+                && !ReferenceEquals(copied, struct_) && TrivialConstructorRecovery.SameType(copiedType, struct_.Type!);
+        }
         // the carrying register: defined only by `definition`, read only by `use` (as its value operand)
         bool OnlyCarrier(LocalVariable value, Instruction definition, Instruction use)
         {
@@ -314,6 +410,7 @@ public static class TypeTailRecovery
             return true;
         }
         Instruction? partner = null;
+        var relays = new List<Instruction>();   // copies between the piece's load and its store (dropped with them)
         LocalVariable? otherRoot; TypeAnalysisContext? otherOwner;
         if (slot == 1)
         {
@@ -336,12 +433,39 @@ public static class TypeTailRecovery
             {
                 if (!OtherSide(access.Operands[1], access.NativeReadSize, out otherRoot, out otherOwner)) return false;
             }
+            // (r5c) the first W bytes of a whole struct VALUE of the element's type (a frame copy recovered as `s = data`, then
+            // its first 8 bytes stored at the element's start: FieldObjWork.Set after the stack copy became a struct local)
+            else if (access.Operands[1] is LocalVariable { Type: { } valueType } wholeValue && component == 0
+                && TrivialConstructorRecovery.SameType(valueType, element) && valueType.IsValueType && !valueType.IsEnumType
+                && FrameCopyOfLocal(wholeValue))
+            {
+                otherRoot = wholeValue; otherOwner = valueType;
+            }
             else
             {
                 if (access.Operands[1] is not LocalVariable carried) return false;
                 var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, carried) || i.Operands.Count > 0 && ReferenceEquals(i.Operands[0], carried)).ToList();
-                if (defs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } definition] || !OnlyCarrier(carried, definition, access)
-                    || !OtherSide(definition.Operands[1], definition.NativeReadSize, out otherRoot, out otherOwner)) return false;
+                if (defs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } definition] || !OnlyCarrier(carried, definition, access)) return false;
+                // (r5c) through plain register / frame-slot copies of the piece (x9 = slot; slot = [x19]: the stack copy of a
+                // by-value struct parameter): each local defined once and read only by the next copy
+                for (var hop = 0; hop < 4 && definition.Operands[1] is LocalVariable { Type: null } relay && (definition.NativeReadSize == 0 || definition.NativeReadSize == width)
+                     && !method.ParameterLocals.Contains(relay); hop++)
+                {
+                    var relayDefs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, relay) || i.Operands.Count > 0 && ReferenceEquals(i.Operands[0], relay)).ToList();
+                    if (relayDefs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } relayDefinition] || !OnlyCarrier(relay, relayDefinition, definition)) break;
+                    relays.Add(definition);
+                    definition = relayDefinition;
+                }
+                // (r5c) the register holds the first W bytes of a frame struct of the element's type read narrowly (`ldr x9,
+                // [sp, #0x48]` of a stack copy the frame recovery made a whole FIELD_OBJ_SAVE_DATA local): its leaves
+                if (definition.Operands[1] is LocalVariable { Type: { } slotType } slotValue && component == 0
+                    && definition.NativeReadSize == width && TrivialConstructorRecovery.SameType(slotType, element)
+                    && slotType.IsValueType && !slotType.IsEnumType && FrameCopyOfLocal(slotValue))
+                { otherRoot = slotValue; otherOwner = slotType; }
+                // a WIDER load whose low W bytes are stored (directly, or through a relay that read W bytes of it): HeapFieldStackCopy's
+                // whole-struct slot = [x19], then ldr x9, [slot] / str x9, [elem]: the piece is [X + d, X + d + W) (little-endian)
+                else if (!OtherSide(definition.Operands[1], definition.NativeReadSize > width ? width : definition.NativeReadSize,
+                             out otherRoot, out otherOwner)) return false;
                 partner = definition;
             }
         }
@@ -388,6 +512,7 @@ public static class TypeTailRecovery
             var block = home(partner)!;
             block.Instructions.InsertRange(block.Instructions.IndexOf(partner) + 1, reads);
             Drop(partner);
+            foreach (var relay in relays) Drop(relay);
             prefixes.AddRange(writes);
         }
         Drop(access);

@@ -22,9 +22,11 @@ public static class ConstantTableLookupRecovery
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary is not LibCpp2IL.NintendoSwitch.NsoFile nso) return 0;
         var system = method.AppContext.SystemTypes;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        // (gap-typetail-b) table loads whose base is a different constant table per predecessor: one load per predecessor first
+        SplitPhiTableBases(method, graph, ref nextIndex);
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.Count() == 1 ? g.Single() : null);
-        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         var count = 0;
         foreach (var block in graph.Blocks.ToList())
         foreach (var access in block.Instructions.ToArray())
@@ -49,7 +51,7 @@ public static class ConstantTableLookupRecovery
             var table = baseAddress + memory.Addend;
             if (table <= 0) continue;
             if (trace) Console.Error.WriteLine($"table base {table:X} guard {Guard(graph, block)}");
-            var values = ProvenIndexValues(graph, block, index, definitions, method);
+            var values = ProvenIndexValues(graph, block, access, index, definitions, method);
             if (trace) Console.Error.WriteLine($"table values {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(20)))}");
             if (values == null || values.Count == 0 || values.Min() < 0 || values.Max() >= 4096) continue;
             var n = (int)values.Max() + 1;
@@ -100,6 +102,72 @@ public static class ConstantTableLookupRecovery
         return count;
     }
 
+    // (gap-typetail-b) two switches sharing their table read (clang tail-merges `ldr w19, [x9, w8, sxtw #2]` after
+    // `x9 = T1` in one arm and `x9 = T2` in the other: XMenuTop.PlaySeDecide, MainModule.GetDetailRule): the base is a constant
+    // per predecessor of the read's block J. When the read is J's first instruction (only copies before it that touch neither
+    // base nor index), every predecessor P has J as its only successor and defines the base in P itself as a constant (its last
+    // definition there), the read moves into each P as t = [T_P + i*s] (a fresh single-definition base local), and J reads t.
+    // Each per-P read is then an ordinary table access with its own guard chain (or stays an unmanaged read in P, as before).
+    private static void SplitPhiTableBases(MethodAnalysisContext method, ISILControlFlowGraph graph, ref int nextIndex)
+    {
+        var all = graph.Instructions.ToList();
+        var defCounts = all.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.Count());
+        foreach (var join in graph.Blocks.ToList())
+        {
+            if (join.Predecessors.Count < 2 || join.Predecessors.Distinct().Count() != join.Predecessors.Count) continue;
+            for (var at = 0; at < join.Instructions.Count; at++)
+            {
+                var access = join.Instructions[at];
+                int slot, width;
+                if (access is { OpCode: OpCode.Move, Operands: [LocalVariable or FieldReference, MemoryOperand] }) { slot = 1; width = access.NativeReadSize; }
+                else if (access is { OpCode: OpCode.Return, Operands: [MemoryOperand] }) { slot = 0; width = ReturnWidth(method); }
+                else break;
+                if (width is not (1 or 2 or 4) || access.Operands[slot] is not MemoryOperand { Base: LocalVariable tableBase, Index: LocalVariable index } memory
+                    || defCounts.GetValueOrDefault(tableBase) < 2 || ReferenceEquals(tableBase, index)) break;
+                // before the read: copies only, touching neither base nor index
+                if (join.Instructions.Take(at).Any(i => !(i is { OpCode: OpCode.Move or OpCode.Nop } && i.NativeReadSize == 0
+                        && !ReferenceEquals(i.Destination, tableBase) && !ReferenceEquals(i.Destination, index) && i.Destination is LocalVariable or null))) break;
+                var bases = new List<(Block Arm, long Address)>();
+                foreach (var arm in join.Predecessors)
+                {
+                    if (ReferenceEquals(arm, join) || arm.Successors.Count != 1) break;
+                    var last = arm.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, tableBase));
+                    if (last == null) break;
+                    var position = arm.Instructions.IndexOf(last);
+                    if (arm.Instructions.Skip(position + 1).Any(i => ReferenceEquals(i.Destination, index) || i.OpCode is OpCode.Call or OpCode.CallVoid)) break;
+                    long? constant = last switch
+                    {
+                        { OpCode: OpCode.Move, Operands: [_, Immediate k] } => k.Value,
+                        { OpCode: OpCode.Add, Operands: [_, Immediate a, Immediate b] } => a.Value + b.Value,
+                        _ => null,
+                    };
+                    if (constant is not { } address || address + memory.Addend <= 0) break;
+                    bases.Add((arm, address));
+                }
+                if (bases.Count != join.Predecessors.Count) break;
+                var name = "table_value_" + nextIndex;
+                var valueType = slot == 1
+                    ? access.Operands[0] switch { LocalVariable l => l.Type, FieldReference f => f.Field.FieldType, _ => null }
+                    : method.ReturnType;
+                var value = new LocalVariable(name, new Register(null, name), valueType);
+                method.Locals.Add(value);
+                foreach (var (arm, address) in bases)
+                {
+                    var baseName = "table_base_" + nextIndex;
+                    var armBase = new LocalVariable(baseName, new Register(null, baseName), tableBase.Type);
+                    method.Locals.Add(armBase);
+                    var insert = arm.Instructions.Count > 0 && arm.Instructions[^1].OpCode == OpCode.Jump ? arm.Instructions.Count - 1 : arm.Instructions.Count;
+                    var read = new Instruction(nextIndex++, OpCode.Move, value, new MemoryOperand(armBase, index, memory.Addend, memory.Scale)) { NativeReadSize = width, NativeAddress = access.NativeAddress };
+                    arm.Instructions.Insert(insert, read);
+                    arm.Instructions.Insert(insert, new Instruction(nextIndex++, OpCode.Move, armBase, new Immediate(address)));
+                }
+                access.SetOperand(slot, value);
+                access.NativeReadSize = 0;
+                break;
+            }
+        }
+    }
+
     // (gap-typetail-b) `switch (x) { case A: s = "a"; ... }` with string results compiles to a table of POINTERS in relocated data:
     //     cmp w8, #8; b.hi default; adrp x9, T; add x9, x9, #off; ldr x8, [x9, w8, sxtw #3]; ldr x21, [x8]
     // each entry the address of a string literal's metadata slot (what a GOT slot holds), the second load the literal. With the
@@ -115,7 +183,7 @@ public static class ConstantTableLookupRecovery
         if (Constant(tableBase, definitions, 0) is not { } baseAddress) return false;
         var table = baseAddress + memory.Addend;
         if (table <= 0) return false;
-        var values = ProvenIndexValues(graph, block, index, definitions, method);
+        var values = ProvenIndexValues(graph, block, access, index, definitions, method);
         if (trace) Console.Error.WriteLine($"literal table {table:X} values {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(20)))}");
         if (values == null || values.Count == 0 || values.Min() < 0 || values.Max() >= 512) return false;
         var n = (int)values.Max() + 1;
@@ -207,12 +275,13 @@ public static class ConstantTableLookupRecovery
     // Message_SideEffectOff) proves nothing and is skipped. Here a root with several definitions is allowed when all of them are
     // constants and none lies in the chain (the same value at every guard and at the access: an index chosen per path, then
     // range-checked - TrainerWork.IsTagTranier); a root with one definition must not have it in the chain either.
-    private static HashSet<long>? ProvenIndexValues(ISILControlFlowGraph graph, Block block, LocalVariable index,
+    private static HashSet<long>? ProvenIndexValues(ISILControlFlowGraph graph, Block block, Instruction access, LocalVariable index,
         Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
     {
         if (Guard(graph, block) is var (condition, polarity) && condition != null
             && IndexValues(index, condition, polarity, definitions, method) is { } first) return first;
         HashSet<long>? result = null;
+        var simplified = LaneSimplified(definitions);
         var chain = new List<Block> { block };
         var current = block;
         for (var depth = 0; depth < 12; depth++)
@@ -226,8 +295,10 @@ public static class ConstantTableLookupRecovery
             {
                 var taken = target switch { Block b => b, Instruction i => graph.FindBlockByInstruction(i), _ => null };
                 if (taken == null || predecessor.Successors.Count != 2 || predecessor.Successors.Distinct().Count() != 2) break;
-                var values = IndexValues(index, guard, ReferenceEquals(taken, current), definitions, method,
-                    root => RootValuesOutside(graph, root, chain, definitions, method));
+                var values = IndexValues(index, guard, ReferenceEquals(taken, current), ChainReachingDefinitions(simplified, chain, access), method,
+                    (root, nodes) => RootValuesOutside(graph, root, nodes, chain, definitions, method));
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE_CHAIN") == "1")
+                    Console.Error.WriteLine($"  chain guard {guard} in {predecessor.ID}: {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(12)))}");
                 if (values != null) result = result == null ? values : result.Intersect(values).ToHashSet();
             }
             else if (predecessor.Successors.Count != 1) break;
@@ -236,17 +307,141 @@ public static class ConstantTableLookupRecovery
         return result;
     }
 
-    // (gap-typetail-b) the values a root can hold at the chain's guards and its access: none of its definitions inside the chain;
-    // several definitions all constants -> those constants; otherwise (one definition / a parameter) every value (empty set = no
-    // restriction, the caller enumerates bits as before); null = refused
-    private static HashSet<long>? RootValuesOutside(ISILControlFlowGraph graph, LocalVariable root, List<Block> chain,
-        Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
+    // (gap-typetail-b) for the proof only: a right shift that takes exactly one lane out of a value packed from zero-extended
+    // lanes (x = a | b << 8 | c << 16; x >> 16 when nothing lies above c; (lo | hi << 32) >> 32) is that lane - so the index and
+    // its guards depend on one leaf (the lane's source) instead of every lane's (HoneyWork pair returns, packed list elements)
+    private static Dictionary<LocalVariable, Instruction?> LaneSimplified(Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        Dictionary<LocalVariable, Instruction?>? copy = null;
+        foreach (var (local, d) in definitions)
+        {
+            if (d is not { OpCode: OpCode.ShiftRightUnsigned, Operands: [_, LocalVariable packed, Immediate { Value: > 0 and < 64 and var k }] }
+                || local.Type == null || Width(local.Type) <= 0 || Lanes(packed, definitions, 0) is not { Count: >= 2 } lanes) continue;
+            var at = lanes.Where(l => l.Shift == k).ToList();
+            if (at.Count != 1 || lanes.Any(l => l.Shift != k && l.Shift + l.Width > k) || at[0].Width > Width(local.Type)) continue;
+            copy ??= new Dictionary<LocalVariable, Instruction?>(definitions);
+            copy[local] = new Instruction(-1, OpCode.Move, local, at[0].Lane);
+        }
+        return copy ?? definitions;
+    }
+
+    // the zero-extended lanes a value is packed from (Or of lanes shifted left by constants), null when it is not such a value
+    private static List<(LocalVariable Lane, long Shift, int Width)>? Lanes(LocalVariable value, Dictionary<LocalVariable, Instruction?> definitions, int depth)
+    {
+        if (depth > 12 || definitions.GetValueOrDefault(value) is not { } d) return null;
+        switch (d)
+        {
+            case { OpCode: OpCode.Or, Operands: [_, LocalVariable a, LocalVariable b] }:
+                return Lanes(a, definitions, depth + 1) is { } la && Lanes(b, definitions, depth + 1) is { } lb ? [.. la, .. lb] : null;
+            case { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable a, Immediate { Value: >= 0 and < 64 and var s }] }:
+                return Lanes(a, definitions, depth + 1) is { } shifted ? shifted.Select(l => (l.Lane, l.Shift + s, l.Width)).ToList() : null;
+            case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable a] }:
+                return Lanes(a, definitions, depth + 1);
+            case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext target, TypeAnalysisContext from, LocalVariable x] }:
+            {
+                var tw = Width(target); var fw = Width(from);
+                if (tw <= 0 || fw <= 0) return null;
+                // a pack seen through a conversion that keeps every lane
+                if (Lanes(x, definitions, depth + 1) is { Count: >= 2 } inner && inner.All(l => l.Shift + l.Width <= Math.Min(tw, fw))) return inner;
+                // a zero extension: one lane of the source's width
+                if (Unsigned(from) && fw < tw) return [(value, 0, fw)];
+                return null;
+            }
+            default: return null;
+        }
+    }
+
+    // (gap-typetail-b) registers assigned in several places and also inside the chain (x8 = w20 - 2 on one way, x8 = w20 - 5 on
+    // another; x8 = x8 - 1; ...; x8 = sxtb w8): the chain is one path, so it is renamed for the proof like SSA - each assignment in
+    // the chain a new version, every read in the chain the version current there, the value on entry a fresh leaf (unknown but
+    // one value). A register then means its last version in the chain (the one the access reads). Instructions of the chain
+    // that read or write such registers take part as renamed copies (the graph is untouched).
+    private static Dictionary<LocalVariable, Instruction?> ChainReachingDefinitions(Dictionary<LocalVariable, Instruction?> definitions,
+        List<Block> chain, Instruction access)
+    {
+        // the chain in execution order: farthest block first; the access block (chain[0]) last, up to the access
+        var ordered = Enumerable.Reverse(chain).Take(chain.Count - 1).SelectMany(b => b.Instructions)
+            .Concat(chain[0].Instructions.TakeWhile(i => !ReferenceEquals(i, access))).ToList();
+        var tracked = ordered.Where(i => i.Destination is LocalVariable l && definitions.TryGetValue(l, out var d) && d == null)
+            .Select(i => (LocalVariable)i.Destination!).ToHashSet();
+        if (tracked.Count == 0) return definitions;
+        var copy = new Dictionary<LocalVariable, Instruction?>(definitions);
+        var current = tracked.ToDictionary(l => l, l => new LocalVariable(l.Name + "_entry", new Register(null, l.Name + "_entry"), l.Type));
+        foreach (var i in ordered)
+        {
+            var hasDestination = i.Destination != null;
+            var reads = i.Operands.Skip(hasDestination ? 1 : 0).Any(o => o is LocalVariable l && tracked.Contains(l));
+            var writes = i.Destination is LocalVariable w && tracked.Contains(w);
+            // a tracked register used in an address: not renamed (left as it is, so the proof refuses through it)
+            if (!reads && !writes) continue;
+            var operands = i.Operands.Select((o, k) => k == 0 && hasDestination ? o : o is LocalVariable l && current.TryGetValue(l, out var v) ? v : o).ToList();
+            if (writes)
+            {
+                var written = (LocalVariable)i.Destination!;
+                var version = new LocalVariable(written.Name + "_v" + copy.Count, new Register(null, written.Name + "_v" + copy.Count), written.Type);
+                operands[0] = version;
+                copy[version] = Renamed(i, operands);
+                current[written] = version;
+            }
+            else if (i.Destination is LocalVariable d)
+                copy[d] = Renamed(i, operands);
+        }
+        foreach (var l in tracked) copy[l] = copy.GetValueOrDefault(current[l]);
+        return copy;
+
+        // the same instruction (its comparison signedness, read width ...) on renamed operands, outside the graph
+        static Instruction Renamed(Instruction original, List<IOperand> operands)
+        {
+            var clone = original.CloneWithIndex(-1);
+            clone.SetOperands(operands);
+            return clone;
+        }
+    }
+
+    // (gap-typetail-b) the values a root can hold at the chain's guards and its access: none of its definitions inside the chain
+    // (else null = refused); all definitions constants (or copies of locals chosen among constants) -> those constants; otherwise
+    // every value (empty set = no restriction: the caller enumerates the root's bits as for a single definition)
+    private static HashSet<long>? RootValuesOutside(ISILControlFlowGraph graph, LocalVariable root, IEnumerable<LocalVariable> nodes,
+        List<Block> chain, Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
     {
         var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, root)).ToList();
         if (defs.Any(d => chain.Any(b => b.Instructions.Contains(d)))) return null;
         if (defs.Count <= 1) return [];
-        if (defs.Any(d => d is not { OpCode: OpCode.Move, Operands: [_, Immediate] })) return null;
-        return defs.Select(d => ((Immediate)d.Operands[1]).Value).ToHashSet();
+        // a root assigned in several places: every value computed from it on the way (the index, the conditions) is computed
+        // inside the chain, i.e. from the value the root holds there - not from an earlier assignment
+        foreach (var node in nodes)
+            if (!ReferenceEquals(node, root) && definitions.GetValueOrDefault(node) is { } nd && !chain.Any(b => b.Instructions.Contains(nd)))
+                return null;
+        // constants, directly or through register copies of locals defined only by constants (x8 = 2 on one path, x8 = x8' on
+        // another where x8' is itself chosen among constants)
+        var constants = new HashSet<long>();
+        var seen = new HashSet<LocalVariable> { root };
+        var pending = new Queue<Instruction>(defs);
+        // values of a narrow type (a byte / short field read, a conversion from one): every value its register can hold
+        var narrow = true;
+        void Narrow(TypeAnalysisContext? type)
+        {
+            var t = type is { IsEnumType: true } ? type.EnumUnderlyingType : type;
+            if (t == null || Width(t) is not (8 or 16) || !narrow) { narrow = false; return; }
+            // both extensions (the native load may zero- or sign-extend whatever the declared signedness): a superset
+            var w = Width(t);
+            for (var v = -(1L << (w - 1)); v < (1L << w); v++) constants.Add(v);
+        }
+        while (pending.Count > 0)
+        {
+            var d = pending.Dequeue();
+            if (d is { OpCode: OpCode.Move, Operands: [_, Immediate k] }) { constants.Add(k.Value); continue; }
+            if (d is { OpCode: OpCode.Move, Operands: [_, FieldReference f] }) { Narrow(f.Field.FieldType); if (!narrow) return []; continue; }
+            if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext, TypeAnalysisContext from, _] }) { Narrow(from); if (!narrow) return []; continue; }
+            // anything else: not a constant choice - the value is unknown but the same at every guard and at the access (no
+            // definition in the chain): every value, enumerated by bits as for a single definition
+            if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] } || seen.Count > 16) return [];
+            if (!seen.Add(source)) continue;
+            var sourceDefs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, source)).ToList();
+            if (sourceDefs.Count == 0 || method.ParameterLocals.Contains(source)) return [];
+            foreach (var x in sourceDefs) pending.Enqueue(x);
+        }
+        return constants;
     }
 
     // the condition on the one edge every path to the block takes: up a chain of single-predecessor blocks to a conditional jump
@@ -282,7 +477,7 @@ public static class ConstantTableLookupRecovery
 
     private static HashSet<long>? IndexValues(LocalVariable index, LocalVariable condition, bool polarity,
         Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method,
-        System.Func<LocalVariable, HashSet<long>?>? rootValues = null)
+        System.Func<LocalVariable, IEnumerable<LocalVariable>, HashSet<long>?>? rootValues = null)
     {
         // the leaves: locals that are not pure single definitions; exactly one (the root)
         var leaves = new HashSet<LocalVariable>();
@@ -310,7 +505,7 @@ public static class ConstantTableLookupRecovery
         // (gap-typetail-b) the chain fallback: the root's definitions checked against the chain; constants enumerated directly
         if (root != null && rootValues != null)
         {
-            if (rootValues(root) is not { } constants) return null;
+            if (rootValues(root, visited) is not { } constants) return null;
             if (constants.Count > 0)
             {
                 if (constants.Count > 4096) return null;
@@ -328,7 +523,7 @@ public static class ConstantTableLookupRecovery
                 return picked;
             }
         }
-        if (root != null && !method.ParameterLocals.Contains(root) && definitions.GetValueOrDefault(root) == null) return null;
+        if (root != null && rootValues == null && !method.ParameterLocals.Contains(root) && definitions.GetValueOrDefault(root) == null) return null;
         var lowPreserving = new Dictionary<LocalVariable, bool>();
         var determined = new Dictionary<LocalVariable, int>();
         int RootBits() => root?.Type is { } t && Width(t) is var w and > 0 && w <= 64 ? w : 64;

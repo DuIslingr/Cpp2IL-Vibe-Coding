@@ -38,6 +38,7 @@ public static class FieldAddressValueRecovery
         // field address candidates, per add instruction (a select lowers to `a = this+0x40; if (c) a = b`: a local may have
         // several definitions, each a candidate add or a copy of another member)
         var cands = new Dictionary<Instruction, (FieldReference Field, FieldReference? Leaf)>();
+        var folded = false;
         foreach (var add in graph.Instructions)
         {
             // (BDSP gap-classmeta) an address inside Il2CppClass::static_fields: the static field starting exactly there (ldsflda).
@@ -59,12 +60,25 @@ public static class FieldAddressValueRecovery
                         && storageRead.Addend == RuntimeMetadataLayout.For(method).StaticFields
                         && StaticFieldStorageRecovery.FieldAt(staticOwner, refLocal, 0) is { } loadedField
                         && (cands[add] = (new FieldReference(loadedField.Field, klassAtZero, 0), null)) is var _)) continue;
-            if (add is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable local, LocalVariable root, Immediate { Value: > 0 and <= int.MaxValue } offset] }
+            // (gap-dispatch) `p = this + 0x20; q = p + 0xC` (an inner field of a struct field, the outer address untyped and defined
+            // once): q is one add of the chain's root - `this` or a root defined once, so it holds the same object at both adds
+            LocalVariable? local = null, root = null; var offset = default(Immediate);
+            if (add is { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [LocalVariable addLocal, LocalVariable addRoot, Immediate { Value: > 0 and <= int.MaxValue } addOffset] })
+            {
+                (local, root, offset) = (addLocal, addRoot, addOffset);
+                if (addRoot.Type == null && defs.TryGetValue(addRoot, out var innerDefs)
+                    && innerDefs is [{ OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [_, LocalVariable innerRoot, Immediate { Value: > 0 and <= int.MaxValue } innerOffset] }]
+                    && innerRoot.Type is { IsValueType: false } && (innerRoot.IsThis && !defs.ContainsKey(innerRoot) || defs.GetValueOrDefault(innerRoot)?.Count == 1)
+                    && addOffset.Value + innerOffset.Value <= int.MaxValue)
+                { root = innerRoot; offset = new Immediate(addOffset.Value + innerOffset.Value); folded = true; }
+            }
+            if (local == null || root == null
                 || root.Type is not { IsValueType: false } owner || owner is SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
                     or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
                 // (BDSP fork 2026-12-02) a root with several definitions (`grid = null; ... grid = GetComponent<>()`) only where
                 // it is proven non-null at the add (ldflda dereferences the value it has there)
-                || defs.TryGetValue(root, out var rootDefs) && rootDefs.Count != 1 && !NonNullAt(root, add, graph, defs)) continue;
+                || defs.TryGetValue(root, out var rootDefs) && rootDefs.Count != 1 && !NonNullAt(root, add, graph, defs)
+                    && !FaultsFirstThroughAddress(add, graph)) continue;
             // (BDSP fork 2026-12-02) a generic class's own body, recovered from one instantiation's code
             // (TaskValueControl<TValue>.OnDispose at TaskValueControl<float>'s address: Mem.Del(ref _onUpdate) passes this+0x78):
             // the field every instantiation registered at this address has at that offset, as the definition's field
@@ -84,7 +98,7 @@ public static class FieldAddressValueRecovery
             // BEFORE `if (data != null)` (Array.Find's result) must not become ldflda there - only for a root that is
             // provably non-null at the add (this, a new object, or one this block already dereferenced) when the method itself
             // tests it against null (the native code expects a null there)
-            if (field != null && NullTested(root, graph) && !NonNullAt(root, add, graph, defs)) continue;
+            if (field != null && NullTested(root, graph) && !NonNullAt(root, add, graph, defs) && !FaultsFirstThroughAddress(add, graph)) continue;
             if (field != null) cands[add] = (field, LeafAt(owner, root, offset.Value, method));
         }
         if (cands.Count == 0) return 0;
@@ -161,8 +175,43 @@ public static class FieldAddressValueRecovery
             // (BDSP gap-classmeta) a static field's address no longer reads the storage pointer: let its class reads die
             staticRoots |= adds.Any(a => a.Field.Field.IsStatic);
         }
-        if (staticRoots) DeadCodeEliminator.Run(method);
+        if (staticRoots || folded && count > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // (gap-dispatch) a root that may be null at the add, where nothing observable happens between the add and the first access
+    // THROUGH the address: from the add on, only register copies, nops and unconditional jumps (each into a block entered at its
+    // start) until a load/store of [address]. The native access faults on a null root exactly where ldflda would throw, with no
+    // effect in between (UnionFrontDeskStateController.SwitchMessageTrade: `(i < n ? list[i] : null).onFinishedCloseWindow = a`
+    // with the two field adds merged into one store)
+    private static bool FaultsFirstThroughAddress(Instruction add, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        if (add.Destination is not LocalVariable address) return false;
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(add));
+        if (block == null) return false;
+        var position = block.Instructions.IndexOf(add) + 1;
+        for (var hops = 0; hops < 4; hops++)
+        {
+            for (; position < block.Instructions.Count; position++)
+            {
+                var instruction = block.Instructions[position];
+                if (instruction.OpCode == OpCode.Nop) continue;
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable to, var from] } && from is LocalVariable or Immediate)
+                {
+                    if (ReferenceEquals(to, address)) return false;
+                    continue;
+                }
+                if (instruction is { OpCode: OpCode.Move } && instruction.Operands.Any(o => o is MemoryOperand { Base: LocalVariable b, Index: null, Addend: 0 }
+                        && ReferenceEquals(b, address)))
+                    return true;
+                if (instruction.OpCode == OpCode.Jump && position == block.Instructions.Count - 1 && block.Successors.Count == 1) break;
+                return false;
+            }
+            if (block.Successors.Count != 1) return false;
+            block = block.Successors[0];
+            position = 0;
+        }
+        return false;
     }
 
     private static bool NullTested(LocalVariable root, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)

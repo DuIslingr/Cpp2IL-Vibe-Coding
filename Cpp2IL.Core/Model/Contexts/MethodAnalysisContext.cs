@@ -427,6 +427,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
         HiddenStructReturnRecovery.Run(this); _prof?.Mark();
         WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) memcpy/memset of large frame structs (from a hidden return buffer): whole moves, field slots as [slot + k]
+        StackMemcpyAggregateRecovery.Run(this); _prof?.Mark();
         ByRefReturnCopyRecovery.Run(this); _prof?.Mark();
         WholeStructInitializationRecovery.Run(this); _prof?.Mark();
         AddressedStackFieldStoreRecovery.Run(this); _prof?.Mark();
@@ -502,6 +504,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-dispatch r3b) a constrained interface call made through a stack box: the struct's own method on the local
         if (Cpp2IL.Core.Analysis.StackBoxConstrainedCallRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-typetail-b) early part (the rest runs after SelectedFieldOffsetRecovery): arrays held in locals typed IList / Object
+        if (TypeTailBRecovery.RunEarly(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read
         // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
         // (foreach over a struct enumerator: Current read as null, the loop body folded away)
@@ -562,7 +566,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
         // make joins explicit, so forwarding a value is an unconditional global substitution.
-        if (PhiMemoryLoadRecovery.Run(this) > 0)
+        // (gap-classmeta) twice at most: a class-handle phi's static storage read, then the static field read through the new phi
+        for (var round = 0; round < 2 && PhiMemoryLoadRecovery.Run(this, staticOnly: round > 0) > 0; round++)
         {
             // The per-edge reads did not exist during ResolveAll. Resolve exact
             // original metadata globals before their pointer phis are removed.
@@ -690,7 +695,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // stack-field reads and the induction rewrite: a Vector2 built in a slot that held a Vector3 (ProceduralPlane) is then
         // one Vector2 local whose constructor writes the y slot read later, and a pointer-loop store copies from it
         StructReturnSlotSplit.Run(this); _prof?.Mark();
-        StackFieldRecovery.Run(this); _prof?.Mark();
+        // (gap-typetail r5b) slots used as pointers that became reference leaves: their arrays' Length / element reads
+        if (StackFieldRecovery.Run(this, out var slotPointerLeaves) && slotPointerLeaves > 0) ArrayRecovery.RecoverSplitAccesses(this);
+        _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();
         NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
@@ -732,6 +739,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             ArrayRecovery.RecoverSplitAccesses(this);
         }
         _prof?.Mark();
+        // (gap-dispatch) constant-offset element / Length accesses of arrays typed after ArrayRecovery.Run (late field loads,
+        // arrays read out of induction elements: pointer_element.tokusei[0..3])
+        ArrayRecovery.RecoverLateConstantAccesses(this); _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("covariant-stores");
@@ -748,6 +758,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaticStorageRefArgumentRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
+        // (gap-classmeta r5) a struct field copied to another object's field in register-sized pieces: one field copy
+        SplitFieldCopyRecovery.Run(this); _prof?.Mark();
         NullableFieldReadRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) another assembly's non-public field read inline: the public getter its native code proves (List`1._size -> Count)
         ForeignFieldReadRecovery.Run(this); _prof?.Mark();
@@ -827,6 +839,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch) element addresses whose index terms are typed only by the late scalar typing (&hits[i] with a 64-bit
+        // counter, the receiver of RaycastHit.get_transform)
+        ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
         // Field/property and literal recovery may establish floating operands
         // only after the early SSA proof. Reapply the identical four-outcome
         // proof, retaining unique writes, dominance and escape rejection even
