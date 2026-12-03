@@ -90,6 +90,11 @@ public static class RefPieceCopyRecovery
             inside.Add((o, size));
         }
         if (inside.Count == 0) return false;
+        // the other stored bytes must be alignment padding: a byte past a struct's last field AND its natural alignment is
+        // storage the metadata does not name (a fixed buffer's elements 1..n-1: RAIDBOSS_CAPTURE_RESULT's fixed bool isThrow[5]
+        // is a 5-byte struct of one bool FixedElementField) - copying only the named leaves would drop it
+        foreach (var b in bytes.Keys)
+            if (!inside.Any(l => b >= l.Offset && b < l.Offset + l.Size) && !Padding(owner, b, 0)) return false;
         LocalVariable? source = null;
         var reads = new HashSet<Instruction>();
         foreach (var (o, size) in inside)
@@ -149,13 +154,99 @@ public static class RefPieceCopyRecovery
         for (var k = 0; k < plan.Count; k++)
             writes.Add(new Instruction(nextIndex++, OpCode.Move, plan[k].To, temps[k]) { NativeAddress = writeAt.NativeAddress });
         block.Instructions.InsertRange(block.Instructions.IndexOf(writeAt), writes);
+        var values = stores.Select(st => st.Operands[1]).OfType<LocalVariable>().ToList();
         foreach (var store in stores)
         {
             store.OpCode = OpCode.Nop;
             store.SetOperands();
             store.NativeWriteSize = 0;
         }
+        RemoveDeadPieces(method, values);
         return true;
+    }
+
+    // the raw reads and byte arithmetic that only fed the removed stores (shifts and conversions the general dead-code pass keeps,
+    // raw reads of the source whose fields the copy now reads): gone when nothing else uses them
+    private static void RemoveDeadPieces(MethodAnalysisContext method, List<LocalVariable> roots)
+    {
+        var graph = method.ControlFlowGraph!;
+        var pending = new Stack<LocalVariable>(roots);
+        var seen = new HashSet<LocalVariable>();
+        while (pending.Count > 0)
+        {
+            var local = pending.Pop();
+            if (!seen.Add(local) || method.ParameterLocals.Contains(local)) continue;
+            var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, local)).ToList();
+            if (definitions is not [var definition]) continue;
+            var used = graph.Instructions.Any(i => !ReferenceEquals(i, definition)
+                && Enumerable.Range(0, i.Operands.Count).Any(k => Uses(i.Operands[k], local)));
+            if (used) continue;
+            var pure = definition.OpCode switch
+            {
+                OpCode.Move => definition.Operands[1] is LocalVariable or Immediate
+                    || definition.Operands[1] is MemoryOperand { Base: LocalVariable, Index: null } && definition.NativeReadSize > 0,
+                OpCode.NumericConvert or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                    or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Add or OpCode.Subtract => true,
+                _ => false,
+            };
+            if (!pure) continue;
+            var inputs = definition.Operands.Skip(1).OfType<LocalVariable>().ToList();
+            definition.OpCode = OpCode.Nop;
+            definition.SetOperands();
+            definition.NativeReadSize = 0;
+            foreach (var input in inputs) pending.Push(input);
+        }
+    }
+
+    private static bool Uses(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base is { } b && Uses(b, local) || m.Index is { } x && Uses(x, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Uses(f.Parent, local),
+        AddressOf a => Uses(a.Target, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || Uses(a.Index, local),
+        ArrayLength a => ReferenceEquals(a.Array, local),
+        PointerAccess p => ReferenceEquals(p.Base, local) || p.Index is { } pi && Uses(pi, local),
+        _ => false,
+    };
+
+    private static IEnumerable<FieldAnalysisContext> InstanceFields(TypeAnalysisContext type)
+    {
+        for (var level = type; level != null; level = type.IsValueType ? null : level.BaseType)
+            foreach (var field in level.Fields)
+                if (!field.IsStatic && (field.Attributes & System.Reflection.FieldAttributes.Literal) == 0) yield return field;
+    }
+
+    private static long FieldSize(TypeAnalysisContext type) => LeafSize(type) is var leaf and > 0 ? leaf
+        : type.IsValueType ? TypeSizes.UnboxedSize(type, 8) : 8;
+
+    // the natural alignment of a type: its own size for a scalar, 8 for a reference, the largest of its fields' for a struct
+    private static long Alignment(TypeAnalysisContext type, int depth)
+    {
+        if (LeafSize(type) is var leaf and > 0) return leaf;
+        if (depth > 8) return 8;
+        var fields = InstanceFields(type).ToList();
+        return fields.Count == 0 ? 1 : fields.Max(f => Alignment(f.FieldType, depth + 1));
+    }
+
+    // whether byte `at` of `owner` belongs to no field: between fields, or past the last one but inside the struct's natural
+    // (alignment-rounded) size; inside a struct field, the same question one level down
+    private static bool Padding(TypeAnalysisContext owner, long at, int depth)
+    {
+        if (depth > 8) return false;
+        var fields = InstanceFields(owner).ToList();
+        foreach (var field in fields)
+        {
+            if (field.Offset < 0) return false;
+            var size = FieldSize(field.FieldType);
+            if (at < field.Offset || at >= field.Offset + size) continue;
+            return LeafSize(field.FieldType) <= 0 && field.FieldType.IsValueType && Padding(field.FieldType, at - field.Offset, depth + 1);
+        }
+        if (!owner.IsValueType) return true;
+        var end = fields.Count == 0 ? 0 : fields.Max(f => f.Offset + FieldSize(f.FieldType));
+        var alignment = Alignment(owner, depth);
+        var natural = alignment <= 1 ? end : (end + alignment - 1) / alignment * alignment;
+        return at < natural;
     }
 
     private static LocalVariable? Root(FieldReference field)

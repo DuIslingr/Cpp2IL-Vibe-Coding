@@ -140,6 +140,12 @@ public static class IntegerGroupTypeRecovery
                         arithmetic = true;
                         width ??= use.NativeArithmeticSize is 8 ? 8 : 4;
                     }
+                    // (gap-e2e) the length of a new array (`new T[flag ? 6 : 5]`, csel/cinc of constants: GetCanEntryCategory)
+                    if (slot == 2 && use is { OpCode: OpCode.NewArr, Operands: [_, _, LocalVariable length] } && ReferenceEquals(length, member))
+                    {
+                        arithmetic = true;
+                        width ??= 4;
+                    }
                     if (slot == 1 && use is { OpCode: OpCode.Move, Operands: [var target, LocalVariable stored] } && ReferenceEquals(stored, member)
                         && (target is LocalVariable { Type: var t } dest && !members.Contains(dest) && IntegralOrEnum(t)
                             || IntegralStorage(target)) && StorageSize(target) is var size and > 0
@@ -228,6 +234,7 @@ public static class IntegerGroupTypeRecovery
                     OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckLessOrEqual
                         or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual => slot > 0,
                     OpCode.NumericConvert => slot == 3,
+                    OpCode.NewArr => slot == 2,
                     _ => false,
                 };
                 if (!allowed) { if (trace) System.Console.Error.WriteLine("int-group use refused: " + instruction + " slot " + slot); ok = false; break; }
