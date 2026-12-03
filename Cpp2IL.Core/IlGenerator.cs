@@ -1038,7 +1038,8 @@ public static class IlGenerator
                         && parameterType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
                         && parameterType.FullName is not ("System.IntPtr" or "System.UIntPtr")
                         && (!copiedType.IsValueType || parameterType.IsValueType && !TrivialConstructorRecovery.SameType(copiedType, parameterType)))
-                        throw new DecompilerException($"By-value argument {i} of {targetMethod.Name} is the address of a {copiedType.Name} copy, not a {parameterType.Name}");
+                        throw new ByValueCopyException($"By-value argument {i} of {targetMethod.Name} is the address of a {copiedType.Name} copy, not a {parameterType.Name} (call at 0x{instruction.NativeAddress:X})",
+                            instruction.NativeAddress, targetMethod);
 
                     if (i < availableArgs)
                         LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
