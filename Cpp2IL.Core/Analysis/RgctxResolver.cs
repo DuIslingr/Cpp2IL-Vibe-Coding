@@ -91,6 +91,10 @@ public static class RgctxResolver
         return cache[index] = resolve();
     }
 
+    // (gap-dispatch r3b) for RgctxCallTargetRecovery, before any local is typed
+    internal static TypeAnalysisContext? ResolveTypeEntryFor(TypeAnalysisContext owner, int index) => ResolveTypeEntry(owner, index);
+    internal static TypeAnalysisContext? ResolveMethodEntryFor(MethodAnalysisContext owner, int index) => ResolveMethodEntry(owner, index);
+
     private static TypeAnalysisContext? ResolveTypeEntry(TypeAnalysisContext instance, int index)
     {
         var definition = (instance as GenericInstanceTypeAnalysisContext)?.GenericType ?? instance;
