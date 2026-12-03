@@ -68,16 +68,19 @@ public static class ArrayElementPiecewiseCopyRecovery
                     switch (instruction.Operands[1])
                     {
                         // the first bytes of the whole value
-                        case LocalVariable { Type: { } t } whole when offset == 0 && TrivialConstructorRecovery.SameType(t, element) && width <= stride:
-                            Bind(group, whole);
+                        case LocalVariable whole when offset == 0 && WholeValue(whole, definitions, element) is { } wholeSource && width <= stride:
+                            Bind(group, wholeSource);
+                            // the copy reads S: S must be unchanged from there to the pieces
+                            if (!ReferenceEquals(wholeSource, whole)) group.Reads.Add(definitions[whole]!);
                             group.Bytes.Add((0, width));
                             break;
                         // S.f at its own offset, exactly its width
                         // (a wider native copy from there: the field and the padding after it - str x9 of the slot at sealCnt)
-                        case FieldReference { Parent: null, Local: { } s } f when !f.Field.IsStatic && f.Field.Offset == offset
-                                && TrivialConstructorRecovery.SameType(s.Type!, element) && FieldWidth(f.Field) <= width && offset + width <= stride:
+                        case FieldReference { Parent: null, Local: { } s } f when !f.Field.IsStatic
+                                && StructElementLayout.Of(element) is { } sourceLayout && StructElementLayout.Find(sourceLayout.Fields, f.Field) is { } leaf
+                                && leaf.Offset == offset && TrivialConstructorRecovery.SameType(s.Type!, element) && leaf.Width <= width && offset + width <= stride:
                             Bind(group, s);
-                            group.Fields.Add(f.Field);
+                            group.Fields.Add(StructElementLayout.Definition(f.Field));
                             group.Bytes.Add((offset, offset + width));
                             break;
                         default:
@@ -106,10 +109,10 @@ public static class ArrayElementPiecewiseCopyRecovery
                         group.Reads.Add(originDefinition!);
                         group.Packed = true;
                     }
-                    if (value is FieldReference { Parent: null, Local: { } s } f && ReferenceEquals(f.Field, stored.Field))
+                    if (value is FieldReference { Parent: null, Local: { } s } f && StructElementLayout.SameField(f.Field, stored.Field))
                     {
                         Bind(group, s);
-                        group.Fields.Add(f.Field);
+                        group.Fields.Add(StructElementLayout.Definition(f.Field));
                     }
                     else group.Bad = true;
                 }
@@ -120,9 +123,10 @@ public static class ArrayElementPiecewiseCopyRecovery
                 if (group.Bad || group.Source is not { } source || group.Pieces.Count < 2
                     || !group.Pieces.Any(p => p.Operands[0] is MemoryOperand)) continue;
                 var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
-                var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
-                if (fields.Count == 0 || fields.Any(f => !group.Fields.Contains(f)
-                        && !group.Bytes.Any(r => r.Start <= f.Offset && f.Offset + FieldWidth(f) <= r.End))) continue;
+                if (StructElementLayout.Of(element) is not { } layout) continue;
+                var fields = layout.Fields;
+                if (fields.Count == 0 || fields.Any(f => !group.Fields.Contains(StructElementLayout.Definition(f.Field))
+                        && !group.Bytes.Any(r => r.Start <= f.Offset && f.Offset + f.Width <= r.End))) continue;
                 // between the first and the last piece: no call, nothing else that names the array or S, no other write to S
                 var first = block.Instructions.IndexOf(group.Pieces[0]);
                 var last = block.Instructions.IndexOf(group.Pieces[^1]);
@@ -172,15 +176,16 @@ public static class ArrayElementPiecewiseCopyRecovery
     private static (LocalVariable? Array, LocalVariable? IndexLocal, long Index, long Offset, TypeAnalysisContext Element, long Stride) ElementOf(
         MemoryOperand memory, Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
     {
-        static bool StructElement(TypeAnalysisContext? e) => e is { IsValueType: true, IsEnumType: false } && !TypeSizes.IsScalarValueType(e)
-            && !e.HasAnyGenericParameters() && e is not GenericInstanceTypeAnalysisContext;
+        // (gap-e2e) closed generic value types too (ValueTuple`3<int, int, int>[]), laid out per instantiation
+        static bool StructElement(TypeAnalysisContext? e) => StructElementLayout.Of(e) != null;
+        static long ElementSize(TypeAnalysisContext e) => StructElementLayout.Of(e)?.Size ?? 0;
         if (memory.Base is LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: var element } } array && StructElement(element)
-            && TypeSizes.UnboxedSize(element, 8) is var stride and > 0 && memory.Addend >= 0x20)
+            && ElementSize(element) is var stride and > 0 && memory.Addend >= 0x20)
             return (array, null, (memory.Addend - 0x20) / stride, (memory.Addend - 0x20) % stride, element, stride);
         if (memory.Base is LocalVariable sum && definitions.GetValueOrDefault(sum) is { OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] })
         {
             var (a, t) = x.Type is SzArrayTypeAnalysisContext ? (x, y) : (y, x);
-            if (a.Type is SzArrayTypeAnalysisContext { ElementType: var e } && StructElement(e) && TypeSizes.UnboxedSize(e, 8) is var size and > 0
+            if (a.Type is SzArrayTypeAnalysisContext { ElementType: var e } && StructElement(e) && ElementSize(e) is var size and > 0
                 && definitions.GetValueOrDefault(t) is { } scale && memory.Addend >= 0x20 && memory.Addend - 0x20 < size
                 && (scale is { OpCode: OpCode.Multiply, Operands: [_, LocalVariable i1, Immediate { Value: var m }] } && m == size ? i1
                     : scale is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable i2, Immediate { Value: >= 0 and < 16 } sh] } && 1L << (int)sh.Value == size ? i2
@@ -223,12 +228,22 @@ public static class ArrayElementPiecewiseCopyRecovery
         if (!Walk(value, 0, 0) || leaves.Count < 2) return (null, null);
         var sources = leaves.Select(l => l.Field.Local).Distinct().ToList();
         if (sources is not [{ Type: { } st } source] || !TrivialConstructorRecovery.SameType(st, element)) return (null, null);
+        if (StructElementLayout.Of(element) is not { } layout) return (null, null);
         foreach (var (field, shift) in leaves)
-            if (field.Field.IsStatic || field.Field.Offset != offset + shift / 8 || field.Field.Offset + FieldWidth(field.Field) > offset + width) return (null, null);
-        var inside = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
-            && f.Offset < offset + width && f.Offset + FieldWidth(f) > offset).ToList();
-        if (inside.Any(f => !leaves.Any(l => ReferenceEquals(l.Field.Field, f)))) return (null, null);
-        return (source, leaves.Select(l => l.Field.Field).ToList());
+            if (field.Field.IsStatic || StructElementLayout.Find(layout.Fields, field.Field) is not { } leaf
+                || leaf.Offset != offset + shift / 8 || leaf.Offset + leaf.Width > offset + width) return (null, null);
+        var inside = layout.Fields.Where(f => f.Offset < offset + width && f.Offset + f.Width > offset).ToList();
+        if (inside.Any(f => !leaves.Any(l => StructElementLayout.SameField(l.Field.Field, f.Field)))) return (null, null);
+        return (source, leaves.Select(l => StructElementLayout.Definition(l.Field.Field)).ToList());
+    }
+
+    // (gap-e2e) the struct local whose first bytes a raw store writes: S itself, or an untyped local of one definition that copies S
+    // whole (`Move x9, S` then `str x9, [arr + 0x20]`: the 8-byte half of a 12-byte ValueTuple`3 element, Item3 stored apart)
+    private static LocalVariable? WholeValue(LocalVariable value, Dictionary<LocalVariable, Instruction?> definitions, TypeAnalysisContext element)
+    {
+        if (value.Type is { } t) return TrivialConstructorRecovery.SameType(t, element) ? value : null;
+        return definitions.GetValueOrDefault(value) is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } st } s] }
+            && TrivialConstructorRecovery.SameType(st, element) ? s : null;
     }
 
     // an index through its widenings ((long)i is i): the narrowest local of one definition that carries it
