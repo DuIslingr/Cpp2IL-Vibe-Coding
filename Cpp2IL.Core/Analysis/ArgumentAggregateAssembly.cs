@@ -573,9 +573,13 @@ public static class ArgumentAggregateAssembly
         // referent, a value of its own (`new RenderTargetIdentifier(tex)` into a stack slot); any other method stops the run
         if (!callee.IsStatic && managed.Length > 0 && managed[0] is Register { Name: var receiver } && stackAddress(new Register(null, receiver)) is { } receiverAddress)
         {
-            if (callee.Name != ".ctor" || callee.DeclaringType is not { IsValueType: true, IsEnumType: false } receiverType || receiverType.HasAnyGenericParameters()
+            if (callee.DeclaringType is not { IsValueType: true, IsEnumType: false } receiverType || receiverType.HasAnyGenericParameters()
                 || TypeSizes.UnboxedSize(receiverType, 8) is not (var receiverSize and > 0 and <= 4096)) return false;
-            newRegion(new Register(null, SlotName(receiverAddress)), receiverAddress, receiverType, (int)receiverSize);
+            if (callee.Name == ".ctor")
+                newRegion(new Register(null, SlotName(receiverAddress)), receiverAddress, receiverType, (int)receiverSize);
+            // (gap-calls r9) any other method of the struct (Vector2Int.get_y on a local) may change its receiver - those bytes
+            // only: `ref this` reaches nothing else of the frame
+            else write(receiverAddress, Enumerable.Repeat(Byte.Unknown, (int)receiverSize).ToArray());
             explained.Add(receiver);
         }
         // a struct returned into a stack slot
