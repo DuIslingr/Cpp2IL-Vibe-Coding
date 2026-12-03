@@ -262,7 +262,7 @@ public static class InductionArrayAccessRecovery
             var steppers = new List<Instruction>();   // the t = P + S of copy-form steps: they read P, which is fine
             foreach (var d in list)
             {
-                if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } a, Immediate { Value: >= 0x20 and < 1 << 24 } init] })
+                if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } a, Immediate { Value: >= 0x18 and < 1 << 24 } init] })
                 { if (array != null && !ReferenceEquals(array, a) || start >= 0 && start != init.Value) { ok = false; break; } array = a; start = init.Value; }
                 else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, pointer))
                 { if (step != 0 && step != by.Value) { ok = false; break; } step = by.Value; }
@@ -289,6 +289,11 @@ public static class InductionArrayAccessRecovery
             // [P + A] are at byte A + inner0 of the element P's counter names
             var inner0 = isStruct && start >= 0x20 ? (start - 0x20) % size : 0;
             if (size <= 0 || step != size || (start - 0x20) % size != inner0) continue;
+            // (gap-rejects r9) a scalar/reference pointer may start ONE element before element 0 (`p = arr + 0x18; i = -1`:
+            // ContestUtils.FindRankData's rankDatas[i - 1]): its counter starts at -1, and an access at -1 is IL's
+            // IndexOutOfRange exactly where the native code's own bounds check throws (C# indexing never reads the header)
+            var before = start < 0x20;
+            if (before && (isStruct || start != 0x20 - size)) continue;
             // (BDSP fork) the counter's first value: [P + A] with a NEGATIVE A (clang points P past the bytes it stores, `str
             // s0, [x11, #-0xc]`) is still an element of the array while counter0 + A/size stays >= 0 (P only moves forward)
             var counter0 = (start - 0x20 - inner0) / size;
@@ -305,9 +310,11 @@ public static class InductionArrayAccessRecovery
                 {
                     var operand = instruction.Operands[slot];
                     if (!isStruct && operand is MemoryOperand { Base: LocalVariable b, Index: null } m && ReferenceEquals(b, pointer)
-                        && instruction.OpCode == OpCode.Move && slot < 2
-                        && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0
-                        && counter0 + m.Addend / size >= 0)
+                        && (instruction.OpCode == OpCode.Move && slot < 2
+                            && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size
+                            // (gap-rejects r9) `return [P]` of the element's width (FindRankData's return rankDatas[i - 1])
+                            || instruction.OpCode == OpCode.Return && slot == 0 && ReturnWidth(method) == size) && m.Addend % size == 0
+                        && counter0 + m.Addend / size >= (before ? -1 : 0))
                     { accesses.Add((instruction, slot, m.Addend)); continue; }
                     if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null } sm && ReferenceEquals(sb, pointer)
                         && instruction.OpCode == OpCode.Move && slot < 2
@@ -383,7 +390,8 @@ public static class InductionArrayAccessRecovery
                     index = t;
                 }
                 instruction.SetOperand(slot, new ArrayAccess(array, index));
-                if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+                if (instruction.OpCode == OpCode.Return) { }
+                else if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
             }
             foreach (var (instruction, slot, field, addend) in structUses)
             {
