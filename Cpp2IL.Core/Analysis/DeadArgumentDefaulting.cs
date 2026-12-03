@@ -155,6 +155,12 @@ public static class DeadArgumentDefaulting
         Helper(keys.il2cpp_runtime_class_init_actual, 1); Helper(keys.il2cpp_runtime_class_init_export, 1); Helper(keys.il2cpp_codegen_runtime_class_init, 1);
         Helper(keys.il2cpp_codegen_object_new, 1); Helper(keys.il2cpp_vm_object_new, 1); Helper(keys.il2cpp_object_new, 1);
         Helper(keys.il2cpp_codegen_write_barrier, 2); Helper(keys.SzArrayNew, 2); Helper(keys.il2cpp_vm_array_new_specific, 2);
+        // (gap-classmeta r6) the exception factories of injected checks (IndexOutOfRange, ArrayTypeMismatch, Overflow: their own
+        // constants only; InvalidCast(obj, klass) reads two) - counted as reading x0, x1 - and the raisers, which read x0, x1
+        // (exception, method) and never return: past a raise the register is dead (storeBestScoredActions' bounds-check throw)
+        foreach (var factory in keys.ExceptionHelperOverrides.Keys) Helper(factory, 2);
+        var raisers = new HashSet<ulong>(keys.KnownRaisers) { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise, keys.il2cpp_codegen_raise_exception };
+        raisers.Remove(0);
         var visited = new HashSet<ulong>();
         var pending = new Stack<ulong>();
         pending.Push(entry);
@@ -169,6 +175,11 @@ public static class DeadArgumentDefaulting
             var mnemonic = n.Mnemonic.ToString();
             // a runtime helper (metadata/class init, object/array allocation, write barrier) reads only its own argument registers;
             // the rest of x0..x7 / v0..v7 it clobbers (caller-saved) - the register is dead on this path from here
+            if (n.Mnemonic == Arm64Mnemonic.BL && raisers.Contains(n.BranchTarget))
+            {
+                if (!wanted.Float && wanted.Number < 2) return false;
+                continue;   // never returns: no successor
+            }
             if (n.Mnemonic == Arm64Mnemonic.BL && helpers.TryGetValue(n.BranchTarget, out var helperArguments))
             {
                 if (!wanted.Float && wanted.Number < helperArguments) return false;
