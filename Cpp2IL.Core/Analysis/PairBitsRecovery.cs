@@ -18,6 +18,28 @@ public static class PairBitsRecovery
         var u64 = system.SystemUInt64Type;
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         var count = 0;
+        // (gap-calls r12) a closed generic struct returned in X0:X1 (X0 stays the struct value) used where the value of its
+        // 8-byte field at offset 0 is wanted (a reference or a long - all of X0): stored into a field or local of exactly that
+        // field's type, or passed as an argument of that type (closure.messageFile = GetShopMessageData(..), whose X0 is Item1)
+        foreach (var use in graph.Instructions)
+        {
+            for (var k = 1; k < use.Operands.Count; k++)
+            {
+                if (use.Operands[k] is not LocalVariable { Type: GenericInstanceTypeAnalysisContext pairType } pair
+                    || Arm64HfaRecovery.GenericReturnPairFields(pairType) is not [var lane0, ..] || lane0.Item2 != 0 || lane0.Item3 != 8) continue;
+                TypeAnalysisContext? wanted = null;
+                if (use.OpCode == OpCode.Move && use.Operands.Count == 2 && k == 1)
+                    wanted = use.Operands[0] switch { FieldReference f => f.Field.FieldType, LocalVariable { Type: { } t } => t, _ => null };
+                else if (use is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext target, ..] })
+                {
+                    var argument = k - (use.OpCode == OpCode.Call ? 2 : 1) - (target.IsStatic ? 0 : 1);
+                    if (argument >= 0 && argument < target.Parameters.Count) wanted = target.Parameters[argument].ParameterType;
+                }
+                if (wanted == null || TrivialConstructorRecovery.SameType(wanted, pairType) || !TrivialConstructorRecovery.SameType(wanted, lane0.Item1.FieldType)) continue;
+                use.SetOperand(k, new FieldReference(lane0.Item1, pair, 0));
+                count++;
+            }
+        }
         // an 8-byte field of the argument struct stored straight from X[n] (refs, longs): the returned struct's field there
         foreach (var store in graph.Instructions)
         {

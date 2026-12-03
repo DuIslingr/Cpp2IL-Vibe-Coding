@@ -37,9 +37,12 @@ public static class SelectedFieldOffsetRecovery
             if (selectorDefs.Count < 2 || selectorDefs.Any(d => d is not { OpCode: OpCode.Move, Operands: [_, Immediate] })) continue;
             // nothing before the load in the join may define the selector or the root, write memory or call
             var at = join.Instructions.IndexOf(load);
+            // (gap-typetail-b) or reads of instance fields into other locals (`x = this._controller; y = this[sel]`): a read reordered
+            // before another read of the same storage-free kind changes nothing
             if (join.Instructions.Take(at).Any(i => i.OpCode != OpCode.Nop
                     && !(i.OpCode == OpCode.Move && i.Operands is [LocalVariable d, LocalVariable or Immediate]
-                         && !ReferenceEquals(d, selector) && !ReferenceEquals(d, root)))) continue;
+                         && !ReferenceEquals(d, selector) && !ReferenceEquals(d, root))
+                    && !InstanceFieldRead(i, selector, root))) continue;
             if (join.Predecessors.Count < 2 || join.Predecessors.Distinct().Count() != join.Predecessors.Count) continue;
             var arms = new List<(Block Block, FieldReference Field)>();
             foreach (var arm in join.Predecessors)
@@ -49,8 +52,10 @@ public static class SelectedFieldOffsetRecovery
                 if (mine.Count != 1) break;
                 // after the selector's definition: only copies of locals / constants and the final jump (no call, no memory)
                 var from = arm.Instructions.IndexOf(mine[0]);
+                // (gap-typetail-b) and instance field reads (another selected load of this join, put here a moment ago)
                 if (arm.Instructions.Skip(from + 1).Any(i => !(i.OpCode is OpCode.Nop or OpCode.Jump
-                        || i.OpCode == OpCode.Move && i.Operands is [LocalVariable d, LocalVariable or Immediate] && !ReferenceEquals(d, root)))) break;
+                        || i.OpCode == OpCode.Move && i.Operands is [LocalVariable d, LocalVariable or Immediate] && !ReferenceEquals(d, root)
+                        || InstanceFieldRead(i, selector, root)))) break;
                 var offset = ((Immediate)mine[0].Operands[1]).Value + memory.Addend;
                 if ((NestedFieldAccess.Find(owner, root, offset, width, method) ?? ReferenceSlot(owner, root, offset, width)) is not { } field) break;
                 arms.Add((arm, field));
@@ -81,7 +86,8 @@ public static class SelectedFieldOffsetRecovery
 
     // a reference-typed field of a (non-generic) class at exactly this offset, read whole (NestedFieldAccess leaves the
     // object's own reference slots to the metadata lookup)
-    private static FieldReference? ReferenceSlot(TypeAnalysisContext owner, LocalVariable root, long offset, int width)
+    // (gap-typetail-b: internal - TypeTailBRecovery.SelectedFieldsAcrossBlocks uses the same slot rule)
+    internal static FieldReference? ReferenceSlot(TypeAnalysisContext owner, LocalVariable root, long offset, int width)
     {
         if (width != 8 || owner.IsValueType || owner is GenericInstanceTypeAnalysisContext || owner.HasAnyGenericParameters()) return null;
         var found = new List<FieldAnalysisContext>();
@@ -95,7 +101,13 @@ public static class SelectedFieldOffsetRecovery
             ? new FieldReference(only, root, (int)offset) : null;
     }
 
+    // (gap-typetail-b) `d = local.f` (an instance field, no memory write, no call) into neither the selector nor the root
+    private static bool InstanceFieldRead(Instruction i, LocalVariable selector, LocalVariable root)
+        => i is { OpCode: OpCode.Move, NativeReadSize: >= 0, Operands: [LocalVariable d, FieldReference { Local: not null } f] }
+           && f.RequiresReceiver && !ReferenceEquals(d, selector) && !ReferenceEquals(d, root);
+
     // the width of a value returned in X0/W0/S0/D0: a reference is a pointer; a scalar its own size; anything else 0
+    // (gap-typetail-b: also 1 / 2 - `return c ? this.b1 : this.b2` of byte fields reads ldrb w0, the field's own width)
     private static int ReturnWidth(MethodAnalysisContext method)
     {
         var type = method.ReturnType;
@@ -104,6 +116,6 @@ public static class SelectedFieldOffsetRecovery
         var scalar = type.IsEnumType ? type.EnumUnderlyingType : type;
         if (scalar == null || !TypeSizes.IsScalarValueType(scalar)) return 0;
         var size = TypeSizes.UnboxedSize(scalar, 8);
-        return size is 4 or 8 ? (int)size : 0;
+        return size is 1 or 2 or 4 or 8 ? (int)size : 0;
     }
 }
