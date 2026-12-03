@@ -146,7 +146,8 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
         // (gap-e2e) a closed generic struct of 9..16 bytes too (ValueTuple`2<int, TickCallback> in x1:x2 of a lambda: before, x2
         // was taken for the MethodInfo), when its per-instantiation layout projects onto the two halves
         if (generic && type is GenericInstanceTypeAnalysisContext && !type.HasAnyGenericParameters())
-            return Cpp2IL.Core.Analysis.Arm64HfaRecovery.GenericReturnPairFields(type) != null
+            // (gap-calls r15) also one with nested struct fields (KeyValuePair<TypeAndSize, int>), projected from its leaves
+            return (Cpp2IL.Core.Analysis.Arm64HfaRecovery.GenericReturnPairFields(type) != null || Cpp2IL.Core.Analysis.Arm64HfaRecovery.NestedPairLeaves(type) != null)
                 && ClosedGenericValueLayout.TryGet(type, PtrSize) is { Size: var genericSize and >= 9 and <= 16 } ? genericSize : 0;
         if (!type.IsValueType || type.IsEnumType || IsFloatingPoint(type) || TypeSizes.IsScalarValueType(type)
             || type is GenericInstanceTypeAnalysisContext || type.HasAnyGenericParameters() || Arm64HfaLayout.Fields(type) != null) return 0;

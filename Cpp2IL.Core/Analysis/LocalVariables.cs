@@ -1027,6 +1027,15 @@ public static class LocalVariables
                     continue;
                 }
 
+                // (gap-calls r15) the address of a local handed to a T** / T* parameter (Adapter.GetRecvData(void** ppRecv) given
+                // &recvData): the local is a T* / T - it was typed from an unrelated use instead (BTL_CLIENT.SubProc_AI_SelectPokemon:
+                // BtlRule, and the pointer it receives read as the enum's value__)
+                if (parameterType is PointerTypeAnalysisContext { ElementType: { } pointee } && Addressed(instruction.Operands[i]) is { } pointed)
+                {
+                    changed |= SetTypeIfUnknown(pointed, pointee);
+                    continue;
+                }
+
                 if (instruction.Operands[i] is LocalVariable local)
                     changed |= SetTypeIfUnknown(local, parameterType);
             }
