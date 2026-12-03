@@ -1127,7 +1127,7 @@ public static class MetadataResolver
         => writer is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] } && ReferenceEquals(result, lane)
            && BaseCallingConventionResolver.IsFloatingPoint(target.ReturnType);
 
-    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall;
+    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall && !i.NativeInlineOperation;   // (gap-calls r9) a lowered intrinsic is no call
 
     private static bool Fresh(ISILControlFlowGraph cfg, LocalVariable lane, Block end, int endIndex, int depth, bool callResults = false)
     {
