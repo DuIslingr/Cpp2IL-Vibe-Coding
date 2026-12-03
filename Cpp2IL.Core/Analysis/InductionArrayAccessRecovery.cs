@@ -1003,46 +1003,100 @@ public static class InductionArrayAccessRecovery
                     continue;
                 var element = arrayType.ElementType;
                 var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
-                if (scalar == null || element.IsValueType && !TypeSizes.IsScalarValueType(scalar)) continue;
-                if (isCall && element.IsValueType) continue;
-                var size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
+                if (scalar == null) continue;
+                // a small struct element as a whole value: passed by value as a call argument (SixAxisSensorHandle, one register)
+                // or read whole into a local of exactly that struct type (Vector2Int)
+                var smallStruct = element.IsValueType && !element.IsEnumType && !TypeSizes.IsScalarValueType(scalar)
+                    && element is not GenericInstanceTypeAnalysisContext && !element.HasAnyGenericParameters()
+                    && TypeSizes.UnboxedSize(element, 8) is > 0 and <= 8
+                    && (isCall || slot == 1 && access.Operands[0] is LocalVariable { Type: { } destinationType }
+                        && TrivialConstructorRecovery.SameType(destinationType, element));
+                if (element.IsValueType && !TypeSizes.IsScalarValueType(scalar) && !smallStruct) continue;
+                if (isCall && element.IsValueType && !smallStruct) continue;
+                var size = smallStruct ? TypeSizes.UnboxedSize(element, 8) : element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
                 var scale = memory.Scale == 0 ? 1 : memory.Scale;
-                if (size <= 0 || scale != size) continue;
                 var rel = memory.Addend - 0x20;
-                if (rel == 0 || rel % size != 0) continue;   // rel 0: ArrayRecovery's plain arr[X]
+                if (size <= 0 || rel % size != 0) continue;
                 if (isMove)
                 {
                     var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
                     if (width != size) continue;
                 }
-                if (x.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
+                // the element number: X itself (scale = size), or the value an only definition of X scaled by the size
+                // (X = Z << 3 in another block, a byte offset over 8-byte elements) - taken where that chain reads Z
+                IOperand root = x; var at = (Block: block, Before: access);
+                if (scale == size)
+                {
+                    if (rel == 0) continue;   // ArrayRecovery's plain arr[X]
+                }
+                else if (scale == 1 && size > 1 && x.Type?.FullName is "System.Int64" or "System.UInt64"
+                         && graph.Instructions.Count(d => ReferenceEquals(d.Destination, x)) == 1
+                         && graph.Blocks.FirstOrDefault(b => b.Instructions.Any(d => ReferenceEquals(d.Destination, x))) is { } defBlock
+                         && ScaledRoot(defBlock, defBlock.Instructions.FindIndex(d => ReferenceEquals(d.Destination, x)) + 1, x) is var (scaledRoot, factor, readAt)
+                         && factor == size)
+                { root = scaledRoot; at = (defBlock, readAt); }
+                else continue;
+                if (root is not LocalVariable rootLocal || rootLocal.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
                 var prefix = new List<Instruction>();
                 var stem = "biased_" + nextIndex + "_";
                 var temps = 0;
                 LocalVariable Temp(TypeAnalysisContext type) { var n = stem + temps++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
                 LocalVariable index;
-                if (x.Type?.FullName == "System.Int32")
+                if (rootLocal.Type!.FullName == "System.Int32")
                 {
                     index = Temp(system.SystemInt32Type);
-                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, index, x, new Immediate(rel / size)));
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, index, rootLocal, new Immediate(rel / size)));
                 }
                 else
                 {
                     var wide = Temp(system.SystemInt64Type);
-                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, wide, x, new Immediate(rel / size)));
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Add, wide, rootLocal, new Immediate(rel / size)));
                     index = Temp(system.SystemInt32Type);
                     prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, index, system.SystemInt32Type, system.SystemInt64Type, wide));
                 }
-                block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
+                at.Block.Instructions.InsertRange(at.Block.Instructions.IndexOf(at.Before), prefix);
                 foreach (var branch in graph.Instructions)
                 for (var s = 0; s < branch.Operands.Count; s++)
-                    if (ReferenceEquals(branch.Operands[s], access)) branch.SetOperand(s, prefix[0]);
+                    if (ReferenceEquals(branch.Operands[s], at.Before)) branch.SetOperand(s, prefix[0]);
                 access.SetOperand(slot, new ArrayAccess(array, index));
                 if (isMove) { if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0; }
                 count++;
             }
         }
         return count;
+    }
+
+    // (gap-dispatch) local = conv/copy/shift/multiply chain of a root, every link the nearest earlier definition in this block and not
+    // rewritten before `position` (64-bit identity conversions only): (root, factor, the link that reads the root)
+    private static (LocalVariable Root, long Factor, Instruction ReadAt)? ScaledRoot(Cpp2IL.Core.Graphs.Block block, int position, LocalVariable local)
+    {
+        long factor = 1; var current = local; var first = position; Instruction? readAt = null;
+        for (var depth = 0; depth < 6; depth++)
+        {
+            var at = -1;
+            for (var k = first - 1; k >= 0 && at < 0; k--)
+                if (ReferenceEquals(block.Instructions[k].Destination, current)) at = k;
+            if (at < 0) return readAt != null && factor > 1 ? (current, factor, readAt) : null;
+            for (var k = at + 1; k < position; k++)
+                if (ReferenceEquals(block.Instructions[k].Destination, current)) return null;
+            var def = block.Instructions[at];
+            LocalVariable next;
+            switch (def)
+            {
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable from] }: next = from; break;
+                case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext fromType, LocalVariable from] }
+                    when to.FullName is "System.Int64" or "System.UInt64" && fromType.FullName is "System.Int64" or "System.UInt64"
+                        && from.Type?.FullName is "System.Int64" or "System.UInt64":
+                    next = from; break;
+                case { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable from, Immediate { Value: >= 1 and <= 4 } sh] }:
+                    factor *= 1L << (int)sh.Value; next = from; break;
+                case { OpCode: OpCode.Multiply, Operands: [_, LocalVariable from, Immediate { Value: > 1 and <= 4096 } f] }:
+                    factor *= f.Value; next = from; break;
+                default: return readAt != null && factor > 1 ? (current, factor, readAt) : null;
+            }
+            readAt = def; current = next; first = at;
+        }
+        return null;
     }
 
     private static int ReturnWidth(MethodAnalysisContext method)
