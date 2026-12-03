@@ -17,6 +17,7 @@ public static class ArrayElementAddressValueRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var idioms = ShiftedIndexIdiom(method, graph);
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.Count() == 1 ? g.Single() : null);
@@ -54,7 +55,52 @@ public static class ArrayElementAddressValueRecovery
         changed += RunSelected(method, graph);
         changed += RunMerged(method, graph);
         if (changed > 0) DeadCodeEliminator.Run(method);
-        return changed;
+        return changed + idioms;
+    }
+
+    // (gap-dispatch r6) clang's element offset of a 32-bit index plus a constant: ((x << 32) + (c << 32)) asr (32 - log2(size))
+    // (mov x10, #-0x100000000; add x9, x10, x9, lsl #32; add x8, x8, x9, asr #29 - array[array.Length - 1]) is
+    // (long)(int)(x + c) << log2(size): the 32-bit sum, sign-extended, scaled. Rewritten into those steps so the element
+    // number is an int (Flatten's index), only for shifts of 32 - (1..4) and a constant a multiple of 2^32.
+    private static int ShiftedIndexIdiom(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var single = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        IOperand Through(IOperand o)
+        {
+            for (var d = 0; d < 4 && o is LocalVariable l && single.TryGetValue(l, out var def)
+                 && def is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" },
+                     TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" }, var inner] }; d++) o = inner;
+            return o;
+        }
+        var system = method.AppContext.SystemTypes;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+            foreach (var shift in block.Instructions.ToArray())
+            {
+                if (shift is not { OpCode: OpCode.ShiftRight, Operands: [LocalVariable result, var shifted, Immediate { Value: >= 28 and <= 31 } amount] }
+                    || Through(shifted) is not LocalVariable sum || !single.TryGetValue(sum, out var add)
+                    || add is not { OpCode: OpCode.Add, Operands: [_, var left, var right] }) continue;
+                Immediate? constant = left as Immediate? ?? right as Immediate?;
+                var other = left is Immediate ? right : left;
+                if (constant == null || left is Immediate && right is Immediate || (constant.Value.Value & 0xFFFFFFFFL) != 0 || Through(other) is not LocalVariable placed
+                    || !single.TryGetValue(placed, out var lsl)
+                    || lsl is not { OpCode: OpCode.ShiftLeft, Operands: [_, var source, Immediate { Value: 32 }] }) continue;
+                var at = block.Instructions.IndexOf(shift);
+                LocalVariable Temp(TypeAnalysisContext type) { var n = "shifted_index_" + nextIndex; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+                var low = Temp(system.SystemInt32Type);
+                var sourceType = (source as LocalVariable)?.Type ?? system.SystemInt64Type;
+                block.Instructions.Insert(at++, new Instruction(nextIndex++, OpCode.NumericConvert, low, system.SystemInt32Type, sourceType, source));
+                var element = Temp(system.SystemInt32Type);
+                block.Instructions.Insert(at++, new Instruction(nextIndex++, OpCode.Add, element, low, new Immediate(constant.Value.Value >> 32)) { NativeArithmeticSize = 4 });
+                var wide = Temp(system.SystemInt64Type);
+                block.Instructions.Insert(at++, new Instruction(nextIndex++, OpCode.NumericConvert, wide, system.SystemInt64Type, system.SystemInt32Type, element));
+                shift.OpCode = OpCode.ShiftLeft;
+                shift.SetOperands(result, wide, new Immediate(32 - amount.Value));
+                count++;
+            }
+        return count;
     }
 
     // (BDSP fork) An element address SELECTED on several paths (an unrolled `for (i < 4) if (a[i] == 0) { a[i] = v; return; }`
@@ -183,8 +229,8 @@ public static class ArrayElementAddressValueRecovery
         {
             if (local.Type is not SzArrayTypeAnalysisContext arrayType || method.ParameterLocals.Contains(local) || defs.Count < 2) continue;
             var element = arrayType.ElementType;
-            if (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext
-                || !element.IsValueType && !(element.IsSealed && !element.IsInterface)) continue;
+            // (element READS and writes only - ldelem / stelem, no ldelema - so any reference element type will do)
+            if (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext) continue;
             var size = element.IsValueType ? TypeSizes.UnboxedSize(element, 8) : 8;
             if (size <= 0) continue;
             // element sums: L = b + i*size (b an array of the same element type, i a whole element number)
@@ -202,7 +248,8 @@ public static class ArrayElementAddressValueRecovery
                         [{ Factor: 1, Term: LocalVariable { Type: SzArrayTypeAnalysisContext otherType } other }]
                     || !TrivialConstructorRecovery.SameType(otherType.ElementType, element)
                     || terms.Single(t => !ReferenceEquals(t.Term, other)) is not { Term: LocalVariable index, Factor: var factor }
-                    || factor != size || ReferenceEquals(other, local) || ReferenceEquals(index, local)) { ok = false; break; }
+                    // (the sum may step the local itself: x8 = x8 + (i << 3) after x8 = this.array - its old array value)
+                    || factor != size || ReferenceEquals(index, local)) { ok = false; break; }
                 sums[def] = (other, index);
             }
             if (!ok || sums.Count == 0) continue;

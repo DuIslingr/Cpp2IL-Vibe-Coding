@@ -488,6 +488,54 @@ public static class ArrayRecovery
                 return definition.Operands.Skip(1).All(o=>FullWidthAddressStable(o,definition,depth+1));
             return local.Type!=null;
         }
+        // (gap-typetail r5) the address chain of `memory` walked back inside the access's block: a loop counter (several
+        // definitions) read by the chain (ShiftLeft t, i, 3; Add p, arr, t; str [p + 0x20]) is the same value at the access when
+        // nothing writes it between that read and the access - the IL then reads it at the access. Returns the counters so
+        // proven (empty when none was needed), null when the chain is not provably stable; single-definition locals the chain
+        // reaches from outside the block are checked as before (FullWidthAddressStable).
+        HashSet<LocalVariable>? BlockChainStable(MemoryOperand memory, Instruction use)
+        {
+            if (invalidPredecessors || !homes.TryGetValue(use, out var home) || home == null) return null;
+            var needed = new HashSet<LocalVariable>();
+            foreach (var o in new[] { memory.Base, memory.Index })
+                if (o is LocalVariable l) needed.Add(l); else if (o != null) return null;
+            var proven = new HashSet<LocalVariable>(needed.Where(l => !definitions.ContainsKey(l) && !method.ParameterLocals.Contains(l)));
+            var written = new HashSet<LocalVariable>();
+            var at = home.Instructions.IndexOf(use);
+            if (at < 0) return null;
+            for (var k = at - 1; k >= 0 && needed.Count > 0; k--)
+            {
+                var i = home.Instructions[k];
+                if (i.Destination is not LocalVariable d) continue;
+                if (!definitions.ContainsKey(d))
+                {
+                    // a write of a multi-definition local: the chain above this point reads an older value of it
+                    written.Add(d);
+                    needed.Remove(d);
+                    continue;
+                }
+                if (!needed.Remove(d)) continue;
+                if (i.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.ShiftLeft or OpCode.Multiply or OpCode.Move or OpCode.NumericConvert)
+                    || i.OpCode == OpCode.Move && i.Operands[1] is not LocalVariable) continue;   // an opaque single-def value: a term
+                foreach (var o in i.Operands.Skip(1))
+                {
+                    if (o is not LocalVariable l) continue;
+                    if (written.Contains(l)) return null;
+                    if (!definitions.ContainsKey(l) && !method.ParameterLocals.Contains(l)) proven.Add(l);
+                    needed.Add(l);
+                }
+            }
+            foreach (var l in needed)
+                if (definitions.ContainsKey(l) && !FullWidthAddressStable(l, use)) return null;
+            return proven;
+        }
+        bool TermsStable(Dictionary<LocalVariable, long> terms, MemoryOperand memory, Instruction use, Func<LocalVariable, bool> lane)
+        {
+            if (terms.Where(t => t.Value != 0).All(t => lane(t.Key) || StableFullWidthTerm(t.Key, use))
+                && FullWidthAddressStable(memory.Base, use) && FullWidthAddressStable(memory.Index, use)) return true;
+            if (BlockChainStable(memory, use) is not { } proven) return false;
+            return terms.Where(t => t.Value != 0).All(t => lane(t.Key) || StableFullWidthTerm(t.Key, use) || proven.Contains(t.Key));
+        }
         TypeAnalysisContext? MaterializedType(IOperand value)=>value switch {
             // (BDSP) an untyped register copy of a typed struct local (ldr x8, [x29,#-0x18] of a tuple slot)
             LocalVariable {Type:null} copy when definitions.TryGetValue(copy,out var copyDef) && copyDef is {OpCode:OpCode.Move,
@@ -612,9 +660,7 @@ public static class ArrayRecovery
                                 || width >= only.Size || !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
                             leafRange = only;
                         }
-                        if (index is LocalVariable { Type: null }
-                            || terms.Where(t => t.Value != 0).Any(t => !(LaneTerm(t.Key) || StableFullWidthTerm(t.Key, instruction)))
-                            || !FullWidthAddressStable(memory.Base, instruction) || !FullWidthAddressStable(memory.Index, instruction)) return false;
+                        if (index is LocalVariable { Type: null } || !TermsStable(terms, memory, instruction, LaneTerm)) return false;
                         var elementName = "arrayElementAddress" + nextIndex;
                         var elementAddress = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
                         var addressOf = new Instruction(nextIndex++, OpCode.Move, elementAddress, new AddressOf(new ArrayAccess(array, index)));
@@ -649,15 +695,16 @@ public static class ArrayRecovery
                         // (gap-typetail) wider than any native transfer: only a recovered whole-value read (ByRefReturnCopyRecovery's
                         // X0 = [P + B] of a returned struct) - the value's type below must still be the element's
                         if(width is not (1 or 2 or 4 or 8 or 16) && !(slot==1 && width>16)
-                            || terms.Where(t=>t.Value!=0).Any(t=>!(LaneTerm(t.Key)||StableFullWidthTerm(t.Key,instruction)))
-                            || !FullWidthAddressStable(memory.Base,instruction)
-                            || !FullWidthAddressStable(memory.Index,instruction))continue;
+                            || !TermsStable(terms,memory,instruction,LaneTerm))continue;
                         var value=instruction.Operands[slot==0?1:0];
                         if(slot==1 && value is not LocalVariable)continue;
                         var fullValueType=MaterializedType(value);
                         // (gap-typetail) once the fixpoint settled with the loaded value still untyped: a single-scalar-field
                         // element (CounterDesc { ulong max }) loaded into an integer register is its field
-                        if(fullValueType==null && soleFieldOfUntyped && slot==1 && value is LocalVariable {Type:null}
+                        // (r5) a store too: an untyped INTEGER register written whole into such an element is its field
+                        // (BTL_ACTION_PARAM { long raw }: arr[i] = *(long*)p, the pointer read typed only late)
+                        if(fullValueType==null && soleFieldOfUntyped && value is LocalVariable {Type:null} untypedValue
+                            && (slot==1 || untypedValue.Register.Name is ['X' or 'W', ..])
                             && element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray()
                                 is [{Offset:0} soleField] && TypeSizes.IsScalarValueType(soleField.FieldType)
                             && soleField.FieldType.FullName is not ("System.Single" or "System.Double"))
@@ -723,7 +770,15 @@ public static class ArrayRecovery
                     var name = "arrayElementAddress" + nextIndex;
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
                     var field = NestedFieldAccess.FindInMemory(element, address, component, width);
-                    if (field == null) { ElementBase(); continue; }
+                    if (field == null)
+                    {
+                        // (gap-typetail r5) a raw piece of a whole-struct copy between this element and a struct of its type
+                        if (!ElementBase() && !(index is LocalVariable { Type: null } || !TermsStable(terms, memory, instruction, LaneTerm))
+                            && TypeTailRecovery.ElementPieceCopy(method, cfg, instruction, slot, array, index, element, component, width,
+                                i => homes.GetValueOrDefault(i), ref nextIndex, prefixes))
+                            changed = true;
+                        continue;
+                    }
                     // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
                     static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
                     // (BDSP fork) a reference field read into a local / field of a base type (FieldPokemonEntity Pokemon into a

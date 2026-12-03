@@ -87,6 +87,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     // (gap-calls r11) call sites (native address) whose target is known only from an earlier attempt's late resolution (a virtual
     // call, a shared generic address): the by-value copy assembly before SSA takes them as direct calls of that method
     public Dictionary<ulong, MethodAnalysisContext>? ByValueCallHints;
+    // (gap-typetail r5) class elements the pointer inductions typed after the type fixpoint (InductionArrayAccessRecovery)
+    public HashSet<Cpp2IL.Core.ISIL.LocalVariable>? LateTypedElements;
 
     /// <summary>
     /// Does this method return void?
@@ -720,6 +722,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
             CovariantArrayStoreRecovery.Run(this);
+            // (gap-typetail r5) class elements loaded into locals typed only now: the fields read through them (a chain)
+            InductionArrayAccessRecovery.ResolveThroughTypedElements(this);
             // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
             ArrayRecovery.RecoverSplitAccesses(this);
         }
@@ -780,6 +784,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ValueGetterFieldRecovery.Run(this); _prof?.Mark();
         SingleDefinitionTypeRefinement.RunLate(this); _prof?.Mark();
         SelectedFieldOffsetRecovery.Run(this); _prof?.Mark();
+        // (gap-typetail-b) ---- the gap-typetail-b passes (Analysis/TypeTailBRecovery.cs) all run from this one spot ----
+        TypeTailBRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
         PointerAccessRecovery.Run(this); _prof?.Mark();
         // (BDSP fork, fix pass) narrow field accesses resolved since the first run
@@ -798,6 +804,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) memset over whole struct fields of an object; a register-pair struct stored into a field in pieces
+        HeapFieldAggregateRecovery.Run(this); _prof?.Mark();
         PackedFieldConstantSplit.Run(this); _prof?.Mark();
         // (gap-typetail) the constant stores it could not split: padding, partial fields, struct array elements, struct pointers
         ConstantStoreLaneRecovery.Run(this); _prof?.Mark();
