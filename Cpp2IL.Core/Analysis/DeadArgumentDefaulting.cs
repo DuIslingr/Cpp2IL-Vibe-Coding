@@ -44,7 +44,13 @@ public static class DeadArgumentDefaulting
                 // call without setting x0): an Il2CppClass is never a managed argument of a managed parameter type - default when the
                 // callee never reads it, else the call is refused (EncountTools.OnPostBattle passed typeof(EncountTools) as bsp)
                 if (call.Operands[first + p] is TypeAnalysisContext or LocalVariable { Type: RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext }
-                    && type.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.RuntimeTypeHandle" or "System.Type")
+                    && type.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.Type" or "System.Object" or "System.Reflection.MemberInfo"
+                        or "System.Reflection.IReflect" or "System.Reflection.ICustomAttributeProvider" or "System.Runtime.InteropServices._MemberInfo"
+                        or "System.Runtime.InteropServices._Type" or "System.Reflection.TypeInfo")
+                    && !type.FullName.StartsWith("System.Runtime", System.StringComparison.Ordinal)
+                    // only where a class handle can never be the value: a managed class/interface/array, an enum or a number
+                    && (type is ByRefTypeAnalysisContext { ElementType.IsValueType: false } || !type.IsValueType && type is not ByRefTypeAnalysisContext
+                        || type.IsEnumType || TypeSizes.IsScalarValueType(type) && type.FullName is not ("System.Int64" or "System.UInt64"))
                     && type is not PointerTypeAnalysisContext
                     && abi.Length > receiver + p && abi[receiver + p] is Register { Name: var handleRegister })
                 {
@@ -60,6 +66,7 @@ public static class DeadArgumentDefaulting
                         }
                         else call.SetOperand(first + p, new Immediate(0));
                     }
+                    else if (call.Operands[first + p] is TypeAnalysisContext) continue;   // a typeof() the callee reads: left as it was
                     else
                     {
                         call.OpCode = OpCode.NotImplemented;
