@@ -22,6 +22,8 @@ namespace Cpp2IL.Core.Analysis;
 public static class ForeignFieldReadRecovery
 {
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Lazy<Dictionary<FieldAnalysisContext, MethodAnalysisContext>>> Catalogs = new();
+    // (gap-classmeta) proven setters: `str Rt, [x0, #offset]; ret` storing the value parameter (w1/x1, or s0/d0 for a float)
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Lazy<Dictionary<FieldAnalysisContext, MethodAnalysisContext>>> SetterCatalogs = new();
 
     // CPP2IL_FOREIGN_FIELD_DUMP=<file>: the proven field -> getter pairs, once per run
     private static readonly string? DumpPath = Environment.GetEnvironmentVariable("CPP2IL_FOREIGN_FIELD_DUMP");
@@ -30,7 +32,7 @@ public static class ForeignFieldReadRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet) return 0;
-        var catalog = Catalogs.GetValue(method.AppContext, app => new(() => Build(app))).Value;
+        var catalog = Catalogs.GetValue(method.AppContext, app => new(() => Build(app, false))).Value;
         if (catalog.Count == 0) return 0;
         var count = 0;
         foreach (var instruction in graph.Instructions)
@@ -125,7 +127,7 @@ public static class ForeignFieldReadRecovery
         if (method.ControlFlowGraph is not { } graph) return 0;
         // List<T> element loads run here too: by now every access through the element is field-resolved with the element's type
         // (run early, the element local lost its array-element type to a later re-typing: NotesLane.DeactiveNotesBg)
-        var count = ListElementReads(method, graph);
+        var count = ListElementReads(method, graph) + SetterWrites(method, graph);
         foreach (var instruction in graph.Instructions)
         {
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
@@ -140,6 +142,46 @@ public static class ForeignFieldReadRecovery
                 else continue;
                 count++;
             }
+        }
+        return count;
+    }
+
+    // (gap-classmeta) a WRITE of another assembly's non-public field that a proven setter is exactly (`str Rt, [x0, #off]; ret` of
+    // the value parameter): Rect.m_XMin = v -> rect.x = v, PointerEventData's backing fields -> their setters. The value must be a
+    // local or a constant of the setter's kind; anything else stays as it is.
+    private static int SetterWrites(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var catalog = SetterCatalogs.GetValue(method.AppContext, app => new(() => Build(app, true))).Value;
+        if (catalog.Count == 0) return 0;
+        var count = 0;
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null } write, var value] }) continue;
+            var declared = write.Field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : write.Field;
+            if (declared.IsStatic || !catalog.TryGetValue(declared, out var setter)
+                || declared.DeclaringType?.GenericParameters.Count == 0 && write.Offset != declared.Offset
+                || declared.DeclaringType is not { } owner || ReferenceEquals(owner.DeclaringAssembly, method.DeclaringType?.DeclaringAssembly)) continue;
+            var floating = Expected(declared.FieldType).Kind == 'f';
+            if (value is not (LocalVariable or FloatLiteral or DoubleLiteral) && !(value is Immediate && !floating)
+                || value is FloatLiteral or DoubleLiteral && !floating) continue;
+            var receiverType = write.Local.Type;
+            var byRef = receiverType is ByRefTypeAnalysisContext { ElementType: { } element } ? element : null;
+            var holder = byRef ?? receiverType;
+            if (holder == null) continue;
+            MethodAnalysisContext target = setter;
+            if (owner.GenericParameters.Count > 0)
+            {
+                if (holder is not GenericInstanceTypeAnalysisContext instance || !TrivialConstructorRecovery.SameType(instance.GenericType, owner)) continue;
+                target = new ConcreteGenericMethodAnalysisContext(setter, instance.GenericArguments, []);
+            }
+            else if (!TrivialConstructorRecovery.SameType(holder, owner)) continue;
+            IOperand receiver = write.Local;
+            if (owner.IsValueType && byRef == null) receiver = new AddressOf(write.Local);
+            else if (!owner.IsValueType && byRef != null) continue;
+            instruction.OpCode = OpCode.CallVoid;
+            instruction.SetOperands(target, receiver, value);
+            instruction.NativeWriteSize = 0;
+            count++;
         }
         return count;
     }
@@ -168,7 +210,7 @@ public static class ForeignFieldReadRecovery
 
     private static bool Mentions(Instruction instruction, LocalVariable local) => instruction.Operands.Any(o => Mentions(o, local));
 
-    private static Dictionary<FieldAnalysisContext, MethodAnalysisContext> Build(ApplicationAnalysisContext app)
+    private static Dictionary<FieldAnalysisContext, MethodAnalysisContext> Build(ApplicationAnalysisContext app, bool setters)
     {
         var result = new Dictionary<FieldAnalysisContext, MethodAnalysisContext>();
         try
@@ -180,9 +222,9 @@ public static class ForeignFieldReadRecovery
             foreach (var method in methods.Distinct())
             {
                 var getter = method is ConcreteGenericMethodAnalysisContext c ? c.BaseMethodContext : method;
-                if (getter.IsStatic || getter.Parameters.Count != 0 || getter.GenericParameters.Count != 0
+                if (getter.IsStatic || getter.Parameters.Count != (setters ? 1 : 0) || getter.GenericParameters.Count != 0
                     || getter.Visibility != MethodAttributes.Public || getter.DeclaringType is not { } owner
-                    || owner.Properties.Count(p => ReferenceEquals(p.Getter, getter)) != 1
+                    || owner.Properties.Count(p => ReferenceEquals(setters ? p.Setter : p.Getter, getter)) != 1
                     || getter.IsVirtual && !((getter.Attributes & MethodAttributes.Final) != 0 || owner.IsSealed || owner.IsValueType)) continue;
                 // a generic owner: offsets only per instantiation (the definition's are all 0) - a body whose owner layout is unknown
                 // is no evidence either way; any other body that is not the one-field load disproves the getter
@@ -193,7 +235,7 @@ public static class ForeignFieldReadRecovery
                 FieldAnalysisContext? proven = null; var evidence = true;
                 if (address != 0 && app.GetAddressOfNextFunctionStart(address) >= address + 8   // the ret ends it; padding may follow
                     && binary.TryMapVirtualAddressToRaw(address, out var raw) && raw >= 0 && raw <= binary.RawLength - 8)
-                    proven = Prove(owner, layoutOwner, getter, binary.GetRawBinaryContent().Slice((int)raw, 8), out evidence);
+                    proven = Prove(owner, layoutOwner, getter, binary.GetRawBinaryContent().Slice((int)raw, 8), setters, out evidence);
                 if (!evidence) continue;
                 if (DebugOwner != null && getter.DeclaringType?.FullName == DebugOwner)
                     lock (Catalogs) System.IO.File.AppendAllText(DumpPath + ".debug", $"{address:X}\t{method.GetType().Name}\t{getter.Name}\t{proven?.Name}\t{string.Join(",", owner.Fields.Select(f => f.Name + "@" + f.Offset))}\n");
@@ -203,7 +245,7 @@ public static class ForeignFieldReadRecovery
             foreach (var group in proofs.Where(p => p.Value != null).GroupBy(p => p.Value!))
                 result[group.Key] = group.Select(p => p.Key).OrderBy(g => g.Name, StringComparer.Ordinal).First();
             if (!string.IsNullOrEmpty(DumpPath))
-                System.IO.File.WriteAllLines(DumpPath, result.Select(p => $"{p.Key.DeclaringType?.FullName}\t{p.Key.Name}\t{p.Key.Offset}\t{p.Value.Name}\t{p.Key.DeclaringType?.DeclaringAssembly.Definition.AssemblyName.Name}")
+                System.IO.File.WriteAllLines(DumpPath + (setters ? ".setters" : ""), result.Select(p => $"{p.Key.DeclaringType?.FullName}\t{p.Key.Name}\t{p.Key.Offset}\t{p.Value.Name}\t{p.Key.DeclaringType?.DeclaringAssembly.Definition.AssemblyName.Name}")
                     .OrderBy(l => l, StringComparer.Ordinal));
         }
         catch (Exception)
@@ -214,13 +256,35 @@ public static class ForeignFieldReadRecovery
     }
 
     // the one instance field `ldr Rt0, [x0, #imm]; ret` reads, with its exact width and signedness, or null
-    private static FieldAnalysisContext? Prove(TypeAnalysisContext owner, TypeAnalysisContext layoutOwner, MethodAnalysisContext getter, ReadOnlySpan<byte> bytes, out bool evidence)
+    private static FieldAnalysisContext? Prove(TypeAnalysisContext owner, TypeAnalysisContext layoutOwner, MethodAnalysisContext getter, ReadOnlySpan<byte> bytes, bool setter, out bool evidence)
     {
         evidence = true;
         if (BitConverter.ToUInt32(bytes[4..]) != 0xD65F03C0u) return null;
         var word = BitConverter.ToUInt32(bytes[..4]);
-        if ((word & 0x3FF) != 0) return null;   // Rn = x0, Rt = 0
-        (int Size, char Kind) shape = (word & 0xFFC00000u) switch
+        if (((word >> 5) & 31) != 0) return null;   // Rn = x0
+        (int Size, char Kind) shape;
+        if (setter)
+        {
+            // the value parameter: X1 (after this) for an integer / reference, V0 for a float
+            shape = (word & 0xFFC00000u) switch
+            {
+                0x39000000u => (1, 'u'), 0x79000000u => (2, 'u'), 0xB9000000u => (4, 'i'), 0xF9000000u => (8, 'i'),
+                0xBD000000u => (4, 'f'), 0xFD000000u => (8, 'f'),
+                _ => (0, '?')
+            };
+            if (shape.Size == 0 || (word & 31) != (shape.Kind == 'f' ? 0u : 1u)) return null;
+            if (getter.Parameters[0].ParameterType is not { } valueType) return null;
+            var stored = ProveField(owner, layoutOwner, shape, word, out evidence, out var instanceType);
+            if (stored == null) return null;
+            var declared = instanceType ?? stored.FieldType;
+            // a narrow store of a signed field writes the same bits
+            var width = Expected(declared);
+            if (width.Size != shape.Size || width.Kind == 'f' != (shape.Kind == 'f') || !TrivialConstructorRecovery.SameType(valueType, stored.FieldType)
+                || !TrivialConstructorRecovery.SameType(getter.ReturnType, getter.AppContext.SystemTypes.SystemVoidType)) return null;
+            return stored;
+        }
+        if ((word & 31) != 0) return null;   // Rt = 0
+        shape = (word & 0xFFC00000u) switch
         {
             0x39400000u => (1, 'u'), 0x39C00000u or 0x39800000u => (1, 's'),
             0x79400000u => (2, 'u'), 0x79C00000u or 0x79800000u => (2, 's'),
@@ -230,13 +294,25 @@ public static class ForeignFieldReadRecovery
             _ => (0, '?')
         };
         if (shape.Size == 0) return null;
+        var field = ProveField(owner, layoutOwner, shape, word, out evidence, out var loadedType);
+        if (field == null) return null;
+        var expected = Expected(loadedType ?? field.FieldType);
+        // ldrsw / signed narrow loads of a signed field are the same value; 32-bit ldr of Int32/UInt32 either way
+        var same = expected == shape || expected.Kind == 's' && shape.Kind == 's' && expected.Size == shape.Size;
+        if (!same || !TrivialConstructorRecovery.SameType(getter.ReturnType, field.FieldType)) return null;
+        return field;
+    }
+
+    // the one instance field at the access's offset (a generic owner: in this instantiation's layout), with this instantiation's type
+    private static FieldAnalysisContext? ProveField(TypeAnalysisContext owner, TypeAnalysisContext layoutOwner, (int Size, char Kind) shape, uint word,
+        out bool evidence, out TypeAnalysisContext? instanceType)
+    {
+        evidence = true; instanceType = null;
         var offset = (long)((word >> 10) & 0xFFF) * shape.Size;
         // a class's field offsets include the object header; a struct method's `this` is the unboxed value
         FieldAnalysisContext field;
-        TypeAnalysisContext? instanceType = null;
         if (!ReferenceEquals(layoutOwner, owner))
         {
-            // the instantiation's own layout; the field is reported as the definition's
             if (GenericInstanceFieldLayout.InheritedFields(layoutOwner) is not { } storage) { evidence = false; return null; }
             var hits = storage.Where(f => f.Offset == offset).ToArray();
             if (hits is not [var hit] || hit.Size != shape.Size) return null;
@@ -250,10 +326,14 @@ public static class ForeignFieldReadRecovery
             if (matches is not [var only]) return null;
             field = only;
         }
-        var declaredType = instanceType ?? field.FieldType;
-        if (declaredType is GenericParameterTypeAnalysisContext) return null;
+        if ((instanceType ?? field.FieldType) is GenericParameterTypeAnalysisContext) return null;
+        return field;
+    }
+
+    private static (int Size, char Kind) Expected(TypeAnalysisContext declaredType)
+    {
         var type = declaredType.IsEnumType ? declaredType.EnumUnderlyingType! : declaredType;
-        var expected = type.FullName switch
+        return type.FullName switch
         {
             "System.Boolean" or "System.Byte" => (1, 'u'), "System.SByte" => (1, 's'),
             "System.Char" or "System.UInt16" => (2, 'u'), "System.Int16" => (2, 's'),
@@ -262,9 +342,5 @@ public static class ForeignFieldReadRecovery
             "System.Single" => (4, 'f'), "System.Double" => (8, 'f'),
             _ => type.IsValueType ? (0, '?') : (8, 'i')
         };
-        // ldrsw / signed narrow loads of a signed field are the same value; 32-bit ldr of Int32/UInt32 either way
-        var same = expected == shape || expected.Item2 == 's' && shape.Kind == 's' && expected.Item1 == shape.Size;
-        if (!same || !TrivialConstructorRecovery.SameType(getter.ReturnType, field.FieldType)) return null;
-        return field;
     }
 }
