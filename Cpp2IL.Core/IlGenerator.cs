@@ -1009,12 +1009,8 @@ public static class IlGenerator
                     }
                     else if ((instruction.Operands.Count - 1) >= thisParamIndex)
                     {
+                        // (a T receiver of a class-constraint method is boxed there: box !T)
                         LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
-                        // (gap-dispatch r3) a receiver typed by a generic parameter T calling a method of T's class constraint: box !T
-                        // (for a reference T a no-op the verifier needs; the call stays virtual)
-                        if (DestinationType(instruction.Operands[thisParamIndex]) is GenericParameterTypeAnalysisContext genericReceiver
-                            && targetMethod.DeclaringType is { IsValueType: false } and not GenericParameterTypeAnalysisContext)
-                            instructions.Add(CilOpCodes.Box, genericReceiver.ToTypeSignature().ToTypeDefOrRef());
                     }
                     else
                     {
@@ -1671,7 +1667,17 @@ public static class IlGenerator
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
         TypeAnalysisContext? expectedType = null)
-        =>LoadOperandCore(operand,method,locals,writeLine,expectedType,true);
+    {
+        LoadOperandCore(operand,method,locals,writeLine,expectedType,true);
+        // (gap-dispatch r3) a value of a generic parameter T where a reference type is wanted (an object argument, a class
+        // receiver, the isinst operand): box !T - a no-op for a reference T, a box for a struct T, and what the JIT requires
+        // (isinst / object arguments on an unboxed T crashed it compiling PlayerPrefsProvider<T>.Save)
+        if (expectedType is { IsValueType: false } and not (GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext
+                or ByRefTypeAnalysisContext)
+            && !IsZeroConstant(operand)
+            && DestinationType(operand) is GenericParameterTypeAnalysisContext genericValue)
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Box, genericValue.ToTypeSignature().ToTypeDefOrRef());
+    }
 
     private static void LoadOperandCore(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
