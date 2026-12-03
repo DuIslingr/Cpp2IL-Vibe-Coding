@@ -57,6 +57,10 @@ public static class NestedFieldAccess
                 .Select(f=>(f,(long)f.Offset,StorageSize(f.FieldType,addressOnly))));
         }
         var matches=fields.Where(f=>f.Size>0 && offset>=f.Offset && offset+width<=f.Offset+f.Size).ToArray();
+        // (gap-classmeta) an explicit layout overlays fields on the same bytes (Color32: int rgba at 0 under bytes r,g,b,a):
+        // the one field occupying exactly the accessed range is those bytes (`ldr b0, [c, #3]` is c.a, not part of c.rgba)
+        if(matches.Length>1 && (owner.Attributes&TypeAttributes.LayoutMask)==TypeAttributes.ExplicitLayout
+            && matches.Where(f=>f.Offset==offset && f.Size==width).ToArray() is [var exact]) matches=[exact];
         if(matches.Length!=1 || matches[0].Offset>int.MaxValue) return null;
         var field=matches[0].Field;var delta=offset-matches[0].Offset;
         // Each link identifies its own storage start, not the requested leaf
