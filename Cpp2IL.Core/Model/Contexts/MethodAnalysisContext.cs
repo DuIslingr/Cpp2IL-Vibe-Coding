@@ -448,6 +448,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Resolve call targets, strings and getters, then run the combined type-propagation and
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
+        // (gap-eh round 6) accesses through a pre-index written-back interior pointer ([p - 8], p = b + 0x18) onto b
+        InteriorPointerFold.Run(this); _prof?.Mark();
         MetadataResolver.ResolveAll(this); TraceAnalysis("metadata-resolved"); _prof?.Mark();
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
@@ -470,6 +472,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         AllocatedObjectArrayHelperRecovery.Run(this); _prof?.Mark();
         ForwardNullCheckRecovery.Run(this); _prof?.Mark();
         if(RuntimeHelperArgumentPaddingRecovery.Run(this)>0)DeadCodeEliminator.Run(this); _prof?.Mark();
+        // (gap-dispatch) the checks removed above (a null check's throw call falling through into the next lookup's code) took
+        // their edges' phi inputs with them: a register holding one GOT pointer on every remaining path (the interface class
+        // cell, reused by duplicated lookups) is now an exact pointer phi ResolveAll could not prove - resolve those loads again
+        MetadataResolver.ResolveMetadataUsages(this); _prof?.Mark();
         // Preserve early dispatch binding before stale raw return registers
         // can acquire a managed type from a later use of the same native bank.
         var interfaceDispatchState=InterfaceDispatchRecovery.RunWithState(this); _prof?.Mark();
@@ -487,6 +493,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         TraceAnalysis("typed"); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
+        // (gap-classmeta) ... also the lanes of direct calls the lifter shaped by signature (no raw remap recorded them)
+        DirectCallFloatLanes.Record(this);
         if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
         PackedStructLaneRecovery.Run(this); _prof?.Mark();
@@ -548,6 +556,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // A proven vector zero may become an immediate only after these copy
         // folds. Recheck the same native byte-coverage/metadata-layout proof.
         TypedStructZeroRecovery.Run(this); _prof?.Mark();
+        // (gap-eh round 6) copy propagation can move a still-raw access onto a better typed base ([v101 (UIWindow) + 0x70] -> [v64
+        // (RotomSelectWindow) + 0x70]): resolve it there (before this ran only when some later pass happened to re-type)
+        if (MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         if (SsaFieldAddressRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
@@ -576,6 +587,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Phi removal leaves a copy per merged version, most of which can share one local
         CopyCoalescer.Run(this); _prof?.Mark();
         TraceAnalysis("copies-coalesced"); _prof?.Mark();
+        // (BDSP fork, fix pass) a load/store narrower than the integer field it starts at - before the simplifier folds the load
+        // into its user (get_camp_friendship: Return this._bitsC) and the width is gone; again late for fields resolved after this
+        NarrowFieldLoadRecovery.Run(this); _prof?.Mark();
 
         // Now out of SSA: clean up the per-edge copies that phi removal introduced (a local can have
         // several definitions merging at a join here, so this pass propagates conservatively), then
@@ -663,7 +677,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
-        if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
+        if (InductionArrayAccessRecovery.Run(this) > 0)
+        {
+            CovariantArrayStoreRecovery.Run(this);
+            // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
+            ArrayRecovery.RecoverSplitAccesses(this);
+        }
+        _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("covariant-stores");
@@ -714,6 +734,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SelectedFieldOffsetRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
         PointerAccessRecovery.Run(this); _prof?.Mark();
+        // (BDSP fork, fix pass) narrow field accesses resolved since the first run
+        NarrowFieldLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) zero-extending loads of signed small storage keep the unsigned value
         UnsignedSmallLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
@@ -745,6 +767,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StructReturnSlotSplit.Run(this); _prof?.Mark();
         ObjectFieldAddressRecovery.Run(this);
         ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
+        // (BDSP fork) arr[k] = s written in pieces (raw first bytes, s.f, the barriered reference field): one element store
+        ArrayElementPiecewiseCopyRecovery.Run(this); _prof?.Mark();
         HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();

@@ -52,8 +52,12 @@ public static class InlineClassTestRecovery
             var thisSource=!method.IsStatic && source.IsThis && !cfg.Instructions.Any(i=>ReferenceEquals(i.Destination,source));
             // (BDSP fork) or proven non-null where the test runs (a dominating guard): native dropped its null check, isinst
             // of a non-null object is the same test
+            // (gap-eh round 5) or x null makes no difference: its failure is the select's null arm (R = 0) and what follows
+            // dereferences R first - isinst's null there faults as the native kernel's [x] does (extras must be pure then)
+            var nullFaultsFirst=false;
             if(!thisSource && !InlineClassCastRecovery.HasNullBypass(match,defs)
-                && !DominatingReferenceGuardProof.NonNullAt(method,source,depth)){Trace(method,depth,"no null bypass");continue;}
+                && !DominatingReferenceGuardProof.NonNullAt(method,source,depth)
+                && !(nullFaultsFirst=NullArmFaultsFirst(match,source))){Trace(method,depth,$"no null bypass: failure b{match.Failure.ID} [{string.Join("; ",match.Failure.Instructions.Take(3))}] success b{match.Success.ID} [{string.Join("; ",match.Success.Instructions.Take(3))}] -> b{string.Join(",",match.Success.Successors.Select(b=>b.ID))} [{string.Join("; ",match.Success.Successors.FirstOrDefault()?.Instructions.Take(2) ?? [])}]");continue;}
             var insertion=CheckInsertionBlock(method,match,source);
             if(insertion==null){Trace(method,depth,"insertion");continue;}
             var kernel=new HashSet<Block>{depth,match.Ancestor};
@@ -61,6 +65,7 @@ public static class InlineClassTestRecovery
             // kernel is the backward slice of the two conditional jumps; the rest stays in place, independent of it
             var slice=Slice(depth,match.Ancestor,out var extras);
             if(slice==null){Trace(method,depth,"extras depend on the kernel");continue;}
+            if(nullFaultsFirst && extras.Any(i=>!UncheckedDepthClassTestRecovery.Pure(i))){Trace(method,depth,"effects before the null fault");continue;}
             var instructions=slice.Concat(match.Ancestor.Instructions).ToArray();
             if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernelOf(instructions,shared:true)
                 || match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi)
@@ -133,6 +138,22 @@ public static class InlineClassTestRecovery
             DeadCodeEliminator.Run(cfg);
         }
         return count;
+    }
+
+    // the failure is `R = 0` straight to a join the success arm (`R = x`) also goes to, and the join dereferences R first
+    private static bool NullArmFaultsFirst(InlineClassCastRecovery.Match match,LocalVariable source)
+    {
+        static (LocalVariable R,IOperand V,Block To)? Arm(Block arm)
+        {
+            if(arm.Successors.Count!=1)return null;
+            var real=arm.Instructions.Where(i=>i.OpCode!=OpCode.Nop).ToList();
+            if(real.Count==2 && real[1].OpCode==OpCode.Jump)real.RemoveAt(1);
+            return real is [{OpCode:OpCode.Move,Operands:[LocalVariable r,var v]}] ? (r,v,arm.Successors[0]) : null;
+        }
+        return Arm(match.Failure) is {V:Immediate{Value:0}} zero && Arm(match.Success) is {} value
+            && ReferenceEquals(zero.R,value.R) && ReferenceEquals(value.V,source) && ReferenceEquals(zero.To,value.To)
+            && match.Failure.Predecessors.All(p=>ReferenceEquals(p,match.Depth)||ReferenceEquals(p,match.Ancestor))
+            && UncheckedDepthClassTestRecovery.DereferencesFirst(zero.To,zero.R);
     }
 
     // A check result must be defined on EVERY incoming success path. A direct

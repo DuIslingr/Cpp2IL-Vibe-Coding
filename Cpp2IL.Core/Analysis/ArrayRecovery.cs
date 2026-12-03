@@ -30,18 +30,25 @@ public static class ArrayRecovery
         var definitions=SingleDefinitions(cfg);
         var pointerSize=method.AppContext.Binary.PointerSizeBytes;
         var changed=false;
-        foreach(var instruction in cfg.Instructions)
+        var nextIndex=cfg.Instructions.Select(i=>i.Index).DefaultIfEmpty(0).Max()+1;
+        // (BDSP fork) `return arr[i]` read straight into x0: the width is the returned value's (a primitive or a reference)
+        var returnWidth=method.IsVoid ? 0 : (int)ElementSize(method.ReturnType,pointerSize);
+        var deadLaneRoots=new List<MemoryOperand>();
+        foreach(var block in cfg.Blocks)
+        foreach(var instruction in block.Instructions.ToArray())
         {
-            if(instruction.OpCode!=OpCode.Move) continue;
+            var returned=instruction.OpCode==OpCode.Return;
+            if(instruction.OpCode!=OpCode.Move && !returned) continue;
             for(var slot=0;slot<2 && slot<instruction.Operands.Count;slot++)
             {
-                var width=slot==0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
+                var width=returned ? (slot==0 ? returnWidth : 0) : slot==0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
                 if(width<=0 || instruction.Operands[slot] is not MemoryOperand memory) continue;
                 var terms=new Dictionary<LocalVariable,long>();long offset=memory.Addend;
+                var lanes=new List<Instruction>();
                 try
                 {
-                    if(!AccumulateAddress(memory.Base,1,terms,ref offset,definitions,0)
-                        || !AccumulateAddress(memory.Index,Math.Max(memory.Scale,1),terms,ref offset,definitions,0)) continue;
+                    if(!AccumulateAddress(memory.Base,1,terms,ref offset,definitions,0,lanes,method)
+                        || !AccumulateAddress(memory.Index,Math.Max(memory.Scale,1),terms,ref offset,definitions,0,lanes,method)) continue;
                     var arrays=terms.Where(t=>t.Value!=0 && t.Key.Type is SzArrayTypeAnalysisContext).ToArray();
                     if(arrays.Length!=1 || arrays[0].Value!=1) continue;
                     var array=arrays[0].Key;
@@ -58,16 +65,63 @@ public static class ArrayRecovery
                     if(indices.Length==0 && delta>=0 && delta%stride==0) index=new Immediate(delta/stride);
                     else if(indices.Length==1 && indices[0].Value==stride && delta==0) index=indices[0].Key;
                     else continue;
+                    // (BDSP fork) an index the address computed in the upper 32-bit lane (i + c): materialised before the access
+                    var laned=false;
+                    foreach(var lane in lanes.Where(l=>ReferenceEquals(l.Destination,index)))
+                    {
+                        lane.Index=nextIndex++;
+                        block.Instructions.Insert(block.Instructions.IndexOf(instruction),lane);
+                        laned=true;
+                    }
                     instruction.SetOperand(slot,new ArrayAccess(array,index));changed=true;
+                    if(laned) deadLaneRoots.Add(memory);
                 }
                 catch(OverflowException) { /* Unprovable affine address: preserve diagnostics. */ }
             }
         }
+        if(deadLaneRoots.Count>0) RemoveDeadAddressChains(cfg,deadLaneRoots);
         return changed;
     }
 
+    // (BDSP fork) the lane arithmetic an access no longer reads (lsl/add/asr of the upper-lane index, the pointer add): pure integer
+    // steps with no other use, removed so their untyped locals do not reach the IL. Only the chains of the rewritten addresses.
+    private static void RemoveDeadAddressChains(ISILControlFlowGraph cfg,List<MemoryOperand> roots)
+    {
+        var all=cfg.Instructions.ToList();
+        var definitions=SingleDefinitions(cfg);
+        // every mention of a local, deep (fields, element accesses, addresses); an operand kind not known here counts by name
+        static bool Mentions(IOperand? operand,LocalVariable local) => operand switch
+        {
+            null => false,
+            LocalVariable candidate => ReferenceEquals(candidate,local),
+            MemoryOperand memory => Mentions(memory.Base,local) || Mentions(memory.Index,local),
+            FieldReference field => ReferenceEquals(field.Local,local) || Mentions(field.Parent,local),
+            AddressOf address => Mentions(address.Target,local),
+            ArrayAccess access => ReferenceEquals(access.Array,local) || Mentions(access.Index,local),
+            ArrayLength length => ReferenceEquals(length.Array,local),
+            Immediate or TypeAnalysisContext or MethodAnalysisContext => false,
+            _ => operand.ToString()?.Contains(local.Name)!=false,
+        };
+        bool Used(LocalVariable local,Instruction definition) => all.Any(i => !ReferenceEquals(i,definition) && i.OpCode!=OpCode.Nop
+            && i.Operands.Where((o,k)=>!(k==0 && i.Destination!=null && ReferenceEquals(o,i.Destination))).Any(o=>Mentions(o,local)));
+        var work=new Stack<LocalVariable>(roots.SelectMany(r=>new[]{r.Base,r.Index}).OfType<LocalVariable>());
+        while(work.Count>0)
+        {
+            var local=work.Pop();
+            if(!definitions.TryGetValue(local,out var definition) || definition==null || definition.OpCode==OpCode.Nop) continue;
+            if(definition.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                    or OpCode.Multiply or OpCode.And or OpCode.NumericConvert or OpCode.Move)
+                || definition.Operands.Skip(1).Any(o=>o is not (LocalVariable or Immediate or TypeAnalysisContext))
+                || Used(local,definition)) continue;
+            var operands=definition.Operands.Skip(1).OfType<LocalVariable>().ToList();
+            definition.OpCode=OpCode.Nop;
+            definition.SetOperands();
+            foreach(var operand in operands) work.Push(operand);
+        }
+    }
+
     private static bool AccumulateAddress(IOperand? operand,long factor,Dictionary<LocalVariable,long> terms,ref long offset,
-        Dictionary<LocalVariable,Instruction?> definitions,int depth)
+        Dictionary<LocalVariable,Instruction?> definitions,int depth,List<Instruction>? lanes=null,MethodAnalysisContext? method=null)
     {
         if(depth>12) return false;
         if(operand==null) return true;
@@ -88,20 +142,41 @@ public static class ArrayRecovery
                 return true;
             }
             if(definition is {OpCode:OpCode.Move,Operands:[_,LocalVariable copied]})
-                return AccumulateAddress(copied,factor,terms,ref offset,definitions,depth+1);
+                return AccumulateAddress(copied,factor,terms,ref offset,definitions,depth+1,lanes,method);
             if(definition is {OpCode:OpCode.Add,Operands:[_,var left,var right]})
-                return AccumulateAddress(left,factor,terms,ref offset,definitions,depth+1)
-                    && AccumulateAddress(right,factor,terms,ref offset,definitions,depth+1);
+                return AccumulateAddress(left,factor,terms,ref offset,definitions,depth+1,lanes,method)
+                    && AccumulateAddress(right,factor,terms,ref offset,definitions,depth+1,lanes,method);
             if(definition is {OpCode:OpCode.ShiftLeft,Operands:[_,var shifted,Immediate {Value:>=0 and <32} shift]})
-                return AccumulateAddress(shifted,checked(factor*(1L<<(int)shift.Value)),terms,ref offset,definitions,depth+1);
+                return AccumulateAddress(shifted,checked(factor*(1L<<(int)shift.Value)),terms,ref offset,definitions,depth+1,lanes,method);
             if(definition is {OpCode:OpCode.Multiply,Operands:[_,var multiplied,Immediate multiplier]})
-                return AccumulateAddress(multiplied,checked(factor*multiplier.Value),terms,ref offset,definitions,depth+1);
+                return AccumulateAddress(multiplied,checked(factor*multiplier.Value),terms,ref offset,definitions,depth+1,lanes,method);
             // (BDSP) (int)((long)i * 28) / (long)i: an integer widen/narrow between Int32 and Int64 of a scaled index - the bounds
             // check before the access keeps it far from the 32-bit wrap, so it is the same number
             if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int32" or "System.Int64"},
                     TypeAnalysisContext {FullName:"System.Int32" or "System.Int64"},LocalVariable converted]}
                 && definitions.TryGetValue(converted,out var convertedDefinition) && convertedDefinition is {OpCode:OpCode.Multiply or OpCode.ShiftLeft})
-                return AccumulateAddress(converted,factor,terms,ref offset,definitions,depth+1);
+                return AccumulateAddress(converted,factor,terms,ref offset,definitions,depth+1,lanes,method);
+            // (BDSP fork) a 64-bit reinterpretation (Int64 <-> UInt64, or the same type) is the same bits: address arithmetic
+            // goes through it (and x10, x1, #0xff; lsl x10, x10, #3 typed UInt64 around the shift)
+            if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},
+                    TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},LocalVariable reinterpreted]})
+                return AccumulateAddress(reinterpreted,factor,terms,ref offset,definitions,depth+1,lanes,method);
+            // (BDSP fork) `add x8, x9, x10, asr #k` over x10 = (i + c) << 32: the 32-bit value i + c (wrapping), sign-extended and
+            // scaled by 2^(32-k) - lsl x10, x21, #32 for arr[i]; mov x9, #-0x100000000; add x8, x9, x8, lsl #32 for arr[len - 1]
+            if(definition is {OpCode:OpCode.ShiftRight,Operands:[_,LocalVariable laned,Immediate {Value:>=0 and <=32} laneShift]}
+                && UpperLane(laned,definitions,0) is var (laneValue,laneConstant) && laneValue!=null)
+            {
+                var scale=checked(factor*(1L<<(32-(int)laneShift.Value)));
+                if(laneConstant==0 && laneValue is LocalVariable laneLocal){terms[laneLocal]=checked(terms.GetValueOrDefault(laneLocal)+scale);return true;}
+                if(lanes!=null && method!=null)
+                {
+                    var name="lane_index_"+lanes.Count;
+                    var sum=new LocalVariable(name,new Register(null,name),method.AppContext.SystemTypes.SystemInt32Type);
+                    lanes.Add(new Instruction(-1,OpCode.Add,sum,laneValue,new Immediate(laneConstant)));
+                    terms[sum]=checked(terms.GetValueOrDefault(sum)+scale);
+                    return true;
+                }
+            }
             if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64"},
                     TypeAnalysisContext {FullName:"System.Int32"},LocalVariable {Type.FullName:"System.Int32"} widened]}
                 && factor!=1)
@@ -114,6 +189,48 @@ public static class ArrayRecovery
         // as though their pointer/numeric contents were an address expression.
         terms[local]=checked(terms.GetValueOrDefault(local)+factor);
         return true;
+    }
+
+    // (BDSP fork) x = (i + c) << 32 for a 32-bit integer i: (i, c); through same-width 64-bit reinterpretations
+    private static (IOperand? Value,long Constant) UpperLane(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
+    {
+        if(depth>6 || !definitions.TryGetValue(local,out var definition) || definition==null) return (null,0);
+        switch(definition)
+        {
+            case {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},
+                    TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},LocalVariable source]}:
+                return UpperLane(source,definitions,depth+1);
+            case {OpCode:OpCode.Move,Operands:[_,LocalVariable source]}:
+                return UpperLane(source,definitions,depth+1);
+            case {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable shifted,Immediate {Value:32}]}
+                when Low32(shifted,definitions,0) is { } value
+                // the lane's value is read again at the access: one definition (or a parameter), so it is still the same there
+                && (value is not LocalVariable valueLocal || !definitions.TryGetValue(valueLocal,out var valueDefinition) || valueDefinition!=null):
+                return (value,0);
+            case {OpCode:OpCode.Add,Operands:[_,Immediate {Value:var k},LocalVariable other]} when k%(1L<<32)==0:
+                return UpperLane(other,definitions,depth+1) is var (v,c) && v!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
+                    ? (v,(int)unchecked((int)(c+(k>>32)))) : (null,0);
+            case {OpCode:OpCode.Add,Operands:[_,LocalVariable other,Immediate {Value:var k}]} when k%(1L<<32)==0:
+                return UpperLane(other,definitions,depth+1) is var (v2,c2) && v2!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
+                    ? (v2,(int)unchecked((int)(c2+(k>>32)))) : (null,0);
+        }
+        return (null,0);
+    }
+
+    // the 32-bit (or narrower) integer whose low 32 bits a value carries: itself, or through widening/same-width integer conversions;
+    // the 64-bit max_length load of a (single-definition) array is its Length
+    private static IOperand? Low32(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
+    {
+        if(local.Type?.FullName is "System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte")
+            return local;
+        if(depth>4 || !definitions.TryGetValue(local,out var definition) || definition==null) return null;
+        if(definition is {OpCode:OpCode.Move,Operands:[_,MemoryOperand {Base:LocalVariable {Type:SzArrayTypeAnalysisContext} array,
+                Index:null,Addend:var lengthOffset}]} && lengthOffset==3L*8
+            && (!definitions.TryGetValue(array,out var arrayDefinition) || arrayDefinition!=null))
+            return new ArrayLength(array);
+        return definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"
+                or "System.Int32" or "System.UInt32"},TypeAnalysisContext,LocalVariable source]}
+            ? Low32(source,definitions,depth+1) : null;
     }
 
     private static bool Int32IndexOperand(IOperand operand) => operand is
@@ -459,6 +576,14 @@ public static class ArrayRecovery
                                 is [{Offset:0} soleField] && TypeSizes.IsScalarValueType(soleField.FieldType)
                             && soleField.FieldType.FullName is not ("System.Single" or "System.Double"))
                             fullValueType=soleField.FieldType;
+                        // (gap-typetail) likewise a wrapper element whose one field is a REFERENCE (MEMBER { POKE[] member }):
+                        // the 8 bytes read are that reference (ldr x12, [x10, #0x20]; ldr w13, [x12, #0x18] - its Length)
+                        if(fullValueType==null && soleFieldOfUntyped && slot==1 && width==pointerSize && value is LocalVariable {Type:null}
+                            && element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray()
+                                is [{Offset:0} soleReference] && !soleReference.FieldType.IsValueType
+                            && soleReference.FieldType is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                            && !soleReference.FieldType.HasAnyGenericParameters())
+                            fullValueType=soleReference.FieldType;
                         if(fullValueType==null)continue;
                         if(TrivialConstructorRecovery.SameType(fullValueType,element))
                         {
@@ -514,10 +639,14 @@ public static class ArrayRecovery
                     if (field == null) { ElementBase(); continue; }
                     // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
                     static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
+                    // (BDSP fork) a reference field read into a local / field of a base type (FieldPokemonEntity Pokemon into a
+                    // UnityEngine.Object local) is the same pointer
+                    static bool Holds(TypeAnalysisContext target, TypeAnalysisContext loaded) => Storage(target) == Storage(loaded)
+                        || !target.IsValueType && !loaded.IsValueType && Extensions.AccessibilityExtensions.IsAssignableTo(loaded, target);
                     if (slot == 1 && instruction.Operands[0] is FieldReference targetField
-                        && Storage(targetField.Field.FieldType) != Storage(field.Field.FieldType)) continue;
+                        && !Holds(targetField.Field.FieldType, field.Field.FieldType)) continue;
                     if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: { } known }
-                        && Storage(known) != Storage(field.Field.FieldType)) continue;
+                        && !Holds(known, field.Field.FieldType)) continue;
                     var prefix = new Instruction(nextIndex++, OpCode.Move, address, new AddressOf(new ArrayAccess(array, index)));
                     prefixes.Add(prefix);
                     method.Locals.Add(address);
