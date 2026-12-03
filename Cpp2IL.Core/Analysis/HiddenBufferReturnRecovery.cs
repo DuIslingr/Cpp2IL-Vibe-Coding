@@ -42,11 +42,15 @@ public static class HiddenBufferReturnRecovery
                 || definitions.Length > 0 && definitions.All(d => d.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
                     or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
                     or OpCode.Not or OpCode.Negate)
-                // (gap-typetail r5) the out-of-SSA copies of X0 at a join: every definition copies a local of ANOTHER known type
-                // (FieldObjWork.Get: the call's _FIELDOBJ_SAVE on the copy path, a bool on the zero path) - no value of the
-                // return type ever reaches it
-                || definitions.Length > 0 && definitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } copiedType }] }
-                    && !TrivialConstructorRecovery.SameType(copiedType, returned) && copiedType.FullName != returned.FullName);
+                // (gap-memory r9) nothing defines it at all (the last call before the RET was the write barrier, removed as a key
+                // function: RELARIVE_POKE_OPTION.Factory returned an unassigned local) and it is no parameter
+                || definitions.Length == 0 && value.ParameterIndex < 0 && !value.IsThis && !method.ParameterLocals.Contains(value)
+                // (gap-memory r9 / gap-typetail r5) only copies of values of another known type: the out-of-SSA copies of X0 at a
+                // join (ShadowCastObject.Factory: a loop's last call's ShadowCastingMode; FieldObjWork.Get: the call's
+                // _FIELDOBJ_SAVE on one path, a bool on the other) - no value of the return type ever reaches it
+                || definitions.Length > 0 && value.ParameterIndex < 0 && !method.ParameterLocals.Contains(value)
+                   && definitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } source }] }
+                       && !TrivialConstructorRecovery.SameType(source, returned) && source.FullName != returned.FullName);
             if (!leftover) continue;
             // the leftover was typed by this return only: give it back its own type
             if (value.Type != null && TrivialConstructorRecovery.SameType(value.Type, returned) && definitions.Length > 0
@@ -61,23 +65,27 @@ public static class HiddenBufferReturnRecovery
             if (arithmetic && !graph.Instructions.Any(i => !definitions.Contains(i) && i.Operands.Any(o => ReferenceEquals(o, value)
                     || o is MemoryOperand { Base: var b } && ReferenceEquals(b, value))))
                 foreach (var definition in definitions) { definition.OpCode = OpCode.Nop; definition.SetOperands(); }
-            // (gap-typetail r5) the copies of X0 that only carried the stale value to this return: each copy of a local of another
-            // type whose written local is not read again on any path before it is redefined (the join's bool local was given
-            // the _FIELDOBJ_SAVE call result on one path - "stores V into a I4 local")
-            if (!arithmetic)
+            // (gap-memory r9 / gap-typetail r5) the copies that only carried the stale X0 to this return go (a value of another type
+            // in a local typed as the struct, or in the join's bool local, is invalid IL - "stores I4 into a V local", "stores V
+            // into a I4 local"): a copy into the leftover itself, then on back through the copies into its sources whose types
+            // differ from what they copy - each only when its written local is not read again on any path before it is
+            // redefined (a leftover nothing reads at all qualifies everywhere)
             {
-                var pending = new Queue<Instruction>(definitions);
+                var pending = new Queue<Instruction>(definitions.Where(d => d.OpCode == OpCode.Move));
                 var seen = new HashSet<Instruction>();
                 while (pending.TryDequeue(out var copy))
                 {
-                    if (!seen.Add(copy) || copy is not { OpCode: OpCode.Move, Operands: [LocalVariable copyTarget, LocalVariable { Type: { } copiedType } copied] }
-                        || copyTarget.Type is not { } writtenType || TrivialConstructorRecovery.SameType(writtenType, copiedType)
-                        && !ReferenceEquals(copyTarget, value) || graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(copy)) is not { } home
+                    if (!seen.Add(copy) || copy is not { OpCode: OpCode.Move, Operands: [LocalVariable copyTarget, var copiedOperand] }) continue;
+                    if (!ReferenceEquals(copyTarget, value)
+                        && (copiedOperand is not LocalVariable { Type: { } copiedType } || copyTarget.Type is not { } writtenType
+                            || TrivialConstructorRecovery.SameType(writtenType, copiedType))) continue;
+                    if (graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(copy)) is not { } home
                         || !DeadAfter(home, home.Instructions.IndexOf(copy), copyTarget)) continue;
                     copy.OpCode = OpCode.Nop; copy.SetOperands();
-                    // the copied local's own copy into it may now be dead in turn
-                    foreach (var source in graph.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable w, LocalVariable] } && ReferenceEquals(w, copied)))
-                        pending.Enqueue(source);
+                    // the copied local's own copies into it may now be dead in turn
+                    if (copiedOperand is LocalVariable copied)
+                        foreach (var source in graph.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable w, LocalVariable] } && ReferenceEquals(w, copied)))
+                            pending.Enqueue(source);
                 }
             }
             buffer.IsReturn = true;
