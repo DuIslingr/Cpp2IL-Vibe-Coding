@@ -257,8 +257,24 @@ public static class ArgumentAggregateAssembly
                 Uses(instruction);
                 if (instruction.IsCall)
                 {
+                    // (gap-calls r11) memcpy/memmove into the frame from a heap address in X1 (a register no frame address or
+                    // parameter holder, in the call's block): afterwards the destination holds that heap region's bytes - a copy of
+                    // a struct field of an object (SetPfxParam(closure.pfxParam) through memmove(sp+0xb8, &closure.pfxParam, 0xb0))
+                    (int Destination, string Base, int Generation, int Count)? heapCopy = null;
+                    if (inCallBlock && ReferenceEquals(current, block) && instruction.Operands[0] is Immediate copyTarget && copies.Contains(copyTarget.UnsignedValue)
+                        && StackAddress(new Register(null, "X0")) is { } copyDestination && StackAddress(new Register(null, "X1")) == null
+                        && !holders.ContainsKey("X1") && registers.TryGetValue("X2", out var countBytes) && countBytes.Take(8).All(b => b.Region == -1)
+                        && countBytes.Take(8).Select((b, j) => (long)b.Offset << (8 * j)).Sum() is var copyCount and > 0 and <= 4096)
+                        heapCopy = (copyDestination, "X1", generation.TryGetValue("X1", out var copyGeneration) ? copyGeneration : generation["X1"] = 0, (int)copyCount);
                     if (!Call(method, resolver, instruction, copies, regions, memory, registers, addresses, StackAddress, Read, Write, NewRegion)) memory.Clear();
                     epoch = ++epochs;
+                    if (heapCopy is { } hc)
+                    {
+                        // the copy writes only the frame: the heap is as it was, so the region is of the epoch after the call
+                        var copied = regions.Count;
+                        regions.Add(new Region(new Register(null, hc.Base), int.MinValue / 2, type, 1 << 21, Epoch: epoch, Heap: true, Generation: hc.Generation, FirstLoad: index));
+                        Write(hc.Destination, Enumerable.Range(0, hc.Count).Select(k => new Byte(copied, k)).ToArray());
+                    }
                     foreach (var volatileName in registers.Keys.Concat(addresses.Keys).Concat(holders.Keys).Concat(generation.Keys).Where(Volatile).Distinct().ToList()) Clobber(volatileName);
                     if (instruction.Destination is Register { Name: var result } && !result.StartsWith("stack_", StringComparison.Ordinal)) Clobber(result);
                     continue;
@@ -569,7 +585,11 @@ public static class ArgumentAggregateAssembly
         Func<IOperand, int?> stackAddress, Func<int, int, Byte[]> read, Action<int, IReadOnlyList<Byte>> write,
         Action<Register, int, TypeAnalysisContext, int> newRegion)
     {
-        if (call.Operands[0] is not Immediate target) return !call.Operands.Any(o => stackAddress(o) != null);
+        // (gap-calls r11) a call an earlier attempt resolved (virtual, interface, shared generic): its managed parameters
+        MethodAnalysisContext? hinted = call.NativeAddress != 0 && method.ByValueCallHints is { } hints && hints.TryGetValue(call.NativeAddress, out var hint)
+            ? hint : null;
+        if (call.Operands[0] is not Immediate && hinted == null) return !call.Operands.Any(o => stackAddress(o) != null);
+        var target = call.Operands[0] is Immediate immediateTarget ? immediateTarget : new Immediate(0);
         // (gap-calls r11) runtime helpers that write no caller memory through their arguments: the GC write barrier (field
         // address, value), class / method metadata initialisation and allocation (a class pointer) - stale argument registers
         // that still hold frame addresses are not handed over (UgFieldManager.StartSession's MatchingParam copy across
@@ -592,9 +612,10 @@ public static class ArgumentAggregateAssembly
             }
             return false;
         }
-        if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var targets) || targets.Count == 0)
+        List<MethodAnalysisContext>? targets = null;
+        if (hinted == null && (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out targets) || targets.Count == 0))
             return !call.Operands.Skip(1).Any(o => stackAddress(o) != null);
-        var callee = NewArmV8InstructionSet.RepresentativeCallee(targets);
+        var callee = hinted ?? NewArmV8InstructionSet.RepresentativeCallee(targets!);
         var managed = resolver.ResolveForManaged(callee);
         var thisOffset = callee.IsStatic ? 0 : 1;
         var explained = new HashSet<string>();
