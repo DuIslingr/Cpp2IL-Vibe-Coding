@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Utils;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -27,6 +28,33 @@ public static class StructReturnSlotSplit
             && i.Operands[k] is AddressOf { Target: LocalVariable target } && ReferenceEquals(target, local);
         static int DestinationIndex(Instruction i) => i.Destination == null && CtorReceiver(i) is var k and >= 0 ? k
             : i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+        // (gap-typetail r5b) the slot's address handed to an `out` parameter: the callee writes the whole slot before anything reads
+        // it (InterviewWork.Check: [sp] is TryGetValue's `out int`, later get_tvData's hidden return buffer) - a definition too
+        static int OutArgument(Instruction i, LocalVariable local)
+        {
+            if (!i.IsCall || i.Operands.Count == 0 || i.Operands[0] is not MethodAnalysisContext target) return -1;
+            var first = (i.OpCode == OpCode.Call ? 2 : 1) + (target.IsStatic ? 0 : 1);
+            for (var k = first; k < i.Operands.Count; k++)
+                if (i.Operands[k] is AddressOf { Target: LocalVariable passed } && ReferenceEquals(passed, local)
+                    && k - first < target.Parameters.Count && target.Parameters[k - first] is { ParameterType: ByRefTypeAnalysisContext } parameter
+                    && (parameter.Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out)) == System.Reflection.ParameterAttributes.Out
+                    && i.Operands.Where((o, j) => j != k).All(o => !Contains(o, local)))
+                    return k;
+            return -1;
+        }
+        // the operand through which an instruction writes the whole slot by address (a value constructor's receiver, an out argument)
+        static int WholeIndex(Instruction i, LocalVariable local) => ConstructsWhole(i, local) ? CtorReceiver(i) : OutArgument(i, local);
+        // the type a definition writes into `local`: an out argument writes its parameter's element type (unknown when generic)
+        TypeAnalysisContext? DefType(Instruction i, LocalVariable local)
+        {
+            if (OutArgument(i, local) is var k and >= 0)
+            {
+                var target = (MethodAnalysisContext)i.Operands[0];
+                var element = ((ByRefTypeAnalysisContext)target.Parameters[k - (i.OpCode == OpCode.Call ? 2 : 1) - (target.IsStatic ? 0 : 1)].ParameterType).ElementType;
+                return element is GenericParameterTypeAnalysisContext || element.HasAnyGenericParameters() ? null : element;
+            }
+            return CallReturn(i);
+        }
         // the type of the value a definition writes, where it is plain: a call's return, a copy of a typed local or field
         static TypeAnalysisContext? CallReturn(Instruction i) => i switch
         {
@@ -58,12 +86,16 @@ public static class StructReturnSlotSplit
         static bool BoxSource(Instruction i, int k, LocalVariable local) => i.OpCode == OpCode.Box && k == i.Operands.Count - 1
             && i.Operands[k] is AddressOf { Target: LocalVariable boxed } && ReferenceEquals(boxed, local);
         // locals written with a struct of one type and something of another (the frame slot reused across lifetimes)
-        var candidates = all.Select(i => (i, Defined: i.Destination as LocalVariable
+        var written = all.Select(i => (i, Defined: i.Destination as LocalVariable
                 ?? (CtorReceiver(i) is var k and >= 0 && k < i.Operands.Count && i.Operands[k] is AddressOf { Target: LocalVariable built } ? built : null)))
-            .Where(p => p.Defined != null)
+            .Where(p => p.Defined != null).ToList();
+        foreach (var i in all.Where(i => i.IsCall))
+            foreach (var o in i.Operands)
+                if (o is AddressOf { Target: LocalVariable passed } && OutArgument(i, passed) >= 0) written.Add((i, passed));
+        var candidates = written
             .GroupBy(p => p.Defined!, p => p.i)
-            .Where(g => g.Select(CallReturn).Where(t => t != null).Select(t => t!.FullName).Distinct().Count() > 1
-                        && g.Any(i => CallReturn(i) is { } t && Struct(t)))
+            .Where(g => g.Select(i => DefType(i, g.Key)).Where(t => t != null).Select(t => t!.FullName).Distinct().Count() > 1
+                        && g.Any(i => DefType(i, g.Key) is { } t && Struct(t)))
             .Select(g => g.Key).ToList();
         var split = 0;
         var retyped = new HashSet<LocalVariable>();
@@ -77,12 +109,12 @@ public static class StructReturnSlotSplit
             // and starts its own web; any other address (MoveNext(ref e), a field's address, a pointer kept) could reach any web, so
             // it still stops the split
             if (all.Any(i => i.Operands.Select((o, k) => (o, k)).Any(p => p.o is AddressOf a && Contains(a, local)
-                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i)) && !ByValueCopyArgument(i, p.k, local)
+                    && WholeIndex(i, local) != p.k && !ByValueCopyArgument(i, p.k, local)
                     && !ReceiverAddress(i, p.k, local) && !BoxSource(i, p.k, local)))) { if (trace) T(local, "address: " + all.First(i => i.Operands.Select((o, k) => (o, k)).Any(p => p.o is AddressOf a && Contains(a, local)
-                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i)) && !ByValueCopyArgument(i, p.k, local) && !ReceiverAddress(i, p.k, local) && !BoxSource(i, p.k, local)))); continue; }
+                    && WholeIndex(i, local) != p.k && !ByValueCopyArgument(i, p.k, local) && !ReceiverAddress(i, p.k, local) && !BoxSource(i, p.k, local)))); continue; }
             var receiverUses = all.Where(i => i.Operands.Select((o, k) => k).Any(k => ReceiverAddress(i, k, local))).ToHashSet();
             var byValueUses = all.Where(i => i.Operands.Select((o, k) => k).Any(k => ByValueCopyArgument(i, k, local))).ToHashSet();
-            var defs = all.Where(i => (i.Destination is LocalVariable d && ReferenceEquals(d, local)) || ConstructsWhole(i, local)).ToList();
+            var defs = all.Where(i => (i.Destination is LocalVariable d && ReferenceEquals(d, local)) || WholeIndex(i, local) >= 0).ToList();
             var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
             // reaching definitions of this one local
             var blocks = graph.Blocks;
@@ -112,7 +144,8 @@ public static class StructReturnSlotSplit
                 foreach (var i in block.Instructions)
                 {
                     var destination = i.IsAssignment ? DestinationIndex(i) : ConstructsWhole(i, local) ? CtorReceiver(i) : -1;
-                    if (i.Operands.Where((o, k) => k != destination || o is not LocalVariable and not AddressOf).Any(o => Contains(o, local)))
+                    var whole = WholeIndex(i, local);
+                    if (i.Operands.Where((o, k) => k != whole && (k != destination || o is not LocalVariable and not AddressOf)).Any(o => Contains(o, local)))
                     {
                         if (current.Count == 0) { ok = false; break; }
                         uses.Add((i, new HashSet<int>(current)));
@@ -127,30 +160,34 @@ public static class StructReturnSlotSplit
             var webs = defs.Select((d, k) => (d, k)).GroupBy(p => Find(p.k)).ToList();
             if (webs.Count < 2) { T(local, "one web"); continue; }
             // one struct type per web
-            if (webs.Any(w => w.Select(p => CallReturn(p.d)?.FullName).Where(t => t != null).Distinct().Count() > 1)) { T(local, "web with two types"); continue; }
+            if (webs.Any(w => w.Select(p => DefType(p.d, local)?.FullName).Where(t => t != null).Distinct().Count() > 1)) { T(local, "web with two types"); continue; }
             // a receiver use belongs to a web of exactly its method's struct type
             if (uses.Where(u => receiverUses.Contains(u.Instruction)).Any(u =>
-                    webs.First(w => w.Any(p => Find(p.k) == Find(u.Reaching.First()))).Select(p => CallReturn(p.d)?.FullName).FirstOrDefault(t => t != null)
+                    webs.First(w => w.Any(p => Find(p.k) == Find(u.Reaching.First()))).Select(p => DefType(p.d, local)?.FullName).FirstOrDefault(t => t != null)
                         is not { } webType || ((MethodAnalysisContext)u.Instruction.Operands[0]).DeclaringType!.FullName != webType)) { T(local, "receiver of another type"); continue; }
             var replacement = new Dictionary<int, LocalVariable>();
             var n = 0;
             foreach (var web in webs)
             {
-                var type = web.Select(p => CallReturn(p.d)).FirstOrDefault(t => t != null) ?? local.Type;
+                var type = web.Select(p => DefType(p.d, local)).FirstOrDefault(t => t != null) ?? local.Type;
                 var target = n++ == 0 ? local : new LocalVariable(local.Name + "_w" + n, local.Register, type);
                 if (ReferenceEquals(target, local)) local.Type = type;
                 foreach (var (_, k) in web) replacement[Find(k)] = target;
             }
             foreach (var def in defs)
                 if (replacement[Find(defId[def])] is var target && !ReferenceEquals(target, local))
-                    def.SetOperand(DestinationIndex(def), ConstructsWhole(def, local) ? new AddressOf(target) : target);
+                {
+                    if (WholeIndex(def, local) is var wholeAt and >= 0) def.SetOperand(wholeAt, new AddressOf(target));
+                    else def.SetOperand(DestinationIndex(def), target);
+                }
             foreach (var (use, reaching) in uses)
             {
                 var target = replacement[Find(reaching.First())];
                 if (ReferenceEquals(target, local)) continue;
                 var destination = use.IsAssignment ? DestinationIndex(use) : ConstructsWhole(use, local) ? CtorReceiver(use) : -1;
+                var wholeUse = WholeIndex(use, local);
                 for (var k = 0; k < use.Operands.Count; k++)
-                    if (!(k == destination && use.Operands[k] is LocalVariable or AddressOf) && Contains(use.Operands[k], local))
+                    if (!(k == destination && use.Operands[k] is LocalVariable or AddressOf) && k != wholeUse && Contains(use.Operands[k], local))
                         use.SetOperand(k, InlineClassCastRecovery.Replace(use.Operands[k], local, target));
             }
             if (!method.Locals.Contains(local)) { }
