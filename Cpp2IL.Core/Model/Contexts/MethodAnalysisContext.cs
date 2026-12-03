@@ -697,7 +697,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // stack-field reads and the induction rewrite: a Vector2 built in a slot that held a Vector3 (ProceduralPlane) is then
         // one Vector2 local whose constructor writes the y slot read later, and a pointer-loop store copies from it
         StructReturnSlotSplit.Run(this); _prof?.Mark();
-        StackFieldRecovery.Run(this); _prof?.Mark();
+        // (gap-typetail r5b) slots used as pointers that became reference leaves: their arrays' Length / element reads
+        if (StackFieldRecovery.Run(this, out var slotPointerLeaves) && slotPointerLeaves > 0) ArrayRecovery.RecoverSplitAccesses(this);
+        _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();
         NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
@@ -739,6 +741,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             ArrayRecovery.RecoverSplitAccesses(this);
         }
         _prof?.Mark();
+        // (gap-dispatch) constant-offset element / Length accesses of arrays typed after ArrayRecovery.Run (late field loads,
+        // arrays read out of induction elements: pointer_element.tokusei[0..3])
+        ArrayRecovery.RecoverLateConstantAccesses(this); _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("covariant-stores");
@@ -836,6 +841,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch) element addresses whose index terms are typed only by the late scalar typing (&hits[i] with a 64-bit
+        // counter, the receiver of RaycastHit.get_transform)
+        ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
         // Field/property and literal recovery may establish floating operands
         // only after the early SSA proof. Reapply the identical four-outcome
         // proof, retaining unique writes, dominance and escape rejection even
