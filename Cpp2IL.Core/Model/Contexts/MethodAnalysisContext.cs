@@ -782,6 +782,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
+        NullPageAccessRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
