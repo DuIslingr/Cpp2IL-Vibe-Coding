@@ -118,6 +118,29 @@ public static class PackedStructLaneRecovery
                 }
                 continue;
             }
+            // (gap-dispatch r6) a bitfield extract of the struct register: ((ulong)s >> 8k) & (2^8w - 1) (ubfx x8, x1, #32, #8 -
+            // StartSessionResult / ValidateCheckResult's bool at offset 4 under padding) whose bytes [k, k + w) lie in one field
+            // starting at k: that field, zero-extended (the shift becomes a copy, the mask stays)
+            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable extractInput, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, _, LocalVariable extracted] }
+                && StructOf(extracted) is { Type: { } extractedType } extractedStruct
+                && uses.TryGetValue(extractInput, out var extractUses) && extractUses is [{ OpCode: OpCode.ShiftRightUnsigned,
+                    Operands: [LocalVariable extractShifted, LocalVariable shiftSource, Immediate { Value: > 0 and < 64 } extractAmount] } extractShift]
+                && ReferenceEquals(shiftSource, extractInput) && extractAmount.Value % 8 == 0
+                && uses.TryGetValue(extractShifted, out var shiftedUses) && shiftedUses is [{ OpCode: OpCode.And, Operands: [_, var andLeft, var andRight] }]
+                && (ReferenceEquals(andLeft, extractShifted) ? Constant(andRight) : ReferenceEquals(andRight, extractShifted) ? Constant(andLeft) : null) is { Value: > 0 } fieldMask
+                && (fieldMask.Value & (fieldMask.Value + 1)) == 0
+                && MaskLane(extractedType, fieldMask.Value << (int)extractAmount.Value) is { } extractLane
+                && extractLane.Offset == extractAmount.Value / 8 && Accessible(extractLane.Field, method)
+                && Unsigned(extractLane.Storage) is { } extractStorage)
+            {
+                instruction.SetOperand(2, extractStorage);
+                instruction.SetOperand(3, Read(extractLane.Field, extractedStruct, extractLane.Storage));
+                extractShift.OpCode = OpCode.Move;
+                extractShift.SetOperands(extractShifted, extractInput);
+                extractShift.NativeArithmeticSize = 0;
+                count++;
+                continue;
+            }
             // (gap-dispatch r5, one path with gap-rejects r10's) a constant mask on the struct - or on its (ulong) view - whose set
             // bits all lie in one field: that field, zero-extended and moved to its offset (the other bits the mask clears)
             // never an and whose result is the struct again (and x0, x8, #0xffff zero-extending a returned 2-byte struct)
@@ -276,13 +299,18 @@ public static class PackedStructLaneRecovery
         foreach (var f in fields)
         {
             var storage = f.Field.FieldType.IsEnumType ? f.Field.FieldType.EnumUnderlyingType : f.Field.FieldType;
-            if (storage?.FullName is not ("System.SByte" or "System.Byte" or "System.Boolean" or "System.Int16" or "System.UInt16"
-                    or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
-                || TypeSizes.UnboxedSize(storage, 8) != f.Size || f.Offset + f.Size > size) return null;
+            // (gap-dispatch r6) a non-integer field (KeyValuePair<TypeAndSize, int>'s struct key) is an opaque lane: it occupies its
+            // bytes, and no lane rule reads it (Integral below)
+            if (storage == null || f.Offset + f.Size > size || f.Size <= 0
+                || Integral(storage) && TypeSizes.UnboxedSize(storage, 8) != f.Size
+                || !Integral(storage) && (storage.IsValueType != true || storage is GenericInstanceTypeAnalysisContext || TypeSizes.UnboxedSize(storage, 8) != f.Size)) return null;
             lanes.Add((f.Field, f.Offset, storage));
         }
         return lanes;
     }
+
+    private static bool Integral(TypeAnalysisContext? storage) => storage?.FullName is "System.SByte" or "System.Byte" or "System.Boolean"
+        or "System.Int16" or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
 
     // (gap-dispatch r5) the one field whose bytes hold every set bit of a mask (tbnz w0, #31 / and w8, w0, #0xff /
     // tst x1, #0xff00000000 on a packed struct), with its offset
@@ -299,7 +327,8 @@ public static class PackedStructLaneRecovery
         if (lanes == null) return null;
         var inside = lanes.Where(l => l.Offset <= low && high < l.Offset + TypeSizes.UnboxedSize(l.Storage, 8)).ToList();
         // and no other field overlaps the masked bytes
-        if (inside is not [var only] || lanes.Count(l => l.Offset <= high && low < l.Offset + TypeSizes.UnboxedSize(l.Storage, 8)) != 1) return null;
+        if (inside is not [var only] || !Integral(only.Storage)
+            || lanes.Count(l => l.Offset <= high && low < l.Offset + TypeSizes.UnboxedSize(l.Storage, 8)) != 1) return null;
         return only;
     }
 
@@ -317,7 +346,7 @@ public static class PackedStructLaneRecovery
                 if (covered[b]) return null;
                 covered[b] = true;
             }
-        return covered.All(c => c) ? lanes.OrderBy(l => l.Offset).ToList() : null;
+        return covered.All(c => c) && lanes.All(l => Integral(l.Storage)) ? lanes.OrderBy(l => l.Offset).ToList() : null;
     }
 
     // the one field covering exactly bytes [offset, offset + width) of a packed small struct
@@ -331,7 +360,7 @@ public static class PackedStructLaneRecovery
         if (size is <= 0 or > 16 || offset + width > 8 || AllLanes(type, size) is not { } lanes) return null;
         // nothing else may share those bytes (a union-like layout or a smaller field inside them)
         var inside = lanes.Where(l => l.Offset < offset + width && l.Offset + TypeSizes.UnboxedSize(l.Storage, 8) > offset).ToList();
-        if (inside is not [var only] || only.Offset != offset || TypeSizes.UnboxedSize(only.Storage, 8) != width) return null;
+        if (inside is not [var only] || only.Offset != offset || TypeSizes.UnboxedSize(only.Storage, 8) != width || !Integral(only.Storage)) return null;
         return (only.Field, only.Storage);
     }
 }
