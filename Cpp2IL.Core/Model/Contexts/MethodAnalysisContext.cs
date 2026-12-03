@@ -523,6 +523,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
         PackedStructLaneRecovery.Run(this); _prof?.Mark();
+        // (gap-calls r14) and/orr updating one field of such a struct in its register: tmp = s; tmp.f = v
+        if (PackedStructFieldUpdateRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
@@ -637,6 +639,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ClassInitGuardFolder.Run(this); _prof?.Mark();
         TraceAnalysis("post-ssa-simplified"); _prof?.Mark();
         MethodInitFlagRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) a flag test kept as a value that only the constant reaches now: its branch folded
+        if (ConstantConditionLocalFold.Run(this) > 0) DeadCodeEliminator.Run(this); _prof?.Mark();
         LateMetadataAllocationRecovery.Run(this); _prof?.Mark();
 
         // Fix float literals
@@ -784,6 +788,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ValueGetterFieldRecovery.Run(this); _prof?.Mark();
         SingleDefinitionTypeRefinement.RunLate(this); _prof?.Mark();
         SelectedFieldOffsetRecovery.Run(this); _prof?.Mark();
+        // (gap-typetail-b) ---- the gap-typetail-b passes (Analysis/TypeTailBRecovery.cs) all run from this one spot ----
+        TypeTailBRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
         PointerAccessRecovery.Run(this); _prof?.Mark();
         // (BDSP fork, fix pass) narrow field accesses resolved since the first run
@@ -799,9 +805,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-rejects r9) a struct local that holds a scalar on some paths and is only read as its offset-0 field
         ScalarStructLocalSplit.Run(this); _prof?.Mark();
         PackedStructArgumentRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) a one-field struct argument lifted as its field's value: a temp of the struct with the field set
+        SingleFieldStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) memset over whole struct fields of an object; a register-pair struct stored into a field in pieces
+        HeapFieldAggregateRecovery.Run(this); _prof?.Mark();
         PackedFieldConstantSplit.Run(this); _prof?.Mark();
         // (gap-typetail) the constant stores it could not split: padding, partial fields, struct array elements, struct pointers
         ConstantStoreLaneRecovery.Run(this); _prof?.Mark();
@@ -829,6 +839,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
         // (gap-classmeta r4) an argument the callee never reads, left unset by the native call site: its default
         if (DeadArgumentDefaulting.Run(this) > 0) DeadCodeEliminator.Run(this); _prof?.Mark();
+        // (gap-eh r4) a phi input that is a callee-saved register's entry value (the caller's): the type's zero
+        CalleeSavedEntryCopyDefaulting.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
         // (gap-calls r9) slots the split gave their own struct type: their narrower first-field reads again
         if (StructReturnSlotSplit.Run(this) > 0 && PartialStructSlotRecovery.Run(this) > 0) LateScalarTypeRecovery.Run(this);

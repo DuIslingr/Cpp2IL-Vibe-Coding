@@ -286,6 +286,9 @@ public static class ArgumentAggregateAssembly
             budget--;
             (memory, registers, addresses, holders, epoch, valueEpoch, escaped) = StartState(current, depth);
             Simulate(current, current.Instructions.Count);
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_AGG_BLOCKS") == method.UnderlyingPointer.ToString("X"))
+                Console.Error.WriteLine($"Aggregate block {current.ID} (preds {string.Join(",", current.Predecessors.Select(b => b.ID))}) depth {depth}: known {memory.Count} "
+                    + string.Join(" ", memory.OrderBy(m => m.Key).Select(m => $"{m.Key:X}={(m.Value.Region >= 0 ? m.Value.Region + "+" + m.Value.Offset : m.Value.Region == -1 ? "c" : "?")}")));
             active.Remove(current);
             return memo[current] = new State(memory, registers, addresses, holders, epoch, valueEpoch, escaped);
         }
@@ -377,6 +380,9 @@ public static class ArgumentAggregateAssembly
                     continue;
                 }
                 var written = instruction.Destination;
+                // (gap-calls r13) a store to an absolute address (a method's metadata-initialised flag: strb w8, [flag]) has no
+                // Destination; it writes a global, never the frame
+                if (written == null && instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: null, Index: null }, _] }) { epoch = ++epochs; continue; }
                 if (written is Register { Name: var slotName } slot && Offset(slot, out var at))
                 {
                     // a store into stack memory
@@ -744,8 +750,11 @@ public static class ArgumentAggregateAssembly
         bool Intact(int region) => regions[region].Scalar
             ? registers.TryGetValue(regions[region].Slot.Name, out var still) && still.Take(regions[region].Size).Select((b, k) => b == new Byte(region, k)).All(x => x)
             : regions[region].Parameter >= 0 ? OperandOf(region) != null
-            : Read(regions[region].Base, regions[region].Size).Select((b, k) => b == new Byte(region, k)).All(x => x)
-            && !(regions[region].Base < destination + size && destination < regions[region].Base + regions[region].Size);
+            : Read(regions[region].Base, ValueBytes(regions[region])).Select((b, k) => b == new Byte(region, k)).All(x => x)
+            && !(regions[region].Base < destination + size && destination < regions[region].Base + ValueBytes(regions[region]));
+        // (gap-calls r13) a frame value's own bytes: its type's size, not the storage a call's return reserved (rounded up: the
+        // bytes past BTLTOWER_SAVEWORK's 40 of a 48-byte return slot were reused, which is no change of the value)
+        static int ValueBytes(Region r) => r.Type.IsValueType && TypeSizes.UnboxedSize(r.Type, 8) is var typeSize and > 0 && typeSize < r.Size ? (int)typeSize : r.Size;
         var tracing = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
             method.UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase)) == true;
         var provenHere = false;
@@ -762,7 +771,9 @@ public static class ArgumentAggregateAssembly
             bool Refuse(string why) { if (tracing) Console.Error.WriteLine($"Aggregate refused {storage}{(wide ? " (wide)" : "")}: {why} escaped={string.Join(",", escaped)} epoch={epoch} valueEpoch={valueEpoch} base={(baseRegion >= 0 ? regions[baseRegion].Epoch : -1)}"); return false; }
             var heapBase = baseRegion >= 0 && regions[baseRegion].Heap;
             bool BaseByte(int k) => baseRegion >= 0 && copy[k].Region == baseRegion && copy[k].Offset == k + (heapBase ? heapShift : 0);
-            if (baseRegion >= 0 && !heapBase && !Intact(baseRegion)) return Refuse("base not intact");
+            if (baseRegion >= 0 && !heapBase && !Intact(baseRegion))
+                return Refuse($"base not intact (region {regions[baseRegion].Slot.Name} at {regions[baseRegion].Base:X} size {regions[baseRegion].Size} value {ValueBytes(regions[baseRegion])} param {regions[baseRegion].Parameter}; now "
+                    + string.Join(" ", Read(regions[baseRegion].Base, ValueBytes(regions[baseRegion])).Select((b, j) => b == new Byte(baseRegion, j) ? "." : b.Region >= 0 ? $"{b.Region}+{b.Offset}" : b.Region == -1 ? "c" : "?")) + ")");
             var proof = new LocalVariable("layout-proof", storage, type);
             var assignments = new List<(int Offset, int Width, IOperand Value)>();
             var snapshots = new Dictionary<int, Register>();
@@ -979,6 +990,14 @@ public static class ArgumentAggregateAssembly
                 // the callee may rewrite the referent: afterwards it is a value of its own (the slot holding it)
                 if ((callee.Parameters[p].Attributes & System.Reflection.ParameterAttributes.In) == 0)
                     newRegion(new Register(null, SlotName(address)), address, element, (int)elementSize);
+                explained.Add(argument);
+            }
+            // (gap-calls r13) a `ref` to a reference (ref classData.trainer_random, a uint[] field of a frame struct): the callee
+            // may replace that one pointer, nothing else of the frame - afterwards those 8 bytes are a value of their own
+            else if (parameter is ByRefTypeAnalysisContext { ElementType: { IsValueType: false } referenceElement }
+                && referenceElement is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext))
+            {
+                newRegion(new Register(null, SlotName(address)), address, referenceElement, 8);
                 explained.Add(argument);
             }
             else if (NativeIndirectValueArgumentRecovery.IsIndirectAggregate(parameter)) explained.Add(argument);   // read only

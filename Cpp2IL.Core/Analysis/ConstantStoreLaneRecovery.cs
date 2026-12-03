@@ -233,7 +233,16 @@ public static class ConstantStoreLaneRecovery
         if (depth > 6) return false;
         for (var type = owner; type != null; type = owner.IsValueType ? null : type.BaseType)
         {
-            if (Generic(type)) return false;
+            if (Generic(type))
+            {
+                // (gap-e2e) a class over a generic base (PlayerWork : PlayerPrefsProvider<PlayerWork>): the derived classes' fields
+                // collected so far have exact metadata offsets and the base's storage lies below them - one opaque leaf there
+                // (a store touching it refuses); a generic struct or a generic class itself stays refused
+                if (owner.IsValueType || ReferenceEquals(type, owner) || depth != 0 || leaves.Count == 0) return false;
+                var floor = leaves.Min(l => l.Offset);
+                if (floor > 0) leaves.Add(new Leaf(0, (int)floor, null, null));
+                break;
+            }
             foreach (var field in type.Fields)
             {
                 if (field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0) continue;
