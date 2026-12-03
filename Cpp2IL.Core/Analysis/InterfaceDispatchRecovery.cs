@@ -303,6 +303,10 @@ public static class InterfaceDispatchRecovery
         var (klassCandidate, sum) = Definition(definitions, addRight) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0 }] }
             ? (addRight, addLeft)
             : (addLeft, addRight);
+        // (gap-dispatch) a one-input phi (its other edge was a removed check's throw path) is the load it copies - and DCE may
+        // fold it away before the excision looks for the klass block
+        for (var hops = 0; hops < 8 && Definition(definitions, klassCandidate) is { OpCode: OpCode.Phi, Operands: [_, LocalVariable only] }; hops++)
+            klassCandidate = only;
 
         // the receiver's klass load - or (BDSP 2026-11-30) the exact class itself: after an exact-class test (a sealed isinst)
         // clang walks the constant class's interface table instead of obj->klass's; metadata resolution has made it typeof(T).
@@ -855,6 +859,7 @@ public static class InterfaceDispatchRecovery
         System.Action<string>? trace=null)
     {
         var merge = match.Merge;
+        DbgRegion = trace;
 
         if (!homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
         { trace?.Invoke("slow-block"); return; }
@@ -1116,6 +1121,7 @@ public static class InterfaceDispatchRecovery
     }
 
     // The region has to be closed, so nothing else may enter or leave it
+    [System.ThreadStatic] internal static System.Action<string>? DbgRegion;
     private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block head, Block merge, out HashSet<Block> region)
     {
         region = [];
@@ -1130,7 +1136,7 @@ public static class InterfaceDispatchRecovery
                 continue;
 
             if (block == merge || block == cfg.EntryBlock || block == cfg.ExitBlock || region.Count > 64)
-                return false;
+            { DbgRegion?.Invoke($"collect-hit {block.ID} merge={merge.ID} entry={block==cfg.EntryBlock} count={region.Count}"); return false; }
 
             if (!region.Add(block))
                 continue;
@@ -1146,9 +1152,9 @@ public static class InterfaceDispatchRecovery
         foreach (var block in collected)
         {
             if (block.Predecessors.Any(p => p != head && !collected.Contains(p)))
-                return false;
+            { DbgRegion?.Invoke($"foreign-pred {block.ID} <- {string.Join(",",block.Predecessors.Where(p => p != head && !collected.Contains(p)).Select(p=>p.ID))} head={head.ID}"); return false; }
             if (block.Successors.Any(s => s != merge && !collected.Contains(s)))
-                return false;
+            { DbgRegion?.Invoke($"foreign-succ {block.ID} -> {string.Join(",",block.Successors.Where(s => s != merge && !collected.Contains(s)).Select(p=>p.ID))}"); return false; }
         }
 
         // we rewrite the head's terminator, so it can't branch anywhere else
