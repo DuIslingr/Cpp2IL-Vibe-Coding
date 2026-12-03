@@ -18,6 +18,8 @@ namespace Cpp2IL.Core.Analysis;
 // offset of ONE source base, all its reads in one block with no call or memory write between them: each leaf is read once where
 // the first read was (t = src.leaf) and written where the last store was (dst.leaf = t); the stores go. A leaf the stores cut, a
 // byte of another origin, anything else between: unchanged.
+// Whole copies `D = *R` read straight into the stores are ArrayElementPiecewiseCopyRecovery.FromReference's (gap-memory r11, it
+// runs first); this pass takes the rest: runs of leaves, values through frame copies and byte arithmetic.
 public static class RefPieceCopyRecovery
 {
     // Kind: 0 unknown, 1 zero, 2 byte `Offset` of the memory at Root, read by Read
