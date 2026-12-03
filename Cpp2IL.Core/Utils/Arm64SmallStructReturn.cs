@@ -67,5 +67,15 @@ public static class Arm64SmallStructReturn
         return ordered.Count > 0 ? ordered : null;
     }
 
+    // (gap-dispatch r11) the float / double member at offset 0 of an explicit-layout union return type exactly that wide (FloatBits.fp),
+    // when the type also qualifies for the integer rebuild (its integer members cover the same bytes)
+    public static FieldAnalysisContext? FloatUnionField(MethodAnalysisContext method, int width)
+    {
+        if (Leaves(method) == null || Size(method) != width) return null;
+        var members = method.ReturnType.Fields.Where(f => !f.IsStatic && f.Offset == 0
+            && f.FieldType.FullName == (width == 4 ? "System.Single" : "System.Double")).ToList();
+        return members is [var only] ? only : null;
+    }
+
     public static long Size(MethodAnalysisContext method) => TypeSizes.UnboxedSize(method.ReturnType, 8);
 }
