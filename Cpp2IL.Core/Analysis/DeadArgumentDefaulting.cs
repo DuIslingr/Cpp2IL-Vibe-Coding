@@ -143,7 +143,22 @@ public static class DeadArgumentDefaulting
     }
 
     // On every native path from `entry` the register is written before it is read (or the function returns)
+    // (gap-classmeta r6) per (function, register): the proofs of direct callees, reused across call sites
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<(ulong, string), bool>> Proofs = new();
+
     internal static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName)
+        => DeadOnEntry(nso, app, entry, registerName, 0);
+
+    private static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName, int depth)
+    {
+        var proofs = Proofs.GetValue(app, _ => new());
+        if (proofs.TryGetValue((entry, registerName), out var known)) return known;
+        var result = DeadOnEntryWalk(nso, app, entry, registerName, depth);
+        proofs[(entry, registerName)] = result;
+        return result;
+    }
+
+    private static bool DeadOnEntryWalk(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName, int depth)
     {
         if (Parse(registerName) is not { } wanted) return false;
         var keys = app.GetOrCreateKeyFunctionAddresses();
@@ -185,6 +200,14 @@ public static class DeadArgumentDefaulting
                 if (!wanted.Float && wanted.Number < helperArguments) return false;
                 continue;
             }
+            // (gap-classmeta r6) a direct call of a managed method (CheckMapBgmState -> get_ZoneData with x0 still the entry value):
+            // the register is read only if that callee reads it on entry (the same walk, a few levels deep); past the call it is
+            // clobbered (an argument register is caller-saved)
+            if (n.Mnemonic == Arm64Mnemonic.BL && depth < 3 && app.MethodsByAddress.ContainsKey(n.BranchTarget))
+            {
+                if (!DeadOnEntry(nso, app, n.BranchTarget, registerName, depth + 1)) return false;
+                continue;
+            }
             if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK)
                 return false; // passes arguments on / unknown
             if (n.Mnemonic == Arm64Mnemonic.RET) continue;
@@ -219,7 +242,14 @@ public static class DeadArgumentDefaulting
                 : null;
             if (target is { } t)
             {
-                if (app.MethodsByAddress.ContainsKey(t)) return false; // tail call into another method: it may read the register
+                // tail call into another method: the register is read if that method reads it on entry
+                if (app.MethodsByAddress.ContainsKey(t))
+                {
+                    if (depth >= 3 || !DeadOnEntry(nso, app, t, registerName, depth + 1)) return false;
+                    if (n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL) continue;
+                    pending.Push(address + 4);
+                    continue;
+                }
                 pending.Push(t);
             }
             var unconditional = n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;

@@ -79,7 +79,9 @@ public static class StaleCallArgumentTrim
         bool Unset(LocalVariable l) => !l.IsThis && !method.ParameterLocals.Contains(l) && !cfg.Instructions.Any(x => ReferenceEquals(x.Destination, l));
         bool Garbage(Instruction d) => d is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] }
             || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext }] }
-            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } && !ReferenceEquals(source, local) && Unset(source);
+            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } && !ReferenceEquals(source, local) && Unset(source)
+            // x0 after a call returning a value (FieldManager.GetNowBgmState: get_SystemData's struct went to the hidden buffer x8)
+            || d is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { ReturnType: { IsValueType: true } }, ..] };
         bool ThisCopy(Instruction d) => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { IsThis: true }] }
             || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable copy] } && !ReferenceEquals(copy, local)
                && cfg.Instructions.Where(x => ReferenceEquals(x.Destination, copy)).ToArray() is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { IsThis: true }] }];
