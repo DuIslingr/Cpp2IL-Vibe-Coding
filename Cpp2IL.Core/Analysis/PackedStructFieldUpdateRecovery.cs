@@ -51,17 +51,31 @@ public static class PackedStructFieldUpdateRecovery
             ulong constant = 0;
             var values = new Dictionary<long, IOperand>();   // field offset -> value
             var shifts = new List<Instruction>();
+            var newPhis = new List<(Instruction Original, Instruction Phi)>();
             var valid = true;
             foreach (var part in parts)
             {
                 if (part is Immediate { Value: var bits }) { constant |= unchecked((ulong)bits); continue; }
                 if (part is not LocalVariable value) { valid = false; break; }
                 long offset = 0; var inner = value;
+                TypeAnalysisContext? partType = null;
                 if (definitions.TryGetValue(value, out var shift) && shift is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable shifted, Immediate { Value: var amount }] }
                     && amount % 8 == 0 && uses.TryGetValue(value, out var su) && su.Count == 1)
                 { offset = amount / 8; inner = shifted; shifts.Add(shift); }
+                // (gap-calls r15) a phi of one field's shifted value on some paths and 0 on the others (BattleViewUISystem
+                // .CMD_StartCommWait: x22 = cond ? cset << 32 : 0, then `orr x2, x21, x22` = MsgShowParam { MsgAfterglow, IsKeyWait }):
+                // the field's value is the phi of the unshifted values and 0
+                else if (definitions.TryGetValue(value, out var phi) && phi.OpCode == OpCode.Phi && uses.TryGetValue(value, out var pu) && pu.Count == 1
+                    && PhiOfShifted(phi, definitions, uses) is ({ } phiAmount, { } phiInputs, { } phiType) && phiAmount % 8 == 0)
+                {
+                    offset = phiAmount / 8;
+                    inner = new LocalVariable("packed_phi_" + serial, new Register(null, "packed_phi_" + serial), phiType);
+                    serial++;
+                    newPhis.Add((phi, new Instruction(phi.Index, OpCode.Phi, new List<IOperand> { inner }.Concat(phiInputs).ToList())));
+                    partType = phiType;
+                }
                 var lane = lanes.FirstOrDefault(l => l.Offset == offset);
-                var innerType = inner.Type is { IsEnumType: true } e ? e.EnumUnderlyingType : inner.Type;
+                var innerType = (partType ?? inner.Type) is { IsEnumType: true } e ? e.EnumUnderlyingType : partType ?? inner.Type;
                 if (lane.Field == null || values.ContainsKey(offset) || innerType == null || !TypeSizes.IsScalarValueType(innerType)
                     || innerType.FullName is "System.Single" or "System.Double"
                     || TypeSizes.UnboxedSize(innerType, 8) > TypeSizes.UnboxedSize(lane.Storage, 8)) { valid = false; break; }
@@ -94,6 +108,12 @@ public static class PackedStructFieldUpdateRecovery
                     if (bits != 0) built2.Add(new(or.Index, OpCode.Move, new FieldReference(lane.Field, temp, (int)lane.Offset), new Immediate(unchecked((long)bits))));
                 }
             }
+            foreach (var (original, replacement) in newPhis)
+            {
+                var phiBlock = graph.Blocks.First(bl => bl.Instructions.Contains(original));
+                phiBlock.Instructions.Insert(phiBlock.Instructions.IndexOf(original), replacement);
+                method.Locals.Add((LocalVariable)replacement.Operands[0]);
+            }
             var at = block.Instructions.IndexOf(or);
             block.Instructions.InsertRange(at, built2);
             or.OpCode = OpCode.Move; or.SetOperands(built, temp);
@@ -101,6 +121,46 @@ public static class PackedStructFieldUpdateRecovery
             count++;
         }
         return count;
+    }
+
+    // a phi whose every input is a value shifted left by one amount (the shift used only there) or zero: (amount, the unshifted
+    // inputs with 0 for the zeros, their common type); nulls otherwise
+    private static (long?, List<IOperand>?, TypeAnalysisContext?) PhiOfShifted(Instruction phi, Dictionary<LocalVariable, Instruction> definitions,
+        Dictionary<LocalVariable, List<Instruction>> uses)
+    {
+        long? amount = null; TypeAnalysisContext? type = null;
+        var inputs = new List<IOperand>();
+        foreach (var input in phi.Operands.Skip(1))
+        {
+            if (input is Immediate { Value: 0 }
+                || input is LocalVariable zero && definitions.TryGetValue(zero, out var zd) && zd is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] })
+            { inputs.Add(new Immediate(0)); continue; }
+            // (a 64-bit identity conversion of the shift between, each step used only by the next)
+            var shiftedOperand = input;
+            if (shiftedOperand is LocalVariable converted && definitions.TryGetValue(converted, out var cd)
+                && cd is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, LocalVariable beforeConvert] }
+                && uses.TryGetValue(converted, out var cu) && cu.Count == 1)
+                shiftedOperand = beforeConvert;
+            if (shiftedOperand is not LocalVariable shiftedLocal || !definitions.TryGetValue(shiftedLocal, out var sd)
+                || sd is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable unshifted, Immediate { Value: var by }] }
+                || !uses.TryGetValue(shiftedLocal, out var su) || su.Count != 1 || amount != null && amount != by) return (null, null, null);
+            // the value shifted, back through 64-bit identity conversions, plain copies and a zero-extension to 64 bits (conv.u8 of
+            // a bool / byte / ushort / uint) to the narrow value (CMD_StartCommWait: cset -> x9 -> (ulong) -> << 32)
+            for (var step = 0; step < 6 && unshifted.Type?.FullName is "System.UInt64" or "System.Int64" && definitions.TryGetValue(unshifted, out var wd); step++)
+            {
+                if (wd is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, TypeAnalysisContext { FullName: var fromName }, LocalVariable before] }
+                    && (fromName is "System.UInt64" or "System.Int64"
+                        // (a bool is 0 or 1 whatever the extension)
+                        || before.Type?.FullName == "System.Boolean"
+                        || fromName is "System.Byte" or "System.UInt16" or "System.UInt32" && before.Type?.FullName is "System.Byte" or "System.UInt16" or "System.UInt32"))
+                    unshifted = before;
+                else if (wd is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable copied] }) unshifted = copied;
+                else break;
+            }
+            if (unshifted.Type is not { } t || type != null && !TrivialConstructorRecovery.SameType(type, t)) return (null, null, null);
+            amount = by; type = t; inputs.Add(unshifted);
+        }
+        return amount == null ? (null, null, null) : (amount, inputs, type);
     }
 
     public static int Run(MethodAnalysisContext method)

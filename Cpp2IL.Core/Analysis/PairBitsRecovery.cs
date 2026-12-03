@@ -52,14 +52,45 @@ public static class PairBitsRecovery
             store.SetOperand(1, new FieldReference(match, holder, match.Offset));
             count++;
         }
+        // (gap-calls r15) the struct a call returned (X0) in integer arithmetic: its low 8 bytes, the same packing (ItemInfo.set_count:
+        // `and x23, x0, #0xffffffff00000000` keeps the SaveItem's bytes 4..7 under a new Count; UnionWork.SetInitNpcTalk: `and x0, x0,
+        // #~0xff` before the bfxil of initNpcTalk) - only a local every definition of which is such a call
+        var callResults = new HashSet<LocalVariable>();
+        var otherDefinitions = new HashSet<LocalVariable>();
+        foreach (var definition in graph.Instructions)
+            if (definition.Destination is LocalVariable defined)
+                (definition is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { ReturnType: { } returned }, ..] }
+                    && defined.Type is { } definedType && TrivialConstructorRecovery.SameType(returned, definedType) ? callResults : otherDefinitions).Add(defined);
+        callResults.ExceptWith(otherDefinitions);
         foreach (var block in graph.Blocks)
         foreach (var convert in block.Instructions.ToArray())
         {
-            if (convert is not { OpCode: OpCode.NumericConvert, Operands: [LocalVariable bits, TypeAnalysisContext to, TypeAnalysisContext from, LocalVariable { Type: { } structType } source] }
-                || to.FullName != "System.UInt64" || from.FullName != "System.UInt64"
-                || Arm64CallingConventionResolver.PairSize(structType) == 0) continue;
-            var fields = structType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset < 8)
-                .OrderBy(f => f.Offset).ToArray();
+            LocalVariable bits; TypeAnalysisContext structType; LocalVariable source; var operandAt = -1;
+            // a pair struct: non-generic (PairSize) or a closed generic one returned in X0:X1 (its per-instantiation layout)
+            bool IsPair(TypeAnalysisContext t) => Arm64CallingConventionResolver.PairSize(t) > 0 || Arm64HfaRecovery.GenericReturnPairFields(t) != null;
+            if (convert is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable convertedBits, TypeAnalysisContext to, TypeAnalysisContext from, LocalVariable { Type: { } convertedType } converted] }
+                && to.FullName == "System.UInt64" && from.FullName == "System.UInt64" && Arm64CallingConventionResolver.PairSize(convertedType) > 0)
+            { bits = convertedBits; structType = convertedType; source = converted; }
+            // (gap-calls r15) the struct a call returned (X0) converted or in integer arithmetic: its low 8 bytes, the same packing
+            // (ItemInfo.set_count: `and x23, x0, #0xffffffff00000000` keeps SaveItem's bytes 4..7 under a new Count; UnionWork
+            // .SetInitNpcTalk: `and x0, x0, #~0xff` before the bfxil of initNpcTalk; EvCmdBirthMonthInput's lambda: `tst w0, #0xff`
+            // of the (bool, string) tuple a call returned = Item1) - only a local every definition of which is such a call
+            else if (convert is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable, TypeAnalysisContext, TypeAnalysisContext, LocalVariable { Type: { IsValueType: true } narrowedType } narrowed] }
+                && callResults.Contains(narrowed) && IsPair(narrowedType))
+            { bits = (LocalVariable)convert.Operands[0]; structType = narrowedType; source = narrowed; operandAt = 3; }
+            else if (convert is { OpCode: OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                        or OpCode.CheckEqual or OpCode.CheckNotEqual, Operands.Count: 3 }
+                && convert.Operands[0] is LocalVariable arithmeticResult
+                && Enumerable.Range(1, 2).Where(k => convert.Operands[k] is LocalVariable { Type: { IsValueType: true } t } l && callResults.Contains(l) && IsPair(t)).ToList() is [var at])
+            { bits = arithmeticResult; source = (LocalVariable)convert.Operands[at]; structType = source.Type!; operandAt = at; }
+            else continue;
+            (FieldAnalysisContext Field, long Offset, TypeAnalysisContext FieldType)[] fields;
+            if (Arm64CallingConventionResolver.PairSize(structType) > 0)
+                fields = structType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset < 8)
+                    .OrderBy(f => f.Offset).Select(f => (f, (long)f.Offset, f.FieldType)).ToArray();
+            else if (Arm64HfaRecovery.GenericReturnPairFields(structType) is { } genericFields)
+                fields = genericFields.Where(f => f.Item2 < 8).OrderBy(f => f.Item2).Select(f => (f.Item1, f.Item2, f.Item1.FieldType)).ToArray();
+            else continue;
             if (fields.Length == 0) continue;
             LocalVariable Temp(TypeAnalysisContext type) { var name = "pair_low_" + nextIndex; var l = new LocalVariable(name, new Register(null, name), type); method.Locals.Add(l); return l; }
             TypeAnalysisContext? Unsigned(int size) => size switch { 1 => system.SystemByteType, 2 => system.SystemUInt16Type, 4 => system.SystemUInt32Type, 8 => u64, _ => null };
@@ -72,7 +103,7 @@ public static class PairBitsRecovery
                 if (Unsigned(size) is not { } unsigned || field.Offset + size > 8 || !type.IsValueType && fields.Length > 1
                     || type.FullName is "System.Single" or "System.Double") { ok = false; break; }
                 var read = Temp(type);
-                prefix.Add(new Instruction(nextIndex++, OpCode.Move, read, new FieldReference(field, source, field.Offset)));
+                prefix.Add(new Instruction(nextIndex++, OpCode.Move, read, new FieldReference(field.Field, source, (int)field.Offset)));
                 if (!type.IsValueType || size == 8 && fields.Length == 1) { accumulated = read; break; }
                 var narrow = Temp(unsigned);
                 prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, narrow, unsigned, type.FullName == "System.Boolean" ? system.SystemByteType : type, read));
@@ -82,7 +113,7 @@ public static class PairBitsRecovery
                 if (field.Offset != 0)
                 {
                     var shifted = Temp(u64);
-                    prefix.Add(new Instruction(nextIndex++, OpCode.ShiftLeft, shifted, wide, new Immediate(field.Offset * 8)));
+                    prefix.Add(new Instruction(nextIndex++, OpCode.ShiftLeft, shifted, wide, new Immediate((int)field.Offset * 8)));
                     part = shifted;
                 }
                 if (accumulated == null) { accumulated = part; continue; }
@@ -92,7 +123,15 @@ public static class PairBitsRecovery
             }
             if (!ok || accumulated == null) continue;
             block.Instructions.InsertRange(block.Instructions.IndexOf(convert), prefix);
-            if (accumulated is LocalVariable { Type: { IsValueType: false } }) { convert.OpCode = OpCode.Move; convert.SetOperands(bits, accumulated); bits.Type = ((LocalVariable)accumulated).Type; }
+            if (operandAt > 0)
+            {
+                if (accumulated is LocalVariable { Type: { IsValueType: false } }) { block.Instructions.RemoveRange(block.Instructions.IndexOf(prefix[0]), prefix.Count); continue; }
+                convert.SetOperand(operandAt, accumulated);
+                if (convert.OpCode is not (OpCode.NumericConvert or OpCode.CheckEqual or OpCode.CheckNotEqual)
+                    && bits.Type is { IsValueType: true } resultType && IsPair(resultType)) bits.Type = u64;
+                if (convert.OpCode == OpCode.NumericConvert) convert.SetOperand(2, u64);
+            }
+            else if (accumulated is LocalVariable { Type: { IsValueType: false } }) { convert.OpCode = OpCode.Move; convert.SetOperands(bits, accumulated); bits.Type = ((LocalVariable)accumulated).Type; }
             else convert.SetOperands(bits, u64, u64, accumulated);
             foreach (var branch in graph.Instructions)
             for (var slot = 0; slot < branch.Operands.Count; slot++)
