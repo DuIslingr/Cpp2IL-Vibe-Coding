@@ -65,7 +65,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                         || narrow.Field.IsStatic || narrow.Field.Offset != 0 || narrow.Field.BackingData == null
                         || (narrow.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(narrow.Field.DeclaringType, method.DeclaringType))
                         || (narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType : narrow.Field.FieldType)?.FullName is not
-                            ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char")
+                            ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char" or "System.Boolean")
                         || TypeSizes.UnboxedSize(narrow.Field.FieldType, 8) != maskWidth) continue;
                     instruction.SetOperand(index, narrow);
                     changed++;
@@ -79,6 +79,7 @@ public static class Arm64AggregateReturnLowWordRecovery
             }
         }
         changed += RecoverMaskedNot(method, graph, definitions, snapshot);
+        changed += RecoverMaskedConversions(method, graph, definitions, snapshot);
         changed += RecoverReferenceArguments(method, graph, definitions, snapshot);
         return changed;
     }
@@ -129,8 +130,11 @@ public static class Arm64AggregateReturnLowWordRecovery
                 }
                 return null;
             }
+            // (gap-rejects r9) the instructions READING it: a local's own definition names it as its destination operand, which is
+            // no use (the chained Or/Move/NumericConvert rules saw it as a second, unmatched use and gave up)
             List<Instruction> UsesOf(LocalVariable local) => graph.Instructions
-                .Where(i => !ReferenceEquals(i, not) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, local))).ToList();
+                .Where(i => !ReferenceEquals(i, not) && i.Operands.Where((o, k) => !(k == (i.OpCode is OpCode.Call ? 1 : 0) && ReferenceEquals(o, i.Destination)))
+                    .Any(o => o is LocalVariable l && ReferenceEquals(l, local))).ToList();
             int WidthOf(Instruction use, LocalVariable value, int depth)
             {
                 if (use is { OpCode: OpCode.And, Operands: [_, var a, var b] })
@@ -175,6 +179,64 @@ public static class Arm64AggregateReturnLowWordRecovery
             not.SetOperand(1, narrow);
             if (result.Type == null || result.Type.IsValueType && !TypeSizes.IsScalarValueType(result.Type))
                 result.Type = method.AppContext.SystemTypes.SystemInt32Type;
+            changed++;
+        }
+        return changed;
+    }
+
+    // (gap-rejects r10) `tst w0, #0xff` of a small aggregate return (UnionSaveData.IsInitTalk inlined: get_unionSaveData()'s X0
+    // tested by its first byte): lifted as a 32-bit conversion of the whole struct ANDed with a converted 0xff. A 32-bit
+    // conversion of the return's low word whose every use ANDs it with one narrow mask (0xff / 0xffff, directly or through a
+    // conversion) reads the first field of that width - the masked bytes are exactly that field
+    private static int RecoverMaskedConversions(MethodAnalysisContext method, ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions,
+        GraphSnapshot snapshot)
+    {
+        var changed = 0;
+        long? MaskValue(IOperand operand)
+        {
+            for (var depth = 0; depth < 4; depth++)
+            {
+                if (operand is Immediate immediate) return immediate.Value;
+                if (operand is not LocalVariable holder || !definitions.TryGetValue(holder, out var def) || def == null) return null;
+                operand = def switch
+                {
+                    { OpCode: OpCode.Move, Operands: [_, var source] } => source,
+                    { OpCode: OpCode.NumericConvert, Operands: [_, _, _, var source] } => source,
+                    _ => null!,
+                };
+                if (operand == null) return null;
+            }
+            return null;
+        }
+        foreach (var convert in graph.Instructions.ToArray())
+        {
+            if (convert is not { OpCode: OpCode.NumericConvert, Operands: [LocalVariable result, TypeAnalysisContext { FullName: "System.UInt32" or "System.Int32" }, _, LocalVariable value] }
+                || !definitions.TryGetValue(result, out var resultDef) || resultDef == null
+                || !TryResolveRegisterView(graph, definitions, convert, value, out var root, out var origin, out var offset, snapshot) || offset != 0
+                || root.Type is not { IsValueType: true } type || TypeSizes.IsScalarValueType(type) || type.IsGenericInstance
+                || type.HasAnyGenericParameters() || type.Definition?.RawSizes == null || TypeSizes.UnboxedSize(type, 8) is <= 1 or > 16
+                || Arm64HfaLayout.Fields(type) != null) continue;
+            if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false, Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
+                || !ReferenceEquals(returned, root) || root.Register.Name != "X0" || !HasMetadata(target) || target.UnderlyingPointer == 0
+                || origin.NativeDirectCallTarget != target.UnderlyingPointer
+                || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
+                || !ProveReturnAliases(method, target, aliases) || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
+                || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) continue;
+            var uses = graph.Instructions.Where(i => !ReferenceEquals(i, convert)
+                && i.Operands.Where((o, k) => !(k == (i.OpCode is OpCode.Call ? 1 : 0) && ReferenceEquals(o, i.Destination)))
+                    .Any(o => o is LocalVariable l && ReferenceEquals(l, result))).ToList();
+            var widths = uses.Select(use => use is { OpCode: OpCode.And, Operands: [_, var a, var b] }
+                    && (a is LocalVariable la && ReferenceEquals(la, result) ? b : b is LocalVariable lb && ReferenceEquals(lb, result) ? a : null) is { } other
+                    && MaskValue(other) is { } mask ? mask switch { 0xFF => 1, 0xFFFF => 2, _ => 0 } : 0).Distinct().ToList();
+            if (uses.Count == 0 || widths is not [var width and > 0]) continue;
+            if (FirstField(type, root) is not { } narrow
+                || narrow.Field.IsStatic || narrow.Field.BackingData == null
+                || (narrow.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(narrow.Field.DeclaringType, method.DeclaringType))
+                || (narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType : narrow.Field.FieldType)?.FullName is not
+                    ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char" or "System.Boolean")
+                || TypeSizes.UnboxedSize(narrow.Field.FieldType, 8) != width) continue;
+            convert.SetOperand(2, narrow.Field.FieldType.IsEnumType ? narrow.Field.FieldType.EnumUnderlyingType! : narrow.Field.FieldType);
+            convert.SetOperand(3, narrow);
             changed++;
         }
         return changed;

@@ -1273,6 +1273,11 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         copied.NativeBitCast = 4;
                     else if (instruction.Op0Reg is >= Arm64Register.D0 and <= Arm64Register.D31 && instruction.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X31)
                         copied.NativeBitCast = 8;
+                    // (gap-rejects r9) the other way: fmov w, s / fmov x, d put a float's BITS in an integer register
+                    else if (instruction.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W31 && instruction.Op1Reg is >= Arm64Register.S0 and <= Arm64Register.S31)
+                        copied.NativeBitCast = -4;
+                    else if (instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31 && instruction.Op1Reg is >= Arm64Register.D0 and <= Arm64Register.D31)
+                        copied.NativeBitCast = -8;
                 }
                 if (instruction.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ
                     && copied.Operands[1] is Immediate { Value: 0 }
@@ -1613,7 +1618,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         && instruction.Op3Imm != 0)
                     {
                         var shifted = new Register(null, "ARITH_SHIFT");
-                        Add(address, OpCode.ShiftLeft, shifted, src2, Imm(instruction.Op3Imm));
+                        // (gap-eh verify r3) the shift runs at the operation's width. A W operation reads the low 32 bits; an X one
+                        // shifted by 32 or more reads only them too (`add x9, x10, x9, lsl #32` of an int Length): the input is that
+                        // many bits, the shift recorded at that width - its result is typed then (was left untyped: `object`)
+                        var wideShift = instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31;
+                        if (!wideShift || instruction.Op3Imm >= 32)
+                        {
+                            var bitsType = wideShift ? context.AppContext.SystemTypes.SystemUInt64Type : context.AppContext.SystemTypes.SystemUInt32Type;
+                            var input = new Register(null, "ARITH_SHIFT_INPUT");
+                            Add(address, OpCode.NumericConvert, input, bitsType, bitsType, src2);
+                            Add(address, OpCode.ShiftLeft, shifted, input, Imm(instruction.Op3Imm)).NativeArithmeticSize = wideShift ? 8 : 4;
+                        }
+                        else Add(address, OpCode.ShiftLeft, shifted, src2, Imm(instruction.Op3Imm));
                         src2 = shifted;
                     }
                     // a discarded result means this is only about the flags

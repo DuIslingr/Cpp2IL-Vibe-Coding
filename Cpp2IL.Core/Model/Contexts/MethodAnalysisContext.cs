@@ -503,6 +503,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-calls r11) a stack-passed struct parameter read lane by lane from its incoming slots
         if (StackParameterLaneRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-rejects r10) [p] with p = obj + k defined once (a pre-indexed store's write-back: str x0, [x20, #0xd8]!; ldr x21,
+        // [x20]) as [obj + k] already here - only loads of objects whose class header is read - so the field it loads types the receiver of the virtual calls on it before the HFA
+        // return lanes are recorded and copy propagation renames them (UIManager.Awake: three _blurBg.get_color() feeding
+        // new Color(r, g, b, 0f) - resolved only after SsaSimplifier, their returned lanes were the stale entry V0/V2)
+        if (SsaFieldAddressRecovery.Run(this, receiversOnly: true) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
@@ -555,6 +560,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             MetadataResolver.ResolveMetadataUsages(this); _prof?.Mark();
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         }
+        // (gap-e2e) what PhiMemoryLoadRecovery could not move onto the edges (an arm ending in a branch): a load through a phi of
+        // GOT slots of different string literals / classes is the phi of their values
+        if (GotSelectValueRecovery.Run(this) > 0)
+        {
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        }
         TypedStructZeroRecovery.Run(this); _prof?.Mark();
         SsaSimplifier.Run(this); _prof?.Mark();
 
@@ -590,7 +601,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // fingerprint and next-callvirt proof before destroying SSA identities.
         ForwardNullCheckRecovery.Run(this); _prof?.Mark();
 
-        if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-rejects r10) the float argument lanes of virtual calls resolved since the typed stage (their raw slots remapped
+        // late) are checked too: repaired from the last call's result, or refused when proven stale
+        if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
@@ -717,9 +730,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         }
         // (BDSP gap-classmeta) static struct fields zeroed piecewise, static field addresses returned by ref
         StaticFieldStorageRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) the storage pointer itself passed to a ref/out parameter: &the static field at offset 0
+        StaticStorageRefArgumentRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
         NullableFieldReadRecovery.Run(this); _prof?.Mark();
+        // (gap-classmeta) another assembly's non-public field read inline: the public getter its native code proves (List`1._size -> Count)
+        ForeignFieldReadRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) dead class-metadata loads a coalesced local kept alive (a resolved virtual call's MethodInfo)
         DeadClassMetadataReadRemoval.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
@@ -765,6 +782,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UnsignedSmallLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
         SingleFieldStructOperandRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) a small struct in general registers passed where the callee reads its offset-0 field
+        LowLaneStructArgumentRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) one instantiation's direct call on a T-typed receiver: constrained. T callvirt on the interface method
+        GenericReceiverConstrainedCallRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) a struct local that holds a scalar on some paths and is only read as its offset-0 field
+        ScalarStructLocalSplit.Run(this); _prof?.Mark();
         PackedStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
@@ -775,6 +798,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeValuePropertyRecovery.Run(this); _prof?.Mark();
         NativeAggregateFieldAccessorRecovery.Run(this); _prof?.Mark();
         NativeSelectorCloneRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the whole value read through a > 16-byte struct parameter's register (the caller's copy): the parameter
+        IndirectStructParameterRead.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) a local holding unrelated values of different kinds (an int constant and later an object): one per web
+        MixedValueLocalSplit.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the first-8-bytes register piece of a struct copy whose rest is copied field by field: the whole copy
+        StructPieceCopyTyping.Run(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
@@ -804,7 +833,21 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
         // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
-        NullPageAccessRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the faulting read it removes was often a second definition of a local (the null array's Length read
+        // into the register Length also lives in): with one definition left, the late scalar typing can type it now
+        if (NullPageAccessRecovery.Run(this) > 0)
+        {
+            DeadCodeEliminator.Run(this);
+            LateScalarTypeRecovery.Run(this);
+            IntegerGroupTypeRecovery.Run(this);
+        }
+        _prof?.Mark();
+        // (gap-classmeta) List<T>._items element loads -> list[i]; Int32.m_value & co. through a ref / on the value: the storage itself
+        ForeignFieldReadRecovery.RunLate(this); _prof?.Mark();
+        // (gap-rejects r10) a local holding the address of one of several same-typed struct locals by path: ref T
+        StructAddressLocalRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default
+        WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();

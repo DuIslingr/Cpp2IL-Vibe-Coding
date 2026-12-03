@@ -1030,6 +1030,9 @@ public static class MetadataResolver
 
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
             var tail = instruction.OpCode == OpCode.IndirectJump;
+            // (gap-rejects r10) the lifted argument slots, still in place though copies may have renamed them (checked before the
+            // opcode changes, which drops the snapshot)
+            var physicalLayout = instruction.HasArm64IndirectArgumentSnapshot;
             var resolver = resolved.AppContext.InstructionSet.CallingConventionResolver;
             LocalVariable? tailResult = null;
             if (tail)
@@ -1107,7 +1110,7 @@ public static class MetadataResolver
                 }
             }
 
-            resolver?.RemapRawArguments(instruction, resolved, method);
+            resolver?.RemapRawArguments(instruction, resolved, method, physicalLayout: physicalLayout && !tail);
             instruction.NativeVirtualDispatch = true;
 
             // the MethodInfo field is also the same method, name it, for cleanliness and so it can
