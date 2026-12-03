@@ -21,6 +21,7 @@ public static class InlineClassTestRecovery
     private static int Rounds(MethodAnalysisContext method)
     {
         var total=0;
+        SwapHoistedGuards(method);
         for(var round=0;round<4;round++)
         {
             var count=Recover(method);
@@ -138,6 +139,53 @@ public static class InlineClassTestRecovery
             DeadCodeEliminator.Run(cfg);
         }
         return count;
+    }
+
+    // (gap-eh round 7) `if (x is T && y != null)`: clang puts the second test (y != null, no memory access) between the depth
+    // test and the hierarchy-slot test, all three failing to one block. Both are pure and conjoined, so their order does not
+    // matter: the slot test moves up next to the depth test (the kernel the matcher wants), the guard after it.
+    private static void SwapHoistedGuards(MethodAnalysisContext method)
+    {
+        if(method.ControlFlowGraph is not { } cfg)return;
+        static bool PureNoMemory(Instruction i)=>i.OpCode is OpCode.Nop or OpCode.Move or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
+            or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual or OpCode.ConditionalJump or OpCode.Jump
+            && i.Operands.All(o=>o is not (MemoryOperand or FieldReference or ArrayAccess)) && i.Destination is null or LocalVariable;
+        static bool Pure(Instruction i)=>i.OpCode is OpCode.Nop or OpCode.Move or OpCode.Not or OpCode.Add or OpCode.ShiftLeft or OpCode.NumericConvert
+            or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.ConditionalJump or OpCode.Jump && i.Destination is null or LocalVariable;
+        static IEnumerable<LocalVariable> Written(Block b)=>b.Instructions.Select(i=>i.Destination).OfType<LocalVariable>();
+        static bool ReadsAny(Block b,HashSet<LocalVariable> locals)=>b.Instructions.Any(i=>i.Operands.Where((o,n)=>!(n==0 && ReferenceEquals(o,i.Destination)))
+            .Any(o=>locals.Any(l=>Contains(o,l))));
+        foreach(var depth in cfg.Blocks.ToArray())
+        {
+            if(depth.Successors.Count!=2 || depth.Instructions.LastOrDefault()?.OpCode!=OpCode.ConditionalJump
+               || !depth.Instructions.Any(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a}]} && a==RuntimeMetadataLayout.HierarchyDepth))continue;
+            foreach(var guard in depth.Successors.ToArray())
+            {
+                var fail=depth.Successors.First(b=>!ReferenceEquals(b,guard));
+                if(guard.Predecessors.Count!=1 || guard.Successors.Count!=2 || !guard.Successors.Contains(fail)
+                   || guard.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump} || !guard.Instructions.All(PureNoMemory))continue;
+                var slot=guard.Successors.First(b=>!ReferenceEquals(b,fail));
+                if(ReferenceEquals(slot,fail) || slot.Predecessors.Count!=1 || slot.Successors.Count!=2 || !slot.Successors.Contains(fail)
+                   || slot.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump} || !slot.Instructions.All(Pure)
+                   || !slot.Instructions.Any(i=>i is {OpCode:OpCode.Move,Operands:[_,MemoryOperand {Addend:-8}]})
+                   || !slot.Instructions.Any(i=>i is {OpCode:OpCode.Move,Operands:[_,MemoryOperand {Addend:0xC8}]}))continue;
+                var match=slot.Successors.First(b=>!ReferenceEquals(b,fail));
+                if(ReferenceEquals(match,guard) || ReferenceEquals(match,slot) || ReferenceEquals(match,depth))continue;
+                // independent: neither reads what the other writes
+                var guardWrites=Written(guard).ToHashSet();var slotWrites=Written(slot).ToHashSet();
+                if(ReadsAny(slot,guardWrites) || ReadsAny(guard,slotWrites))continue;
+                // the shared failure sees the same values either way: it reads neither's temporaries
+                var both=guardWrites.Concat(slotWrites).ToHashSet();
+                if(ReadsAny(fail,both))continue;
+                var slotInstructions=slot.Instructions;var guardInstructions=guard.Instructions;
+                guard.Instructions=slotInstructions;slot.Instructions=guardInstructions;
+                // now `guard` holds the slot test (fail / match -> slot), `slot` the null guard (fail / guard -> match)
+                foreach(var i in guard.Instructions)for(var n=0;n<i.Operands.Count;n++)if(ReferenceEquals(i.Operands[n],match))i.SetOperand(n,slot);
+                foreach(var i in slot.Instructions)for(var n=0;n<i.Operands.Count;n++)if(ReferenceEquals(i.Operands[n],slot))i.SetOperand(n,match);
+                guard.CalculateBlockType();slot.CalculateBlockType();
+                break;
+            }
+        }
     }
 
     // the failure is `R = 0` straight to a join the success arm (`R = x`) also goes to, and the join dereferences R first
