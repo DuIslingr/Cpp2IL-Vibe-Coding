@@ -56,6 +56,7 @@ public static class GenericInstanceFieldLayout
                 FieldAnalysisContext field = generic == null ? original : new ConcreteGenericFieldAnalysisContext(original, generic);
                 if (field.FieldType.HasAnyGenericParameters()
                         && !(allowOpenReferenceFields && ConstrainedReferenceFieldLayout.IsReferenceStorage(field.FieldType))
+                        && !IsParameterFreeEnumStorage(field.FieldType)
                     || GetSizeAndAlignment(field.FieldType, pointerSize) is not { } layout)
                     return null;
                 var aligned = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
@@ -164,6 +165,13 @@ public static class GenericInstanceFieldLayout
         }
         finally { active.Remove(fieldType); }
     }
+
+    // (gap-classmeta) an enum nested in a generic class is itself generic in metadata (BUIButtonBase<T>.StateType is
+    // StateType<T>), but its storage is the definition's value__, which no type argument touches
+    private static bool IsParameterFreeEnumStorage(TypeAnalysisContext type)
+        => type is GenericInstanceTypeAnalysisContext { GenericType: { IsEnumType: true } enumDefinition }
+            && enumDefinition.Fields.Where(f => !f.IsStatic).ToArray() is [var underlying]
+            && !underlying.FieldType.HasAnyGenericParameters() && TypeSizes.IsScalarValueType(underlying.FieldType);
 
     internal static bool CompleteValueSizeAgrees(long declared,long computed,long native)
         => computed>0 && native==computed && (declared is 0 or -1 || declared==computed);
