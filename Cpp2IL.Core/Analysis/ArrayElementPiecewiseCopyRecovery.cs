@@ -395,60 +395,66 @@ public static class ArrayElementPiecewiseCopyRecovery
         return count;
     }
 
-    // (gap-memory r11) the reverse: `O.F = *ref` read in pieces (FieldObjectMoveCode.MoveCodeUpdate: playerPosition = pWorld is
-    // `ldr x8, [x22]; ldr w9, [x22, #8]; stur x8, [x19, #0x34]; str w9, [x19, #0x3c]` - lifted as this.playerPosition = (8 bytes of
-    // *pWorld) and this.playerPosition.z = pWorld.z; the 8-byte read of a 12-byte referent is a partial managed-byref load the IL
-    // cannot express). Every piece a store into the struct field O.F (its first bytes, or one of its leaves) of a value read from
-    // the same `ref T` R at the same offset (its first bytes, or the same leaf), together covering every field of T, one block,
-    // no call, branch, other store or redefinition of O between the first read and the last store -> O.F = *R.
+    // (gap-memory r11) the reverse: `D = *ref` read in pieces, D a struct field O.F or the referent of another `ref T`
+    // (FieldObjectMoveCode.MoveCodeUpdate: playerPosition = pWorld is `ldr x8, [x22]; ldr w9, [x22, #8]; stur x8, [x19, #0x34];
+    // str w9, [x19, #0x3c]` - lifted as this.playerPosition = (8 bytes of *pWorld) and this.playerPosition.z = pWorld.z, the
+    // 8-byte read of a 12-byte referent a partial managed-byref load the IL cannot express; CalcRockClimbingTargetPosition:
+    // standPos = climbEnd the same way between two refs). Every piece a store into D (its first bytes, or one of its leaves) of
+    // a value read from the same `ref T` R at the same offset (its first bytes, or the same leaf), together covering every field
+    // of T, one block, no call or branch between the first read and the last store, no other store except into R's own leaves
+    // whose bytes no earlier piece read covers (climbEnd.z = v before standPos.z = climbEnd.z: the copy at the end sees it too),
+    // no redefinition of R or D's root -> D = *R, the reads gone when nothing else uses them.
     private static int FromReference(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions)
     {
         var count = 0;
+        static TypeAnalysisContext? Referent(LocalVariable l) => l.Type is ByRefTypeAnalysisContext { ElementType: { } e } ? e : null;
         foreach (var block in graph.Blocks)
         {
-            var groups = new Dictionary<(LocalVariable, FieldAnalysisContext), (FieldReference Root, List<Instruction> Pieces, List<Instruction> Reads, List<(long, long)> Bytes, LocalVariable? Reference, bool Bad)>();
+            // key: (root local, field or null for a ref destination)
+            var groups = new Dictionary<(LocalVariable, FieldAnalysisContext?), (IOperand Target, TypeAnalysisContext Type, List<Instruction> Pieces, List<Instruction> Reads, List<(long, long)> Bytes, LocalVariable? Reference, bool Bad)>();
             foreach (var store in block.Instructions)
             {
-                if (store is not { OpCode: OpCode.Move, Operands: [FieldReference destination, LocalVariable value] }) continue;
-                FieldReference root; FieldAnalysisContext? leaf = null;
-                if (destination.Parent == null) root = destination;
-                else if (destination.Parent is { Parent: null } parent) { root = parent; leaf = destination.Field; }
-                else continue;
-                if (root.Field.IsStatic || root.Field.FieldType is not { IsValueType: true, IsEnumType: false } type || TypeSizes.IsScalarValueType(type)
-                    || type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext) continue;
-                var key = (root.Local, root.Field);
-                if (!groups.TryGetValue(key, out var g)) g = (root, [], [], [], null, false);
+                if (store is not { OpCode: OpCode.Move, Operands: [var destination, LocalVariable value] }) continue;
+                (LocalVariable, FieldAnalysisContext?) key; IOperand target; TypeAnalysisContext? type; long offset; long width; FieldAnalysisContext? leaf = null;
+                switch (destination)
+                {
+                    case FieldReference { Parent: null, Local: { } o } root when !root.Field.IsStatic && Referent(o) == null:
+                        key = (o, root.Field); target = root; type = root.Field.FieldType; offset = 0; width = store.NativeWriteSize; break;
+                    case FieldReference { Parent: { Parent: null, Local: { } o } root } child when !root.Field.IsStatic && Referent(o) == null:
+                        key = (o, root.Field); target = root; type = root.Field.FieldType; leaf = child.Field; offset = child.Offset; width = FieldWidth(child.Field); break;
+                    case MemoryOperand { Base: LocalVariable r2, Index: null, Addend: 0 } when Referent(r2) != null:
+                        key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); offset = 0; width = store.NativeWriteSize; break;
+                    case FieldReference { Parent: null, Local: { } r2 } f2 when Referent(r2) != null && !f2.Field.IsStatic:
+                        key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); leaf = f2.Field; offset = f2.Offset; width = FieldWidth(f2.Field); break;
+                    default: continue;
+                }
+                if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
+                    || type is GenericInstanceTypeAnalysisContext || width <= 0) continue;
+                if (!groups.TryGetValue(key, out var g)) g = (target, type, [], [], [], null, false);
                 g.Pieces.Add(store);
                 LocalVariable? reference = null;
                 var read = definitions.GetValueOrDefault(value);
-                if (leaf == null && store.NativeWriteSize > 0
-                    && read is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } rt } } r, Index: null, Addend: 0 }] }
-                    && TrivialConstructorRecovery.SameType(rt, type) && read.NativeReadSize == store.NativeWriteSize)
-                { reference = r; g.Bytes.Add((0, store.NativeWriteSize)); }
-                else if (leaf != null && read is { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null, Local: { Type: ByRefTypeAnalysisContext { ElementType: { } lt } } lr } source] }
-                    && TrivialConstructorRecovery.SameType(lt, type) && ReferenceEquals(source.Field, leaf) || leaf != null
-                    && read is { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null, Local: { Type: ByRefTypeAnalysisContext { ElementType: { } lt2 } } } source2] }
-                    && TrivialConstructorRecovery.SameType(lt2, type) && source2.Field.Name == leaf.Name && source2.Offset == destination.Offset)
-                {
-                    reference = ((FieldReference)read!.Operands[1]).Local;
-                    g.Bytes.Add((destination.Offset, destination.Offset + FieldWidth(leaf!)));
-                }
+                if (leaf == null
+                    && read is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable r, Index: null, Addend: 0 }] }
+                    && Referent(r) is { } rt && TrivialConstructorRecovery.SameType(rt, type) && read.NativeReadSize == width)
+                    reference = r;
+                else if (leaf != null && read is { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null, Local: { } lr } source] }
+                    && Referent(lr) is { } lt && TrivialConstructorRecovery.SameType(lt, type) && source.Field.Name == leaf.Name && source.Offset == offset)
+                    reference = lr;
                 if (reference == null || g.Reference != null && !ReferenceEquals(g.Reference, reference)) g.Bad = true;
-                else { g.Reference = reference; g.Reads.Add(read!); }
+                else { g.Reference = reference; g.Reads.Add(read!); g.Bytes.Add((offset, offset + width)); }
                 groups[key] = g;
             }
             foreach (var ((owner, _), g) in groups)
             {
-                if (g.Bad || g.Reference is not { } reference || g.Pieces.Count < 2) continue;
-                var type = g.Root.Field.FieldType;
-                var size = TypeSizes.UnboxedSize(type, 8);
-                var fields = type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+                if (g.Bad || g.Reference is not { } reference || g.Pieces.Count < 2 || ReferenceEquals(reference, owner)) continue;
+                var size = TypeSizes.UnboxedSize(g.Type, 8);
+                var fields = g.Type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
                 if (fields.Count == 0 || g.Bytes.Any(r => r.Item2 > size)
                     || fields.Any(f => !g.Bytes.Any(r => r.Item1 <= f.Offset && f.Offset + FieldWidth(f) <= r.Item2))) continue;
                 var positions = g.Pieces.Concat(g.Reads).Select(i => block.Instructions.IndexOf(i)).ToList();
                 if (positions.Any(p => p < 0)) continue;
                 var first = positions.Min(); var last = g.Pieces.Select(i => block.Instructions.IndexOf(i)).Max();
-                // every read before the last store and after nothing that could change *R: no call / branch / other store
                 if (g.Reads.Any(r => block.Instructions.IndexOf(r) > last)) continue;
                 var members = new HashSet<Instruction>(g.Pieces.Concat(g.Reads));
                 var clean = true;
@@ -457,15 +463,29 @@ public static class ArrayElementPiecewiseCopyRecovery
                     var i = block.Instructions[n];
                     if (members.Contains(i) || i.OpCode == OpCode.Nop) continue;
                     if (i.IsCall || i.OpCode is OpCode.Return or OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectCall
-                        || i.Operands.Count > 0 && i.Operands[0] is MemoryOperand or FieldReference or ArrayAccess
-                        || i.Destination is { } d && (Names(d, reference) || Names(d, owner))) clean = false;
+                        || i.Destination is { } d && (Names(d, reference) || Names(d, owner))) { clean = false; break; }
+                    if (i.Operands.Count == 0 || i.Operands[0] is not (MemoryOperand or FieldReference or ArrayAccess)) continue;
+                    // a store into one of R's own leaves: fine when no piece read before it covers its bytes
+                    if (i.Operands[0] is FieldReference { Parent: null, Local: { } sl } sf && ReferenceEquals(sl, reference) && !sf.Field.IsStatic)
+                    {
+                        var (lo, hi) = (sf.Offset, sf.Offset + FieldWidth(sf.Field));
+                        var at = n;
+                        if (g.Reads.Any(r => block.Instructions.IndexOf(r) < at && r.Operands[1] switch
+                            {
+                                MemoryOperand => (0L, (long)r.NativeReadSize) is var (a, b) && a < hi && lo < b,
+                                FieldReference rf => rf.Offset < hi && lo < rf.Offset + FieldWidth(rf.Field),
+                                _ => true
+                            })) clean = false;
+                        continue;
+                    }
+                    clean = false;
                 }
                 if (!clean) continue;
-                // the reads' values: only the pieces may use them
                 var values = new HashSet<LocalVariable>(g.Reads.Select(r => (LocalVariable)r.Operands[0]));
                 if (graph.Instructions.Any(i => !members.Contains(i) && i.Operands.Any(o => o is LocalVariable l && values.Contains(l)))) continue;
                 var copy = block.Instructions[last];
-                copy.SetOperands(new FieldReference(g.Root.Field, g.Root.Local, g.Root.Offset), new MemoryOperand(reference, null, 0, 0));
+                var target = g.Target is FieldReference root ? new FieldReference(root.Field, root.Local, root.Offset) : g.Target;
+                copy.SetOperands(target, new MemoryOperand(reference, null, 0, 0));
                 copy.NativeWriteSize = 0; copy.NativeReadSize = 0;
                 foreach (var dead in members.Where(p => !ReferenceEquals(p, copy))) { dead.OpCode = OpCode.Nop; dead.SetOperands(); }
                 count++;
