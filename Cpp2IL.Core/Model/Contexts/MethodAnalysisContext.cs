@@ -770,6 +770,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SignedConstantDivisionRecovery.Run(this); _prof?.Mark();
         FrameworkInternalStaticRecovery.Run(this); _prof?.Mark();
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
+        // (gap-classmeta r4) an argument the callee never reads, left unset by the native call site: its default
+        if (DeadArgumentDefaulting.Run(this) > 0) DeadCodeEliminator.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
         StructReturnSlotSplit.Run(this); _prof?.Mark();
         ObjectFieldAddressRecovery.Run(this);
