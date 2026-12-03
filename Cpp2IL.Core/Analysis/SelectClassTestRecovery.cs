@@ -450,6 +450,32 @@ public static class SelectClassTestRecovery
         _ => false
     };
 
+    // (gap-eh r4, 2026-12-03) x not proven non-null, but its own klass load ([x], in the test's block) is where a null x faults
+    // natively, and nothing observable follows it before the select's result is dereferenced: the rest of the block is pure,
+    // the arms are `R = x` / `R = 0` joining, and the join reads through R first - `(x as T).f` faults on the null arm the same
+    // way (PostEffectDepthOfFieldSet: (pViewSystem as BattleViewSystem).blurry, csel x8, x19, xzr, eq; ldr s11, [x8, #0x1c0])
+    private static bool KlassLoadFaultsFirst(ISILControlFlowGraph cfg, Block block, Instruction load, int test, LocalVariable source)
+    {
+        var at = block.Instructions.IndexOf(load);
+        if (at < 0 || at > test || block.Successors.Count != 2 || block.Successors.Distinct().Count() != 2) return false;
+        for (var k = at + 1; k < block.Instructions.Count; k++)
+        {
+            var i = block.Instructions[k];
+            if (k == block.Instructions.Count - 1 && i.OpCode == OpCode.ConditionalJump) break;
+            if (!UncheckedDepthClassTestRecovery.Pure(i) || ReferenceEquals(i.Destination, source)) return false;
+        }
+        foreach (var valueArm in block.Successors)
+        {
+            var nullArm = Other(block, valueArm);
+            if (Arm(nullArm, block) is not { value: Immediate { Value: 0 } } nul || Arm(valueArm, block) is not { } val
+                || !ReferenceEquals(nul.result, val.result) || !ReferenceEquals(val.value, source)
+                || !ReferenceEquals(nullArm.Successors[0], valueArm.Successors[0])) continue;
+            var join = valueArm.Successors[0];
+            return join.Predecessors.Count == 2 && UncheckedDepthClassTestRecovery.DereferencesFirst(join, val.result);
+        }
+        return false;
+    }
+
     // a select on the sealed test (R = x on success, R = null on failure, joining): R takes the isinst result and its type
     private static void RetypeSelect(ISILControlFlowGraph cfg, Block block, LocalVariable source, LocalVariable isinst, TypeAnalysisContext target)
     {
@@ -493,7 +519,8 @@ public static class SelectClassTestRecovery
                     // (BDSP fork) `this` of an instance method, never reassigned, counts as non-null (callvirt null-checks it;
                     // the native exact compare loads [this] unconditionally) - see InlineClassTestRecovery
                     || !(source.IsThis && !method.IsStatic && !cfg.Instructions.Any(i => ReferenceEquals(i.Destination, source)))
-                        && !DominatingReferenceGuardProof.NonNullAt(method, source, block)) continue;
+                        && !DominatingReferenceGuardProof.NonNullAt(method, source, block)
+                        && !KlassLoadFaultsFirst(cfg, block, load, n, source)) continue;
                 var result = new LocalVariable("sealed_isinst_" + block.ID + "_" + n, new(null, "sealed_isinst_" + block.ID + "_" + n), target);
                 method.Locals.Add(result);
                 block.Instructions.Insert(n, new(test.Index, OpCode.IsInst, result, target, source));
