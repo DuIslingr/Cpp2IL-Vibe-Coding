@@ -96,33 +96,47 @@ public static class Arm64HfaRecovery
                     for(var lane=0;lane<item.Fields.Length;lane++)
                         prefix.Add(LaneMove(new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),new Register(null,"V"+(item.FirstLane+lane)),item.Fields[lane]));
                 }
-                foreach(var pair in Pairs(target,arguments))
+                // a pair argument that is one whole struct value: both halves loaded from one struct in memory (ldp x0, x1,
+                // [x19, #0x20]), the previous call's struct result still in X0:X1, the method's own pair parameter passed on, or
+                // X0:X1 set per predecessor. (gap-calls r12) tried for every pair first, also one whose fields are all scalars: a
+                // whole value instead of field stores rebuilding it from the registers (PlayableHandle, RenderBuffer: their fields
+                // are not public - the rebuilt copy failed on CoreCLR); the lanes are unpacked only when no whole value is proven
+                bool WholePair(Register storage,int first)
                 {
-                    prefix.Add(Move(pair.Storage,new DefaultStructValue(pair.Type)));
-                    prefix.AddRange(UnpackPair(method,pair,ref serial));
-                }
-                // (BDSP fork) a pair whose fields are not all scalars (Playable { PlayableHandle }) has no lanes to unpack; when both
-                // halves were loaded from one struct in memory (ldp x0, x1, [x19, #0x20]) that storage is the argument
-                foreach(var (storage,first) in UnlanedPairs(target,arguments))
                     if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source)
                     {
                         var read=new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16};
                         if(earlyAt<0) prefix.Add(read);
                         else {block.Instructions.Insert(earlyAt,read);index++;}
+                        return true;
                     }
-                    else if(first==0 && PairFromCallResult(method,block,index,storage.Name) is { } x0)
-                        prefix.Add(new Instruction(-1,OpCode.Move,storage,x0));   // the previous call's struct result, still in X0:X1
-                    else if(PairFromIncoming(method,incoming,block,index,first) is { } parameter)
-                        prefix.Add(new Instruction(-1,OpCode.Move,storage,parameter));   // the method's own pair parameter, passed on
+                    if(first==0 && PairFromCallResult(method,block,index,storage.Name) is { } x0)
+                    { prefix.Add(new Instruction(-1,OpCode.Move,storage,x0)); return true; }   // the previous call's struct result, still in X0:X1
+                    if(PairFromIncoming(method,incoming,block,index,first) is { } parameter)
+                    { prefix.Add(new Instruction(-1,OpCode.Move,storage,parameter)); return true; }   // the method's own pair parameter, passed on
                     // (gap-classmeta) X0:X1 arriving from several predecessors, each an earlier call's struct result or a zeroed
                     // pair (`currentPlayable` inlined: op_Explicit(GetInput(..)) or default): the argument is set at the end of each
-                    else if(first==0 && PairFromPredecessors(method,block,index,storage) is { } perPredecessor)
+                    if(first==0 && PairFromPredecessors(method,block,index,storage) is { } perPredecessor)
+                    {
                         foreach(var (predecessor,value) in perPredecessor)
                         {
                             var at=predecessor.Instructions.Count;
                             if(at>0 && predecessor.Instructions[^1].OpCode is OpCode.Jump) at--;
                             predecessor.Instructions.Insert(at,new Instruction(-1,OpCode.Move,storage,value));
                         }
+                        return true;
+                    }
+                    return false;
+                }
+                foreach(var pair in Pairs(target,arguments).ToList())
+                {
+                    if(WholePair(pair.Storage,pair.FirstRegister)) continue;
+                    prefix.Add(Move(pair.Storage,new DefaultStructValue(pair.Type)));
+                    prefix.AddRange(UnpackPair(method,pair,ref serial));
+                }
+                // (BDSP fork) a pair whose fields are not all scalars (Playable { PlayableHandle }) has no lanes to unpack
+                foreach(var (storage,first) in UnlanedPairs(target,arguments).ToList())
+                    WholePair(storage,first);
                 if(prefix.Count>0 || renamed)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
@@ -306,7 +320,7 @@ public static class Arm64HfaRecovery
     internal sealed record Pair(Register Storage, TypeAnalysisContext Type, int FirstRegister, (FieldAnalysisContext Field, long Offset, int Size, TypeAnalysisContext Storage)[] Fields);
 
     // the pair arguments Pairs() cannot project (PairFields null), with their first X register
-    private static IEnumerable<(Register Storage, int First)> UnlanedPairs(MethodAnalysisContext method, IOperand[] operands)
+    private static IEnumerable<(Register Storage, int First)> UnlanedPairs(MethodAnalysisContext method, IOperand[] operands, bool all = false)
     {
         var integer = method.IsStatic ? 0 : 1;
         for (var p = 0; p < method.Parameters.Count && integer < 8; p++)
@@ -316,7 +330,7 @@ public static class Arm64HfaRecovery
             if (Arm64CallingConventionResolver.PairSize(type) > 0)
             {
                 if (operands.Length > ordinal && operands[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_")
-                    && PairFields(type) == null)
+                    && (all || PairFields(type) == null))
                     yield return (storage, integer);
                 if (operands.Length > ordinal && operands[ordinal] is Register) integer += 2; else integer = 8;
             }
@@ -459,7 +473,7 @@ public static class Arm64HfaRecovery
         var low = EntryCopyOf(block, callIndex, "X" + first, []);
         var high = EntryCopyOf(block, callIndex, "X" + (first + 1), []);
         if (low is not { } l || high is not { } h || l == "" || h == "") return null;
-        foreach (var (storage, register) in UnlanedPairs(method, incoming))
+        foreach (var (storage, register) in UnlanedPairs(method, incoming, all: true))
             if (l == "X" + register && h == "X" + (register + 1)) return storage;
         return null;
     }
