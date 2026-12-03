@@ -26,6 +26,54 @@ public static class TypeTailBRecovery
         return count;
     }
 
+    // (early hook, right after SingleDefinitionTypeRefinement.Run, in SSA) an array read from a field into a local that a USE
+    // typed as an interface arrays implement (passed to a method taking IList / ICollection / IEnumerable, or Object / Array):
+    // the local has one definition, that field read, so it holds the array - typed as the array, its Length and element reads
+    // ([x + 0x18], [x + 0x20 + i*8]) resolve in the array passes that follow (SingleDefinitionTypeRefinement leaves arrays out).
+    public static int RunEarly(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var system = method.AppContext.SystemTypes;
+        var array = system.SystemObjectType.DeclaringAssembly.GetTypeByFullName("System.Array");
+        if (array == null) return 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var count = 0;
+        var refined = new Dictionary<LocalVariable, SzArrayTypeAnalysisContext>();
+        // a phi input: an array local refined here, or the null constant (a single-definition copy of 0)
+        bool NullConstant(IOperand o) => o is Immediate { Value: 0 }
+            || o is LocalVariable l && defs.GetValueOrDefault(l) is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] };
+        for (var changed = true; changed;)
+        {
+            changed = false;
+        foreach (var (local, d) in defs)
+        {
+            if (refined.ContainsKey(local)) continue;
+            SzArrayTypeAnalysisContext? arrayType = d switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, FieldReference { Field.FieldType: SzArrayTypeAnalysisContext a }] } => a,
+                // (SSA) a phi of such arrays and null
+                { OpCode: OpCode.Phi } when d.Operands.Skip(1).All(o => NullConstant(o) || o is LocalVariable l && refined.ContainsKey(l))
+                    && d.Operands.Skip(1).OfType<LocalVariable>().Where(refined.ContainsKey).Select(l => refined[l]).ToList() is [var first, ..] arrays
+                    && arrays.All(a => TrivialConstructorRecovery.SameType(a, first)) => first,
+                _ => null,
+            };
+            if (local.Type is not { IsValueType: false } current || current is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext
+                    or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext || method.ParameterLocals.Contains(local) || local.IsThis
+                || arrayType == null || arrayType.ElementType is GenericParameterTypeAnalysisContext || arrayType.HasAnyGenericParameters()) continue;
+            // only the non-generic interfaces System.Array implements, System.Array itself and Object
+            if (!(TrivialConstructorRecovery.SameType(current, array) || current.FullName == "System.Object"
+                  || current.IsInterface && current.GenericParameters.Count == 0 && current is not GenericInstanceTypeAnalysisContext && Assignable(array, current)))
+                continue;
+            local.Type = arrayType;
+            refined[local] = arrayType;
+            changed = true;
+            count++;
+        }
+        }
+        return count;
+    }
+
     // SelectedFieldOffsetRecovery's `cond ? this.a : this.b` (a select of the FIELD OFFSET, one load) when the offset's constant
     // definitions are not in the load block's own predecessors: two csels on one condition (Vector2 x and y of two fields,
     // ldr s0, [x19, x9]; ldr s1, [x19, x8]) become two diamonds, and the second load's offsets are defined in the FIRST diamond's

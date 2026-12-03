@@ -51,7 +51,7 @@ public static class ConstantTableLookupRecovery
             var table = baseAddress + memory.Addend;
             if (table <= 0) continue;
             if (trace) Console.Error.WriteLine($"table base {table:X} guard {Guard(graph, block)}");
-            var values = ProvenIndexValues(graph, block, index, definitions, method);
+            var values = ProvenIndexValues(graph, block, access, index, definitions, method);
             if (trace) Console.Error.WriteLine($"table values {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(20)))}");
             if (values == null || values.Count == 0 || values.Min() < 0 || values.Max() >= 4096) continue;
             var n = (int)values.Max() + 1;
@@ -183,7 +183,7 @@ public static class ConstantTableLookupRecovery
         if (Constant(tableBase, definitions, 0) is not { } baseAddress) return false;
         var table = baseAddress + memory.Addend;
         if (table <= 0) return false;
-        var values = ProvenIndexValues(graph, block, index, definitions, method);
+        var values = ProvenIndexValues(graph, block, access, index, definitions, method);
         if (trace) Console.Error.WriteLine($"literal table {table:X} values {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(20)))}");
         if (values == null || values.Count == 0 || values.Min() < 0 || values.Max() >= 512) return false;
         var n = (int)values.Max() + 1;
@@ -275,7 +275,7 @@ public static class ConstantTableLookupRecovery
     // Message_SideEffectOff) proves nothing and is skipped. Here a root with several definitions is allowed when all of them are
     // constants and none lies in the chain (the same value at every guard and at the access: an index chosen per path, then
     // range-checked - TrainerWork.IsTagTranier); a root with one definition must not have it in the chain either.
-    private static HashSet<long>? ProvenIndexValues(ISILControlFlowGraph graph, Block block, LocalVariable index,
+    private static HashSet<long>? ProvenIndexValues(ISILControlFlowGraph graph, Block block, Instruction access, LocalVariable index,
         Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
     {
         if (Guard(graph, block) is var (condition, polarity) && condition != null
@@ -295,7 +295,7 @@ public static class ConstantTableLookupRecovery
             {
                 var taken = target switch { Block b => b, Instruction i => graph.FindBlockByInstruction(i), _ => null };
                 if (taken == null || predecessor.Successors.Count != 2 || predecessor.Successors.Distinct().Count() != 2) break;
-                var values = IndexValues(index, guard, ReferenceEquals(taken, current), simplified, method,
+                var values = IndexValues(index, guard, ReferenceEquals(taken, current), ChainReachingDefinitions(simplified, chain, access), method,
                     (root, nodes) => RootValuesOutside(graph, root, nodes, chain, definitions, method));
                 if (values != null) result = result == null ? values : result.Intersect(values).ToHashSet();
             }
@@ -347,6 +347,36 @@ public static class ConstantTableLookupRecovery
             }
             default: return null;
         }
+    }
+
+    // (gap-typetail-b) a register assigned in several places (x8 = w20 - 2 on one way, x8 = w20 - 5 on another) and assigned
+    // inside the chain: in the chain it holds the value of its last assignment there (the chain is one path) - that assignment is
+    // its definition for the proof, provided nothing in the chain reads it before that assignment (no guard saw an older value)
+    private static Dictionary<LocalVariable, Instruction?> ChainReachingDefinitions(Dictionary<LocalVariable, Instruction?> definitions,
+        List<Block> chain, Instruction access)
+    {
+        // the chain in execution order: farthest block first; the access block (chain[0]) last, up to the access
+        var ordered = Enumerable.Reverse(chain).Skip(0).Take(chain.Count - 1).SelectMany(b => b.Instructions)
+            .Concat(chain[0].Instructions.TakeWhile(i => !ReferenceEquals(i, access))).ToList();
+        Dictionary<LocalVariable, Instruction?>? copy = null;
+        var candidates = ordered.Where(i => i.Destination is LocalVariable l && definitions.TryGetValue(l, out var d) && d == null)
+            .Select(i => (LocalVariable)i.Destination!).Distinct().ToList();
+        foreach (var local in candidates)
+        {
+            var defs = ordered.Select((i, k) => (i, k)).Where(t => ReferenceEquals(t.i.Destination, local)).ToList();
+            var (last, at) = defs[^1];
+            if (ordered.Take(at).Any(i => i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => Mentions(o, local)))) continue;
+            copy ??= new Dictionary<LocalVariable, Instruction?>(definitions);
+            copy[local] = last;
+        }
+        return copy ?? definitions;
+
+        static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+        {
+            LocalVariable l => ReferenceEquals(l, local),
+            MemoryOperand m => ReferenceEquals(m.Base, local) || ReferenceEquals(m.Index, local),
+            _ => false,
+        };
     }
 
     // (gap-typetail-b) the values a root can hold at the chain's guards and its access: none of its definitions inside the chain
