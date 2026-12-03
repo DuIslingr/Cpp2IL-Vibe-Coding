@@ -274,6 +274,9 @@ public static class InductionArrayAccessRecovery
             // [P + A] are at byte A + inner0 of the element P's counter names
             var inner0 = isStruct && start >= 0x20 ? (start - 0x20) % size : 0;
             if (size <= 0 || step != size || (start - 0x20) % size != inner0) continue;
+            // (BDSP fork) the counter's first value: [P + A] with a NEGATIVE A (clang points P past the bytes it stores, `str
+            // s0, [x11, #-0xc]`) is still an element of the array while counter0 + A/size stays >= 0 (P only moves forward)
+            var counter0 = (start - 0x20 - inner0) / size;
             // every other use: a full-width access through it
             var accesses = new List<(Instruction Instruction, int Slot, long Addend)>();
             var structUses = new List<(Instruction Instruction, int Slot, FieldAnalysisContext? Field, long Addend)>();
@@ -285,13 +288,17 @@ public static class InductionArrayAccessRecovery
                     var operand = instruction.Operands[slot];
                     if (!isStruct && operand is MemoryOperand { Base: LocalVariable b, Index: null } m && ReferenceEquals(b, pointer)
                         && instruction.OpCode == OpCode.Move && slot < 2
-                        && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0 && m.Addend >= 0)
+                        && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0
+                        && counter0 + m.Addend / size >= 0)
                     { accesses.Add((instruction, slot, m.Addend)); continue; }
-                    if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null, Addend: >= 0 } sm && ReferenceEquals(sb, pointer)
+                    if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null } sm && ReferenceEquals(sb, pointer)
                         && instruction.OpCode == OpCode.Move && slot < 2
                         && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) is var width and > 0)
                     {
-                        var inner = (sm.Addend + inner0) % size;
+                        // floor division: a negative A names an earlier element (never before element 0)
+                        var rel = sm.Addend + inner0;
+                        var inner = (rel % size + size) % size;
+                        if (counter0 + (rel - inner) / size < 0) { ok = false; break; }
                         var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
                         if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
