@@ -430,6 +430,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-calls r3) a returning tail shared by switch cases that each select a MethodInfo: one copy per case
         MetadataSelectTailDuplication.Run(this); _prof?.Mark();
         StackAddressStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r9) loads of stack bytes written by stores of other widths / start offsets (struct built field-wise, copied
+        // out in 8-byte pieces): constants or 4-byte halves, before SSA names the slots by start offset only
+        MixedWidthStackLoadRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("stack-recovered"); _prof?.Mark();
 
         // Dominator info must be computed after stack analysis, which removes unreachable/empty

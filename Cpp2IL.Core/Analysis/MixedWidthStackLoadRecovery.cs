@@ -1,0 +1,299 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (BDSP fork, gap-memory r9) Stack slots are SSA names keyed by their start offset only: a load of [sp+O] of W bytes sees the
+// last write of the SAME name, whatever width it had - writes of other widths into its bytes are invisible to it. clang builds a
+// struct in a stack local with field-sized stores and copies it out in 8-byte pieces (RELARIVE_POKE_OPTION.Factory: `stp xzr`
+// zeroes [sp+8..0x18), `stp s0, s1, [sp+0xc]` / `str s2, [sp+0x14]` write offset.xyz, `ldp x9, x8, [sp]` + `ldp x9, x8,
+// [sp+0x10]` copy it to the return buffer). The 8-byte read of [sp+8] then saw the zero of `stp xzr` (m_offset.x = 0 instead of
+// the call's x) and the read of [sp+0x10] saw only y (z lost).
+// Per load whose bytes may have been written by stores of another start offset, a byte-level reaching-store analysis over the
+// CFG decides: every byte from constant stores agreeing on every path -> the load is that constant; an 8-byte load whose two
+// 4-byte halves are each either constant or written only by 4-byte stores of exactly that half, and whose register is consumed
+// by one 8-byte store to memory (the copy) and is dead after it -> two 4-byte copies. Anything else is left as it was (later
+// passes refuse or prove it as before): undefined bytes on some path, stores of unknown width, addresses taken in the region.
+public static class MixedWidthStackLoadRecovery
+{
+    private readonly record struct Store(Instruction Instruction, int Offset, int Width);
+
+    public static int Run(MethodAnalysisContext method)
+    {
+        var graph = method.ControlFlowGraph;
+        if (graph == null) return 0;
+        var barrier = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
+        var failed = new HashSet<Instruction>();
+        var changed = 0;
+        // one rewrite at a time (a split copy into a stack slot is a new mixed-width store a later load may need)
+        for (var round = 0; round < 64 && RunOnce(graph, barrier, failed); round++) changed++;
+        return changed;
+    }
+
+    private static bool RunOnce(ISILControlFlowGraph graph, ulong barrier, HashSet<Instruction> failed)
+    {
+        // every stack store with its byte range; writes the model cannot size poison the bytes around them; slot addresses that
+        // escape anywhere but into the GC write barrier (which only marks) poison everything above them
+        var stores = new List<Store>();
+        var unknown = new List<int>();
+        var escaped = new List<int>();
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                var instruction = block.Instructions[index];
+                foreach (var operand in instruction.Operands)
+                    if (operand is AddressOf { Target: Register target } && Offset(target, out var taken)
+                        && (instruction is not { OpCode: OpCode.Move, Operands: [Register address, AddressOf] }
+                            || !Harmless(block, index + 1, address.Name, barrier, [], 0)))
+                        escaped.Add(taken);
+                    else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mtaken)) escaped.Add(mtaken);
+                if (instruction.Destination is not Register destination || !Offset(destination, out var offset)) continue;
+                if (instruction.OpCode == OpCode.Move && instruction.NativeWriteSize is 1 or 2 or 4 or 8 or 16)
+                    stores.Add(new Store(instruction, offset, instruction.NativeWriteSize));
+                else unknown.Add(offset);
+            }
+        if (stores.Count == 0) return false;
+
+        var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var block in graph.Blocks.ToArray())
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                var load = block.Instructions[index];
+                if (load is not { OpCode: OpCode.Move, Operands: [Register target, Register slot] } || Offset(target, out _)
+                    || !Offset(slot, out var start) || load.NativeReadSize is not (4 or 8) || failed.Contains(load)) continue;
+                var width = load.NativeReadSize;
+                // only loads some store of another start offset reaches into
+                if (!stores.Any(s => s.Offset != start && s.Offset < start + width && s.Offset + s.Width > start)) continue;
+                failed.Add(load);
+                if (unknown.Any(u => u > start - 16 && u < start + width) || escaped.Any(a => a < start + width)) continue;
+                var reaching = ReachingStores(graph, block, index, start, width, stores);
+                if (reaching == null) continue;
+                if (Constant(reaching, start, 0, width, out var whole))
+                {
+                    load.SetOperands(target, new Immediate(width == 8 ? (long)whole : (long)(uint)whole));
+                    load.NativeReadSize = 0;
+                    return true;
+                }
+                if (width == 8 && SplitCopy(block, index, target, start, reaching, ref serial)) return true;
+            }
+        return false;
+    }
+
+    // the address in `name` from `from` on only reaches the GC write barrier's first argument (or copies of itself / offsets
+    // from it that do the same) before it dies: a call clobbers X0-X17, a write kills it
+    private static bool Harmless(Block block, int from, string name, ulong barrier, HashSet<(Block, string)> seen, int depth)
+    {
+        if (depth > 8) return false;
+        for (var i = from; i < block.Instructions.Count; i++)
+        {
+            var instruction = block.Instructions[i];
+            if (instruction.IsCall)
+            {
+                var isBarrier = barrier != 0 && instruction.Operands.Count > 0 && instruction.Operands[0] is Immediate target
+                    && target.UnsignedValue == barrier;
+                var first = instruction.OpCode == OpCode.Call ? 2 : 1;
+                for (var k = 1; k < instruction.Operands.Count; k++)
+                    if (instruction.Operands[k] is Register r && r.Name == name && !(isBarrier && k == first) && k >= first) return false;
+                if (Clobbered(name)) return true;
+                continue;
+            }
+            if (Reads(instruction, name))
+            {
+                if (instruction is { OpCode: OpCode.Move or OpCode.Add, Operands: [Register copy, Register, ..] }
+                    && instruction.Operands.Skip(2).All(o => o is Immediate) && copy.Name != name
+                    && Harmless(block, i + 1, copy.Name, barrier, seen, depth + 1)) { }
+                else return false;
+            }
+            if (Writes(instruction, name)) return true;
+            if (instruction.OpCode is OpCode.Return) return true;
+            if (instruction.OpCode is OpCode.IndirectJump or OpCode.IndirectCall) return false;
+        }
+        foreach (var successor in block.Successors)
+            if (seen.Add((successor, name)) && !Harmless(successor, 0, name, barrier, seen, depth)) return false;
+        return true;
+    }
+
+    private static bool Clobbered(string name)
+        => name.Length > 1 && name[0] == 'X' && int.TryParse(name.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n <= 17;
+
+    // the stores reaching each byte of [start, start+width) at the load; null when a byte may be unwritten on some path
+    private static HashSet<Store>[]? ReachingStores(ISILControlFlowGraph graph, Block loadBlock, int loadIndex, int start, int width,
+        List<Store> stores)
+    {
+        var relevant = stores.Where(s => s.Offset < start + width && s.Offset + s.Width > start).ToList();
+        var byInstruction = relevant.ToDictionary(s => s.Instruction);
+        // forward dataflow: per block, the reaching stores of each byte at its end (null entry = not yet computed)
+        var outState = new Dictionary<Block, HashSet<Store>?[]>();
+        HashSet<Store>?[] Transfer(Block block, HashSet<Store>?[] state, int stop)
+        {
+            var bytes = state.Select(s => s == null ? null : new HashSet<Store>(s)).ToArray();
+            for (var i = 0; i < stop; i++)
+                if (byInstruction.TryGetValue(block.Instructions[i], out var store))
+                    for (var b = Math.Max(store.Offset, start); b < Math.Min(store.Offset + store.Width, start + width); b++)
+                        bytes[b - start] = [store];
+            return bytes;
+        }
+        HashSet<Store>?[]? In(Block block)
+        {
+            var merged = new HashSet<Store>?[width];
+            if (block.Predecessors.Count == 0) return merged;   // entry: unwritten (null)
+            var first = true;
+            foreach (var predecessor in block.Predecessors)
+            {
+                if (!outState.TryGetValue(predecessor, out var state)) continue;   // not reached yet: optimistic
+                for (var b = 0; b < width; b++)
+                    if (first) merged[b] = state[b] == null ? null : new HashSet<Store>(state[b]!);
+                    else if (merged[b] == null || state[b] == null) merged[b] = null;
+                    else merged[b]!.UnionWith(state[b]!);
+                first = false;
+            }
+            return first ? null : merged;   // no predecessor reached yet
+        }
+        // unwritten is the bottom here (null absorbs): iterate until no out state changes
+        var blocks = graph.Blocks.ToList();
+        for (var round = 0; round < 64; round++)
+        {
+            var any = false;
+            foreach (var block in blocks)
+            {
+                if (In(block) is not { } entry) continue;
+                var result = Transfer(block, entry, block.Instructions.Count);
+                if (outState.TryGetValue(block, out var old) && Same(old, result)) continue;
+                outState[block] = result; any = true;
+            }
+            if (!any) break;
+            if (round == 63) return null;
+        }
+        if (In(loadBlock) is not { } atEntry) return null;
+        var atLoad = Transfer(loadBlock, atEntry, loadIndex);
+        if (atLoad.Any(s => s == null || s.Count == 0)) return null;
+        return atLoad!;
+    }
+
+    private static bool Same(HashSet<Store>?[] a, HashSet<Store>?[] b)
+    {
+        for (var i = 0; i < a.Length; i++)
+            if (a[i] == null ? b[i] != null : b[i] == null || !a[i]!.SetEquals(b[i]!)) return false;
+        return true;
+    }
+
+    // the bytes [from, from+count) of the read: all from constant stores with one byte value each
+    private static bool Constant(HashSet<Store>[] reaching, int start, int from, int count, out ulong value)
+    {
+        value = 0;
+        for (var b = from; b < from + count; b++)
+        {
+            int? byteValue = null;
+            foreach (var store in reaching[b])
+            {
+                if (store.Instruction.Operands is not [_, Immediate immediate]) return false;
+                var shift = 8 * (start + b - store.Offset);
+                var v = (int)((immediate.UnsignedValue >> shift) & 0xff);
+                if (byteValue != null && byteValue != v) return false;
+                byteValue = v;
+            }
+            value |= (ulong)byteValue!.Value << (8 * (b - from));
+        }
+        return true;
+    }
+
+    private static bool SplitCopy(Block block, int index, Register target, int start,
+        HashSet<Store>[] reaching, ref int serial)
+    {
+        // the copy: one 8-byte store of the loaded register to memory later in the block; nothing else reads it before
+        var copyIndex = -1;
+        for (var i = index + 1; i < block.Instructions.Count; i++)
+        {
+            var instruction = block.Instructions[i];
+            var reads = Reads(instruction, target.Name);
+            if (instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand memory, Register source] } && source.Name == target.Name
+                && instruction.NativeWriteSize == 8 && !Uses(memory, target.Name)
+                || instruction is { OpCode: OpCode.Move, Operands: [Register slot, Register value] } && value.Name == target.Name
+                && instruction.NativeWriteSize == 8 && Offset(slot, out var to) && (to >= start + 8 || to + 8 <= start))
+            {
+                copyIndex = i;
+                break;
+            }
+            if (reads || instruction.IsCall || Writes(instruction, target.Name)) return false;
+            // the halves are re-read at the copy: no store between the load and the copy may touch them
+            if (instruction.Destination is Register d && Offset(d, out var o) && o < start + 8
+                && o + (instruction.NativeWriteSize > 0 ? instruction.NativeWriteSize : 16) > start) return false;
+        }
+        if (copyIndex < 0 || LiveAfter(block, copyIndex + 1, target.Name, [])) return false;
+        var copy = block.Instructions[copyIndex];
+        var destination = copy.Operands[0];
+        var pieces = new IOperand[2];
+        var loads = new List<Instruction>();
+        for (var h = 0; h < 2; h++)
+        {
+            if (Constant(reaching, start, 4 * h, 4, out var constant)) { pieces[h] = new Immediate((long)(uint)constant); continue; }
+            // every byte of the half written by 4-byte stores of exactly that half only
+            if (Enumerable.Range(4 * h, 4).Any(b => reaching[b].Any(s => s.Offset != start + 4 * h || s.Width != 4))) return false;
+            var piece = new Register(null, "mixed_piece_" + serial.ToString(CultureInfo.InvariantCulture));
+            loads.Add(new Instruction(serial++, OpCode.Move, piece, new Register(null, SlotName(start + 4 * h)))
+                { NativeReadSize = 4, NativeAddress = block.Instructions[index].NativeAddress });
+            pieces[h] = piece;
+        }
+        var stores = new List<Instruction>();
+        for (var h = 0; h < 2; h++)
+            stores.Add(new Instruction(serial++, OpCode.Move, destination switch
+                {
+                    MemoryOperand m => new MemoryOperand(m.Base, m.Index, m.Addend + 4 * h, m.Scale),
+                    Register r when Offset(r, out var o) => new Register(null, SlotName(o + 4 * h)),
+                    _ => throw new InvalidOperationException()
+                }, pieces[h])
+            { NativeWriteSize = 4, NativeAddress = copy.NativeAddress });
+        block.Instructions.RemoveAt(copyIndex);
+        block.Instructions.InsertRange(copyIndex, stores);
+        var load = block.Instructions[index];
+        load.OpCode = OpCode.Nop; load.SetOperands(); load.NativeReadSize = 0;
+        block.Instructions.InsertRange(index + 1, loads);
+        return true;
+    }
+
+    private static bool Uses(MemoryOperand memory, string name)
+        => memory.Base is Register b && b.Name == name || memory.Index is Register i && i.Name == name;
+
+    private static bool Writes(Instruction instruction, string name)
+        => instruction.Destination is Register d && d.Name == name;
+
+    private static bool Reads(Instruction instruction, string name) => instruction.Sources.Any(operand => operand switch
+    {
+        Register r => r.Name == name,
+        AddressOf { Target: Register r } => r.Name == name,
+        MemoryOperand m => Uses(m, name),
+        _ => false
+    }) || instruction.Operands.Skip(instruction.IsAssignment ? 1 : 0).Any(o => o is Register r && r.Name == name)
+         || instruction.Operands.Any(o => o is MemoryOperand m && Uses(m, name));
+
+    private static bool LiveAfter(Block block, int from, string name, HashSet<Block> seen)
+    {
+        for (var i = from; i < block.Instructions.Count; i++)
+        {
+            var instruction = block.Instructions[i];
+            if (Reads(instruction, name)) return true;
+            if (Writes(instruction, name)) return false;
+            if (instruction.OpCode is OpCode.Return or OpCode.IndirectJump) return instruction.OpCode == OpCode.IndirectJump;
+        }
+        foreach (var successor in block.Successors)
+            if (seen.Add(successor) && LiveAfter(successor, 0, name, seen)) return true;
+        return false;
+    }
+
+    private static bool Offset(Register register, out int offset)
+    {
+        offset = 0;
+        if (!register.Name.StartsWith("stack_", StringComparison.Ordinal)) return false;
+        var value = register.Name.Substring(6); var negative = value.StartsWith("-", StringComparison.Ordinal);
+        if (negative) value = value.Substring(1);
+        if (!int.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var magnitude) || magnitude < 0) return false;
+        offset = negative ? -magnitude : magnitude; return true;
+    }
+
+    private static string SlotName(int offset) => offset < 0 ? "stack_-" + (-offset).ToString("X") : "stack_" + offset.ToString("X");
+}
