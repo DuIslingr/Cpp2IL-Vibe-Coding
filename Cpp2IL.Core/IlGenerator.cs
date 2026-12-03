@@ -1868,7 +1868,9 @@ public static class IlGenerator
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
                         // An unconstrained generic parameter may be a value
                         // type at runtime. ldind.ref would misread its storage.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        // (gap-eh verify) an unmanaged pointer referent (SEND_DATA_BUFFER*&) is a native int: ldind.i, not ldind.ref
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Ldind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
@@ -2256,7 +2258,8 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Ldloc, value);
                         // stobj !0 is valid for both generic instantiation
                         // kinds; stind.ref is valid only for known references.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Stind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Stind_Ref));
                     }

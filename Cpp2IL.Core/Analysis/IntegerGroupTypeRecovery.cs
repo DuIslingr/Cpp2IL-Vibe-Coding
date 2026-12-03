@@ -59,17 +59,26 @@ public static class IntegerGroupTypeRecovery
                     }
             }
         var count = 0;
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INT_GROUP") == method.UnderlyingPointer.ToString("X");
         foreach (var group in parent.Keys.GroupBy(Find))
         {
+            if (trace) System.Console.Error.WriteLine("int-group " + string.Join(", ", group.Select(g => g.ToString())));
             var members = group.ToHashSet();
             if (members.Any(m => implicitWrites.Contains((m.Register.Number, m.Register.Name)))) continue;
-            int? width = null; var arithmetic = false; var ok = true; var arithmetic4 = false; TypeAnalysisContext? copied4 = null;
+            int? width = null; var arithmetic = false; var ok = true; var arithmetic4 = false; TypeAnalysisContext? copied4 = null; var wide = false;
             bool Value(IOperand o) => o is Immediate { Value: > int.MinValue and < int.MaxValue }
                 || o is LocalVariable l && (members.Contains(l) || Integral(l.Type) || l.Type?.FullName == "System.Boolean");
             foreach (var d in members.SelectMany(m => defs.GetValueOrDefault(m) ?? new List<Instruction>()))
             {
                 if (d is { OpCode: OpCode.Move, Operands: [_, var source] } && d.NativeReadSize == 0 && d.NativeWriteSize == 0
                     && (source is Immediate { Value: >= int.MinValue and <= int.MaxValue } || source is LocalVariable s && members.Contains(s)))
+                    continue;
+                // (gap-eh verify r3) a 64-bit constant (`mov x19, #0xffffffff00000064`): the group is 64 bits wide
+                if (d is { OpCode: OpCode.Move, Operands: [_, Immediate], NativeReadSize: 0, NativeWriteSize: 0 }) { wide = true; continue; }
+                // (gap-eh verify r3) a constant written as arithmetic of two immediates (`cinc` lowered to `Add v, 1, 1`, no
+                // native width recorded) is a constant like a Move of one
+                if (d is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, Immediate { Value: > -0x10000 and < 0x10000 }, Immediate { Value: > -0x10000 and < 0x10000 }] }
+                    && d.NativeReadSize == 0 && d.NativeWriteSize == 0 && d.NativeFloatingPointSize == 0)
                     continue;
                 // a copy of an integral local anchors the group as well as arithmetic does
                 if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: var copiedType }], NativeReadSize: 0, NativeWriteSize: 0 }
@@ -88,8 +97,24 @@ public static class IntegerGroupTypeRecovery
                     width = d.NativeArithmeticSize; arithmetic = true; arithmetic4 |= width == 4;
                     continue;
                 }
+                if (trace) System.Console.Error.WriteLine("int-group def refused: " + d + " arith=" + d.NativeArithmeticSize + " read=" + d.NativeReadSize + " write=" + d.NativeWriteSize);
                 ok = false; break;
             }
+            // (gap-eh verify r3) a group of bare constants is an integer when it is an operand of integer arithmetic with an
+            // integral operand into an integral result (`mul w23, w8, w26` with w26 = 1 or 2; `add w8, w19, w10` of an index)
+            if (ok && !arithmetic)
+                foreach (var member in members)
+                foreach (var (use, slot) in uses.GetValueOrDefault(member) ?? new())
+                    if (slot > 0 && use is { OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
+                            or OpCode.And or OpCode.Or or OpCode.Xor, NativeFloatingPointSize: 0, Operands: [LocalVariable result, var left, var right] }
+                        && (members.Contains(result) || Integral(result.Type)) && ReferenceEquals(use.Operands[slot], member)
+                        && (slot == 1 ? right : left) is LocalVariable other && !members.Contains(other) && Integral(other.Type))
+                    {
+                        arithmetic = true;
+                        width ??= use.NativeArithmeticSize is 8 ? 8 : 4;
+                    }
+            if (wide) { if (arithmetic4 || copied4 != null) ok = false; else width = 8; }
+            if (trace) System.Console.Error.WriteLine($"int-group defs ok={ok} arithmetic={arithmetic} width={width} wide={wide}");
             if (!ok || !arithmetic || width == null) continue;
             foreach (var member in members)
             foreach (var (instruction, slot) in uses.GetValueOrDefault(member) ?? new())
@@ -100,14 +125,24 @@ public static class IntegerGroupTypeRecovery
                     || operand is AddressOf { Target: ArrayAccess { Index: LocalVariable ax } } && ReferenceEquals(ax, member);
                 var allowed = index || plain && instruction.OpCode switch
                 {
-                    OpCode.Move => instruction.Destination is LocalVariable dest && (members.Contains(dest) || Integral(dest.Type)),
+                    OpCode.Move => instruction.Destination is LocalVariable dest && (members.Contains(dest) || Integral(dest.Type))
+                        // (gap-eh verify r3) the stored value of a store into integral storage (`counter[2] = b + k` into a
+                        // byte[] element, an int field): only an integer is stored there
+                        || slot == 1 && instruction.Operands.Count == 2 && IntegralStorage(instruction.Operands[0]),
+                    // (gap-eh verify r3) the value a method with an integral return type returns
+                    OpCode.Return => slot == 0 && Integral(method.ReturnType),
                     OpCode.Add or OpCode.Subtract => instruction.Destination is LocalVariable dest2 && (members.Contains(dest2) || Integral(dest2.Type)),
+                    // (gap-eh verify r3) other integer arithmetic into an integral result (`mul w23, w8, w26` of a counter 1 or 2)
+                    OpCode.Multiply or OpCode.Divide or OpCode.Modulo or OpCode.And or OpCode.Or or OpCode.Xor
+                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                        => slot > 0 && instruction.NativeFloatingPointSize == 0
+                            && instruction.Destination is LocalVariable dest3 && (members.Contains(dest3) || Integral(dest3.Type)),
                     OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckLessOrEqual
                         or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual => slot > 0,
                     OpCode.NumericConvert => slot == 3,
                     _ => false,
                 };
-                if (!allowed) { ok = false; break; }
+                if (!allowed) { if (trace) System.Console.Error.WriteLine("int-group use refused: " + instruction + " slot " + slot); ok = false; break; }
             }
             if (!ok) continue;
             // (a W group only copied from one 32-bit integral type keeps that type; W arithmetic keeps UInt32 as LateScalar does)
@@ -118,6 +153,13 @@ public static class IntegerGroupTypeRecovery
         }
         return count;
     }
+
+    private static bool IntegralStorage(IOperand operand) => operand switch
+    {
+        ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } => Integral(element),
+        FieldReference field => Integral(field.Field.FieldType),
+        _ => false,
+    };
 
     private static IEnumerable<LocalVariable> Locals(IOperand operand)
     {
