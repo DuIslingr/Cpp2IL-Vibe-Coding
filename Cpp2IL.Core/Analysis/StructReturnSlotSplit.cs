@@ -38,6 +38,13 @@ public static class StructReturnSlotSplit
             _ => null,
         };
         static bool Struct(TypeAnalysisContext t) => t.IsValueType && !t.IsEnumType && !Utils.TypeSizes.IsScalarValueType(t);
+        // (gap-calls r8) the address of the whole slot handed to a call as a by-value struct argument of more than 16 bytes: the
+        // caller's copy (AAPCS64 B.4), which the callee only reads - a use of the slot's value, not an escape
+        static bool ByValueCopyArgument(Instruction i, int k, LocalVariable local) => i.IsCall && i.Operands.Count > 0
+            && i.Operands[0] is MethodAnalysisContext target && i.Operands[k] is AddressOf { Target: LocalVariable passed } && ReferenceEquals(passed, local)
+            && (k - (i.OpCode == OpCode.Call ? 2 : 1) - (target.IsStatic ? 0 : 1)) is var ordinal && ordinal >= 0 && ordinal < target.Parameters.Count
+            && target.Parameters[ordinal].ParameterType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+            && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(target.Parameters[ordinal].ParameterType);
         // locals written with a struct of one type and something of another (the frame slot reused across lifetimes)
         var candidates = all.Select(i => (i, Defined: i.Destination as LocalVariable
                 ?? (CtorReceiver(i) is var k and >= 0 && k < i.Operands.Count && i.Operands[k] is AddressOf { Target: LocalVariable built } ? built : null)))
@@ -54,7 +61,7 @@ public static class StructReturnSlotSplit
             // and starts its own web; any other address (MoveNext(ref e), a field's address, a pointer kept) could reach any web, so
             // it still stops the split
             if (all.Any(i => i.Operands.Select((o, k) => (o, k)).Any(p => p.o is AddressOf a && Contains(a, local)
-                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i))))) continue;
+                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i)) && !ByValueCopyArgument(i, p.k, local)))) continue;
             var defs = all.Where(i => (i.Destination is LocalVariable d && ReferenceEquals(d, local)) || ConstructsWhole(i, local)).ToList();
             var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
             // reaching definitions of this one local
@@ -125,6 +132,10 @@ public static class StructReturnSlotSplit
             if (!method.Locals.Contains(local)) { }
             foreach (var target in replacement.Values.Distinct())
                 if (!method.Locals.Contains(target)) method.Locals.Add(target);
+            // the by-value copies handed on now name a local of the parameter's type: pass the value
+            foreach (var (use, _) in uses)
+                if (use.IsCall && use.Operands.Any(o => o is AddressOf { Target: LocalVariable }))
+                    NativeIndirectValueArgumentRecovery.Rewrite(method, use, CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext));
             split++;
         }
         return split;

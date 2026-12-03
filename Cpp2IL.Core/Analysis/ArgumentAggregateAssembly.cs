@@ -31,7 +31,15 @@ public static class ArgumentAggregateAssembly
     // copy, which only this method can reach while that address has not escaped) or a `ref T` parameter's referent - as it is
     // in epoch Epoch; Slot is then only a placeholder. A referent (or an escaped copy) changes epoch at every call or store
     // outside the stack, a copy only at a store through it or a call that is handed its address
-    private sealed record Region(Register Slot, int Base, TypeAnalysisContext Type, int Size, int Parameter = -1, int Epoch = 0);
+    // (gap-calls r8) Scalar: the value a register held when it was stored into the stack (Slot = that register, Base unused);
+    // it stands for itself while the register still holds it (its bytes in `registers`, dropped when it is written or a call
+    // clobbers it), so a field the copy got from a computed value (`copy.SafariRandSeed = seed`) is that register at the call
+    // (gap-calls r8) Heap: the memory at Slot's register value + offset (a load through a register that is no stack address and
+    // no parameter holder), as it is in epoch Epoch; Generation = that register's write count when loaded (call block only),
+    // FirstLoad = the index of the first such load in the call's block (for a scalar: of its store there, else -1)
+    private sealed record Region(Register Slot, int Base, TypeAnalysisContext Type, int Size, int Parameter = -1, int Epoch = 0, bool Scalar = false,
+        bool Heap = false, int Generation = 0, int FirstLoad = -1);
+    private static int captureCount;
 
     public static bool Run(MethodAnalysisContext method, Block block, Instruction call, Register storage, TypeAnalysisContext type)
         => Assemble(method, block, call, storage, type, out _);
@@ -117,7 +125,13 @@ public static class ArgumentAggregateAssembly
             }
         }
         var lastWholeWrite = (Instruction?)null;
-        void Clobber(string name) { registers.Remove(name); addresses.Remove(name); holders.Remove(name); }
+        var generation = new Dictionary<string, int>();   // (gap-calls r8) writes per register, for heap regions in the call's block
+        var inCallBlock = false;
+        void Clobber(string name)
+        {
+            registers.Remove(name); addresses.Remove(name); holders.Remove(name);
+            generation[name] = generation.TryGetValue(name, out var g) ? g + 1 : 1;
+        }
         int ParameterRegion(int ordinal)
         {
             for (var n = 0; n < regions.Count; n++)
@@ -129,6 +143,18 @@ public static class ArgumentAggregateAssembly
         }
         void Write(int at, IReadOnlyList<Byte> bytes) { for (var k = 0; k < bytes.Count; k++) memory[at + k] = bytes[k]; }
         Byte[] Read(int at, int width) => Enumerable.Range(0, width).Select(k => memory.TryGetValue(at + k, out var b) ? b : Byte.Unknown).ToArray();
+        // the bytes a store writes: an untracked register's value becomes a scalar region of its own (it lives in `registers`)
+        Byte[] StoredBytes(IOperand value, int width, int storeAt)
+        {
+            if (value is Register { Name: var stored } && !stored.StartsWith("stack_", StringComparison.Ordinal) && !registers.ContainsKey(stored)
+                && !addresses.ContainsKey(stored) && !holders.ContainsKey(stored) && width is 1 or 2 or 4 or 8)
+            {
+                var scalar = regions.Count;
+                regions.Add(new Region(new Register(null, stored), int.MinValue / 2, type, width, Scalar: true, FirstLoad: storeAt));
+                registers[stored] = Enumerable.Range(0, 8).Select(k => k < width ? new Byte(scalar, k) : Byte.Unknown).ToArray();
+            }
+            return Bytes(value, registers, width);
+        }
         void NewRegion(Register slot, int at, TypeAnalysisContext t, int bytes)
         {
             var region = regions.Count;
@@ -194,7 +220,7 @@ public static class ArgumentAggregateAssembly
             {
                 var bytes = states.Select(st => st.Memory.TryGetValue(at, out var b) ? b : Byte.Unknown).ToList();
                 if (bytes.All(b => b == first)) { if (first != Byte.Unknown) merged[at] = first; continue; }
-                if (bytes.Any(b => b.Region < 0 || regions[b.Region].Parameter >= 0) || bytes.Select(b => b.Offset).Distinct().Count() != 1) continue;
+                if (bytes.Any(b => b.Region < 0 || regions[b.Region].Parameter >= 0 || regions[b.Region].Scalar || regions[b.Region].Heap) || bytes.Select(b => b.Offset).Distinct().Count() != 1) continue;
                 var shapes = bytes.Select(b => regions[b.Region]).Select(r => (r.Slot.Name, r.Base, r.Type.FullName, r.Size)).Distinct().ToList();
                 if (shapes.Count != 1 || !bytes.Select((b, n) => Whole(states[n].Memory, b.Region)).All(x => x)) continue;
                 if (!joined.TryGetValue(shapes[0], out var region))
@@ -220,6 +246,7 @@ public static class ArgumentAggregateAssembly
                 states.SelectMany(st => st.Escaped).ToHashSet());
         }
         (memory, registers, addresses, holders, epoch, valueEpoch, escaped) = StartState(block, 0);
+        inCallBlock = true;
         Simulate(block, call != null ? block.Instructions.IndexOf(call) : EndOf(block));
         void Simulate(Block current, int end)
         {
@@ -232,7 +259,7 @@ public static class ArgumentAggregateAssembly
                 {
                     if (!Call(method, resolver, instruction, copies, regions, memory, registers, addresses, StackAddress, Read, Write, NewRegion)) memory.Clear();
                     epoch = ++epochs;
-                    foreach (var volatileName in registers.Keys.Concat(addresses.Keys).Concat(holders.Keys).Where(Volatile).ToList()) Clobber(volatileName);
+                    foreach (var volatileName in registers.Keys.Concat(addresses.Keys).Concat(holders.Keys).Concat(generation.Keys).Where(Volatile).Distinct().ToList()) Clobber(volatileName);
                     if (instruction.Destination is Register { Name: var result } && !result.StartsWith("stack_", StringComparison.Ordinal)) Clobber(result);
                     continue;
                 }
@@ -263,7 +290,7 @@ public static class ArgumentAggregateAssembly
                         else memory.Clear();
                         continue;
                     }
-                    Write(at, Bytes(value, registers, instruction.NativeWriteSize));
+                    Write(at, StoredBytes(value, instruction.NativeWriteSize, inCallBlock && ReferenceEquals(current, block) ? index : -1));
                     continue;
                 }
                 if (written is MemoryOperand { Index: null } target)
@@ -271,7 +298,7 @@ public static class ArgumentAggregateAssembly
                     // a store through an address: into the stack when the base is a stack slot or holds a stack address
                     int? baseAddress = target.Base is Register b && Offset(b, out var direct) ? direct : target.Base != null ? StackAddress(target.Base) : null;
                     if (baseAddress is { } address && instruction.NativeWriteSize > 0)
-                        Write(address + (int)target.Addend, Bytes(instruction.Operands[1], registers, instruction.NativeWriteSize));
+                        Write(address + (int)target.Addend, StoredBytes(instruction.Operands[1], instruction.NativeWriteSize, inCallBlock && ReferenceEquals(current, block) ? index : -1));
                     else if (baseAddress != null) memory.Clear();
                     else epoch = ++epochs;   // outside the stack: it may be the parameter's copy
                     continue;
@@ -304,6 +331,18 @@ public static class ArgumentAggregateAssembly
                             && ParameterRegion(loadedParameter) is var pr && load.Addend >= 0 && load.Addend + instruction.NativeReadSize <= regions[pr].Size)
                             produced = Enumerable.Range(0, instruction.NativeReadSize).Select(k => new Byte(pr, (int)load.Addend + k))
                                 .Concat(Enumerable.Repeat(Byte.Unknown, Math.Max(0, 8 - instruction.NativeReadSize))).ToArray();
+                        // (gap-calls r8) a load through any other register, in the call's block: the heap bytes at that register's
+                        // current value + offset in the current epoch
+                        else if (inCallBlock && ReferenceEquals(current, block) && load.Base is Register { Name: var heapBase }
+                            && !heapBase.StartsWith("stack_", StringComparison.Ordinal) && !addresses.ContainsKey(heapBase) && !holders.ContainsKey(heapBase)
+                            && instruction.NativeReadSize is 1 or 2 or 4 or 8 or 16 && load.Addend is >= 0 and < 1 << 20)
+                        {
+                            var g = generation.TryGetValue(heapBase, out var known) ? known : generation[heapBase] = 0;
+                            var hr = regions.FindIndex(r => r.Heap && r.Slot.Name == heapBase && r.Generation == g && r.Epoch == epoch);
+                            if (hr < 0) { hr = regions.Count; regions.Add(new Region(new Register(null, heapBase), int.MinValue / 2, type, 1 << 21, Epoch: epoch, Heap: true, Generation: g, FirstLoad: index)); }
+                            produced = Enumerable.Range(0, instruction.NativeReadSize).Select(k => new Byte(hr, (int)load.Addend + k))
+                                .Concat(Enumerable.Repeat(Byte.Unknown, Math.Max(0, 8 - instruction.NativeReadSize))).ToArray();
+                        }
                         break;
                     case { OpCode: OpCode.Add, Operands: [_, Register b, Immediate { Value: var add }] } when addresses.TryGetValue(b.Name, out var ba):
                         addressValue = ba + (int)add; break;
@@ -325,18 +364,61 @@ public static class ArgumentAggregateAssembly
         var copy = Read(destination, size);
         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
                 method.UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase)) == true)
-            Console.Error.WriteLine($"Aggregate argument {storage} {type.FullName} holders={string.Join(",", holders.Select(h => h.Key + "=" + h.Value))} epoch={epoch} preds={block.Predecessors.Count} params={string.Join(",", method.ParameterOperands)} budget={budget}: " + string.Join(" ", copy.Select(b => b.Region >= 0
-                ? $"{regions[b.Region].Slot.Name}:{regions[b.Region].Type.Name}#{b.Region}+{b.Offset}" : b.Region == -1 ? $"c{b.Offset:X}" : "?")));
+            Console.Error.WriteLine($"Aggregate argument [{method.FullName}] {storage} {type.FullName} holders={string.Join(",", holders.Select(h => h.Key + "=" + h.Value))} epoch={epoch} preds={block.Predecessors.Count} params={string.Join(",", method.ParameterOperands)} budget={budget}: " + string.Join(" ", copy.Select(b => b.Region >= 0
+                ? $"{regions[b.Region].Slot.Name}:{(regions[b.Region].Scalar ? "scalar" : regions[b.Region].Heap ? "heap" : regions[b.Region].Type.Name)}#{b.Region}+{b.Offset}" : b.Region == -1 ? $"c{b.Offset:X}" : "?")));
         if (copy.Any(b => b.Region == -2)) return false;
+        var tracingHeap = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
+            method.UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase)) == true;
         // the base: the region of the parameter's type that the most bytes come from, at their own offsets
         var candidates = regions.Select((r, i) => (Region: r, Index: i, Count: copy.Where((b, k) => b.Region == i && b.Offset == k).Count()))
-            .Where(c => TrivialConstructorRecovery.SameType(c.Region.Type, type) && c.Count > 0 && (c.Region.Parameter >= 0 || c.Region.Base != destination))
+            .Where(c => !c.Region.Scalar && !c.Region.Heap && TrivialConstructorRecovery.SameType(c.Region.Type, type) && c.Count > 0 && (c.Region.Parameter >= 0 || c.Region.Base != destination))
             .OrderByDescending(c => c.Count).ToList();
         var baseRegion = candidates.Count > 0 ? candidates[0].Index : -1;
+        // (gap-calls r8) the native lane stores into the copy's own slot name (its first bytes, `str w19, [sp, #8]`) are dead
+        // under a whole write emitted after them; left in, they made the slot a local of the lane's type (an Int32 copy).
+        // Removed walking back from the call while nothing in between may read the slot: no call, no memory read, no other
+        // use of the slot than an address taken by a plain move
+        void RemoveDeadLanes(int before)
+        {
+            for (var back = before - 1; back >= 0; back--)
+            {
+                var earlier = block.Instructions[back];
+                if (earlier.OpCode is OpCode.Nop) continue;
+                if (earlier is { OpCode: OpCode.Move, Operands: [Register { Name: var laneSlot }, var laneValue] } && laneSlot == storage.Name
+                    && earlier.NativeWriteSize > 0 && earlier.NativeWriteSize < size && laneValue is Register or Immediate)
+                {
+                    earlier.OpCode = OpCode.Nop; earlier.SetOperands(); earlier.NativeWriteSize = 0;
+                    continue;
+                }
+                if (earlier.IsCall || earlier.OpCode is not OpCode.Move) break;
+                if (earlier.Operands.Any(o => o is MemoryOperand)) break;
+                if (earlier.Operands.Skip(1).Any(o => o is Register { Name: var readName } && readName == storage.Name)) break;
+                if (earlier.Operands[0] is Register { Name: var writtenName } && writtenName == storage.Name) break;
+            }
+        }
+        // (gap-calls r8) a struct read whole from the heap: every byte comes from one heap region at contiguous offsets, memory
+        // unchanged since (same epoch): `copy = *(T*)(base + c)`, which typing turns into the field read (this.param) or refuses.
+        // The base register as it was at the loads: itself when not written since, else a copy taken right before the first load
+        if (copy[0].Region >= 0 && regions[copy[0].Region] is { Heap: true } heap && heap.Epoch == epoch
+            && copy.Select((b, k) => b.Region == copy[0].Region && b.Offset == copy[0].Offset + k).All(x => x))
+        {
+            IOperand heapBase = heap.Slot;
+            if (!generation.TryGetValue(heap.Slot.Name, out var nowGeneration) || nowGeneration != heap.Generation)
+            {
+                var captured = new Register(null, "AGGBASE_" + System.Threading.Interlocked.Increment(ref captureCount));
+                block.Instructions.Insert(heap.FirstLoad, new Instruction(-1, OpCode.Move, captured, new Register(null, heap.Slot.Name)));
+                heapBase = captured;
+            }
+            var heapAt = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
+            RemoveDeadLanes(heapAt);
+            block.Instructions.Insert(heapAt, new Instruction(-1, OpCode.Move, storage, new MemoryOperand((Register)heapBase, addend: copy[0].Offset)) { NativeReadSize = size });
+            if (tracingHeap) Console.Error.WriteLine($"Aggregate emitted: heap {storage} = [{heapBase}+{copy[0].Offset:X}] ({size})");
+            return true;
+        }
         // or a struct field of another value, read whole: every byte comes from region r at one constant shift c, and r's type
         // has a field of the parameter's type at c (SetTime(ref data.SaveTime): the slice is SYSTEMDATA.SaveTime)
         if (baseRegion < 0 && copy[0].Region >= 0 && copy.Select((b, k) => b.Region == copy[0].Region && b.Offset == copy[0].Offset + k).All(x => x)
-            && regions[copy[0].Region] is { Parameter: < 0 } whole && copy[0].Offset + size <= whole.Size
+            && regions[copy[0].Region] is { Parameter: < 0, Scalar: false, Heap: false } whole && copy[0].Offset + size <= whole.Size
             && FieldsAt(whole.Type, new LocalVariable("layout-proof", whole.Slot, whole.Type), copy[0].Offset, method)
                 .Any(f => f.Width == size && TrivialConstructorRecovery.SameType(f.Type, type))
             && Read(whole.Base, whole.Size).Select((b, k) => b == new Byte(copy[0].Region, k)).All(x => x)
@@ -352,7 +434,9 @@ public static class ArgumentAggregateAssembly
                 ? method.Parameters[regions[region].Parameter - (method.IsStatic ? 0 : 1)].ParameterType is ByRefTypeAnalysisContext
                     ? new MemoryOperand(new Register(null, held)) : new Register(null, held)
                 : null;
-        bool Intact(int region) => regions[region].Parameter >= 0 ? OperandOf(region) != null
+        bool Intact(int region) => regions[region].Scalar
+            ? registers.TryGetValue(regions[region].Slot.Name, out var still) && still.Take(regions[region].Size).Select((b, k) => b == new Byte(region, k)).All(x => x)
+            : regions[region].Parameter >= 0 ? OperandOf(region) != null
             : Read(regions[region].Base, regions[region].Size).Select((b, k) => b == new Byte(region, k)).All(x => x)
             && !(regions[region].Base < destination + size && destination < regions[region].Base + regions[region].Size);
         var tracing = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
@@ -361,6 +445,7 @@ public static class ArgumentAggregateAssembly
         if (baseRegion >= 0 && !Intact(baseRegion)) return Refuse("base not intact");
         var proof = new LocalVariable("layout-proof", storage, type);
         var assignments = new List<(int Offset, int Width, IOperand Value)>();
+        var snapshots = new Dictionary<int, Register>();
         for (var k = 0; k < size;)
         {
             if (baseRegion >= 0 && copy[k].Region == baseRegion && copy[k].Offset == k) { k++; continue; }
@@ -370,7 +455,7 @@ public static class ArgumentAggregateAssembly
             {
                 if (k + width > size) continue;
                 var bytes = copy.Skip(k).Take(width).ToArray();
-                if (bytes[0].Region >= 0 && bytes[0].Offset == 0 && regions[bytes[0].Region] is var r && r.Size == width
+                if (bytes[0].Region >= 0 && bytes[0].Offset == 0 && regions[bytes[0].Region] is { Scalar: false } r && r.Size == width
                     && TrivialConstructorRecovery.SameType(r.Type, fieldType) && bytes.Select((b, j) => b == new Byte(bytes[0].Region, j)).All(x => x)
                     && Intact(bytes[0].Region))
                 {
@@ -380,6 +465,32 @@ public static class ArgumentAggregateAssembly
                     && Decode(bytes.Select((b, j) => (ulong)b.Offset << (8 * j)).Aggregate(0UL, (x, y) => x | y), fieldType) is { } constant)
                 {
                     assignments.Add((k, width, constant)); k += width; matched = true; break;
+                }
+                // (gap-calls r8) a computed value stored whole into the field in the call's block, its register written since: a
+                // snapshot of the register taken right after that store stands for it
+                if (bytes[0].Region >= 0 && bytes[0].Offset == 0 && regions[bytes[0].Region] is { Scalar: true, FirstLoad: >= 0 } stored
+                    && stored.Size == width && bytes.Select((b, j) => b == new Byte(bytes[0].Region, j)).All(x => x)
+                    && (TypeSizes.IsScalarValueType(fieldType) || fieldType.IsEnumType || !fieldType.IsValueType && width == 8)
+                    && stored.Slot.Name.StartsWith("V", StringComparison.Ordinal) == ((fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is "System.Single" or "System.Double")
+                    && !Intact(bytes[0].Region))
+                {
+                    if (!snapshots.TryGetValue(bytes[0].Region, out var snapshot))
+                        snapshots[bytes[0].Region] = snapshot = new Register(null, "AGGVAL_" + System.Threading.Interlocked.Increment(ref captureCount));
+                    assignments.Add((k, width, snapshot)); k += width; matched = true; break;
+                }
+                // (gap-calls r8) a scalar field whose bytes a register holds at the call (its low bytes): a computed value stored
+                // into the copy (a scalar region), or one loaded from the heap or the stack. The register's class must be the
+                // field's: a float field from a V register, any other scalar (integer, enum, reference) from an X register -
+                // int bits moved into a float field (or back) would not be a value conversion
+                if (width <= 8 && bytes.All(b => b.Region != -2) && !bytes.All(b => b.Region == -1)
+                    && (TypeSizes.IsScalarValueType(fieldType) || fieldType.IsEnumType || !fieldType.IsValueType && width == 8)
+                    && (fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is var leafName
+                    && registers.Where(h => h.Value.Length >= width && h.Value.Take(width).SequenceEqual(bytes)
+                            && h.Key.StartsWith("V", StringComparison.Ordinal) == (leafName is "System.Single" or "System.Double")
+                            && (h.Key.StartsWith("V", StringComparison.Ordinal) || h.Key.StartsWith("X", StringComparison.Ordinal)))
+                        .Select(h => h.Key).OrderBy(n => n, StringComparer.Ordinal).FirstOrDefault() is { } holding)
+                {
+                    assignments.Add((k, width, new Register(null, holding))); k += width; matched = true; break;
                 }
             }
             if (!matched)
@@ -393,12 +504,19 @@ public static class ArgumentAggregateAssembly
         // nothing new: the copy is already a whole move of the base
         if (assignments.Count == 0 && lastWholeWrite is { Operands: [Register lastTarget, Register lastSource] }
             && lastTarget.Name == storage.Name && baseRegion >= 0 && lastSource.Name == regions[baseRegion].Slot.Name) { proven = true; return Refuse("already whole"); }
+        // the snapshots, right after their stores (from the last store back, so earlier positions hold)
+        foreach (var (region, snapshot) in snapshots.OrderByDescending(p => regions[p.Key].FirstLoad))
+            block.Instructions.Insert(regions[region].FirstLoad + 1, new Instruction(-1, OpCode.Move, snapshot, new Register(null, regions[region].Slot.Name)));
         var at2 = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
         var emitted = new List<Instruction>
         {
+            // (gap-calls r8) a ref parameter's referent read whole: the full width at offset 0 is the referent (ldobj), not its
+            // first field (RadialBlur.Build: `copy = resultRT` became `copy = resultRT.m_Type`)
             new(-1, OpCode.Move, storage, baseRegion >= 0 ? OperandOf(baseRegion)! : new DefaultStructValue(type))
+                { NativeReadSize = baseRegion >= 0 && OperandOf(baseRegion) is MemoryOperand ? size : 0 }
         };
         emitted.AddRange(assignments.Select(a => new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), a.Value) { NativeWriteSize = a.Width }));
+        RemoveDeadLanes(at2);
         block.Instructions.InsertRange(at2, emitted);
         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
                 method.UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase)) == true)

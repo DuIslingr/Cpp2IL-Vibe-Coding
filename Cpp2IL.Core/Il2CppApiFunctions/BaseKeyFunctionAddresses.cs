@@ -61,6 +61,11 @@ public abstract class BaseKeyFunctionAddresses
     public ulong il2cpp_codegen_marshal_string;
     public ulong il2cpp_codegen_marshal_free;
 
+    // (gap-calls r8) il2cpp_codegen_marshal_delegate(MulticastDelegate*) -> Il2CppMethodPointer = PlatformInvoke::MarshalDelegate
+    // (null -> null; the reverse P/Invoke wrapper's address for the delegate's method): a delegate argument of a P/Invoke. Nothing
+    // is freed afterwards. PInvokeStringMarshalRecovery folds it away around a call of the P/Invoke itself.
+    public ulong il2cpp_codegen_marshal_delegate;
+
     // (gap-calls) il2cpp_codegen_type_append_assembly_name_if_necessary(String* typeName, const char* callingAssembly) -> String*
     // = vm::Type::AppendAssemblyNameIfNecessary: what IL2CPP's il2cpp_codegen_get_type puts in front of Type.GetType(string[, bool])
     // (t = GetType(qualified); if (t == null) t = GetType(typeName)) - the calling assembly as a lookup hint. Folded to the type
@@ -457,6 +462,7 @@ public abstract class BaseKeyFunctionAddresses
 
         AddResolved(il2cpp_codegen_marshal_string);
         AddResolved(il2cpp_codegen_marshal_free);
+        AddResolved(il2cpp_codegen_marshal_delegate);
         AddResolved(il2cpp_codegen_type_append_assembly_name);
         AddResolved(il2cpp_codegen_md_array_new);
 

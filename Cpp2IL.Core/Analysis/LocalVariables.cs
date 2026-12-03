@@ -484,6 +484,7 @@ public static class LocalVariables
     private static bool PropagateTypesOnce(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, LocalVariable>? copySources = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -493,7 +494,8 @@ public static class LocalVariables
                     changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes);
                     break;
                 case OpCode.Phi:
-                    changed |= PropagatePhi(instruction) || PropagateHandlePhiWeb(instruction, method);
+                    copySources ??= CopySources(method);
+                    changed |= PropagatePhi(instruction, copySources) || PropagateHandlePhiWeb(instruction, method);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateScalarIntegerArithmetic(instruction,method);
@@ -756,7 +758,23 @@ public static class LocalVariables
         return true;
     }
 
-    internal static bool PropagatePhi(Instruction phi)
+    // (gap-calls r8) locals defined by a plain copy of another local (Move a, b), by their only definition
+    private static Dictionary<LocalVariable, LocalVariable> CopySources(MethodAnalysisContext method)
+    {
+        var sources = new Dictionary<LocalVariable, LocalVariable>();
+        var defined = new HashSet<LocalVariable>();
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.Destination is not LocalVariable written) continue;
+            if (!defined.Add(written)) { sources.Remove(written); continue; }
+            if (instruction is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } && instruction.NativeReadSize == 0 && instruction.NativeWriteSize == 0)
+                sources[written] = source;
+        }
+        foreach (var twice in sources.Keys.Where(k => !defined.Contains(k)).ToList()) sources.Remove(twice);
+        return sources;
+    }
+
+    internal static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, LocalVariable>? copySources = null)
     {
         if (phi.Operands[0] is not LocalVariable destination)
             return false;
@@ -802,12 +820,16 @@ public static class LocalVariables
             }
         }
 
-        // Backward: a typed phi result types each of its still-untyped inputs.
+        // Backward: a typed phi result types each of its still-untyped inputs - (gap-calls r8) except an input that is a plain
+        // copy of an already typed local: the copy gives it that type (an allocation of one class merged with allocations of
+        // others: TitlePlayer.OnUpdate's iterators, Sequencer.Start(x) after the join - the phi's first type made every input that
+        // class, and the object's own field stores resolved against the wrong class)
         if (destination.Type != null)
         {
             for (var i = 1; i < phi.Operands.Count; i++)
             {
-                if (phi.Operands[i] is LocalVariable input)
+                if (phi.Operands[i] is LocalVariable input
+                    && !(copySources != null && copySources.TryGetValue(input, out var copied) && copied.Type != null))
                     changed |= SetTypeIfUnknown(input, destination.Type);
             }
         }
