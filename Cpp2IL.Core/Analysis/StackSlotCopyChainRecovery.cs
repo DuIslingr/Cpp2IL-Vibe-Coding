@@ -57,6 +57,8 @@ public static class StackSlotCopyChainRecovery
     // the chain of whole copies ending in region `destination` (written before `before` in `block`); returns how many it made
     private static int Chain(ISILControlFlowGraph graph, Block block, int before, int destination, long size, TypeAnalysisContext type)
     {
+        // packed pieces (several leaves in one store) whose value is a known constant: stored as that immediate
+        var constants = new Dictionary<Instruction, long>();
         // the chain first, nothing changed yet
         var hops = new List<(int Destination, int Source, List<Instruction> Pieces, Instruction Last, Block Block)>();
         for (var depth = 0; depth < 4; depth++)
@@ -79,6 +81,12 @@ public static class StackSlotCopyChainRecovery
                     && !(n + 1 <= b.Instructions.Count && IsBarrierLike(call)))
                     addressTaken.Add(ak);
         }
+        // hidden return buffers of calls (`Call f, stack_B, ..`): a value read from one is a copy of the returned struct, which the
+        // whole-copy passes model (MysteryGiftWork: data = PlayerWork.MysteryGiftData; data.f = ..)
+        var returnBuffers = new List<(int Start, long Size)>();
+        foreach (var c in graph.Instructions)
+            if (c is { OpCode: OpCode.Call, Operands: [Immediate, Register storage, ..] } && Offset(storage, out var bs))
+                returnBuffers.Add((bs, 4096));
         // the region it ends at must be built in ONE block by plain slot stores covering all of it, and be touched nowhere else
         // but by the chain's own loads (then it is exactly that struct); else one hop shorter
         while (hops.Count > 0)
@@ -86,26 +94,39 @@ public static class StackSlotCopyChainRecovery
             var root = hops[^1].Source;
             var loads = hops[^1].Pieces.Select(p => LoadOf(hops[^1].Block, hops[^1].Block.Instructions.IndexOf(p), ((Register)p.Operands[1]).Name)).ToHashSet();
             Block? home = null; var bytes = new bool[size]; var ok = true; Instruction? first = null;
+            constants.Clear();
             foreach (var b in graph.Blocks)
             foreach (var i in b.Instructions)
             {
                 if (!i.Operands.Any(o => Touches(o, root, size))) continue;
                 if (loads.Contains(i)) continue;
                 if (i is { OpCode: OpCode.Move, Operands: [Register { Name: var n } r, _] } && Offset(r, out var k) && i.NativeWriteSize is 1 or 2 or 4 or 8
-                    && k >= root && k + i.NativeWriteSize <= root + size && !i.Operands.Skip(1).Any(o => Touches(o, root, size)) && (home == null || ReferenceEquals(home, b)))
+                    && k >= root && k + i.NativeWriteSize <= root + size && !i.Operands.Skip(1).Any(o => Touches(o, root, size)) && (home == null || ReferenceEquals(home, b))
+                    // each store exactly one leaf field (a packed pair would stay an unresolvable [slot + k]) - or whole leaves and
+                    // padding when its value is a known constant (the lane passes split it later): a copy of a slot written once,
+                    // with a constant
+                    && (SlotLeaf.Exact(type, k - root, i.NativeWriteSize)
+                        || SlotLeaf.WholeLeaves(type, k - root, i.NativeWriteSize) && ConstantPiece(graph, b, i) is { } constantValue
+                           && constants.TryAdd(i, constantValue)))
                 {
                     // a value loaded from heap memory makes this a heap-to-frame copy (HeapFieldStackCopy's): not ours
                     if (i.Operands[1] is Register { Name: var vn } && HeapLoadOf(b, b.Instructions.IndexOf(i), vn)) { ok = false; continue; }
                     // ... and a value loaded from a frame struct whose address is taken (a struct a call filled by ref): a copy of
                     // that struct, which the existing copy passes model whole
                     if (i.Operands[1] is Register { Name: var fn } && LoadOf(b, b.Instructions.IndexOf(i), fn) is { Operands: [_, Register fromSlot] }
-                        && Offset(fromSlot, out var fromOffset) && addressTaken.Any(z => z <= fromOffset && fromOffset < z + size)) { ok = false; continue; }
+                        && Offset(fromSlot, out var fromOffset) && (addressTaken.Any(z => z <= fromOffset && fromOffset < z + size)
+                            || returnBuffers.Any(rb => rb.Start <= fromOffset && fromOffset < rb.Start + rb.Size)
+                            // ... or from a slot that itself holds a copied value (loaded from memory or another slot): the root is then
+                            // a copy of some struct, not one built in place
+                            || !PrimarySlot(graph, fromSlot.Name))) { ok = false; continue; }
                     home = b; first ??= i;
                     for (var x = 0; x < i.NativeWriteSize; x++) bytes[k - root + x] = true;
                     continue;
                 }
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"  root {root} refused by {i}");
                 ok = false;
             }
+            if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"  root {root} ok {ok} home {home?.ID} covered {bytes.Count(x => x)}/{size}");
             if (ok && home != null && bytes.All(x => x)) break;
             hops.RemoveAt(hops.Count - 1);
         }
@@ -116,6 +137,7 @@ public static class StackSlotCopyChainRecovery
             hop.Last.SetOperands(new Register(null, SlotName(hop.Destination)), new Register(null, SlotName(hop.Source)));
             hop.Last.NativeWriteSize = hop.Last.NativeReadSize = 0;
         }
+        foreach (var (piece, value) in constants) piece.SetOperand(1, new Immediate(value));
         var rootRegion = hops[^1].Source;
         Instruction? firstStore = null;
         foreach (var instruction in graph.Instructions)
@@ -215,6 +237,66 @@ public static class StackSlotCopyChainRecovery
     private static ulong _barrier;
     private static bool IsBarrierLike(Instruction call) => call.Operands[0] is Immediate { UnsignedValue: var t } && t == _barrier && t != 0;
 
+    // the stored value is a constant: an immediate, a register last set to one, or a register loaded from a frame slot written
+    // exactly once in the method, with such a constant
+    private static long? ConstantPiece(ISILControlFlowGraph graph, Block block, Instruction store)
+    {
+        long? Constant(Block b, int at, IOperand value, int depth)
+        {
+            if (value is Immediate immediate) return immediate.Value;
+            if (depth > 2 || value is not Register { Name: var name }) return null;
+            for (var n = at - 1; n >= 0; n--)
+            {
+                var i = b.Instructions[n];
+                if (i.IsCall) return null;
+                if (i.Destination is not Register { Name: var w } || w != name) continue;
+                if (i is { OpCode: OpCode.Move, Operands: [_, Immediate set] }) return set.Value;
+                if (i is not { OpCode: OpCode.Move, Operands: [_, Register slot] } || !slot.Name.StartsWith("stack_", StringComparison.Ordinal)
+                    || i.NativeReadSize != store.NativeWriteSize) return null;
+                if (!Offset(slot, out var so)) return null;
+                var width = store.NativeWriteSize;
+                // every write of the bytes [so, so + width): the ones of exactly this slot and width give the value (one write -
+                // followed through - or the same immediate every time); narrower ones (this slot or ones inside it) must all be
+                // zero, and then only a zero value is known
+                var all = graph.Blocks.SelectMany(x => x.Instructions.Select(y => (x, y)))
+                    .Where(p => p.y.Destination is Register dr && Offset(dr, out var dk) && dk < so + width && so < dk + System.Math.Max(1, p.y.NativeWriteSize)).ToList();
+                var full = all.Where(p => ((Register)p.y.Destination!).Name == slot.Name && p.y.NativeWriteSize == width).ToList();
+                var partial = all.Except(full).ToList();
+                if (full.Count == 0 || partial.Any(p => p.y.Operands[1] is not Immediate { Value: 0 }
+                        || !Offset((Register)p.y.Destination!, out var pk) || pk < so || pk + p.y.NativeWriteSize > so + width)) return null;
+                long? whole = full.Count == 1 ? Constant(full[0].x, full[0].x.Instructions.IndexOf(full[0].y), full[0].y.Operands[1], depth + 1)
+                    : full.All(p => p.y.Operands[1] is Immediate) && full.Select(p => ((Immediate)p.y.Operands[1]).Value).Distinct().Count() == 1
+                        ? ((Immediate)full[0].y.Operands[1]).Value : null;
+                return partial.Count > 0 && whole != 0 ? null : whole;
+            }
+            return null;
+        }
+        return Constant(block, block.Instructions.IndexOf(store), store.Operands[1], 0);
+    }
+
+    // every write of the slot stores an immediate or a register last set by something other than a load (a new array, a call's
+    // result, arithmetic): the slot holds values made here
+    private static bool PrimarySlot(ISILControlFlowGraph graph, string slot)
+    {
+        foreach (var b in graph.Blocks)
+        for (var n = 0; n < b.Instructions.Count; n++)
+        {
+            var w = b.Instructions[n];
+            if (w.Destination is not Register { Name: var dn } || dn != slot) continue;
+            if (w.Operands[1] is Immediate) continue;
+            if (w.Operands[1] is not Register { Name: var vn }) return false;
+            for (var k = n - 1; k >= 0; k--)
+            {
+                var d = b.Instructions[k];
+                if (d.Destination is not Register { Name: var dd } || dd != vn) { if (d.IsCall && vn is "X0" or "X1") break; continue; }
+                if (d.OpCode == OpCode.Move && d.Operands.Count == 2 && (d.Operands[1] is MemoryOperand
+                        || d.Operands[1] is Register loadedFrom && loadedFrom.Name.StartsWith("stack_", StringComparison.Ordinal))) return false;
+                break;
+            }
+        }
+        return true;
+    }
+
     // the register's last write before `at` in `block` is a load through a non-frame base ([x21, #0x18])
     private static bool HeapLoadOf(Block block, int at, string name)
     {
@@ -223,7 +305,8 @@ public static class StackSlotCopyChainRecovery
             var i = block.Instructions[n];
             if (i.IsCall) return false;
             if (i.Destination is Register { Name: var w } && w == name)
-                return i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: Register { Name: var bn } }] } && !bn.StartsWith("stack_", StringComparison.Ordinal);
+                // (a frame region already modelled as one struct - [stack_R + k] from the memcpy pass - is such a copy too)
+                return i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand] };
         }
         return false;
     }

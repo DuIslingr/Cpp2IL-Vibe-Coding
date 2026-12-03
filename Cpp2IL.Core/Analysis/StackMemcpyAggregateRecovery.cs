@@ -116,6 +116,15 @@ public static class StackMemcpyAggregateRecovery
                 }
                 if (operand is MemoryOperand { Base: Register mb } && Offset(mb, out var mk) && Inside(mk, out var ms)) regions.Remove(ms);
             }
+            // every narrower access inside a region must be exactly one leaf field of its type (an 8-byte store of two packed
+            // floats would stay an unresolvable [slot + k]: MysteryGiftWork.ResetReceivedFlag) - else the region is left alone
+            for (var slot = 0; slot < instruction.Operands.Count; slot++)
+            {
+                if (instruction.Operands[slot] is not Register r || !Offset(r, out var k) || !Inside(k, out var s0)) continue;
+                var width = slot == 0 && instruction.Destination != null ? instruction.NativeWriteSize : instruction.NativeReadSize;
+                if (k == s0 && (width == 0 || width >= regions[s0].Size)) continue;
+                if (!SlotLeaf.Exact(regions[s0].Type, k - s0, width)) regions.Remove(s0);
+            }
         }
         if (regions.Count == 0) return 0;
 
@@ -208,5 +217,31 @@ public static class StackMemcpyAggregateRecovery
         if (negative) value = value.Substring(1);
         if (!int.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var magnitude) || magnitude < 0) return false;
         offset = negative ? -magnitude : magnitude; return true;
+    }
+}
+
+// (gap-e2e) whether bytes [offset, offset + width) of a struct are exactly one leaf field (scalar or reference) of it
+internal static class SlotLeaf
+{
+    public static bool Exact(TypeAnalysisContext type, long offset, int width)
+    {
+        if (width <= 0) return false;
+        var probe = new LocalVariable("slot-leaf-probe", new Register(null, "slot-leaf-probe"), type);
+        if (NestedFieldAccess.Find(type, probe, offset, width) is not { } leaf) return false;
+        long start = 0;
+        for (var level = leaf; level != null; level = level.Parent) start += level.Offset;
+        var leafType = leaf.Field.FieldType;
+        var leafSize = leafType.IsValueType ? TypeSizes.UnboxedSize(leafType, 8) : 8;
+        return start == offset && leafSize == width;
+    }
+
+    // ... or whole leaves and padding only: every leaf the bytes touch lies wholly inside them (two ints, or a bool, a ushort and
+    // the padding between them, in one 8-byte store)
+    public static bool WholeLeaves(TypeAnalysisContext type, long offset, int width)
+    {
+        if (Exact(type, offset, width)) return true;
+        if (ConstantStoreLaneRecovery.LeafRanges(type) is not { } leaves) return false;
+        var touched = leaves.Where(l => l.Offset < offset + width && offset < l.Offset + l.Size).ToList();
+        return touched.Count > 0 && touched.All(l => l.Offset >= offset && l.Offset + l.Size <= offset + width);
     }
 }
