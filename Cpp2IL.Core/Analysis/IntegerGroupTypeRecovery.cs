@@ -65,7 +65,7 @@ public static class IntegerGroupTypeRecovery
             if (trace) System.Console.Error.WriteLine("int-group " + string.Join(", ", group.Select(g => g.ToString())));
             var members = group.ToHashSet();
             if (members.Any(m => implicitWrites.Contains((m.Register.Number, m.Register.Name)))) continue;
-            int? width = null; var arithmetic = false; var ok = true; var arithmetic4 = false; TypeAnalysisContext? copied4 = null; var wide = false;
+            int? width = null; var arithmetic = false; var ok = true; var arithmetic4 = false; TypeAnalysisContext? copied4 = null; var wide = false; var truncate = false;
             bool Value(IOperand o) => o is Immediate { Value: > int.MinValue and < int.MaxValue }
                 || o is LocalVariable l && (members.Contains(l) || Integral(l.Type) || l.Type?.FullName == "System.Boolean");
             foreach (var d in members.SelectMany(m => defs.GetValueOrDefault(m) ?? new List<Instruction>()))
@@ -101,10 +101,12 @@ public static class IntegerGroupTypeRecovery
                 ok = false; break;
             }
             // (gap-eh verify r3) a group of bare constants is an integer when it is an operand of integer arithmetic with an
-            // integral operand into an integral result (`mul w23, w8, w26` with w26 = 1 or 2; `add w8, w19, w10` of an index)
+            // integral operand into an integral result (`mul w23, w8, w26` with w26 = 1 or 2; `add w8, w19, w10` of an index), or
+            // is copied into an integral local / stored into integral storage (`counter[k] = c ? 2 : 1` into an enum array)
             if (ok && !arithmetic)
                 foreach (var member in members)
                 foreach (var (use, slot) in uses.GetValueOrDefault(member) ?? new())
+                {
                     if (slot > 0 && use is { OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                             or OpCode.And or OpCode.Or or OpCode.Xor, NativeFloatingPointSize: 0, Operands: [LocalVariable result, var left, var right] }
                         && (members.Contains(result) || Integral(result.Type)) && ReferenceEquals(use.Operands[slot], member)
@@ -113,7 +115,41 @@ public static class IntegerGroupTypeRecovery
                         arithmetic = true;
                         width ??= use.NativeArithmeticSize is 8 ? 8 : 4;
                     }
-            if (wide) { if (arithmetic4 || copied4 != null) ok = false; else width = 8; }
+                    if (slot == 1 && use is { OpCode: OpCode.Move, Operands: [var target, LocalVariable stored] } && ReferenceEquals(stored, member)
+                        && (target is LocalVariable { Type: var t } dest && !members.Contains(dest) && IntegralOrEnum(t)
+                            || IntegralStorage(target)) && StorageSize(target) is var size and > 0
+                        && (use.NativeWriteSize == 0 || use.NativeWriteSize == size))
+                    {
+                        arithmetic = true;
+                        width ??= size > 4 ? 8 : 4;
+                    }
+                }
+            // (gap-eh verify r3) 64-bit constants (`mov x19, #0xffffffff00000064`) whose every reader sees at most their low 32 bits
+            // (W add/sub/mul, a copy into a <= 4-byte integral local, a store into <= 4-byte integral storage) are those low 32 bits
+            if (wide && ok)
+            {
+                var narrowOnly = true;
+                foreach (var member in members)
+                {
+                    var memberDefs = defs.GetValueOrDefault(member) ?? new();
+                    if (!memberDefs.Any(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: < int.MinValue or > int.MaxValue }] })) continue;
+                    if (!memberDefs.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate], NativeReadSize: 0, NativeWriteSize: 0 })
+                        || !(uses.GetValueOrDefault(member) ?? new()).All(u => u.Slot > 0 && (
+                            u.Instruction is { OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply, NativeArithmeticSize: 4, NativeFloatingPointSize: 0,
+                                Operands: [LocalVariable result, _, _] } && (members.Contains(result) || Integral(result.Type))
+                            || u.Instruction is { OpCode: OpCode.Move, Operands: [var target, LocalVariable] } && u.Slot == 1
+                                && (target is LocalVariable { Type: var t } dest && !members.Contains(dest) && IntegralOrEnum(t) || IntegralStorage(target))
+                                && StorageSize(target) is var stored and > 0 and <= 4 && (u.Instruction.NativeWriteSize == 0 || u.Instruction.NativeWriteSize == stored))))
+                        narrowOnly = false;
+                }
+                if (narrowOnly && width != 8) { truncate = true; width ??= 4; }
+                else if (arithmetic4 || copied4 != null) ok = false;
+                else width = 8;
+            }
+            if (trace)
+                foreach (var member in members)
+                foreach (var (use, slot) in uses.GetValueOrDefault(member) ?? new())
+                    System.Console.Error.WriteLine($"int-group use {use} slot {slot} write={use.NativeWriteSize} op0={use.Operands[0].GetType().Name}");
             if (trace) System.Console.Error.WriteLine($"int-group defs ok={ok} arithmetic={arithmetic} width={width} wide={wide}");
             if (!ok || !arithmetic || width == null) continue;
             foreach (var member in members)
@@ -128,6 +164,7 @@ public static class IntegerGroupTypeRecovery
                     OpCode.Move => instruction.Destination is LocalVariable dest && (members.Contains(dest) || Integral(dest.Type))
                         // (gap-eh verify r3) the stored value of a store into integral storage (`counter[2] = b + k` into a
                         // byte[] element, an int field): only an integer is stored there
+                        || instruction.Destination is LocalVariable { Type: var enumType } && enumType is { IsEnumType: true }
                         || slot == 1 && instruction.Operands.Count == 2 && IntegralStorage(instruction.Operands[0]),
                     // (gap-eh verify r3) the value a method with an integral return type returns
                     OpCode.Return => slot == 0 && Integral(method.ReturnType),
@@ -149,17 +186,43 @@ public static class IntegerGroupTypeRecovery
             var type = width == 4 ? (!arithmetic4 && copied4 != null ? copied4 : method.AppContext.SystemTypes.SystemUInt32Type)
                 : method.AppContext.SystemTypes.SystemInt64Type;
             foreach (var member in members) member.Type = type;
+            if (truncate)
+                foreach (var member in members)
+                foreach (var d in defs.GetValueOrDefault(member) ?? new())
+                    if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: < int.MinValue or > int.MaxValue } big] })
+                        d.SetOperand(1, new Immediate(unchecked((int)big.Value)));
             count++;
         }
         return count;
     }
 
+    private static bool IntegralOrEnum(TypeAnalysisContext? type) => Integral(type) || type is { IsEnumType: true, EnumUnderlyingType: var u } && Integral(u);
+
     private static bool IntegralStorage(IOperand operand) => operand switch
     {
-        ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } => Integral(element),
-        FieldReference field => Integral(field.Field.FieldType),
+        ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } => IntegralOrEnum(element),
+        FieldReference field => IntegralOrEnum(field.Field.FieldType),
+        // (a store through a pointer to integers: *(byte*)(p + 1) = v)
+        MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext { ElementType: var pointee } } } => IntegralOrEnum(pointee),
+        PointerAccess { Element: var element } => IntegralOrEnum(element),
         _ => false,
     };
+
+    // the byte size of an integral (or enum) local / storage
+    private static int StorageSize(IOperand operand)
+    {
+        var type = operand switch
+        {
+            LocalVariable local => local.Type,
+            ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } => element,
+            FieldReference field => field.Field.FieldType,
+            MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext { ElementType: var pointee } } } => pointee,
+            PointerAccess { Element: var element } => element,
+            _ => null,
+        };
+        if (type is { IsEnumType: true }) type = type.EnumUnderlyingType;
+        return Integral(type) ? (int)TypeSizes.UnboxedSize(type!, 8) : 0;
+    }
 
     private static IEnumerable<LocalVariable> Locals(IOperand operand)
     {

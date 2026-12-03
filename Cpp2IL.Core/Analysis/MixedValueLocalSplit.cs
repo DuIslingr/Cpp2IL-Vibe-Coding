@@ -14,7 +14,7 @@ namespace Cpp2IL.Core.Analysis;
 // keep it, every web that positively writes another kind of value (an integer, a reference, a float, a struct of another type)
 // gets its own local, typed by its definitions or left for the late scalar typing; a web nothing reads is dead and goes with
 // the dead-code pass. Webs whose own definitions disagree, a local whose address is taken, a read no definition reaches, and
-// methods with native try regions (their exceptional edges are not in the graph) are left alone.
+// a handler sees every definition made or live anywhere in its try.
 public static class MixedValueLocalSplit
 {
     private enum Kind { None, Zero, Integer, Float, Reference, Pointer, Struct }
@@ -68,7 +68,29 @@ public static class MixedValueLocalSplit
 
     public static int Run(MethodAnalysisContext method)
     {
-        if (method.ControlFlowGraph is not { } graph || method.NativeTryRegions is { Count: > 0 }) return 0;
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        // native try regions: the handler is entered from any point of its try, which the graph does not show (its only edge
+        // comes from the try marker). Each handler block's incoming definitions also get every definition that reaches or is
+        // made in a block of the try (a block partly in the span counts whole, as do the copy-only blocks between try blocks)
+        var handlerFeeds = new List<(Graphs.Block Handler, List<Graphs.Block> Try)>();
+        if (method.NativeTryRegions is { Count: > 0 } regions)
+            foreach (var region in regions)
+            {
+                var handler = graph.Blocks.FirstOrDefault(b => b.Instructions.Any(i => NativeTryRegions.IsMarker(i, NativeTryRegions.CaughtMarker)
+                    && NativeTryRegions.MarkerId(i) == region.Id));
+                if (handler == null) return 0;
+                var tryBlocks = graph.Blocks.Where(b => b.Instructions.Any(i => i.NativeAddress != 0 && region.Contains(i.NativeAddress))).ToHashSet();
+                for (var grown = true; grown;)
+                {
+                    grown = false;
+                    foreach (var block in graph.Blocks)
+                        if (!tryBlocks.Contains(block) && !ReferenceEquals(block, handler) && block.Instructions.Count > 0
+                            && block.Instructions.All(i => i.NativeAddress == 0) && block.Predecessors.Count > 0
+                            && block.Predecessors.All(tryBlocks.Contains))
+                        { tryBlocks.Add(block); grown = true; }
+                }
+                handlerFeeds.Add((handler, tryBlocks.ToList()));
+            }
         var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_WEB_SPLIT") == method.UnderlyingPointer.ToString("X");
         var all = graph.Instructions.ToList();
         static int DestinationIndex(Instruction i) => i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
@@ -93,6 +115,21 @@ public static class MixedValueLocalSplit
             if (!(known.Count > 1 || own.Kind != Kind.None && known.Any(k => k != Key(own)))) continue;
             if (trace) System.Console.Error.WriteLine($"web-split candidate {local}: {string.Join(", ", known)}");
             if (all.Any(i => i.Operands.Any(o => o is AddressOf a && Contains(a, local)))) { if (trace) System.Console.Error.WriteLine(" address taken"); continue; }
+            // (a float register's phi typed by an integer bit move the bit-cast recovery later turned into Int32BitsToSingle: every
+            // value written is that float type, every read takes it as one - the local is that float type)
+            if (own.Kind == Kind.Integer && known.Count == 1 && known.Single() == nameof(Kind.Float)
+                && values.Where(v => v.Kind == Kind.Float).Select(v => v.Type?.FullName).Distinct().ToList() is [{ } floatName]
+                && values.All(v => v.Kind == Kind.Float)
+                && all.Where(i => i.Operands.Any(o => Contains(o, local)) && !defs.Contains(i)).All(i =>
+                    i is { OpCode: OpCode.Move, Operands: [var target, LocalVariable read] } && ReferenceEquals(read, local)
+                    && (target is FieldReference f && f.Field.FieldType.FullName == floatName
+                        || target is LocalVariable { Type: var t } && t?.FullName == floatName)))
+            {
+                local.Type = values.First(v => v.Kind == Kind.Float).Type;
+                if (trace) System.Console.Error.WriteLine($" retyped {floatName}");
+                split++;
+                continue;
+            }
             var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
             var blocks = graph.Blocks;
             var outSets = blocks.ToDictionary(b => b, _ => new HashSet<int>());
@@ -103,6 +140,14 @@ public static class MixedValueLocalSplit
                 foreach (var block in blocks)
                 {
                     var incoming = new HashSet<int>(block.Predecessors.SelectMany(p => outSets[p]));
+                    foreach (var (handler, tryBlocks) in handlerFeeds)
+                        if (ReferenceEquals(handler, block))
+                            foreach (var t in tryBlocks)
+                            {
+                                incoming.UnionWith(inSets[t]);
+                                foreach (var i in t.Instructions) if (defId.TryGetValue(i, out var made)) incoming.Add(made);
+                            }
+                    if (!incoming.SetEquals(inSets[block])) changed = true;
                     inSets[block] = incoming;
                     var current = new HashSet<int>(incoming);
                     foreach (var i in block.Instructions)
