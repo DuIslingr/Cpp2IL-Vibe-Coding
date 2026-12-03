@@ -116,7 +116,21 @@ public static class ArrayElementAddressValueRecovery
             if (adds.Any(a => !TrivialConstructorRecovery.SameType(a.Value.Type, type))) continue;
             var storage = type.IsEnumType ? type.EnumUnderlyingType! : type;
             var width = type.IsValueType ? TypeSizes.UnboxedSize(storage, 8) : 8;
-            if (!graph.Instructions.All(i => UseAllowed(i, setMembers, width))) continue;
+            if (!graph.Instructions.All(i => UseAllowed(i, setMembers, width)))
+            {
+                // (gap-rejects r9) &colors[k] read only as its first field (ldr s0, [x8] of a Color element: GetPpColor's r):
+                // the address of the scalar field at offset 0 - the same address, read at that field's width
+                if (adds.Any(a => a.Value.Field != null) || !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type)
+                    || type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == 0).ToList() is not [var first])
+                    continue;
+                var firstStorage = first.FieldType.IsEnumType ? first.FieldType.EnumUnderlyingType : first.FieldType;
+                if (firstStorage == null || firstStorage.IsValueType && !TypeSizes.IsScalarValueType(firstStorage)) continue;
+                var firstWidth = firstStorage.IsValueType ? TypeSizes.UnboxedSize(firstStorage, 8) : 8;
+                if (firstWidth <= 0 || !graph.Instructions.All(i => UseAllowed(i, setMembers, firstWidth))) continue;
+                adds = adds.Select(a => new KeyValuePair<Instruction, (ArrayAccess Target, FieldAnalysisContext? Field, TypeAnalysisContext Type, LocalVariable Array, long K)>(
+                    a.Key, (a.Value.Target, first, first.FieldType, a.Value.Array, a.Value.K))).ToList();
+                type = first.FieldType;
+            }
             // ldelema checks the bounds where the native add does not: only where that element is accessed anyway before
             // anything observable happens - earlier in the block (the unrolled loop reads a[k] before it selects &a[k]), or on
             // every path from the add a dereference through the set / an access of a[k] comes before any other memory access,
