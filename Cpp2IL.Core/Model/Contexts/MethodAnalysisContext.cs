@@ -803,6 +803,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
         // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
         NullPageAccessRecovery.Run(this); _prof?.Mark();
+        // (gap-classmeta) List<T>._items element loads -> list[i]; Int32.m_value & co. through a ref / on the value: the storage itself
+        ForeignFieldReadRecovery.RunLate(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();

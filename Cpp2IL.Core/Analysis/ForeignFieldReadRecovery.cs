@@ -63,6 +63,111 @@ public static class ForeignFieldReadRecovery
         return count;
     }
 
+    // (gap-classmeta) List<T>'s backing array read inline: `items = list._items; x = items[i]` (get_Item, Enumerator.MoveNext,
+    // Find/Contains loops inlined). Every List<T> member that loads an element of _items does so for an index below _size - the
+    // only way game code reaches those elements - and List<T>.get_Item(i) is that element for exactly those indexes (its own
+    // check throws only for i >= Count), so each element load is list[i]. Only when the array local has that one definition, every
+    // use of it is an element LOAD in the same block after it, and the list local is not redefined in between; else unchanged.
+    private static int ListElementReads(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        for (var index = 0; index < block.Instructions.Count; index++)
+        {
+            var read = block.Instructions[index];
+            if (read is not { OpCode: OpCode.Move, Operands: [LocalVariable array, FieldReference { Parent: null } field] }) continue;
+            var declared = field.Field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : field.Field;
+            if (declared.Name != "_items" || declared.DeclaringType is not { FullName: "System.Collections.Generic.List`1" } owner
+                || ReferenceEquals(owner.DeclaringAssembly, method.DeclaringType?.DeclaringAssembly)
+                || field.Local.Type is not GenericInstanceTypeAnalysisContext instance || !TrivialConstructorRecovery.SameType(instance.GenericType, owner)) continue;
+            var getItem = owner.Methods.FirstOrDefault(m => m.Name == "get_Item" && !m.IsStatic && m.Parameters.Count == 1
+                && m.Parameters[0].ParameterType.FullName == "System.Int32" && m.Visibility == MethodAttributes.Public);
+            if (getItem == null) continue;
+            var list = field.Local;
+            // every other mention of the array local: element loads later in this block, the list local untouched before them
+            var loads = new List<Instruction>();
+            var ok = true; var listRedefined = false;
+            foreach (var other in graph.Instructions)
+            {
+                if (ReferenceEquals(other, read)) continue;
+                if (other.Destination is LocalVariable written && ReferenceEquals(written, array)) { ok = false; break; }
+                if (!Mentions(other, array)) continue;
+                if (other is not { OpCode: OpCode.Move, Operands: [LocalVariable, ArrayAccess access] } || !ReferenceEquals(access.Array, array)
+                    || Mentions(access.Index, array) || !block.Instructions.Contains(other) || block.Instructions.IndexOf(other) < index) { ok = false; break; }
+                loads.Add(other);
+            }
+            if (!ok || loads.Count == 0) continue;
+            var last = loads.Max(l => block.Instructions.IndexOf(l));
+            for (var k = index + 1; k < last; k++)
+                if (block.Instructions[k].Destination is LocalVariable redefined && ReferenceEquals(redefined, list)) listRedefined = true;
+            if (listRedefined) continue;
+            var target = new ConcreteGenericMethodAnalysisContext(getItem, instance.GenericArguments, []);
+            foreach (var load in loads)
+            {
+                var access = (ArrayAccess)load.Operands[1];
+                load.OpCode = OpCode.Call;
+                load.SetOperands(target, load.Operands[0], list, access.Index);
+                load.NativeReadSize = 0;
+            }
+            block.Instructions.RemoveAt(index);
+            index--;
+            count += loads.Count;
+        }
+        return count;
+    }
+
+    // (gap-classmeta) a primitive's own value field (Int32.m_value: its only instance field, at offset 0, of its own type) is its
+    // whole storage, never a member the source names, and private in every class library: a store through `ref int` that typing read
+    // as `p.m_value = v` (DailyEventWork.UpdateDateCheck's diffdays) is `*p = v` (stind), a read is `*p`; on the value itself it is
+    // the value. Runs late (RunLate), after every pass that may still produce it; independent of the native access width.
+    public static int RunLate(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        // List<T> element loads run here too: by now every access through the element is field-resolved with the element's type
+        // (run early, the element local lost its array-element type to a later re-typing: NotesLane.DeactiveNotesBg)
+        var count = ListElementReads(method, graph);
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
+            for (var slot = 0; slot < 2; slot++)
+            {
+                if (instruction.Operands[slot] is not FieldReference { Parent: null, Offset: 0 } field || !IsPrimitiveStorage(field.Field)) continue;
+                var primitive = field.Field.DeclaringType!;
+                if (field.Local.Type is ByRefTypeAnalysisContext { ElementType: { } referent } && TrivialConstructorRecovery.SameType(referent, primitive))
+                    instruction.SetOperand(slot, new MemoryOperand(field.Local));
+                else if (field.Local.Type != null && TrivialConstructorRecovery.SameType(field.Local.Type, primitive))
+                    instruction.SetOperand(slot, field.Local);
+                else continue;
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static bool IsPrimitiveStorage(FieldAnalysisContext field)
+    {
+        var owner = field.DeclaringType;
+        if (owner == null || field.IsStatic || field.Offset != 0 || !TrivialConstructorRecovery.SameType(field.FieldType, owner)
+            || owner.FullName is not ("System.Boolean" or "System.Byte" or "System.SByte" or "System.Char" or "System.Int16" or "System.UInt16"
+                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Single" or "System.Double"
+                or "System.IntPtr" or "System.UIntPtr")) return false;
+        return owner.Fields.Where(f => !f.IsStatic).ToArray() is [var only] && ReferenceEquals(only, field);
+    }
+
+    private static bool Mentions(IOperand? operand, LocalVariable local) => operand switch
+    {
+        null => false,
+        LocalVariable l => ReferenceEquals(l, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || Mentions(a.Index, local),
+        FieldReference f => ReferenceEquals(f.Local, local),
+        AddressOf a => Mentions(a.Target, local),
+        PointerAccess p => ReferenceEquals(p.Base, local) || Mentions(p.Index, local),
+        ArrayLength l => Mentions(l.Array, local),
+        _ => false
+    };
+
+    private static bool Mentions(Instruction instruction, LocalVariable local) => instruction.Operands.Any(o => Mentions(o, local));
+
     private static Dictionary<FieldAnalysisContext, MethodAnalysisContext> Build(ApplicationAnalysisContext app)
     {
         var result = new Dictionary<FieldAnalysisContext, MethodAnalysisContext>();
