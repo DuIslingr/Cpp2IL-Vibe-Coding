@@ -69,7 +69,11 @@ public static class TypeTailRecovery
                 if (instruction.Operands[slot] is not MemoryOperand { Base: LocalVariable { Type: { } type } root } memory
                     || root.IsThis || FirstReferenceField(type) is not { } field) continue;
                 var size = TypeSizes.UnboxedSize(type, 8);
-                if (size <= 0 || memory.Addend < Math.Max(8, size)) continue;
+                // (r7) or an INDEXED access through an 8-byte wrapper (strb wzr, [x0, x20] over _FIELDOBJ_SAVE { FIELD_OBJ_SAVE_DATA[] }
+                // in x0, x20 an induction byte offset: FieldObjWork.Clear): a struct that small never travels by address, so the
+                // register used as a base is its reference
+                var indexed = size == 8 && memory.Index is LocalVariable { Type: null or { FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64" } };
+                if (size <= 0 || memory.Addend < Math.Max(8, size) && !indexed) continue;
                 var name = "wrappedReference" + nextIndex;
                 var reference = new LocalVariable(name, new Register(null, name), field.FieldType);
                 method.Locals.Add(reference);
@@ -208,6 +212,88 @@ public static class TypeTailRecovery
         narrowType = width switch { 1 => system.SystemByteType, 2 => system.SystemUInt16Type, _ => system.SystemUInt32Type };
         part = Temp("narrowFieldPart", narrowType);
         prefix.Add(new Instruction(counter++, OpCode.NumericConvert, part, narrowType, unsignedType, shifted));
+        nextIndex = counter;
+        return prefix;
+    }
+
+    // (gap-typetail r7) A store of the low `width` bytes of an integer register at byte `inner` of a wider integral field (str w9,
+    // [elem + 0x20] into BTL_ACTION_PARAM.raw, a long): the other bytes keep their value - field = (field & ~(mask << 8*inner)) |
+    // ((ulong)(narrow)value << 8*inner), computed in front of the store, which then writes the whole field.
+    public static List<Instruction>? NarrowFieldStore(MethodAnalysisContext method, Instruction store, FieldReference field,
+        long inner, int width, ref int nextIndex)
+        => NarrowStore(method, store, () => new FieldReference(field.Field, field.Local, field.Offset) { Parent = field.Parent },
+            field.Field.FieldType, inner, width, ref nextIndex, []);
+
+    // the same into an array element of an integral type, or into the sole integral field of a wrapper element (arr[i].raw)
+    public static List<Instruction>? NarrowElementStore(MethodAnalysisContext method, Instruction store, LocalVariable array,
+        TypeAnalysisContext element, IOperand index, long inner, int width, ref int nextIndex)
+    {
+        if (element.IsEnumType || TypeSizes.IsScalarValueType(element))
+            return NarrowStore(method, store, () => new ArrayAccess(array, index), element, inner, width, ref nextIndex, []);
+        if (!element.IsValueType || element.HasAnyGenericParameters()
+            || element.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray() is not [{ Offset: 0 } sole]
+            || !(sole.FieldType.IsEnumType || TypeSizes.IsScalarValueType(sole.FieldType))) return null;
+        var name = "narrowStoreElement" + nextIndex;
+        var elementRef = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
+        var head = new List<Instruction> { new(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, index))) };
+        var result = NarrowStore(method, store, () => new FieldReference(sole, elementRef, 0), sole.FieldType, inner, width, ref nextIndex, head);
+        if (result != null) method.Locals.Add(elementRef);
+        return result;
+    }
+
+    private static List<Instruction>? NarrowStore(MethodAnalysisContext method, Instruction store, Func<IOperand> target,
+        TypeAnalysisContext fieldType, long inner, int width, ref int nextIndex, List<Instruction> head)
+    {
+        var system = method.AppContext.SystemTypes;
+        var storage = fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType;
+        TypeAnalysisContext? unsignedType = storage?.FullName switch
+        {
+            "System.Int16" or "System.UInt16" or "System.Char" => system.SystemUInt16Type,
+            "System.Int32" or "System.UInt32" => system.SystemUInt32Type,
+            "System.Int64" or "System.UInt64" => system.SystemUInt64Type,
+            _ => null,
+        };
+        if (storage == null || unsignedType == null || width is not (1 or 2 or 4) || inner < 0
+            || inner + width > TypeSizes.UnboxedSize(unsignedType, 8)
+            || store.Operands[1] is not LocalVariable { Type: { } valueType } value
+            || valueType.FullName is not ("System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Int32"
+                or "System.UInt32" or "System.Int64" or "System.UInt64")) return null;
+        var counter = nextIndex;
+        LocalVariable Temp(string stem, TypeAnalysisContext type)
+        {
+            var name = stem + counter;
+            var local = new LocalVariable(name, new Register(null, name), type);
+            method.Locals.Add(local);
+            return local;
+        }
+        var narrowType = width switch { 1 => system.SystemByteType, 2 => system.SystemUInt16Type, _ => system.SystemUInt32Type };
+        var bitsWide = TypeSizes.UnboxedSize(unsignedType, 8) * 8;
+        var mask = (width == 8 ? ulong.MaxValue : (1UL << (width * 8)) - 1) << (int)(inner * 8);
+        var keep = bitsWide == 64 ? ~mask : ~mask & ((1UL << (int)bitsWide) - 1);
+        var prefix = new List<Instruction>(head);
+        var whole = Temp("narrowStoreWhole", storage);
+        prefix.Add(new Instruction(counter++, OpCode.Move, whole, target()));
+        var bits = Temp("narrowStoreBits", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, bits, unsignedType, storage, whole));
+        var kept = Temp("narrowStoreKept", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.And, kept, bits, new Immediate(unchecked((long)keep))));
+        var part = Temp("narrowStorePart", narrowType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, part, narrowType, valueType, value));
+        var widened = Temp("narrowStoreWide", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, widened, unsignedType, narrowType, part));
+        IOperand placed = widened;
+        if (inner > 0)
+        {
+            var moved = Temp("narrowStoreShifted", unsignedType);
+            prefix.Add(new Instruction(counter++, OpCode.ShiftLeft, moved, widened, new Immediate(inner * 8)));
+            placed = moved;
+        }
+        var merged = Temp("narrowStoreMerged", unsignedType);
+        prefix.Add(new Instruction(counter++, OpCode.Or, merged, kept, placed));
+        var result = Temp("narrowStoreValue", storage);
+        prefix.Add(new Instruction(counter++, OpCode.NumericConvert, result, storage, unsignedType, merged));
+        store.SetOperands(target(), result);
+        store.NativeWriteSize = 0;
         nextIndex = counter;
         return prefix;
     }

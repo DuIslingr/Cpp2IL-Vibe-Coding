@@ -547,9 +547,17 @@ public static class ArrayRecovery
             var written = new HashSet<LocalVariable>();
             var at = home.Instructions.IndexOf(use);
             if (at < 0) return null;
-            for (var k = at - 1; k >= 0 && needed.Count > 0; k--)
+            // (r7) up through a chain of single-predecessor blocks (the address computed before a branch to the store's block)
+            var scanned = new List<Instruction>();
+            for (var (b, from, hops) = (home, at - 1, 0); ; )
             {
-                var i = home.Instructions[k];
+                for (var k = from; k >= 0; k--) scanned.Add(b.Instructions[k]);
+                if (hops >= 4 || b.Predecessors.Count != 1 || ReferenceEquals(b.Predecessors[0], home)) break;
+                b = b.Predecessors[0]; from = b.Instructions.Count - 1; hops++;
+            }
+            foreach (var i in scanned)
+            {
+                if (needed.Count == 0) break;
                 if (i.Destination is not LocalVariable d) continue;
                 if (!definitions.ContainsKey(d))
                 {
@@ -624,12 +632,25 @@ public static class ArrayRecovery
                         // (gap-typetail) a narrower zero-extending load inside an element: (byte)arr[i], (byte)(arr[i] >> 8)
                         if (width < scalarSize)
                         {
-                            if (slot != 1 || !FullWidthAddressStable(memory.Base, instruction)) continue;
+                            var narrowStoreSlot = slot == 0 && instruction.Operands[1] is LocalVariable { Type: not null };
+                            if (slot != 1 && !narrowStoreSlot || !FullWidthAddressStable(memory.Base, instruction)) continue;
                             IOperand narrowIndex; long narrowInner;
                             if (scalarIndices.Length == 0) { narrowIndex = new Immediate(scalarDelta / scalarSize); narrowInner = scalarDelta % scalarSize; }
                             else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta < scalarSize
-                                && StableFullWidthTerm(scalarIndices[0].Key, instruction)) { narrowIndex = scalarIndices[0].Key; narrowInner = scalarDelta; }
+                                && (StableFullWidthTerm(scalarIndices[0].Key, instruction)
+                                    || narrowStoreSlot && BlockChainStable(memory, instruction)?.Contains(scalarIndices[0].Key) == true))
+                            { narrowIndex = scalarIndices[0].Key; narrowInner = scalarDelta; }
                             else continue;
+                            // (gap-typetail r7) the low bytes of an integer register stored inside the element (BTL_ACTION_PARAM.raw's low
+                            // half: str w9, [arr + i*8 + 0x20]): the element's other bytes kept
+                            if (narrowStoreSlot)
+                            {
+                                if (TypeTailRecovery.NarrowElementStore(method, instruction, array, element, narrowIndex, narrowInner, width, ref nextIndex)
+                                    is not { } storePrefix) continue;
+                                prefixes.AddRange(storePrefix);
+                                changed = true;
+                                continue;
+                            }
                             if (TypeTailRecovery.NarrowElementLoad(method, instruction, array, element, narrowIndex, narrowInner, width,
                                     ref nextIndex, out var narrowPart, out var narrowPartType) is not { } narrowPrefix) continue;
                             prefixes.AddRange(narrowPrefix);
@@ -642,6 +663,25 @@ public static class ArrayRecovery
                         if (scalarIndices.Length == 0 && scalarDelta % scalarSize == 0) scalarIndex = new Immediate(scalarDelta / scalarSize);
                         else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta == 0
                             && StableFullWidthTerm(scalarIndices[0].Key, instruction)) scalarIndex = scalarIndices[0].Key;
+                        // (gap-typetail r7) arr[i + q] of scalars through a base arr + 0x20 + q*size (sortChangePos: add x8, x0, #0x21;
+                        // ldrb w0, [x8, w18, uxtw]), the index a loop counter read at the access itself or a stable term
+                        else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta >= 0 && scalarDelta % scalarSize == 0
+                            // (32-bit and narrower counters only: an I8 counter plus an I4 constant is no valid index arithmetic, and those
+                            // loops are the pinned-pointer pass's - FieldStatus.RemoveDependPoke)
+                            && scalarIndices[0].Key is { Type.FullName: "System.Int32" or "System.Byte" or "System.UInt16" or "System.Int16" or "System.SByte" } counter
+                            && (StableFullWidthTerm(counter, instruction) || BlockChainStable(memory, instruction)?.Contains(counter) == true)
+                            && FullWidthAddressStable(memory.Base, instruction))
+                        {
+                            if (scalarDelta == 0) scalarIndex = counter;
+                            else
+                            {
+                                var shiftedName = "element_index_" + nextIndex;
+                                var shifted = new LocalVariable(shiftedName, new Register(null, shiftedName), method.AppContext.SystemTypes.SystemInt32Type);
+                                method.Locals.Add(shifted);
+                                prefixes.Add(new Instruction(nextIndex++, OpCode.Add, shifted, counter, new Immediate(scalarDelta / scalarSize)));
+                                scalarIndex = shifted;
+                            }
+                        }
                         else continue;
                         // (the index term itself was proven by StableFullWidthTerm above)
                         if (!FullWidthAddressStable(memory.Base, instruction)) continue;
@@ -681,6 +721,8 @@ public static class ArrayRecovery
                         component = delta % stride;
                     }
                     else continue;
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_ARRAY") == method.UnderlyingPointer.ToString("X"))
+                        Console.Error.WriteLine($"struct element {instruction}: {element.FullName} stride {stride} component {component} width {width} index {index}");
                     if (width > stride || component > stride - width) continue;
                     foreach (var lane in laneIndices.Any(l => ReferenceEquals(l.Destination, index)) ? laneIndices : [])
                     {
@@ -696,15 +738,22 @@ public static class ArrayRecovery
                         // inside ONE integral leaf (sub-field load); never a packed multi-field register value
                         var constantStore = slot == 0 && instruction.Operands[1] is Immediate;
                         (long Offset, long Size) leafRange = default;
+                        // (gap-typetail r7) or the low bytes of an integer register stored inside one wider integral leaf
+                        var narrowStore = slot == 0 && instruction.Operands[1] is LocalVariable { Type: not null };
                         if (!constantStore)
                         {
-                            if (slot != 1 || ConstantStoreLaneRecovery.LeafRanges(element) is not { } leafRanges
+                            if (slot != 1 && !narrowStore || ConstantStoreLaneRecovery.LeafRanges(element) is not { } leafRanges
                                 || leafRanges.Where(r => r.Offset < component + width && component < r.Offset + r.Size).ToList()
                                     is not [var only] || only.Offset > component || component + width > only.Offset + only.Size
-                                || width >= only.Size || !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
+                                || width >= only.Size || slot == 1 && !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
                             leafRange = only;
                         }
-                        if (index is LocalVariable { Type: null } || !TermsStable(terms, memory, instruction, LaneTerm)) return false;
+                        if (index is LocalVariable { Type: null } || !TermsStable(terms, memory, instruction, LaneTerm))
+                        {
+                            if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_ARRAY") == method.UnderlyingPointer.ToString("X"))
+                                Console.Error.WriteLine($"element base refused {instruction}: index {index} terms unstable={!TermsStable(terms, memory, instruction, LaneTerm)}");
+                            return false;
+                        }
                         var elementName = "arrayElementAddress" + nextIndex;
                         var elementAddress = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
                         var addressOf = new Instruction(nextIndex++, OpCode.Move, elementAddress, new AddressOf(new ArrayAccess(array, index)));
@@ -713,6 +762,16 @@ public static class ArrayRecovery
                         {
                             prefixes.Add(addressOf);
                             instruction.SetOperand(slot, new MemoryOperand(elementAddress, null, component, 0));
+                            changed = true;
+                            return true;
+                        }
+                        if (narrowStore)
+                        {
+                            if (NestedFieldAccess.Find(element, elementAddress, leafRange.Offset, (int)leafRange.Size, method) is not { } storeLeaf
+                                || TypeTailRecovery.NarrowFieldStore(method, instruction, storeLeaf, component - leafRange.Offset, width, ref nextIndex)
+                                    is not { } storePrefix) { method.Locals.Remove(elementAddress); return false; }
+                            prefixes.Add(addressOf);
+                            prefixes.AddRange(storePrefix);
                             changed = true;
                             return true;
                         }
@@ -816,6 +875,8 @@ public static class ArrayRecovery
                     var field = NestedFieldAccess.FindInMemory(element, address, component, width);
                     if (field == null)
                     {
+                        if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_ARRAY") == method.UnderlyingPointer.ToString("X"))
+                            Console.Error.WriteLine($"no field {instruction}: element {element.FullName} component {component} width {width} index {index}");
                         // (gap-typetail r5) a raw piece of a whole-struct copy between this element and a struct of its type
                         if (!ElementBase() && !(index is LocalVariable { Type: null } || !TermsStable(terms, memory, instruction, LaneTerm))
                             && TypeTailRecovery.ElementPieceCopy(method, cfg, instruction, slot, array, index, element, component, width,
