@@ -523,6 +523,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
         PackedStructLaneRecovery.Run(this); _prof?.Mark();
+        // (gap-calls r14) and/orr updating one field of such a struct in its register: tmp = s; tmp.f = v
+        if (PackedStructFieldUpdateRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
