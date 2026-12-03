@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -11,6 +12,11 @@ public abstract class BaseCallingConventionResolver
         => type == type.AppContext.SystemTypes.SystemSingleType || type == type.AppContext.SystemTypes.SystemDoubleType;
 
     protected static bool IsFloatingPoint(ParameterAnalysisContext par) => IsFloatingPoint(par.ParameterType);
+
+    // (gap-eh round 5) the float argument lanes a remap took from raw V registers, per call: (the instruction holding the lane
+    // value, its operand slot, the V register number). LateHfaReturnRecovery.RepairArgumentLanes checks each against the calls
+    // before it (an earlier virtual call's float/HFA return is not modelled in V0..V3)
+    public static readonly ConditionalWeakTable<Instruction, List<(Instruction Holder, int Slot, int Lane)>> FloatArgumentLanes = new();
 
     public abstract Register ReturnRegister(MethodAnalysisContext ctx);
 
@@ -101,19 +107,31 @@ public abstract class BaseCallingConventionResolver
         {
             // independent integer/float counters
             var (integer, floating) = (0, 0);
+            var recorded = caller != null ? Lanes(call) : null;
 
             foreach (var (isFloat, emit) in slots)
             {
                 if (isFloat ? floating >= floatRegisters.Length : integer >= integerRegisters.Length)
                     break;
 
+                var lane = floating;
                 var operand = call.Operands[argBase + (isFloat ? integerRegisters.Length + floating++ : integer++)];
                 if (emit)
+                {
+                    if (isFloat) recorded?.Add((call, operands.Count, lane));
                     operands.Add(operand);
+                }
             }
         }
 
         call.SetOperands(operands);
+    }
+
+    private static List<(Instruction Holder, int Slot, int Lane)> Lanes(Instruction call)
+    {
+        var list = FloatArgumentLanes.GetOrCreateValue(call);
+        list.Clear();
+        return list;
     }
 
     protected static int ArgBase(Instruction call) => call.OpCode is OpCode.CallVoid ? 1 : 2;
@@ -154,6 +172,7 @@ public abstract class BaseCallingConventionResolver
             return local;
         }
         IOperand Raw(bool isFloat, int index) => call.Operands[argBase + (isFloat ? integerCount + index : index)];
+        var laneUses = new List<(Instruction Holder, int Slot, int Lane)>();
         var operands = new List<IOperand>();
         for (var i = 0; i < argBase; i++) operands.Add(call.Operands[i]);
         var (integer, floating) = (0, 0);
@@ -174,7 +193,9 @@ public abstract class BaseCallingConventionResolver
                     {
                         var width = lane.FieldType == system.SystemSingleType ? 4 : 8;
                         if (Cpp2IL.Core.Analysis.NestedFieldAccess.Find(type, value, lane.Offset, width, caller) is not { } field) return;
-                        prefix.Add(new Instruction(nextIndex++, OpCode.Move, field, Raw(true, floating++)));
+                        var laneMove = new Instruction(nextIndex++, OpCode.Move, field, Raw(true, floating));
+                        laneUses.Add((laneMove, 1, floating++));
+                        prefix.Add(laneMove);
                     }
                     operands.Add(value);
                     break;
@@ -213,7 +234,7 @@ public abstract class BaseCallingConventionResolver
                     break;
                 }
                 default:
-                    if (IsFloatingPoint(type)) { if (floating >= 8) return; operands.Add(Raw(true, floating++)); }
+                    if (IsFloatingPoint(type)) { if (floating >= 8) return; laneUses.Add((call, operands.Count, floating)); operands.Add(Raw(true, floating++)); }
                     else { if (integer >= 8) return; operands.Add(Raw(false, integer++)); }
                     break;
             }
@@ -225,5 +246,6 @@ public abstract class BaseCallingConventionResolver
         for (var slot = 0; slot < branch.Operands.Count; slot++)
             if (ReferenceEquals(branch.Operands[slot], call)) branch.SetOperand(slot, prefix[0]);
         call.SetOperands(operands);
+        Lanes(call).AddRange(laneUses);
     }
 }

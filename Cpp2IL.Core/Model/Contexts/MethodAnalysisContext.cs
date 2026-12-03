@@ -485,6 +485,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (foreach over a struct enumerator: Current read as null, the loop body folded away)
         if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
+        // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
+        // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
+        if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
         PackedStructLaneRecovery.Run(this); _prof?.Mark();
 

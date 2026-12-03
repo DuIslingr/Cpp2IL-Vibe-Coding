@@ -980,6 +980,15 @@ public static class MetadataResolver
             if (resolved.IsStatic)
                 continue;
 
+            // (gap-eh round 5) float lanes an earlier virtual call returned an HFA (or float) in: read from its result
+            // (c = img.color; c.a = x; img.color = c), proven per slot on the native code
+            if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null) && instruction.Operands.Count == 18)
+            {
+                var snapshot = instruction.Operands.ToList();
+                LateHfaReturnRecovery.DefineRawCallLanes(method, instruction, HfaLaneCount(resolved),
+                    lane => !LaneWrittenSinceLastCall(method, instruction, snapshot[2 + 8 + lane]));
+            }
+
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
             var tail = instruction.OpCode == OpCode.IndirectJump;
             var resolver = resolved.AppContext.InstructionSet.CallingConventionResolver;
@@ -1078,10 +1087,12 @@ public static class MetadataResolver
 
     // Every float lane the target's parameters take (V0.. in the raw snapshot `operands` of an IndirectJump/IndirectCall:
     // pointer, result, X0..X7, V0..V7) holds a value written after the last call before the branch or call
+    private static int HfaLaneCount(MethodAnalysisContext target) => target.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
+        ?? (p.ParameterType.FullName is "System.Single" or "System.Double" ? 1 : 0));
+
     private static bool HfaLanesFresh(MethodAnalysisContext method, Instruction call, MethodAnalysisContext target, List<IOperand> operands)
     {
-        var lanes = target.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
-            ?? (p.ParameterType.FullName is "System.Single" or "System.Double" ? 1 : 0));
+        var lanes = HfaLaneCount(target);
         return lanes <= 8 && operands.Count == 2 + 16
             && Enumerable.Range(0, lanes).All(lane => LaneWrittenSinceLastCall(method, call, operands[2 + 8 + lane]));
     }
@@ -1089,27 +1100,32 @@ public static class MetadataResolver
     // (BDSP gap-eh round 4) `operand`, read by `branch`, was written after the last call on every path to the branch (through
     // phis: each incoming value at the end of its edge); an operand with no writer is the method's incoming value, so no call
     // may precede the branch
-    private static bool LaneWrittenSinceLastCall(MethodAnalysisContext method, Instruction branch, IOperand operand)
+    // (gap-eh round 5) callResults: a float a call returned (its result local, Single/Double) counts as written by that call
+    internal static bool LaneWrittenSinceLastCall(MethodAnalysisContext method, Instruction branch, IOperand operand, bool callResults = false)
     {
         if (method.ControlFlowGraph is not { } cfg || operand is not LocalVariable lane) return false;
         var block = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(branch));
-        return block != null && Fresh(cfg, lane, block, block.Instructions.IndexOf(branch), 0);
+        return block != null && Fresh(cfg, lane, block, block.Instructions.IndexOf(branch), 0, callResults);
     }
+
+    private static bool FloatCallResult(Instruction writer, LocalVariable lane)
+        => writer is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] } && ReferenceEquals(result, lane)
+           && BaseCallingConventionResolver.IsFloatingPoint(target.ReturnType);
 
     private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall;
 
-    private static bool Fresh(ISILControlFlowGraph cfg, LocalVariable lane, Block end, int endIndex, int depth)
+    private static bool Fresh(ISILControlFlowGraph cfg, LocalVariable lane, Block end, int endIndex, int depth, bool callResults = false)
     {
         if (depth > 8) return false;
         var writers = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, lane)).ToArray();
-        if (writers.Length > 1 || writers.Any(IsCallInstruction)) return false;
+        if (writers.Length > 1 || writers.Any(w => IsCallInstruction(w) && !(callResults && FloatCallResult(w, lane)))) return false;
         var writer = writers.FirstOrDefault();
         var writerBlock = writer == null ? null : cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(writer));
         if (writer != null && writerBlock == null) return false;
         if (ReferenceEquals(writerBlock, end) && end.Instructions.IndexOf(writer!) is var w && w < endIndex)
         {
             if (end.Instructions.Skip(w + 1).Take(endIndex - w - 1).Any(IsCallInstruction)) return false;
-            return writer!.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth);
+            return writer!.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth, callResults);
         }
         if (end.Instructions.Take(endIndex).Any(IsCallInstruction)) return false;
         var seen = new HashSet<Block> { end };
@@ -1127,16 +1143,16 @@ public static class MetadataResolver
             if (ReferenceEquals(current, cfg.EntryBlock)) { if (writer != null) return false; continue; }
             foreach (var p in current.Predecessors) pending.Enqueue(p);
         }
-        return writer == null || writer.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth);
+        return writer == null || writer.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth, callResults);
     }
 
-    private static bool PhiInputsFresh(ISILControlFlowGraph cfg, Instruction phi, Block block, int depth)
+    private static bool PhiInputsFresh(ISILControlFlowGraph cfg, Instruction phi, Block block, int depth, bool callResults = false)
     {
         if (phi.Operands.Count - 1 != block.Predecessors.Count) return false;
         for (var n = 1; n < phi.Operands.Count; n++)
         {
             var from = block.Predecessors[n - 1];
-            if (phi.Operands[n] is not LocalVariable input || !Fresh(cfg, input, from, from.Instructions.Count, depth + 1)) return false;
+            if (phi.Operands[n] is not LocalVariable input || !Fresh(cfg, input, from, from.Instructions.Count, depth + 1, callResults)) return false;
         }
         return true;
     }
