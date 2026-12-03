@@ -40,7 +40,9 @@ public static class InductionArrayAccessRecovery
         count += ScaledBaseAccesses(method, ref nextIndex);
         if (count > 0) defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToList());
-        if (inductions.Count == 0) return count;
+        // (r5c) the address arithmetic the pointer / scaled-base rewrites left unused goes here too (it stayed as dead `arr + off`
+        // IL - "arithmetic on O and I4" - when no scalar induction followed)
+        if (inductions.Count == 0) { if (count > 0) DeadCodeEliminator.Run(method); return count; }
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
         {
