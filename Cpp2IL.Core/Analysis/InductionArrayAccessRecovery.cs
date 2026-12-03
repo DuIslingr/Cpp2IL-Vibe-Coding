@@ -292,6 +292,9 @@ public static class InductionArrayAccessRecovery
             // every other use: a full-width access through it
             var accesses = new List<(Instruction Instruction, int Slot, long Addend)>();
             var structUses = new List<(Instruction Instruction, int Slot, FieldAnalysisContext? Field, long Addend)>();
+            // (gap-typetail) a store of the first bytes of a same-typed struct local into the element (ldr x8, [sp, #..] of a
+            // Vector3; str x8, [p, #-8] = x and y, the z stored on its own): one field copy per leaf in those bytes
+            var copies = new Dictionary<Instruction, (LocalVariable Source, List<(long Offset, long Size)> Leaves)>();
             foreach (var instruction in graph.Instructions)
             {
                 if (list.Contains(instruction) || steppers.Contains(instruction)) continue;
@@ -315,6 +318,8 @@ public static class InductionArrayAccessRecovery
                         if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
                         { structUses.Add((instruction, slot, only, sm.Addend + inner0 - inner)); continue; }
+                        if (slot == 0 && inner == 0 && StructPrefixCopy(graph, defs, instruction, element, width) is { } copy)
+                        { structUses.Add((instruction, slot, null, rel - inner)); copies[instruction] = copy; continue; }
                         ok = false; break;
                     }
                     if (isStruct && inner0 == 0 && ReferenceEquals(operand, pointer) && instruction.OpCode is OpCode.Call or OpCode.CallVoid
@@ -386,7 +391,19 @@ public static class InductionArrayAccessRecovery
                 foreach (var branch in graph.Instructions)
                 for (var s2 = 0; s2 < branch.Operands.Count; s2++)
                     if (ReferenceEquals(branch.Operands[s2], instruction)) branch.SetOperand(s2, prefix[0]);
-                if (field == null) instruction.SetOperand(slot, elementRef);
+                if (copies.TryGetValue(instruction, out var copy))
+                {
+                    var at = home.Instructions.IndexOf(instruction);
+                    for (var n = 0; n < copy.Leaves.Count; n++)
+                    {
+                        var (leafOffset, leafSize) = copy.Leaves[n];
+                        var target = NestedFieldAccess.Find(element, elementRef, leafOffset, (int)leafSize, method)!;
+                        var source = NestedFieldAccess.Find(copy.Source.Type!, copy.Source, leafOffset, (int)leafSize, method)!;
+                        if (n == 0) { instruction.SetOperands(target, source); instruction.NativeWriteSize = 0; instruction.NativeReadSize = 0; }
+                        else home.Instructions.Insert(at + n, new Instruction(nextIndex++, OpCode.Move, target, source));
+                    }
+                }
+                else if (field == null) instruction.SetOperand(slot, elementRef);
                 else
                 {
                     instruction.SetOperand(slot, new FieldReference(field, elementRef, field.Offset));
@@ -402,6 +419,43 @@ public static class InductionArrayAccessRecovery
         }
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // (gap-typetail) store [P + A] = v (width W) where v's one definition reads the first W bytes of a local S of exactly the
+    // element's type, earlier in the same block with nothing in between writing S or taking its address: the leaves of the
+    // element inside [0, W) (each wholly inside; padding is not copied, no managed code reads it), each resolvable in both
+    private static (LocalVariable Source, List<(long Offset, long Size)> Leaves)? StructPrefixCopy(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph,
+        Dictionary<LocalVariable, List<Instruction>> defs, Instruction store, TypeAnalysisContext element, int width)
+    {
+        if (store.Operands is not [_, LocalVariable value] || !defs.TryGetValue(value, out var valueDefs)
+            || valueDefs is not [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } sourceType } source] } read]
+            || read.NativeReadSize != width || !TrivialConstructorRecovery.SameType(sourceType, element)
+            || graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, value))) != 2) return null;
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(store));
+        if (block == null || !block.Instructions.Contains(read)) return null;
+        var from = block.Instructions.IndexOf(read); var to = block.Instructions.IndexOf(store);
+        if (from >= to) return null;
+        for (var i = from + 1; i < to; i++)
+        {
+            var between = block.Instructions[i];
+            if (between.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall
+                || between.Destination is LocalVariable d && ReferenceEquals(d, source)
+                || between.Destination is FieldReference f && ReferenceEquals(f.Local, source)
+                || between.Operands.Any(o => o is AddressOf a && Mentions(a.Target, source))) return null;
+        }
+        if (ConstantStoreLaneRecovery.LeafRanges(element) is not { } ranges) return null;
+        var inside = new List<(long Offset, long Size)>();
+        foreach (var (offset, size) in ranges.OrderBy(r => r.Offset))
+        {
+            if (offset + size <= 0 || offset >= width) continue;
+            if (offset < 0 || offset + size > width) return null;
+            inside.Add((offset, size));
+        }
+        if (inside.Count == 0) return null;
+        var probe = new LocalVariable("probe", new Register(null, "probe"), new ByRefTypeAnalysisContext(element));
+        foreach (var (offset, size) in inside)
+            if (NestedFieldAccess.Find(element, probe, offset, (int)size) == null || NestedFieldAccess.Find(element, source, offset, (int)size) == null) return null;
+        return (source, inside);
     }
 
     // (BDSP fork) a coalesced array local (`_se_datas` loaded again for a second loop) is still the pointer's array when none
