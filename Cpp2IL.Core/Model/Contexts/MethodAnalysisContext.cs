@@ -429,6 +429,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
         // (gap-e2e) memcpy/memset of large frame structs (from a hidden return buffer): whole moves, field slots as [slot + k]
         StackMemcpyAggregateRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) a by-value struct argument copied slot by slot from frame copies of the local built in place: whole moves
+        StackSlotCopyChainRecovery.Run(this); _prof?.Mark();
         ByRefReturnCopyRecovery.Run(this); _prof?.Mark();
         WholeStructInitializationRecovery.Run(this); _prof?.Mark();
         AddressedStackFieldStoreRecovery.Run(this); _prof?.Mark();
@@ -889,6 +891,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StructAddressLocalRecovery.Run(this); _prof?.Mark();
         // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default
         WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r10) a struct local zeroed leaf by leaf (non-public engine/BCL fields): local = default(T)
+        WholeZeroLeafStoreRecovery.Run(this); _prof?.Mark();
         // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
         SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();

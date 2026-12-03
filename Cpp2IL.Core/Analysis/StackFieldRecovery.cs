@@ -36,10 +36,39 @@ public static class StackFieldRecovery
         var definitions = new HashSet<LocalVariable>(graph.Instructions.Select(i=>i.Destination).OfType<LocalVariable>());
         var writers = new List<Writer>();
         // (BDSP fork) in SSA (the early run) the address reaches the call through a register copy: r = &S; call(r)
-        var addressCopies = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
-            .Where(g => g.Count() == 1 && g.Single() is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable }] })
-            .ToDictionary(g => g.Key, g => (AddressOf)g.Single().Operands[1]);
-        IOperand Address(IOperand operand) => operand is LocalVariable copy && addressCopies.TryGetValue(copy, out var address) ? address : operand;
+        // (gap-memory r10 recheck) through further copies and phis too: a loop's MoveNext gets `X0 = X20` where X20 is the phi of
+        // the `&enumerator` copies made on each entry path (ParticleFollowPoke) - one address, still the struct's writer, else
+        // the Current read after it is not killed and stays the zero stored before the loop
+        var singleDefinitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var addressCopies = new Dictionary<LocalVariable, AddressOf?>();
+        var resolving = new HashSet<LocalVariable>();
+        AddressOf? Resolve(LocalVariable copy)
+        {
+            if (addressCopies.TryGetValue(copy, out var known)) return known;
+            if (!singleDefinitions.TryGetValue(copy, out var definition) || !resolving.Add(copy)) return null;
+            AddressOf? found = null;
+            switch (definition)
+            {
+                case { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable } address] }: found = address; break;
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }: found = Resolve(source); break;
+                case { OpCode: OpCode.Phi }:
+                    foreach (var input in definition.Operands.Skip(1))
+                    {
+                        // (a loop phi's own back edge carries the same value)
+                        if (input is LocalVariable self && resolving.Contains(self)) continue;
+                        var one = input is LocalVariable l ? Resolve(l) : null;
+                        if (one == null || found != null && !ReferenceEquals(one.Target, found.Target)) { found = null; break; }
+                        found = one;
+                    }
+                    break;
+            }
+            resolving.Remove(copy);
+            // (a phi left unresolved because of an input still being resolved higher up is not cached)
+            if (found != null || resolving.Count == 0) addressCopies[copy] = found;
+            return found;
+        }
+        IOperand Address(IOperand operand) => operand is LocalVariable copy && Resolve(copy) is { } address ? address : operand;
         var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_CONSTRUCTOR_RVAS")?.Split(',')
             .Any(r => string.Equals(r.Trim(),method.UnderlyingPointer.ToString("X"),StringComparison.OrdinalIgnoreCase)) == true;
         foreach (var block in graph.Blocks)
@@ -84,8 +113,10 @@ public static class StackFieldRecovery
         DominatorInfo? dominance = null;
         var changed = false;
         // (gap-memory r9) the lanes of a struct handed to a `ref` parameter, kept in slots of their own, become its fields
-        foreach (var writer in writers.Where(w => w.UndefinedOnly))
-                changed |= FoldLanes(method, graph, writer, ref dominance, trace);
+        // (gap-calls r13 report) every writer: a whole write through the slot's address (a ctor, a hidden return buffer, an out
+        // parameter) must reach the lanes too - SSA otherwise resolves a lane read to a stale store of another path
+        foreach (var writer in writers.ToList())
+                changed |= FoldLanes(method, graph, writer, Address, ref dominance, trace);
         void ResolveReads()
         {
             foreach (var block in graph.Blocks)
@@ -257,7 +288,8 @@ public static class StackFieldRecovery
     // every access of the lane becomes an access of the struct's field: the slot IS that memory, so the struct carries the
     // lane's value into the call and the read after it sees the callee's write. Only lanes read after the call (in its block or
     // one it dominates) are rewritten.
-    private static bool FoldLanes(MethodAnalysisContext method, ISILControlFlowGraph graph, Writer writer, ref DominatorInfo? dominance, bool trace)
+    private static bool FoldLanes(MethodAnalysisContext method, ISILControlFlowGraph graph, Writer writer, Func<IOperand, IOperand> address,
+        ref DominatorInfo? dominance, bool trace)
     {
         var storage = writer.Storage;
         if (storage.Type is not { IsValueType: true } type || type.IsEnumType || type is GenericParameterTypeAnalysisContext
@@ -274,6 +306,32 @@ public static class StackFieldRecovery
         };
         var all = graph.Instructions.SelectMany(i => i.Operands).SelectMany(Mentioned).Distinct().ToList();
         if (all.Any(l => !ReferenceEquals(l, storage) && l.Register.Name == storage.Register.Name)) { if (trace) Console.Error.WriteLine("fold: storage split " + storage); return false; }
+        // (r10 recheck) the slot also holds a struct of ANOTHER type: its address handed as `this` of another struct's method or to a
+        // ref / out parameter of another struct type (clang reuses the frame slot: a Vector2, later a Color built by Color..ctor) -
+        // a lane there is the other variable's field, folding would name it as this type's (Demo_PokeViewer.<Enter>: Vector2.y read
+        // through the Color; FieldConnector.OnUpdate: Color.g/b/a through a Matrix4x4)
+        bool OtherStruct(TypeAnalysisContext? seen) => seen is { IsValueType: true } && !seen.IsEnumType && !TypeSizes.IsScalarValueType(seen)
+            && seen is not GenericParameterTypeAnalysisContext && !TrivialConstructorRecovery.SameType(seen, type);
+        foreach (var use in graph.Instructions)
+        {
+            // (a whole value of another struct type put into the slot: a call returning it there - the hidden buffer of
+            // Transform.get_localToWorldMatrix into the slot of a Color - or a copy of another struct local)
+            if (use.IsCall && use.Operands[0] is MethodAnalysisContext producer && ReferenceEquals(use.Destination, storage)
+                && OtherStruct(producer.ReturnType)
+                || use is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable from] } && ReferenceEquals(to, storage) && OtherStruct(from.Type))
+            { if (trace) Console.Error.WriteLine("fold: slot also gets another struct " + use); return false; }
+            if (!use.IsCall || use.Operands[0] is not MethodAnalysisContext callee) continue;
+            var firstArgument = use.OpCode == OpCode.CallVoid ? 1 : 2;
+            for (var o = firstArgument; o < use.Operands.Count; o++)
+            {
+                if (address(use.Operands[o]) is not AddressOf { Target: LocalVariable taken } || !ReferenceEquals(taken, storage)) continue;
+                var position = o - firstArgument - (callee.IsStatic ? 0 : 1);
+                TypeAnalysisContext? seen = position < 0 ? (callee.DeclaringType is { IsValueType: true } d ? d : null)
+                    : position < callee.Parameters.Count && callee.Parameters[position].ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } e } ? e : null;
+                if (seen != null && !seen.IsEnumType && !TypeSizes.IsScalarValueType(seen) && !TrivialConstructorRecovery.SameType(seen, type))
+                { if (trace) Console.Error.WriteLine("fold: slot also a " + seen.FullName + " " + use); return false; }
+            }
+        }
         var callIndex = writer.Block.Instructions.IndexOf(writer.Call);
         // the struct is never read whole except by address (the calls): a lane write placed later than the native store (an
         // out-of-SSA copy at a block end) cannot be seen early through a whole read; such a copy must not follow a call handed
@@ -294,7 +352,7 @@ public static class StackFieldRecovery
         }
         var whole = graph.Instructions.FirstOrDefault(i => i.Operands.Skip(i.IsAssignment ? 1 : 0).Any(o => o is LocalVariable l && ReferenceEquals(l, storage))
             && !FirstLeafRead(i));
-        if (whole != null) { if (trace) Console.Error.WriteLine("fold: whole read " + whole); return false; }
+        if (whole != null && trace) Console.Error.WriteLine("fold: whole read " + whole);
         bool CallsWithStorage(Block block, int after) => block.Instructions.Skip(after + 1)
             .Any(i => (i.IsCall || i.OpCode == OpCode.IndirectCall) && i.Operands.SelectMany(Mentioned).Any(l => ReferenceEquals(l, storage)));
         var changed = false;
@@ -319,6 +377,19 @@ public static class StackFieldRecovery
                 || laneType != null && !TrivialConstructorRecovery.SameType(leaf.Field.FieldType, laneType)
                 || laneType == null && !(Scalars.Contains(leaf.Field.FieldType.FullName) || leaf.Field.FieldType.IsEnumType || !leaf.Field.FieldType.IsValueType))
             { if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} no leaf"); continue; }
+            // (r10 recheck) a lane of a non-public field whose only writes are zero constants (an enumerator's current / index
+            // slots cleared before the struct is assigned): left to the per-read writer mapping below. Folding it turned the
+            // clear into a write of the private field, which the getter restoration then rebuilt as `t = e.Current; t = null`
+            // - a get_Current before the first MoveNext (harmless for BCL struct enumerators, but a call the source never makes,
+            // and a throw for an enumerator whose Current checks its state). The reads after the writer calls are mapped all the
+            // same; the zero is the initialization's, dead under the struct's own initialization.
+            var publicLeaf = true;
+            for (var link = leaf; link != null; link = link.Parent)
+                if ((link.Field.Attributes & System.Reflection.FieldAttributes.FieldAccessMask) != System.Reflection.FieldAttributes.Public) publicLeaf = false;
+            if (!publicLeaf && graph.Instructions.Where(i => i.Operands.Count > 0 && i.Operands[0] is LocalVariable dl && group.Contains(dl)
+                        && ReferenceEquals(i.Destination, dl))
+                    .All(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }))
+            { if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} non-public, zero only"); continue; }
             var phis = new List<Instruction>();
             // every access: a plain operand read or the destination of a Move; one read after the call
             var plain = true; var readAfter = false;
@@ -345,6 +416,10 @@ public static class StackFieldRecovery
                         else if (operand is not LocalVariable && Mentioned(operand).Any(group.Contains)) { plain = false; break; }
                     }
                 }
+            // a lane written by an out-of-SSA copy (no native address: a phi's copy at a block end, later than the native store)
+            // cannot be folded while the struct is read whole somewhere - the whole read could see the lane too early
+            if (whole != null && graph.Instructions.Any(i => i.NativeAddress == 0 && i.OpCode == OpCode.Move
+                    && i.Operands.Count > 0 && i.Operands[0] is LocalVariable dl && group.Contains(dl))) plain = false;
             if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} plain={plain} readAfter={readAfter}");
             if (!plain || !readAfter) continue;
             foreach (var phi in phis) { phi.OpCode = OpCode.Nop; phi.SetOperands(); }
@@ -355,6 +430,25 @@ public static class StackFieldRecovery
                         instruction.SetOperand(o, access);
             changed = true;
         }
+        // (r10 recheck) with the lanes now the struct's fields, a narrow native write of the FIRST leaf through the struct's own
+        // slot (`stp s0, s1, [sp]` = pos.x, pos.y with y a lane) is that field too: left a whole-slot write of a float, a later
+        // web split made it a Single local whose .y / .z were the folded lanes (LoadObjectCreate_BOX: stfld Vector3.y on a float)
+        if (changed)
+            foreach (var instruction in graph.Instructions)
+            {
+                if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable written, LocalVariable value] }
+                    || !ReferenceEquals(written, storage) || instruction.NativeWriteSize is not (1 or 2 or 4 or 8)
+                    || instruction.NativeWriteSize >= size
+                    || NestedFieldAccess.Find(type, storage, 0, instruction.NativeWriteSize, method) is not { } first || ChainOffset(first) != 0
+                    || !(Scalars.Contains(first.Field.FieldType.FullName) || first.Field.FieldType.IsEnumType)
+                    || value.Type != null && !TrivialConstructorRecovery.SameType(value.Type, first.Field.FieldType)) continue;
+                // untyped yet (the SSA run): the register class must be the leaf's - clang reuses the slot for other temporaries
+                // (an int boxed for String.Format at a Vector3's slot: GMSCamera.PerformRotate, CreateRoadsignTextureArray)
+                var floatLeaf = first.Field.FieldType.FullName is "System.Single" or "System.Double";
+                if (value.Type == null && floatLeaf != value.Register.Name.StartsWith("V", StringComparison.Ordinal)) continue;
+                if (trace) Console.Error.WriteLine("fold: first leaf write " + instruction);
+                instruction.SetOperand(0, first);
+            }
         return changed;
     }
 

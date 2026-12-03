@@ -130,6 +130,14 @@ public static class Arm64HfaRecovery
                 // are not public - the rebuilt copy failed on CoreCLR); the lanes are unpacked only when no whole value is proven
                 bool WholePair(Register storage,int first,bool laned)
                 {
+                    // (gap-memory r10) both halves read from one stack struct that only a callee wrote (decimal.TryParse(.., out
+                    // num); ExecuteCalc(num, ..)): that struct is the argument - unpacking the halves wrote decimal's private fields
+                    // and read the upper half from a slot SSA never saw written
+                    if(AdjacentStackPairLoad(graph,block,index,first) is { } stackWhole)
+                    {
+                        prefix.Add(new Instruction(-1,OpCode.Move,storage,stackWhole){NativeReadSize=16});
+                        return true;
+                    }
                     // (a laned pair read at offset 0 of its base - a struct method's `this` or a ref - keeps the lanes: a whole read
                     // there is not typed; the old field-wise copy stays)
                     if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source && !(laned && source.Addend==0))
@@ -615,6 +623,48 @@ public static class Arm64HfaRecovery
 
     // X[first] and X[first+1] last written, in this block before the call, by 8-byte loads [B + off] and [B + off + 8] of one
     // base register B (not SP/FP), with no call and no write of B between those loads and the call: [B + off]
+    // (gap-memory r10) X<first> = [sp+O] and X<first+1> = [sp+O+8] (8-byte loads in the call's block, nothing between them and the
+    // call writing those 16 bytes) of a stack struct whose address a call took and that the method itself only zeroes: the slot
+    private static Register? AdjacentStackPairLoad(Graphs.ISILControlFlowGraph graph, Block block, int callIndex, int first)
+    {
+        string low = "X" + first, high = "X" + (first + 1);
+        int? lowSlot = null, highSlot = null; var earliest = callIndex;
+        for (var k = callIndex - 1; k >= 0 && (lowSlot == null || highSlot == null); k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall) return null;
+            if (i.Destination is not Register { Name: var written }) continue;
+            if (written != low && written != high) continue;
+            if (written == low && lowSlot != null || written == high && highSlot != null) continue;
+            if (i is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, Register slot] } || !SlotOffset(slot.Name, out var o)) return null;
+            if (written == low) lowSlot = o; else highSlot = o;
+            earliest = k;
+        }
+        if (lowSlot is not { } lo || highSlot != lo + 8) return null;
+        for (var k = earliest; k < callIndex; k++)
+            if (block.Instructions[k].Destination is Register { Name: var w } && SlotOffset(w, out var wo) && wo >= lo - 8 && wo < lo + 16) return null;
+        var slotName = lo < 0 ? "stack_-" + (-lo).ToString("X") : "stack_" + lo.ToString("X");
+        var addressed = false;
+        foreach (var i in graph.Instructions)
+        {
+            if (i.Operands.Any(o => o is AddressOf { Target: Register { Name: var n } } && n == slotName)) addressed = true;
+            if (i.Destination is Register { Name: var d } && SlotOffset(d, out var od)
+                && od < lo + 16 && od + (i.NativeWriteSize > 0 ? i.NativeWriteSize : 16) > lo
+                && !(i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or DefaultStructValue] } && od >= lo)) return null;
+        }
+        return addressed ? new Register(null, slotName) : null;
+    }
+
+    private static bool SlotOffset(string name, out int offset)
+    {
+        offset = 0;
+        if (!name.StartsWith("stack_", System.StringComparison.Ordinal)) return false;
+        var text = name.Substring(6); var negative = text.StartsWith("-", System.StringComparison.Ordinal);
+        if (negative) text = text.Substring(1);
+        if (!int.TryParse(text, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out var value)) return false;
+        offset = negative ? -value : value; return true;
+    }
+
     private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first) => AdjacentPairLoad(block, callIndex, first, out _);
 
     private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first, out int insertAt)
