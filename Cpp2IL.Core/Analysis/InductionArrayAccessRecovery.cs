@@ -560,7 +560,7 @@ public static class InductionArrayAccessRecovery
             long? start = null; var stepList = new List<long>(); var ok = list.Count >= 2;
             foreach (var d in list)
             {
-                if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > -(1 << 20) and < 1 << 20 } init] } && start == null) start = init.Value;
+                if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > -(1 << 20) and < 1 << 20 } init] } && (start == null || start == init.Value)) start = init.Value;  // (r5) the same start on several entry paths
                 else if (d is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, local))
                     stepList.Add(d.OpCode == OpCode.Add ? by.Value : -by.Value);
                 else { ok = false; break; }
@@ -569,9 +569,8 @@ public static class InductionArrayAccessRecovery
         }
         if (steps.Count == 0) return 0;
         var count = 0;
-        var roots = new Dictionary<LocalVariable, AffineValue>();
         var pending = new List<(Instruction Access, int Slot, Instruction AddressDef, LocalVariable Array, TypeAnalysisContext Element, long Size,
-            IOperand D, LocalVariable Off, long Start, long Bias, long Fo, int Width)>();
+            AffineValue D, LocalVariable Off, long Start, long Bias, long Fo, int Width)>();
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions)
         {
@@ -579,47 +578,70 @@ public static class InductionArrayAccessRecovery
             for (var slot = 0; slot < 2; slot++)
             {
                 var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
-                if (width is not (1 or 2 or 4 or 8) || access.Operands[slot] is not MemoryOperand { Base: LocalVariable p, Index: null } memory
-                    || !defs.TryGetValue(p, out var pDefs) || pDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] } pDef]) continue;
+                if (width is not (1 or 2 or 4 or 8) || access.Operands[slot] is not MemoryOperand { Base: LocalVariable p } memory) continue;
+                // P = x + y: an Add defining the base, or (r5) the access's own base + index register pair ([off + Q])
+                LocalVariable x, y; Instruction pDef;
+                if (memory.Index == null)
+                {
+                    if (!defs.TryGetValue(p, out var pDefs) || pDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable px, LocalVariable py] } addressDef]) continue;
+                    (x, y, pDef) = (px, py, addressDef);
+                }
+                else if (memory is { Index: LocalVariable pi, Scale: 0 or 1 }) (x, y, pDef) = (p, pi, access);
+                else continue;
                 var (q, off) = steps.ContainsKey(y) ? (x, y) : steps.ContainsKey(x) ? (y, x) : (null, null);
+                // Q = arr + D, D a local or (r5) a constant (arr + 0x20 hoisted out of the loop: storeActionSelectSendData)
                 if (q == null || off == null || !defs.TryGetValue(q, out var qDefs)
-                    || qDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable a, LocalVariable dLocal] } qDef]
+                    || qDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable a, var dOperand] } qDef] || dOperand is not (LocalVariable or Immediate)
                     || a.Type is not SzArrayTypeAnalysisContext { ElementType: var element }
                     || !element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()) continue;
                 var size = element is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.LayoutFields(element, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(element, 8);
                 var (start, stepList) = steps[off];
                 if (size <= 0 || stepList.Any(st => st % size != 0)) continue;
-                // Q and P in one block, Q first, neither the array nor D redefined between them (the array is taken at P)
                 var qBlock = graph.Blocks.First(b => b.Instructions.Contains(qDef));
-                if (!qBlock.Instructions.Contains(pDef)) continue;
-                var qAt = qBlock.Instructions.IndexOf(qDef); var pAt = qBlock.Instructions.IndexOf(pDef);
-                if (qAt >= pAt || qBlock.Instructions.Skip(qAt + 1).Take(pAt - qAt - 1)
-                        .Any(i => ReferenceEquals(i.Destination, a) || ReferenceEquals(i.Destination, dLocal))) continue;
-                if (!defs.TryGetValue(dLocal, out var dDefs) || dDefs.Count != 1) continue;
-                // D's value: an integer combination of int roots, every coefficient and the constant multiples of size
-                if (Affine(graph, dLocal, defs, qBlock, qAt, 0) is not { } affine
-                    || affine.Constant % size != 0 || affine.Terms.Values.Any(c => c % size != 0)) continue;
-                var rel = start + memory.Addend - 0x20;
+                var qAt = qBlock.Instructions.IndexOf(qDef);
+                AffineValue affine;
+                if (dOperand is LocalVariable dLocal)
+                {
+                    if (!defs.TryGetValue(dLocal, out var dDefs) || dDefs.Count != 1) continue;
+                    // D's value: an integer combination of int roots, every coefficient a multiple of size
+                    if (Affine(graph, dLocal, defs, qBlock, qAt, 0) is not { } dAffine || dAffine.Terms.Values.Any(c => c % size != 0)) continue;
+                    affine = dAffine;
+                }
+                else affine = new(new(), ((Immediate)dOperand).Value);
+                if (ReferenceEquals(pDef, access) || !qBlock.Instructions.Contains(pDef))
+                {
+                    // the array is taken at the access itself, or Q is in another block than P (hoisted out of the loop): the array
+                    // and D must be the same values there as at Q - each defined at most once (a parameter: never)
+                    if (defs.TryGetValue(a, out var aDefs) && aDefs.Count > 1 || dOperand is LocalVariable dl && defs.GetValueOrDefault(dl)?.Count != 1) continue;
+                }
+                else
+                {
+                    // Q and P in one block, Q first, neither the array nor D redefined between them (the array is taken at P)
+                    var pAt = qBlock.Instructions.IndexOf(pDef);
+                    if (qAt >= pAt || qBlock.Instructions.Skip(qAt + 1).Take(pAt - qAt - 1)
+                            .Any(i => ReferenceEquals(i.Destination, a) || ReferenceEquals(i.Destination, dOperand))) continue;
+                }
+                // the constant part of D joins the byte offset (it need not be a multiple of the size: arr + 0x20 + off)
+                var rel = start + memory.Addend + affine.Constant - 0x20;
                 var fo = ((rel % size) + size) % size;
                 var bias = (rel - fo) / size;
                 // D is computed from its roots (each defined once, typed int/long: the same value at P), never from D itself (its
                 // register type - a 64-bit smull typed int later - is not trustworthy here)
                 if (affine.Terms.Keys.Any(r => !defs.TryGetValue(r, out var rDefs) || rDefs.Count != 1
                         || r.Type?.FullName is not ("System.Int32" or "System.Int64"))) continue;
-                roots[dLocal] = affine;
-                pending.Add((access, slot, pDef, a, element, size, dLocal, off, start, bias, fo, width));
+                pending.Add((access, slot, pDef, a, element, size, new AffineValue(affine.Terms, 0), off, start, bias, fo, width));
             }
         }
         if (pending.Count == 0) return 0;
         LocalVariable Temp(string stem, TypeAnalysisContext type, ref int serial) { var n = stem + serial++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
         // the element address, computed where P is defined
         LocalVariable ElementRef((Instruction Access, int Slot, Instruction AddressDef, LocalVariable Array, TypeAnalysisContext Element, long Size,
-            IOperand D, LocalVariable Off, long Start, long Bias, long Fo, int Width) e, ref int serial)
+            AffineValue D, LocalVariable Off, long Start, long Bias, long Fo, int Width) e, ref int serial)
         {
             var prefix = new List<Instruction>();
             var i64 = system.SystemInt64Type;
-            var affine = roots[(LocalVariable)e.D];
-            IOperand dIndex = new Immediate(affine.Constant / e.Size);
+            var affine = e.D;
+            IOperand dIndex = new Immediate(0);
             foreach (var (root, coefficient) in affine.Terms)
             {
                 var wide = Temp("scaled_d", i64, ref serial);
@@ -652,11 +674,13 @@ public static class InductionArrayAccessRecovery
                 if (ReferenceEquals(branch.Operands[s2], e.AddressDef)) branch.SetOperand(s2, prefix[0]);
             return elementRef;
         }
-        var refs = new Dictionary<Instruction, LocalVariable>();   // per address definition
+        // per address definition AND element bias: two accesses through one P may lie in different elements ([P] and [P + 8] of
+        // 8-byte elements: arr[k] and arr[k + 1]) - one shared ref would read the first element twice (fixed in r5)
+        var refs = new Dictionary<(Instruction, long), LocalVariable>();
         var serialNo = nextIndex;
         // leaves first; then load/store pairs no single leaf takes
         var leftovers = new List<(Instruction Access, int Slot, Instruction AddressDef, LocalVariable Array, TypeAnalysisContext Element, long Size,
-            IOperand D, LocalVariable Off, long Start, long Bias, long Fo, int Width)>();
+            AffineValue D, LocalVariable Off, long Start, long Bias, long Fo, int Width)>();
         var probe = new LocalVariable("probe", new Register(null, "probe"), null);
         foreach (var e in pending)
         {
@@ -664,7 +688,7 @@ public static class InductionArrayAccessRecovery
             if (NestedFieldAccess.FindInMemory(e.Element, probe, e.Fo, e.Width, method) is not { } leaf
                 || (leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType : leaf.Field.FieldType) is not { } storage
                 || storage.IsValueType && !TypeSizes.IsScalarValueType(storage)) { leftovers.Add(e); continue; }
-            if (!refs.TryGetValue(e.AddressDef, out var elementRef)) refs[e.AddressDef] = elementRef = ElementRef(e, ref serialNo);
+            if (!refs.TryGetValue((e.AddressDef, e.Bias), out var elementRef)) refs[(e.AddressDef, e.Bias)] = elementRef = ElementRef(e, ref serialNo);
             var real = NestedFieldAccess.FindInMemory(e.Element, elementRef, e.Fo, e.Width, method)!;
             e.Access.SetOperand(e.Slot, real);
             if (e.Slot == 0) e.Access.NativeWriteSize = 0; else e.Access.NativeReadSize = 0;
@@ -694,8 +718,8 @@ public static class InductionArrayAccessRecovery
                 inside.Add((o, sz));
             }
             if (!tiled || inside.Count == 0) continue;
-            if (!refs.TryGetValue(load.AddressDef, out var sourceRef)) refs[load.AddressDef] = sourceRef = ElementRef(load, ref serialNo);
-            if (!refs.TryGetValue(store.AddressDef, out var targetRef)) refs[store.AddressDef] = targetRef = ElementRef(store, ref serialNo);
+            if (!refs.TryGetValue((load.AddressDef, load.Bias), out var sourceRef)) refs[(load.AddressDef, load.Bias)] = sourceRef = ElementRef(load, ref serialNo);
+            if (!refs.TryGetValue((store.AddressDef, store.Bias), out var targetRef)) refs[(store.AddressDef, store.Bias)] = targetRef = ElementRef(store, ref serialNo);
             // the reads stay at the load (the fields' values then), the writes at the store
             var temps = new List<LocalVariable>();
             var reads = new List<Instruction>(); var writes = new List<Instruction>();
