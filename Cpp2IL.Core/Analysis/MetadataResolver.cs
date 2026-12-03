@@ -1578,6 +1578,8 @@ public static class MetadataResolver
         var matching = siblings.Where(f => f.FieldType.IsValueType && (wantFloat.Value ? IsFloat(f.FieldType) : IsIntegral(f.FieldType))
             && Width(f.FieldType) == width).ToList();
         if (matching.Count == 0 || matching.Contains(first)) return null;
-        return matching[0];
+        // the exact type of the value when it is known (uint -> ubits), else the first of the class
+        var exact = other is LocalVariable { Type: { } valueType } ? matching.FirstOrDefault(f => TrivialConstructorRecovery.SameType(f.FieldType, valueType)) : null;
+        return exact ?? matching[0];
     }
 }
