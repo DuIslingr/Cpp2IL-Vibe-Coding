@@ -83,6 +83,10 @@ public static class PackedPrimitiveFieldCopyRecovery
             if(load is not {OpCode:OpCode.Move,NativeReadSize:4 or 8 or 16,NativeWriteSize:0,
                     Operands:[LocalVariable chunk,var sourceOperand]}
                 ||Address(sourceOperand) is not {} source||References(sourceOperand,chunk))continue;
+            // (gap-classmeta r7) already a whole copy: the read is a struct field of exactly the copied width into a local of that
+            // struct type (this._targetNum = this._currentNum, a Decimal by ldp/stp) - scalar lanes would only rewrite it as
+            // reads and writes of the struct's own (BCL-private: Decimal.lo/mid/hi/flags) fields
+            if(WholeStructField(sourceOperand,chunk,load.NativeReadSize))continue;
             // Most native pointer loads cannot be scalar-copy lanes; reject
             // those before the more expensive whole-graph def/use checks.
             var options=new[]{1,2,4,8}.Select(w=>(Width:w,Fields:Fields(method,source,load.NativeReadSize,w)))
@@ -116,6 +120,11 @@ public static class PackedPrimitiveFieldCopyRecovery
         }
         return count;
     }
+
+    private static bool WholeStructField(IOperand source,LocalVariable chunk,int width)
+        =>source is FieldReference {Field.FieldType:{IsValueType:true,IsEnumType:false} type}
+          &&!TypeSizes.IsScalarValueType(type)&&TypeSizes.UnboxedSize(type,8)==width
+          &&chunk.Type is {} chunkType&&TrivialConstructorRecovery.SameType(chunkType,type);
 
     private static void Clear(Instruction instruction)
     {

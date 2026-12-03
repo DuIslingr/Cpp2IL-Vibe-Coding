@@ -623,6 +623,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
+        // (gap-classmeta r7) whole frame-slot aggregate arguments (pair halves, HFA lanes) read a local of the argument's type, else refused
+        FrameSlotAggregateArgument.Check(this); _prof?.Mark();
         SsaForm.Remove(this); _prof?.Mark();
         TraceAnalysis("ssa-removed"); _prof?.Mark();
 

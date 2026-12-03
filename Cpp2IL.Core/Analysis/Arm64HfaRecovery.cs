@@ -42,6 +42,7 @@ public static class Arm64HfaRecovery
             // on a real once-only edge, outside all native loop backedges.
             var prologue=new Block {ID=graph.Blocks.Max(b=>b.ID)+1,BlockType=BlockType.Fall,Instructions=entry,
                 Successors=graph.EntryBlock.Successors};
+            Prologues.AddOrUpdate(prologue,prologue);
             prologue.Predecessors.Add(graph.EntryBlock);
             foreach(var successor in prologue.Successors)
                 for(var p=0;p<successor.Predecessors.Count;p++)
@@ -95,6 +96,15 @@ public static class Arm64HfaRecovery
                 }
                 foreach(var item in Parameters(target,arguments))
                 {
+                    // (gap-classmeta r7) every lane last set by a read of frame slot S + its offset, S one value (built in place by
+                    // a constructor through its address: `ldp s0, s1, [sp]; ldr s2, [sp, #8]` after Vector3..ctor(&sp, ..)): the whole slot
+                    if(FrameHfaSlot(graph,block,index,item.FirstLane,item.Fields,TypeSizes.UnboxedSize(item.Type,8)) is { } hfaSlot)
+                    {
+                        var whole=new Instruction(-1,OpCode.Move,item.Storage,new Register(null,hfaSlot));
+                        FrameSlotAggregateArgument.Register(whole,item.Type);
+                        prefix.Add(whole);
+                        continue;
+                    }
                     prefix.Add(Move(item.Storage,new DefaultStructValue(item.Type)));
                     for(var lane=0;lane<item.Fields.Length;lane++)
                         prefix.Add(LaneMove(new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),new Register(null,"V"+(item.FirstLane+lane)),item.Fields[lane]));
@@ -115,9 +125,26 @@ public static class Arm64HfaRecovery
                         else {block.Instructions.Insert(earlyAt,read);index++;}
                         return true;
                     }
+                    // (gap-classmeta r7) both halves read from two adjacent frame slots holding one struct of the argument's type
+                    // (Decimal.TryParse(.., out d); ExecuteCalc(d, ..): ldp x1, x2, [sp]): the whole slot value
+                    if(laned && PairType(target,arguments,storage) is { } framePairType && AdjacentFramePair(graph,block,index,first) is { } slot)
+                    {
+                        var whole=new Instruction(-1,OpCode.Move,storage,new Register(null,slot)){NativeReadSize=16};
+                        FrameSlotAggregateArgument.Register(whole,framePairType);
+                        prefix.Add(whole); return true;
+                    }
+                    // (gap-classmeta r7) both halves loaded by one adjacent pair of 8-byte loads in an earlier block and carried to the
+                    // call in callee-saved registers across other calls (op_Addition(this._currentNum, num): ldp x20, x21, [x19, #0x70];
+                    // class init; mov x0, x20; mov x1, x21): the whole field read where the halves were loaded
+                    if(SavedPairLoad(block,index,first) is { } saved)
+                    {
+                        saved.Block.Instructions.Insert(saved.At,new Instruction(-1,OpCode.Move,storage,saved.Source){NativeReadSize=16});
+                        if(ReferenceEquals(saved.Block,block) && saved.At<=index) index++;
+                        return true;
+                    }
                     if(first==0 && PairFromCallResult(method,block,index,storage.Name) is { } x0)
                     { prefix.Add(new Instruction(-1,OpCode.Move,storage,x0)); return true; }   // the previous call's struct result, still in X0:X1
-                    if(PairFromIncoming(method,incoming,block,index,first) is { } parameter)
+                    if(PairFromIncoming(method,incoming,block,index,first,laned,laned?PairType(target,arguments,storage):null) is { } parameter)
                     { prefix.Add(new Instruction(-1,OpCode.Move,storage,parameter)); return true; }   // the method's own pair parameter, passed on
                     // (gap-classmeta) X0:X1 arriving from several predecessors, each an earlier call's struct result or a zeroed
                     // pair (`currentPlayable` inlined: op_Explicit(GetInput(..)) or default): the argument is set at the end of each
@@ -257,6 +284,56 @@ public static class Arm64HfaRecovery
             if(memory.Index!=null)
                 foreach(var nested in StorageRegisters(memory.Index)) yield return nested;
         }
+    }
+
+    // (gap-classmeta r7) X[first], X[first+1] last set in this block, with no call after, by reads of the frame slots S and S+8, and
+    // [S, S+16) one value (FrameSlotAggregateArgument.WholeRegion): the argument is the whole slot, its type proven after typing
+    private static string? AdjacentFramePair(ISILControlFlowGraph graph, Block block, int callIndex, int first)
+    {
+        string low = "X" + first, high = "X" + (first + 1); string? lowSlot = null, highSlot = null; var readAt = callIndex;
+        for (var k = callIndex - 1; k >= 0 && (lowSlot == null || highSlot == null); k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall) return null;
+            if (i.Destination is not Register { Name: var d } || d != low && d != high) continue;
+            if ((d == low ? lowSlot : highSlot) != null) continue;
+            if (i is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } || !source.StartsWith("stack_", System.StringComparison.Ordinal))
+                return null;
+            if (d == low) lowSlot = source; else highSlot = source;
+            readAt = k;
+        }
+        if (lowSlot == null || highSlot == null || !TrySlot(lowSlot, out var lowOffset) || !TrySlot(highSlot, out var highOffset)
+            || highOffset != lowOffset + 8) return null;
+        for (var k = readAt; k < callIndex; k++)
+            if (block.Instructions[k].Destination is Register { Name: var w } && (w == lowSlot || w == highSlot)) return null;
+        return FrameSlotAggregateArgument.WholeRegion(graph, lowOffset, 16) ? lowSlot : null;
+    }
+
+    // (gap-classmeta r7) pre-SSA: V[firstLane + k] last written in this block before the call (no call between) by a plain read of
+    // the frame slot S + lane k's offset, for every lane, and [S, S + size) one value: S
+    private static string? FrameHfaSlot(ISILControlFlowGraph graph, Block block, int callIndex, int firstLane, Arm64HfaLayout.Lane[] lanes, long size)
+    {
+        if (lanes.Length < 2) return null;
+        long? start = null; string? startName = null;
+        for (var lane = 0; lane < lanes.Length; lane++)
+        {
+            var name = "V" + (firstLane + lane); string? slot = null; var readAt = -1;
+            for (var k = callIndex - 1; k >= 0; k--)
+            {
+                var i = block.Instructions[k];
+                if (i.IsCall) return null;
+                if (i.Destination is not Register { Name: var d } || d != name) continue;
+                if (i is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } || !TrySlot(source, out _)) return null;
+                slot = source; readAt = k; break;
+            }
+            if (slot == null || !TrySlot(slot, out var offset)) return null;
+            for (var k = readAt + 1; k < callIndex; k++)
+                if (block.Instructions[k].Destination is Register { Name: var w } && TrySlot(w, out var wo) && start is { } s0 && wo >= s0 && wo < s0 + size)
+                    return null;
+            if (lanes[lane].Offset == 0) { start = offset; startName = slot; }
+            else if (start == null || offset != start + lanes[lane].Offset) return null;
+        }
+        return start is { } s && FrameSlotAggregateArgument.WholeRegion(graph, s, size) ? startName : null;
     }
 
     private static string SlotName(long offset) => offset < 0 ? $"stack_-{-offset:X}" : $"stack_{offset:X}";
@@ -473,14 +550,121 @@ public static class Arm64HfaRecovery
     // of the two registers that brought in one of this method's own unlaned pair parameters (CheckForFadeOut(Playable playable,
     // ..): mov x21, x1; mov x20, x2; .. mov x0, x21; mov x1, x20; bl GetDuration<Playable>): the argument is that parameter.
     // Before the per-call renaming the argument took the parameter's name only when both indices happened to match.
-    private static Register? PairFromIncoming(MethodAnalysisContext method, IOperand[] incoming, Block block, int callIndex, int first)
+    private static Register? PairFromIncoming(MethodAnalysisContext method, IOperand[] incoming, Block block, int callIndex, int first,
+        bool laned = false, TypeAnalysisContext? expected = null)
     {
         var low = EntryCopyOf(block, callIndex, "X" + first, []);
         var high = EntryCopyOf(block, callIndex, "X" + (first + 1), []);
         if (low is not { } l || high is not { } h || l == "" || h == "") return null;
         foreach (var (storage, register) in UnlanedPairs(method, incoming, all: true, generic: true))
-            if (l == "X" + register && h == "X" + (register + 1)) return storage;
+            if (l == "X" + register && h == "X" + (register + 1))
+            {
+                // (gap-classmeta r7) a laned pair argument (its halves reach the call as the entry registers through the prologue
+                // that packs this method's own pair parameter: Xoroshiro128PlusRNG(decimal) -> new Xoroshiro128Plus(bits)) is the
+                // parameter only when it has the argument's type and the body never writes the parameter: else the lanes are unpacked
+                if (laned && (expected == null || OwnParameterType(method, incoming, storage) is not { } own || own.FullName != expected.FullName
+                        || WritesStorage(method.ControlFlowGraph!, storage))) return null;
+                return storage;
+            }
         return null;
+    }
+
+    // (gap-classmeta r7) the synthetic blocks that project this method's own parameters: they only re-materialise the entry registers
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Block, Block> Prologues = new();
+
+    private static TypeAnalysisContext? PairType(MethodAnalysisContext target, IOperand[] arguments, Register storage)
+    {
+        for (var k = 0; k < arguments.Length; k++)
+            if (arguments[k] is Register { Name: var name } && name == storage.Name)
+            {
+                var p = k - (target.IsStatic ? 0 : 1);
+                return p >= 0 && p < target.Parameters.Count ? target.Parameters[p].ParameterType : null;
+            }
+        return null;
+    }
+
+    private static TypeAnalysisContext? OwnParameterType(MethodAnalysisContext method, IOperand[] incoming, Register storage)
+    {
+        for (var k = 0; k < incoming.Length; k++)
+            if (incoming[k] is Register { Name: var name } && name == storage.Name)
+            {
+                var p = k - (method.IsStatic ? 0 : 1);
+                return p >= 0 && p < method.Parameters.Count ? method.Parameters[p].ParameterType : null;
+            }
+        return null;
+    }
+
+    // a write of the parameter storage (whole or a field), its address taken, or a method called with it as the receiver, outside
+    // the prologue
+    private static bool WritesStorage(ISILControlFlowGraph graph, Register storage)
+    {
+        foreach (var block in graph.Blocks)
+        {
+            if (Prologues.TryGetValue(block, out _)) continue;
+            foreach (var i in block.Instructions)
+            {
+                if (i.Destination is Register { Name: var d } && d == storage.Name) return true;
+                if (i.Destination is MemoryOperand { Base: Register { Name: var b } } && b == storage.Name) return true;
+                foreach (var operand in i.Operands)
+                    if (operand is AddressOf { Target: Register { Name: var a } } && a == storage.Name) return true;
+                var receiverAt = i.OpCode == OpCode.CallVoid ? 1 : 2;
+                if (i.IsCall && i.Operands.Count > receiverAt && i.Operands[receiverAt] is Register { Name: var receiver }
+                    && receiver == storage.Name && i.Operands[0] is not MethodAnalysisContext { IsStatic: true }) return true;
+            }
+        }
+        return false;
+    }
+
+    // (gap-classmeta r7) X[first], X[first+1] at (block, callIndex) are, on every path, register copies of the two halves of one
+    // `ldp` (8-byte loads of [B + o] and [B + o + 8], B not rewritten between them, no call or store between them) in one block:
+    // that block and the index right after the later load
+    private static (Block Block, int At, MemoryOperand Source)? SavedPairLoad(Block block, int callIndex, int first)
+    {
+        Instruction? lowLoad = null, highLoad = null;
+        if (LoadOrigin(block, callIndex, "X" + first, [], ref lowLoad) != true || LoadOrigin(block, callIndex, "X" + (first + 1), [], ref highLoad) != true
+            || lowLoad is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register lowBase, Index: null, Scale: 0 } lo] }
+            || highLoad is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register highBase, Index: null, Scale: 0 } hi] }
+            || lowBase.Name != highBase.Name || hi.Addend != lo.Addend + 8 || lo.Addend < 0 || lowBase.Name is "X31" or "SP" or "X29") return null;
+        var home = LoadHomes.TryGetValue(lowLoad, out var h) ? h : null;
+        if (home == null || !LoadHomes.TryGetValue(highLoad, out var highHome) || !ReferenceEquals(home, highHome)) return null;
+        int a = home.Instructions.IndexOf(lowLoad), b = home.Instructions.IndexOf(highLoad);
+        for (var k = System.Math.Min(a, b) + 1; k < System.Math.Max(a, b); k++)
+        {
+            var i = home.Instructions[k];
+            if (i.IsCall || i.NativeWriteSize > 0 || i.Destination is MemoryOperand || i.Destination is Register { Name: var w } && w == lowBase.Name) return null;
+        }
+        return (home, System.Math.Max(a, b) + 1, new MemoryOperand(lo.Base, addend: lo.Addend));
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, Block> LoadHomes = new();
+
+    // the one load instruction whose value `name` holds at (block, index) on every path, following register-to-register moves back
+    // (a caller-saved register may not cross a call): true with `load` set, null when unproven; false for a path that only loops back
+    private static bool? LoadOrigin(Block block, int index, string name, HashSet<(Block, string)> visiting, ref Instruction? load)
+    {
+        for (var k = index - 1; k >= 0; k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall && CallerSaved(name)) return null;
+            if (i.Destination is Register { Name: var written } && written == name)
+            {
+                if (i is { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } && source.StartsWith('X')) { name = source; continue; }
+                if (i is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] } || load != null && !ReferenceEquals(load, i)) return null;
+                load = i; LoadHomes.AddOrUpdate(i, block);
+                return true;
+            }
+            if (i.IsCall && i.Destination is Register { Name: var d } && d == name) return null;
+        }
+        if (block.Predecessors.Count == 0 || Prologues.TryGetValue(block, out _)) return null;
+        if (!visiting.Add((block, name))) return false;
+        bool? found = false;
+        foreach (var predecessor in block.Predecessors)
+        {
+            var r = LoadOrigin(predecessor, predecessor.Instructions.Count, name, visiting, ref load);
+            if (r == null) return null;
+            if (r == true) found = true;
+        }
+        return found;
     }
 
     // (gap-calls r15) for PairParameterStoreRecovery: the entry register a register holds at (block, index), null when not one
@@ -490,6 +674,8 @@ public static class Arm64HfaRecovery
     // predecessor; "" for a path that only loops back; null when any path writes it otherwise, or a call clobbers it (X0-X18)
     private static string? EntryCopyOf(Block block, int index, string name, HashSet<(Block, string)> visiting)
     {
+        // (gap-classmeta r7) the parameter prologue re-materialises the entry registers (a packed pair's halves): its end is the entry
+        if (Prologues.TryGetValue(block, out _)) return name;
         for (var k = index - 1; k >= 0; k--)
         {
             var i = block.Instructions[k];
