@@ -157,6 +157,7 @@ public static class ArrayElementPiecewiseCopyRecovery
                 count++;
             }
         }
+        count += ToStorage(method, graph, definitions);
         if (count > 0) DeadCodeEliminator.Run(graph);
         return count;
 
@@ -164,6 +165,110 @@ public static class ArrayElementPiecewiseCopyRecovery
         {
             if (group.Source == null) group.Source = source;
             else if (!ReferenceEquals(group.Source, source)) group.Bad = true;
+        }
+    }
+
+    // (BDSP fork) the other direction: `return arr[i]` into the hidden return buffer (or s = arr[i] into a struct local) copied in
+    // pieces - ldr x9, [x8, #0x20]; str x9, [x19]; ldp x9, x10, [x8, #0x28]; stp ... (FieldObjWork.Get, a 68-byte element): every
+    // store [D + c] takes the element's bytes at c (directly, or through a temp read only there), the pieces cover every field, one
+    // block, no call or other store between the first read and the last store -> D = arr[i]
+    private static int ToStorage(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        var count = 0;
+        var uses = new Dictionary<LocalVariable, int>();
+        foreach (var i in graph.Instructions)
+            for (var k = 0; k < i.Operands.Count; k++)
+                if (!(k == 0 && i.Destination != null && ReferenceEquals(i.Operands[0], i.Destination)))
+                    foreach (var l in Locals(i.Operands[k])) uses[l] = uses.GetValueOrDefault(l) + 1;
+        foreach (var block in graph.Blocks)
+        {
+            var groups = new Dictionary<(LocalVariable Storage, LocalVariable Array, LocalVariable? IndexLocal, long Index), List<(Instruction Store, Instruction? Load, long Start, int Width)>>();
+            var elementAddresses = new Dictionary<LocalVariable, (LocalVariable Array, LocalVariable? IndexLocal, long Index)>();
+            foreach (var store in block.Instructions)
+            {
+                if (store is { OpCode: OpCode.Move, Operands: [LocalVariable e, AddressOf { Target: ArrayAccess { Array: var ea, Index: var at } }] }
+                    && definitions.GetValueOrDefault(e) != null)
+                {
+                    if (at is Immediate ek) elementAddresses[e] = (ea, null, ek.Value);
+                    else if (at is LocalVariable atLocal) elementAddresses[e] = (ea, Canonical(atLocal, definitions), 0);
+                }
+                // a field already resolved on both sides: s.f = (&arr[i]).f
+                if (store is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: { } fieldStorage } to, FieldReference { Parent: null, Local: { } fromElement } from] }
+                    && ReferenceEquals(to.Field, from.Field) && !to.Field.IsStatic && elementAddresses.TryGetValue(fromElement, out var fieldKey)
+                    && fieldStorage.Type is { IsValueType: true })
+                {
+                    var key0 = (fieldStorage, fieldKey.Array, fieldKey.IndexLocal, fieldKey.Index);
+                    if (!groups.TryGetValue(key0, out var list0)) groups[key0] = list0 = [];
+                    list0.Add((store, null, to.Field.Offset, (int)FieldWidth(to.Field)));
+                    continue;
+                }
+                if (store is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable storage, Index: null } target, var value] }
+                    || store.NativeWriteSize <= 0 || storage.Type is not { IsValueType: true, IsEnumType: false } storageType
+                    || TypeSizes.IsScalarValueType(storageType)) continue;
+                Instruction? load = null; MemoryOperand source;
+                if (value is MemoryOperand direct) source = direct;
+                else if (value is LocalVariable temp && uses.GetValueOrDefault(temp) == 1
+                         && definitions.GetValueOrDefault(temp) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand read] } readDefinition
+                         && block.Instructions.Contains(readDefinition) && readDefinition.NativeReadSize == store.NativeWriteSize)
+                { source = read; load = readDefinition; }
+                else continue;
+                if (source.Index != null) continue;
+                var (array, indexLocal, index, component, element, _) = ElementOf(source, definitions, method);
+                if (array == null || component != target.Addend || !TrivialConstructorRecovery.SameType(storageType, element)) continue;
+                var key = (storage, array, indexLocal, index);
+                if (!groups.TryGetValue(key, out var pieces)) groups[key] = pieces = [];
+                pieces.Add((store, load, component, store.NativeWriteSize));
+            }
+            foreach (var ((storage, array, indexLocal, index), pieces) in groups)
+            {
+                var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+                var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+                if (pieces.Count < 2 || fields.Count == 0
+                    || fields.Any(f => !pieces.Any(p => p.Start <= f.Offset && f.Offset + FieldWidth(f) <= p.Start + p.Width))) continue;
+                var positions = pieces.SelectMany(p => p.Load == null ? new[] { p.Store } : new[] { p.Store, p.Load }).Select(i => block.Instructions.IndexOf(i)).ToList();
+                var first = positions.Min(); var last = block.Instructions.IndexOf(pieces.Select(p => p.Store).OrderBy(i => block.Instructions.IndexOf(i)).Last());
+                var members = new HashSet<Instruction>(pieces.SelectMany(p => p.Load == null ? new[] { p.Store } : new[] { p.Store, p.Load }));
+                var clean = true;
+                for (var n = first; n <= last && clean; n++)
+                {
+                    var i = block.Instructions[n];
+                    if (members.Contains(i) || i.OpCode == OpCode.Nop) continue;
+                    // another call, branch, store to memory or mention of the storage between: no
+                    if (i.IsCall || i.OpCode is OpCode.Return or OpCode.Jump or OpCode.ConditionalJump
+                        || i.Operands.Count > 0 && i.Operands[0] is MemoryOperand or FieldReference or ArrayAccess && i.Destination == null
+                        || i.Destination is not null and not LocalVariable
+                        || i.Operands.Any(o => Names(o, storage))) clean = false;
+                }
+                if (!clean) continue;
+                var copy = block.Instructions[last];
+                copy.SetOperands(storage, new ArrayAccess(array, indexLocal != null ? indexLocal : new Immediate(index)));
+                copy.NativeWriteSize = 0; copy.NativeReadSize = 0;
+                foreach (var member in members.Where(m => !ReferenceEquals(m, copy))) { member.OpCode = OpCode.Nop; member.SetOperands(); }
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static IEnumerable<LocalVariable> Locals(IOperand operand)
+    {
+        switch (operand)
+        {
+            case LocalVariable l: yield return l; break;
+            case MemoryOperand m:
+                if (m.Base is LocalVariable b) yield return b;
+                if (m.Index is LocalVariable x) yield return x;
+                break;
+            case FieldReference f:
+                yield return f.Local;
+                if (f.Parent != null) foreach (var p in Locals(f.Parent)) yield return p;
+                break;
+            case AddressOf a: foreach (var t in Locals(a.Target)) yield return t; break;
+            case ArrayAccess a:
+                yield return a.Array;
+                foreach (var t in Locals(a.Index)) yield return t;
+                break;
+            case ArrayLength l: yield return l.Array; break;
         }
     }
 
