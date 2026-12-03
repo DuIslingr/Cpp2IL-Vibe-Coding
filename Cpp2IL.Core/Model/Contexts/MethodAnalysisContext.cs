@@ -742,6 +742,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StructReturnSlotSplit.Run(this); _prof?.Mark();
         ObjectFieldAddressRecovery.Run(this);
         ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
+        // (BDSP fork) arr[k] = s written in pieces (raw first bytes, s.f, the barriered reference field): one element store
+        ArrayElementPiecewiseCopyRecovery.Run(this); _prof?.Mark();
         HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
