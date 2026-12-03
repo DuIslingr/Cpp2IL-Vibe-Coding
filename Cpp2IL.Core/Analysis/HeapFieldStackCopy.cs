@@ -56,7 +56,7 @@ public static class HeapFieldStackCopy
                     foreach (var p in group) for (var k = 0; k < p.Width; k++) covered.Add(p.Slot - start + k);
                     var n = 0; while (covered.Contains(n)) n++;
                     var slotName = start < 0 ? "stack_-" + (-start).ToString("X") : "stack_" + start.ToString("X");
-                    if (n < 8) continue;
+                    if (n < 16) continue;
                     var last = group.Max(p => p.Index);
                     var firstLoad = group.Min(p => p.Load);
                     // the base register holds the same object from the loads to the insertion point
@@ -71,7 +71,6 @@ public static class HeapFieldStackCopy
                     // ldr x8, [x20]; ldp x8, x9, [x20, #0x8]; ldp x10, x11, [x20, #0x18] -> str ...): exactly sizeof(T) from 0
                     var refCopy = offset == 0 && RefParameterReferent(method, EntryRegister(block, firstLoad, group.Key.Base)) is { } referent
                         && TypeSizes.UnboxedSize(referent, 8) == n;
-                    if (n < 16 && !refCopy) continue;   // (a ref T under 16 bytes - a Vector3 - only as its whole referent)
                     var pairCopy = refCopy || n == 16 && group.Count() == 2 && group.Select(p => block.Instructions[p.Load].NativeAddress).Distinct().Count() == 1
                         && group.Select(p => block.Instructions[p.Index].NativeAddress).Distinct().Count() == 1
                         && block.Instructions[group.First().Load].NativeAddress != 0 && EntryRegister(block, firstLoad, group.Key.Base) != "X0";

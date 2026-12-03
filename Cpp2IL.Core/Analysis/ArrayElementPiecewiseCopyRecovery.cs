@@ -24,6 +24,8 @@ public static class ArrayElementPiecewiseCopyRecovery
         public readonly List<Instruction> Reads = [];
         public bool Packed;
         public LocalVariable? Source;
+        // (BDSP fork) or a struct-typed field read whole (this.worldPosition): S is that field
+        public FieldReference? FieldSource;
         public bool Bad;
     }
 
@@ -77,6 +79,17 @@ public static class ArrayElementPiecewiseCopyRecovery
                         group.Reads.Add(refDefinition);
                         continue;
                     }
+                    // (BDSP fork) the first bytes of a struct FIELD read whole into a register (logPosition[0] = worldPosition:
+                    // ldr x9, [x0, #worldPosition] -> [arr + 0x20])
+                    if (instruction.Operands[1] is LocalVariable fieldRead && offset == 0 && width <= stride
+                        && definitions.GetValueOrDefault(fieldRead) is { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null } wholeField] } fieldDefinition
+                        && !wholeField.Field.IsStatic && TrivialConstructorRecovery.SameType(wholeField.Field.FieldType, element))
+                    {
+                        BindField(group, wholeField);
+                        group.Bytes.Add((0, width));
+                        group.Reads.Add(fieldDefinition);
+                        continue;
+                    }
                     switch (instruction.Operands[1])
                     {
                         // the first bytes of the whole value
@@ -123,12 +136,20 @@ public static class ArrayElementPiecewiseCopyRecovery
                         Bind(group, s);
                         group.Fields.Add(f.Field);
                     }
+                    // (BDSP fork) F.f of a struct field F (this.worldPosition.z)
+                    else if (value is FieldReference { Parent: { Parent: null } parentField } nf && ReferenceEquals(nf.Field, stored.Field)
+                             && !parentField.Field.IsStatic && TrivialConstructorRecovery.SameType(parentField.Field.FieldType, stored.Field.DeclaringType))
+                    {
+                        BindField(group, parentField);
+                        group.Fields.Add(nf.Field);
+                    }
                     else group.Bad = true;
                 }
             }
             foreach (var ((array, indexLocal, index), group) in groups)
             {
                 // only where a raw piece is left (field-by-field copies already through the element are fine as they are)
+                if (group.FieldSource != null) { if (!group.Bad) count += FieldSourceCopy(block, group, array, indexLocal, index, elementAddresses); continue; }
                 if (group.Bad || group.Source is not { } source || group.Pieces.Count < 2
                     || !group.Pieces.Any(p => p.Operands[0] is MemoryOperand)) continue;
                 var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
@@ -199,8 +220,16 @@ public static class ArrayElementPiecewiseCopyRecovery
         if (count > 0) DeadCodeEliminator.Run(graph);
         return count;
 
+        static void BindField(Group group, FieldReference source)
+        {
+            if (group.Source != null) group.Bad = true;
+            else if (group.FieldSource == null) group.FieldSource = source;
+            else if (!ReferenceEquals(group.FieldSource.Field, source.Field) || !ReferenceEquals(group.FieldSource.Local, source.Local)) group.Bad = true;
+        }
+
         static void Bind(Group group, LocalVariable source)
         {
+            if (group.FieldSource != null) { group.Bad = true; return; }
             if (group.Source == null) group.Source = source;
             else if (!ReferenceEquals(group.Source, source)) group.Bad = true;
         }
@@ -481,6 +510,39 @@ public static class ArrayElementPiecewiseCopyRecovery
 
     private static bool IsUnsigned(TypeAnalysisContext type) => (type.IsEnumType ? type.EnumUnderlyingType ?? type : type).FullName
         is "System.Byte" or "System.UInt16" or "System.UInt32" or "System.UInt64" or "System.Boolean" or "System.Char";
+
+    // arr[k] = F for a struct field F copied in pieces: every field covered, one block, no call / branch / store other than the pieces
+    // between the first read and the last piece (any store could be F's storage)
+    private static int FieldSourceCopy(Cpp2IL.Core.Graphs.Block block, Group group, LocalVariable array, LocalVariable? indexLocal, long index,
+        Dictionary<LocalVariable, (LocalVariable Array, LocalVariable? IndexLocal, long Index)> elementAddresses)
+    {
+        var source = group.FieldSource!;
+        if (group.Pieces.Count < 2 || !group.Pieces.Any(p => p.Operands[0] is MemoryOperand)) return 0;
+        var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+        var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+        if (fields.Count == 0 || fields.Any(f => !group.Fields.Contains(f)
+                && !group.Bytes.Any(r => r.Start <= f.Offset && f.Offset + FieldWidth(f) <= r.End))) return 0;
+        var positions = group.Pieces.Concat(group.Reads).Select(i => block.Instructions.IndexOf(i)).ToList();
+        if (positions.Any(p => p < 0)) return 0;
+        var first = positions.Min();
+        var last = group.Pieces.Select(i => block.Instructions.IndexOf(i)).Max();
+        var addresses = elementAddresses.Where(p => p.Value == (array, indexLocal, index)).Select(p => p.Key).ToHashSet();
+        for (var n = first; n <= last; n++)
+        {
+            var i = block.Instructions[n];
+            if (group.Pieces.Contains(i) || group.Reads.Contains(i) || i.OpCode == OpCode.Nop) continue;
+            if (i.IsCall || i.OpCode is OpCode.Return or OpCode.Jump or OpCode.ConditionalJump) return 0;
+            if (i.Destination is not (null or LocalVariable)) return 0;
+            if (i.Operands.Count > 0 && i.Operands[0] is MemoryOperand or FieldReference or ArrayAccess && i.OpCode == OpCode.Move) return 0;
+            if (addresses.Any(e => i.Operands.Any(o => Names(o, e))) && !(i.Destination is LocalVariable ed && addresses.Contains(ed))) return 0;
+            if (i.Destination is LocalVariable dl && (ReferenceEquals(dl, array) || ReferenceEquals(dl, source.Local))) return 0;
+        }
+        var copy = block.Instructions[last];
+        copy.SetOperands(new ArrayAccess(array, indexLocal != null ? indexLocal : new Immediate(index)), source);
+        copy.NativeWriteSize = 0;
+        foreach (var piece in group.Pieces.Where(p => !ReferenceEquals(p, copy))) { piece.OpCode = OpCode.Nop; piece.SetOperands(); }
+        return 1;
+    }
 
     private static long FieldWidth(FieldAnalysisContext field)
         => field.FieldType.IsValueType ? TypeSizes.UnboxedSize(field.FieldType, 8) : 8;
