@@ -149,6 +149,9 @@ public static class PairParameterStoreRecovery
                 }
                 if (instruction.Destination is Register { Name: var written } && written == name)
                 {
+                    // a reference loaded from memory (a field or an element of a reference array: ugOnlinePlayerDatas[i])
+                    if (instruction is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register { Name: var from } }] }
+                        && !from.StartsWith("stack_", StringComparison.Ordinal)) return true;
                     if (instruction is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var copied }] }) return false;
                     name = copied;
                 }
@@ -215,7 +218,7 @@ public static class PairParameterStoreRecovery
             var type = method.Parameters[p].ParameterType;
             var ordinal = p + (method.IsStatic ? 0 : 1);
             if (incoming.Length <= ordinal) yield break;
-            if (Arm64CallingConventionResolver.PairSize(type) is var pairSize and > 0)
+            if (Arm64CallingConventionResolver.PairSize(type, generic: true) is var pairSize and > 0)
             {
                 if (incoming[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_", StringComparison.Ordinal))
                 {

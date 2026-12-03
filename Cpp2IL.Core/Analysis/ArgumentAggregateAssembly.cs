@@ -771,7 +771,19 @@ public static class ArgumentAggregateAssembly
             bool Refuse(string why) { if (tracing) Console.Error.WriteLine($"Aggregate refused {storage}{(wide ? " (wide)" : "")}: {why} escaped={string.Join(",", escaped)} epoch={epoch} valueEpoch={valueEpoch} base={(baseRegion >= 0 ? regions[baseRegion].Epoch : -1)}"); return false; }
             var heapBase = baseRegion >= 0 && regions[baseRegion].Heap;
             bool BaseByte(int k) => baseRegion >= 0 && copy[k].Region == baseRegion && copy[k].Offset == k + (heapBase ? heapShift : 0);
-            if (baseRegion >= 0 && !heapBase && !Intact(baseRegion))
+            // (gap-calls r15) a frame base changed since only in bytes the copy takes from other values is still the base of the copy:
+            // `copy = base; copy.f = v` overwrites them (DailyEventWork.PenaltyCheck: GetSnapshot(ref systemData.nxSnapshot) gave
+            // the field a value of its own inside the base's slot; the copy for set_SystemData takes that field from it)
+            bool IntactWhereUsed(int region)
+            {
+                var r = regions[region];
+                if (r.Scalar || r.Parameter >= 0 || r.Base < destination + size && destination < r.Base + ValueBytes(r)) return Intact(region);
+                var now = Read(r.Base, ValueBytes(r));
+                for (var k = 0; k < now.Length; k++)
+                    if (now[k] != new Byte(region, k) && k < size && BaseByte(k)) return false;
+                return true;
+            }
+            if (baseRegion >= 0 && !heapBase && !Intact(baseRegion) && !IntactWhereUsed(baseRegion))
                 return Refuse($"base not intact (region {regions[baseRegion].Slot.Name} at {regions[baseRegion].Base:X} size {regions[baseRegion].Size} value {ValueBytes(regions[baseRegion])} param {regions[baseRegion].Parameter}; now "
                     + string.Join(" ", Read(regions[baseRegion].Base, ValueBytes(regions[baseRegion])).Select((b, j) => b == new Byte(baseRegion, j) ? "." : b.Region >= 0 ? $"{b.Region}+{b.Offset}" : b.Region == -1 ? "c" : "?")) + ")");
             var proof = new LocalVariable("layout-proof", storage, type);
