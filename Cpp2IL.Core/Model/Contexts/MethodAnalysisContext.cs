@@ -835,6 +835,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
         // (gap-classmeta r4) an argument the callee never reads, left unset by the native call site: its default
         if (DeadArgumentDefaulting.Run(this) > 0) DeadCodeEliminator.Run(this); _prof?.Mark();
+        // (gap-eh r4) a phi input that is a callee-saved register's entry value (the caller's): the type's zero
+        CalleeSavedEntryCopyDefaulting.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
         // (gap-calls r9) slots the split gave their own struct type: their narrower first-field reads again
         if (StructReturnSlotSplit.Run(this) > 0 && PartialStructSlotRecovery.Run(this) > 0) LateScalarTypeRecovery.Run(this);
