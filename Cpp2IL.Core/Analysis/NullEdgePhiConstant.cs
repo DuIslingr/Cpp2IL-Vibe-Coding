@@ -95,4 +95,70 @@ public static class NullEdgePhiConstant
         }
         return count;
     }
+
+    // (gap-rejects r10/r11) the same register reuse straight into a call: `cbz x1, L; ... L: SetActive(img, x1)` -
+    // CapsuleItemButton.SetInfo passes the null-tested pokeParam's register as SetActive's bool (false). In a block only the
+    // zero edge reaches (dominated by it), the tested register is 0: an argument of an integer / bool / enum parameter that is
+    // the tested value (or an SSA copy of it) and holds a reference there is the constant 0. Runs in SSA form after typing and
+    // call resolution. Only a 64-bit (or width-unknown) compare, or a parameter of at most 4 bytes for a 32-bit one.
+    public static int RunCallArguments(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        IOperand Root(IOperand operand)
+        {
+            for (var depth = 0; depth < 8 && operand is LocalVariable local && defs.TryGetValue(local, out var d)
+                 && d is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, NativeBitCast: 0, Operands: [_, LocalVariable copied] }; depth++)
+                operand = copied;
+            return operand;
+        }
+        DominatorInfo? dominance = null;
+        var homes = new Dictionary<Instruction, Block>();
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions)
+            homes.TryAdd(instruction, block);
+        var count = 0;
+        foreach (var guard in graph.Blocks)
+        {
+            if (guard.Successors.Count != 2 || guard.Successors.Distinct().Count() != 2
+                || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, LocalVariable condition] }
+                || !guard.Successors.Contains(target)) continue;
+            var inverted = false; IOperand flag = condition; Instruction? test = null;
+            for (var depth = 0; depth < 6 && flag is LocalVariable f && defs.TryGetValue(f, out var d); depth++)
+            {
+                if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) { inverted = !inverted; flag = inner; continue; }
+                if (d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copy] }) { flag = copy; continue; }
+                test = d; break;
+            }
+            if (test is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var b] }) continue;
+            var tested = a is Immediate { Value: 0 } ? b : b is Immediate { Value: 0 } ? a : null;
+            if (tested is not LocalVariable) continue;
+            var narrowTest = test.NativeComparisonSize == 4;
+            if (!narrowTest && test.NativeComparisonSize is not (0 or 8)) continue;
+            var zero = (test.OpCode == OpCode.CheckEqual) != inverted ? target : guard.Successors.Single(s => !ReferenceEquals(s, target));
+            if (zero.Predecessors.Count != 1 || !ReferenceEquals(zero.Predecessors[0], guard)) continue;
+            var root = Root(tested);
+            dominance ??= new DominatorInfo(graph);
+            foreach (var call in graph.Instructions)
+            {
+                if (call is not { OpCode: OpCode.Call or OpCode.CallVoid } || call.Operands.Count == 0 || call.Operands[0] is not MethodAnalysisContext callee
+                    || !homes.TryGetValue(call, out var home) || !dominance.Dominates(zero, home)) continue;
+                var first = (call.OpCode == OpCode.Call ? 2 : 1) + (callee.IsStatic ? 0 : 1);
+                for (var p = 0; p < callee.Parameters.Count && first + p < call.Operands.Count; p++)
+                {
+                    if (call.Operands[first + p] is not LocalVariable { Type: { IsValueType: false } } argument
+                        || !ReferenceEquals(Root(argument), root)) continue;
+                    var type = callee.Parameters[p].ParameterType;
+                    var scalar = type.IsEnumType ? type.EnumUnderlyingType : type;
+                    if (scalar?.FullName is not ("System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+                            or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+                        || narrowTest && scalar.FullName is "System.Int64" or "System.UInt64") continue;
+                    call.SetOperand(first + p, new Immediate(0));
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
 }
