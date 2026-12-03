@@ -409,6 +409,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeStoreLeafExpansion.Run(this); _prof?.Mark();
         NativeFloatingLoadLeafExpansion.Run(this); _prof?.Mark();
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
+        // (gap-memory r9) mov + movk = one constant, before the stack byte models look at the stores
+        MoveKeepConstantFold.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
         // (gap-dispatch r3b) RGCTX MethodInfo calls of shared generic code as the direct calls of their shared bodies, before the
         // ABI passes below (a struct returned through X8, HFA and pair arguments) look for direct calls
