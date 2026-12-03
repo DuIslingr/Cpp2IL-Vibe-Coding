@@ -19,7 +19,11 @@ public static class PhiMemoryLoadRecovery
         if (method.ControlFlowGraph is not { } cfg) return 0;
         var count = 0;
         foreach (var block in cfg.Blocks.ToArray())
+        // (gap-e2e) the next leading read once one has moved onto the edges (EvCmd_DISPLAY_MESSAGE: ShowDisplayMessage(
+        // [x8], [x9]) of a shared tail - x8 and x9 each a literal slot on one way in, split[1] / split[0] on the other)
+        for (int pass = 0, last = -1; pass < 8 && last != count; pass++)
         {
+            last = count;
             var load = block.Instructions.FirstOrDefault(i => i.OpCode is not (OpCode.Phi or OpCode.Nop));
             // (gap-classmeta) plain reads into locals ahead of it in the join (`ldp s8, s9, [x20, #0xa8]` before the element load of a
             // shared tail): the pointer load may move above them - they neither write memory nor call
