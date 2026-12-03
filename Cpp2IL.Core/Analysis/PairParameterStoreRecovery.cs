@@ -149,6 +149,9 @@ public static class PairParameterStoreRecovery
                 }
                 if (instruction.Destination is Register { Name: var written } && written == name)
                 {
+                    // a reference loaded from memory (a field or an element of a reference array: ugOnlinePlayerDatas[i])
+                    if (instruction is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register { Name: var from } }] }
+                        && !from.StartsWith("stack_", StringComparison.Ordinal)) return true;
                     if (instruction is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var copied }] }) return false;
                     name = copied;
                 }
