@@ -20,7 +20,7 @@ public static class DeadArgumentRecovery
 {
     private static readonly ConditionalWeakTable<MethodAnalysisContext, Dictionary<string, bool>> Proofs = new();
 
-    public static bool EntryRegisterUnused(ISILControlFlowGraph graph, string register)
+    public static bool EntryRegisterUnused(ISILControlFlowGraph graph, string register, ISet<ulong>? oneArgumentHelpers = null)
     {
         var pending = new Queue<Block>(); var visited = new HashSet<Block>();
         pending.Enqueue(graph.EntryBlock);
@@ -32,7 +32,10 @@ public static class DeadArgumentRecovery
             {
                 if (instruction.OpCode is OpCode.Invalid or OpCode.IndirectJump) return false;
                 var destinationIndex = instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
-                for (var i = 0; i < instruction.Operands.Count; i++)
+                // the runtime's method/class initialisers take W0 only: the lifter lists every argument register on them
+                var readable = instruction.OpCode is OpCode.Call or OpCode.CallVoid && oneArgumentHelpers != null
+                    && oneArgumentHelpers.Contains(instruction.NativeDirectCallTarget) ? destinationIndex + 2 : instruction.Operands.Count;
+                for (var i = 0; i < System.Math.Min(readable, instruction.Operands.Count); i++)
                 {
                     if (i == destinationIndex && instruction.Destination is Register && instruction.Operands[i] is Register) continue;
                     if (Reads(instruction.Operands[i], register)) return false;
@@ -68,7 +71,11 @@ public static class DeadArgumentRecovery
                 {
                     // raw lifted registers, before SSA, typing, copy folding or argument trimming: every read rejects
                     var raw = target.AppContext.InstructionSet.GetIsilFromMethod(target);
-                    result = raw.Count > 0 && EntryRegisterUnused(new ISILControlFlowGraph(raw), register);
+                    var keys = target.AppContext.GetOrCreateKeyFunctionAddresses();
+                    var helpers = new HashSet<ulong> { keys.il2cpp_codegen_initialize_method, keys.il2cpp_codegen_initialize_runtime_metadata,
+                        keys.il2cpp_codegen_initialize_runtime_metadata_inline, keys.il2cpp_codegen_runtime_class_init, keys.il2cpp_runtime_class_init_actual };
+                    helpers.Remove(0);
+                    result = raw.Count > 0 && EntryRegisterUnused(new ISILControlFlowGraph(raw), register, helpers);
                 }
             }
             catch (Exception) { result = false; }
@@ -77,11 +84,12 @@ public static class DeadArgumentRecovery
         }
     }
 
-    // 'O' reference, 'I' integer-like (enum, bool, char, native int), 'F' float, 'V' other value type, null unknown
+    // 'O' reference, 'I' integer-like (enum, bool, char, native int), 'F' float, 'P' managed/unmanaged pointer (one general
+    // register), 'V' other value type, null unknown
     private static char? Kind(TypeAnalysisContext? type)
     {
         if (type == null || type is GenericParameterTypeAnalysisContext) return null;
-        if (type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext) return null;
+        if (type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext) return 'P';
         if (!type.IsValueType) return 'O';
         if (type.IsEnumType) return 'I';
         return type.FullName switch
@@ -111,6 +119,7 @@ public static class DeadArgumentRecovery
                 if (parameterKind == 'F') continue;
                 var register = "X" + gp++;
                 if (gp > 8) break;
+                if (parameterKind == 'P') continue;   // a managed pointer's zero is not a valid stand-in
                 if (call.Operands[first + p] is not LocalVariable leftover || Kind(leftover.Type) is not { } operandKind
                     || operandKind == parameterKind || !Unused(target, register)) continue;
                 call.SetOperand(first + p, new Immediate(0));
