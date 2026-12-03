@@ -662,6 +662,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NullBypassRuntimeCastRecovery.Run(this); _prof?.Mark();
           DominatedRuntimeCastRecovery.Run(this); _prof?.Mark();
         SealedClassCastRecovery.Run(this); _prof?.Mark();
+        // (gap-eh round 8) depth tests of one `x as T` on several ways into a shared hierarchy-slot block: one depth block
+        SharedDepthTestMerge.Run(this); _prof?.Mark();
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
         UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();
@@ -700,6 +702,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
         NullableFieldReadRecovery.Run(this); _prof?.Mark();
+        // (gap-classmeta) dead class-metadata loads a coalesced local kept alive (a resolved virtual call's MethodInfo)
+        DeadClassMetadataReadRemoval.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
         MultiDimensionalArrayRecovery.Run(this); _prof?.Mark();

@@ -152,6 +152,22 @@ public static class LateReceiverVirtualCallRecovery
         var seen = new HashSet<TypeAnalysisContext>();
         for (var current = type; current != null && seen.Add(current); current = current.BaseType)
             if (TrivialConstructorRecovery.SameType(current, candidate)) return true;
+        // (gap-eh round 9) a class read typed by the receiver's declared interface (`ISequenceViewSystem pViewSystem` before the
+        // exact class test made it BattleViewSystem): the class implements it
+        if (candidate.IsInterface)
+        {
+            var pending = new Stack<TypeAnalysisContext>(seen);
+            var visited = new HashSet<TypeAnalysisContext>();
+            while (pending.TryPop(out var t))
+            {
+                if (!visited.Add(t) || visited.Count > 256) continue;
+                foreach (var i in t.InterfaceContexts)
+                {
+                    if (TrivialConstructorRecovery.SameType(i, candidate)) return true;
+                    pending.Push(i);
+                }
+            }
+        }
         return false;
     }
 
@@ -180,8 +196,10 @@ public static class LateReceiverVirtualCallRecovery
                 ? method.Parameters[parameterIndex].ParameterType : null;
         }
         TypeAnalysisContext? found = null;
+        var nulls = 0;
         foreach (var definition in definitions)
         {
+            if (definition is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) { nulls++; continue; }
             TypeAnalysisContext? type = definition switch
             {
                 { OpCode: OpCode.Move, Operands: [_, ArrayAccess access] }
@@ -189,13 +207,17 @@ public static class LateReceiverVirtualCallRecovery
                 { OpCode: OpCode.Move, Operands: [_, FieldReference field] } => field.Field.FieldType,
                 { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] } when !ReferenceEquals(copied, local) => StaticType(method, copied, writes, depth + 1),
                 { OpCode: OpCode.Call, Operands: [MethodAnalysisContext callee, var result, ..] } when ReferenceEquals(result, local) => callee.ReturnType,
+                // (gap-eh round 9) an IsInst result is of its class; a null written beside it (the select's other arm) is any class
+                { OpCode: OpCode.IsInst, Operands: [_, TypeAnalysisContext tested, ..] } => tested,
                 _ => null,
             };
+
             if (type == null || found != null && !TrivialConstructorRecovery.SameType(found, type)) return null;
             found = type;
         }
-        return found;
+        return nulls == definitions.Length ? null : found;
     }
+
 
     private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
     {
