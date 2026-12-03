@@ -427,6 +427,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
         HiddenStructReturnRecovery.Run(this); _prof?.Mark();
         WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) memcpy/memset of large frame structs (from a hidden return buffer): whole moves, field slots as [slot + k]
+        StackMemcpyAggregateRecovery.Run(this); _prof?.Mark();
         ByRefReturnCopyRecovery.Run(this); _prof?.Mark();
         WholeStructInitializationRecovery.Run(this); _prof?.Mark();
         AddressedStackFieldStoreRecovery.Run(this); _prof?.Mark();
@@ -737,6 +739,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             ArrayRecovery.RecoverSplitAccesses(this);
         }
         _prof?.Mark();
+        // (gap-dispatch) constant-offset element / Length accesses of arrays typed after ArrayRecovery.Run (late field loads,
+        // arrays read out of induction elements: pointer_element.tokusei[0..3])
+        ArrayRecovery.RecoverLateConstantAccesses(this); _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("covariant-stores");
@@ -834,6 +839,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch) element addresses whose index terms are typed only by the late scalar typing (&hits[i] with a 64-bit
+        // counter, the receiver of RaycastHit.get_transform)
+        ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
         // Field/property and literal recovery may establish floating operands
         // only after the early SSA proof. Reapply the identical four-outcome
         // proof, retaining unique writes, dominance and escape rejection even
