@@ -64,9 +64,15 @@ public static class HeapFieldStackCopy
                     var offset = start + group.Key.Delta;
                     // only `this`'s own struct field of exactly that size (its type is known before typing; anything else could
                     // leave a read nothing resolves, with the pieces gone)
-                    if (method.IsStatic || EntryRegister(block, firstLoad, group.Key.Base) != "X0" || method.DeclaringType is not { IsValueType: false } owner
+                    // (BDSP fork) or exactly one ldp + one stp of 16 bytes through another pointer (a walk over a struct array:
+                    // ldp x8, x9, [x22, #-0x8]; stp x8, x9, [sp]; Update(&slot)): the whole 16-byte value - left an unmanaged read,
+                    // refused, unless the pointer's element resolves it; never the first 8 bytes alone, the rest dead to SSA
+                    var pairCopy = n == 16 && group.Count() == 2 && group.Select(p => block.Instructions[p.Load].NativeAddress).Distinct().Count() == 1
+                        && group.Select(p => block.Instructions[p.Index].NativeAddress).Distinct().Count() == 1
+                        && block.Instructions[group.First().Load].NativeAddress != 0 && EntryRegister(block, firstLoad, group.Key.Base) != "X0";
+                    if (!pairCopy && (method.IsStatic || EntryRegister(block, firstLoad, group.Key.Base) != "X0" || method.DeclaringType is not { IsValueType: false } owner
                         || NestedFieldAccess.Find(owner, new LocalVariable("layout-proof", new Register(null, "X0"), owner), offset, n, method) is not { Parent: null } field
-                        || !field.Field.FieldType.IsValueType || TypeSizes.UnboxedSize(field.Field.FieldType, 8) != n) continue;
+                        || !field.Field.FieldType.IsValueType || TypeSizes.UnboxedSize(field.Field.FieldType, 8) != n)) continue;
                     // the pieces are superseded by the whole value (no read of the slot's bytes between them): dropping them keeps
                     // the slot from being typed as its first member
                     var range = new Func<IOperand, bool>(o => o is Register r && Offset(r, out var ro) && ro >= start && ro < start + n);
