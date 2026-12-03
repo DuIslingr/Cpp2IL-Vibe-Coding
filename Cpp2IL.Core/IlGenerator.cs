@@ -1286,10 +1286,26 @@ public static class IlGenerator
                 // (gap-dispatch r4) a bitwise op on a 64-bit and a 32-bit stack value (verify: "arithmetic on I8 and I4"): a W
                 // instruction reads the low 32 bits of each - both at UInt32; an X instruction with a 32-bit constant - that
                 // constant at 64 bits (the immediate is the 64-bit mask). Other mixes stay as they are (refused by verify)
-                if (bitwiseType == null && instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3
+                if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3
                     && MixedIntegralWidths(instruction) is var (wideSide, narrowSide))
                 {
                     var logicalWidth = instruction.NativeLogicalSize != 0 ? instruction.NativeLogicalSize : instruction.NativeArithmeticSize;
+                    // AND with a non-negative 31-bit mask: the same result at either width (the upper bits come out zero)
+                    if (logicalWidth == 0 && instruction.OpCode == OpCode.And && narrowSide is Immediate { Value: >= 0 and <= int.MaxValue })
+                        logicalWidth = 8;
+                    // an X instruction on a 32-bit value: that value's register is zero-extended (a W write clears the upper half)
+                    if (logicalWidth == 8 && narrowSide is LocalVariable && IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) is 4 or 8)
+                    {
+                        foreach (var side in instruction.Operands.Skip(1))
+                        {
+                            LoadOperandCore(side, method, locals, writeLine, DestinationType(side), coerceIntegral: false);
+                            if (ReferenceEquals(side, narrowSide)) instructions.Add(CilOpCodes.Conv_U8);
+                        }
+                        instructions.Add(instruction.OpCode switch { OpCode.And => CilOpCodes.And, OpCode.Or => CilOpCodes.Or, _ => CilOpCodes.Xor });
+                        if (IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) == 4) instructions.Add(CilOpCodes.Conv_U4);
+                        StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                        break;
+                    }
                     if (logicalWidth == 4) { bitwiseType = context.AppContext.SystemTypes.SystemUInt32Type; wideBitwise = true; }
                     else if (logicalWidth == 8 && narrowSide is Immediate)
                     { bitwiseType = DestinationType(wideSide) is { FullName: "System.Int64" } ? context.AppContext.SystemTypes.SystemInt64Type
