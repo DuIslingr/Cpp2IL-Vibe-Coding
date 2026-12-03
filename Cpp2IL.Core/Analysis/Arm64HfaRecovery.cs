@@ -148,8 +148,12 @@ public static class Arm64HfaRecovery
                 }
                 // (BDSP) a 9..16-byte struct comes back in X0:X1; X0 stays the struct value (existing convention), X1 is
                 // its upper 8 bytes packed - not the stale pre-call X1 (Macro.GetValue(..) passed on to Macro.ParseX(Value)).
-                else if(instruction.OpCode==OpCode.Call && Arm64CallingConventionResolver.PairSize(target.ReturnType)>0
-                    && ReturnPairFields(target.ReturnType) is { } pairFields && instruction.Destination is Register { Name: "X0" } x0)
+                // (gap-calls r12) per call site, also a closed generic struct of 9..16 bytes that is no HFA (ValueTuple<string, string>,
+                // KeyValuePair<int, string>): its per-instantiation layout. Only X1 is written here (the call clobbers it natively), so a
+                // body that never reads X1 after the call is unchanged; one that did read the stale pre-call X1 now reads Item2
+                else if(instruction.OpCode==OpCode.Call && (Arm64CallingConventionResolver.PairSize(target.ReturnType)>0
+                        ? ReturnPairFields(target.ReturnType) : GenericReturnPairFields(target.ReturnType)) is { } pairFields
+                    && instruction.Destination is Register { Name: "X0" } x0)
                 {
                     var suffix=PackPair(method,new Pair(x0,target.ReturnType,0,pairFields),ref serial,onlyHalf:1).ToList();
                     var projection=new Block {ID=graph.Blocks.Max(b=>b.ID)+1,BlockType=BlockType.Fall,Instructions=suffix};
@@ -561,6 +565,29 @@ public static class Arm64HfaRecovery
     // (BDSP fork) a returned pair: nested structs flattened at their summed offsets, so X1 after the call is the result's upper
     // half (Playable holds a PlayableHandle {IntPtr, UInt32}: X1 stayed the stale pre-call value - AnimationPlayer
     // .get_currentPlayable cast the mixer instead of GetInput's result, 2026-12-01)
+    // (gap-calls r12) a closed generic struct returned in X0:X1: 9..16 bytes, not an HFA, every field a scalar or a reference
+    // within one 8-byte half (laid out per instantiation); null otherwise
+    internal static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? GenericReturnPairFields(TypeAnalysisContext type)
+    {
+        if (type is not GenericInstanceTypeAnalysisContext || !type.IsValueType || type.IsEnumType || Arm64HfaLayout.Fields(type) != null
+            || ClosedGenericValueLayout.TryGet(type, 8) is not { Size: >= 9 and <= 16 } || ClosedGenericValueLayout.Fields(type, 8) is not { } fields) return null;
+        var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
+        foreach (var field in fields)
+        {
+            var fieldType = field.Field.FieldType.IsEnumType ? field.Field.FieldType.EnumUnderlyingType! : field.Field.FieldType;
+            int size;
+            if (!fieldType.IsValueType) size = 8;
+            else if (fieldType.FullName is "System.Boolean" or "System.Byte" or "System.SByte") size = 1;
+            else if (fieldType.FullName is "System.Char" or "System.Int16" or "System.UInt16") size = 2;
+            else if (fieldType.FullName is "System.Int32" or "System.UInt32" or "System.Single") size = 4;
+            else if (fieldType.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr") size = 8;
+            else return null;
+            if (size != field.Size || field.Offset / 8 != (field.Offset + size - 1) / 8 || field.Offset + size > 16) return null;
+            list.Add((field.Field, field.Offset, size, fieldType));
+        }
+        return list.Count > 0 ? list.ToArray() : null;
+    }
+
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? ReturnPairFields(TypeAnalysisContext type)
     {
         var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();

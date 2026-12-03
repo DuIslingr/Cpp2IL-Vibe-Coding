@@ -80,11 +80,55 @@ public static class BitCastValueRecovery
             target.Type = move.Operands[0] is MethodAnalysisContext m ? m.ReturnType : target.Type;
             count++;
         }
+        if (count > 0) RetypeFloatWebs(method);
         count += FloatBitsToInteger(method, ref nextIndex);
         if (count > 0)
             foreach (var block in graph.Blocks)
                 block.CalculateBlockType();
         return count;
+    }
+
+    // (gap-rejects r10) the cast's target was typed as the integer register it was copied from before this pass (typing runs
+    // first, and only fills unknown types): a phi or copy it flows into kept that integer type (EvDataManager.EvCmd_OBJ_SCALE:
+    // fmov s9, w10 on one path, float values on the others, the join typed UInt64 and passed to SetScaleData(float)). A local of
+    // an integer type whose every definition is a phi / plain copy of float values (float-typed locals, float literals, zero)
+    // holds a float: retyped to it, to a fixpoint.
+    private static void RetypeFloatWebs(MethodAnalysisContext method)
+    {
+        var graph = method.ControlFlowGraph!;
+        var types = method.AppContext.SystemTypes;
+        var defs = graph.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Operands.Count > 1 || i.Destination is LocalVariable)
+            .GroupBy(i => i.OpCode == OpCode.Phi ? i.Operands[0] as LocalVariable : i.Destination as LocalVariable)
+            .Where(g => g.Key != null).ToDictionary(g => g.Key!, g => g.ToList());
+        bool IsInteger(TypeAnalysisContext? type) => type?.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var (local, list) in defs)
+            {
+                if (!IsInteger(local.Type)) continue;
+                TypeAnalysisContext? floating = null;
+                var ok = true;
+                foreach (var def in list)
+                {
+                    if (!(def.OpCode == OpCode.Phi || def is { OpCode: OpCode.Move, NativeBitCast: 0, NativeReadSize: 0, NativeWriteSize: 0 } && def.Operands.Count == 2))
+                    { ok = false; break; }
+                    foreach (var source in def.Operands.Skip(1))
+                    {
+                        if (source is FloatLiteral) { floating ??= types.SystemSingleType; ok &= floating == types.SystemSingleType; continue; }
+                        if (source is Immediate { Value: 0 } || ReferenceEquals(source, local)) continue;
+                        if (source is LocalVariable { Type: { } t } && (t == types.SystemSingleType || t == types.SystemDoubleType))
+                        { floating ??= t; ok &= floating == t; continue; }
+                        ok = false;
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || floating == null) continue;
+                local.Type = floating;
+                changed = true;
+            }
+        } while (changed);
     }
 
     // (gap-rejects r9) `fmov w20, s8` / `fmov x8, d0`: a float's BITS in an integer register (FlagWork.SetFloatWork stores

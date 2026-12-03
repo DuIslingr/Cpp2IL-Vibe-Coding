@@ -14,9 +14,16 @@ namespace Cpp2IL.Core.Analysis;
 // The existing metadata resolver owns the resulting [object+offset] access.
 public static class SsaFieldAddressRecovery
 {
-    public static int Run(MethodAnalysisContext method)
+    // (gap-rejects r10) receiversOnly: only loads of an object whose class header is read ([value + 0]: a vtable / class
+    // lookup of a virtual call on it) - the early run before the typed stage, which must leave everything else to the run
+    // after copy propagation as before
+    public static int Run(MethodAnalysisContext method, bool receiversOnly = false)
     {
         if (method.ControlFlowGraph is not { } cfg || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var headerRead = receiversOnly
+            ? cfg.Instructions.Where(i => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Base: LocalVariable, Index: null, Addend: 0 })
+                .Select(i => (LocalVariable)((MemoryOperand)i.Operands[1]).Base!).ToHashSet()
+            : null;
         if (!cfg.Instructions.Any(i => i.OpCode == OpCode.Add && i.NativeArithmeticSize == 8)) return 0;
         var definitions = cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
@@ -29,6 +36,7 @@ public static class SsaFieldAddressRecovery
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
             for (var n = 0; n < 2; n++)
             {
+                if (headerRead != null && (n != 1 || instruction.Operands[0] is not LocalVariable loaded || !headerRead.Contains(loaded))) continue;
                 var width = n == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
                 if (trace && instruction.Operands[n] is MemoryOperand { Base: LocalVariable probePointer }
                     && definitions.TryGetValue(probePointer, out var probeAddress) && probeAddress.OpCode == OpCode.Add)
@@ -83,7 +91,7 @@ public static class SsaFieldAddressRecovery
                 changed++;
             }
         }
-        return changed + ByRefFieldArgumentRecovery.Run(method);
+        return receiversOnly ? changed : changed + ByRefFieldArgumentRecovery.Run(method);
     }
 
     // (BDSP fork) `p = this + 0x18; q = p + 8` (an stp xzr, xzr pair, or an inner field of a struct reached through a base

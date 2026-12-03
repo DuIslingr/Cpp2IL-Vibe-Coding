@@ -38,8 +38,10 @@ public static class PackedStructLaneRecovery
                 if (local.Type is { IsValueType: true, IsEnumType: false } t && !TypeSizes.IsScalarValueType(t)) return local;
                 if (!definitions.TryGetValue(local, out var d)) return null;
                 // (gap-dispatch r5) or a 64-bit identity conversion of it (tst x20, #0xff00000000: the flag test's (ulong) view)
+                // (and gap-rejects r10's shape: the (ulong) conversion of the struct itself, (ulong)s & (0xff.. << 8k) - tst x1,
+                // #0xff00000000 of a ValidateCheckResult parameter: res.bIsSuccess)
                 if (views && d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" },
-                        TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, LocalVariable viewed] })
+                        _, LocalVariable viewed] })
                 { operand = viewed; continue; }
                 if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, NativeBitCast: 0, Operands: [_, LocalVariable copied] }
                     || d.NativeRegisterCopySize is not (0 or 8))
@@ -116,8 +118,8 @@ public static class PackedStructLaneRecovery
                 }
                 continue;
             }
-            // (gap-dispatch r5) a constant mask on the struct whose set bits all lie in one field: that field, zero-extended and moved
-            // to its offset (the other bits the mask clears)
+            // (gap-dispatch r5, one path with gap-rejects r10's) a constant mask on the struct - or on its (ulong) view - whose set
+            // bits all lie in one field: that field, zero-extended and moved to its offset (the other bits the mask clears)
             // never an and whose result is the struct again (and x0, x8, #0xffff zero-extending a returned 2-byte struct)
             if (instruction is { OpCode: OpCode.And, Operands.Count: 3 }
                 && !(instruction.Destination is LocalVariable { Type: { IsValueType: true, IsEnumType: false } andType } && !TypeSizes.IsScalarValueType(andType)))
