@@ -172,24 +172,7 @@ public static class TypeTailBRecovery
                     or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
                     or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or GenericParameterTypeAnalysisContext
                 || all.Any(i => i.ImplicitDefinition is { } r && r.Number == local.Register.Number && r.Name == local.Register.Name)) continue;
-            TypeAnalysisContext? common = null;
-            var valid = true;
-            foreach (var d in defs)
-            {
-                if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var source] }) { valid = false; break; }
-                var type = source switch
-                {
-                    Immediate { Value: 0 } => null,
-                    LocalVariable { Type: { } t } l when !ReferenceEquals(l, local) => t,
-                    FieldReference f => f.Field.FieldType,
-                    ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
-                    _ => (TypeAnalysisContext?)current,   // anything else: no refinement
-                };
-                if (source is Immediate { Value: 0 }) continue;
-                if (type == null || ReferenceEquals(type, current)) { valid = false; break; }
-                if (common == null) common = type;
-                else if (!TrivialConstructorRecovery.SameType(common, type)) { valid = false; break; }
-            }
+            var (valid, common) = CommonDefinitionType(local, defs, definitions, method, addressed, [local], 0);
             if (!valid || common == null || common.IsValueType || common.IsInterface || common.HasAnyGenericParameters()
                 || common is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
                     or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
@@ -261,6 +244,65 @@ public static class TypeTailBRecovery
         var other = block.Successors.First(b => !ReferenceEquals(b, taken));
         var success = test.OpCode == OpCode.CheckNotEqual ? taken : other;
         return success.Predecessors.Count == 1 ? success : null;
+    }
+
+    // every definition null or a value of one static type (a copy, a field / element read, a call's result): (true, that type),
+    // (true, null) when only null; (false, _) otherwise. A
+    // copy of another local that is itself typed no more precisely than this one (a register copy typed Object by a use) is
+    // followed to its own definitions under the same rule (WaterInteraction: x = player; y = x; [y + off]).
+    private static (bool Valid, TypeAnalysisContext? Type) CommonDefinitionType(LocalVariable local, List<Instruction> defs,
+        Dictionary<LocalVariable, List<Instruction>> definitions, MethodAnalysisContext method, HashSet<LocalVariable> addressed,
+        HashSet<LocalVariable> visiting, int depth)
+    {
+        if (depth > 8) return (false, null);
+        TypeAnalysisContext? common = null;
+        foreach (var d in defs)
+        {
+            // a call's result: its (instantiated) declared return type (List<PokemonPartyItem>.get_Item)
+            if (d is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext called, LocalVariable result, ..] } && ReferenceEquals(result, local)
+                && d.ImplicitDefinition == null)
+            {
+                if (called.ReturnType is not { IsValueType: false } returned || returned is GenericParameterTypeAnalysisContext
+                    || returned.HasAnyGenericParameters()) return (false, null);
+                if (common == null) common = returned;
+                else if (!TrivialConstructorRecovery.SameType(common, returned)) return (false, null);
+                continue;
+            }
+            if (d is not { OpCode: OpCode.Move, Operands: [_, var source] }) return (false, null);
+            // a register copy or a resolved field / element read (whatever its native load width)
+            if (d.NativeReadSize != 0 && source is not (FieldReference or ArrayAccess)) return (false, null);
+            TypeAnalysisContext? type;
+            switch (source)
+            {
+                case Immediate { Value: 0 }:
+                    continue;
+                case LocalVariable { Type: { } t } l when !ReferenceEquals(l, local):
+                    if (local.Type is { } mine && (TrivialConstructorRecovery.SameType(t, mine) || Assignable(mine, t))
+                        && !method.ParameterLocals.Contains(l) && !l.IsThis && !addressed.Contains(l) && visiting.Add(l)
+                        && definitions.TryGetValue(l, out var inner)
+                        && !method.ControlFlowGraph!.Instructions.Any(i => i.ImplicitDefinition is { } r && r.Number == l.Register.Number && r.Name == l.Register.Name))
+                    {
+                        // no more precise than this local: its own definitions decide
+                        var (ok, innerType) = CommonDefinitionType(l, inner, definitions, method, addressed, visiting, depth + 1);
+                        if (!ok) return (false, null);
+                        if (innerType == null) continue;
+                        type = innerType;
+                    }
+                    else type = t;
+                    break;
+                case FieldReference f:
+                    type = f.Field.FieldType;
+                    break;
+                case ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array }:
+                    type = array.ElementType;
+                    break;
+                default:
+                    return (false, null);
+            }
+            if (common == null) common = type;
+            else if (!TrivialConstructorRecovery.SameType(common, type)) return (false, null);
+        }
+        return (true, common);
     }
 
     private static void AddressTaken(IOperand operand, HashSet<LocalVariable> into)

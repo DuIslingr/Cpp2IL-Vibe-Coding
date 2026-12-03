@@ -213,6 +213,7 @@ public static class ConstantTableLookupRecovery
         if (Guard(graph, block) is var (condition, polarity) && condition != null
             && IndexValues(index, condition, polarity, definitions, method) is { } first) return first;
         HashSet<long>? result = null;
+        var simplified = LaneSimplified(definitions);
         var chain = new List<Block> { block };
         var current = block;
         for (var depth = 0; depth < 12; depth++)
@@ -226,8 +227,8 @@ public static class ConstantTableLookupRecovery
             {
                 var taken = target switch { Block b => b, Instruction i => graph.FindBlockByInstruction(i), _ => null };
                 if (taken == null || predecessor.Successors.Count != 2 || predecessor.Successors.Distinct().Count() != 2) break;
-                var values = IndexValues(index, guard, ReferenceEquals(taken, current), definitions, method,
-                    root => RootValuesOutside(graph, root, chain, definitions, method));
+                var values = IndexValues(index, guard, ReferenceEquals(taken, current), simplified, method,
+                    (root, nodes) => RootValuesOutside(graph, root, nodes, chain, definitions, method));
                 if (values != null) result = result == null ? values : result.Intersect(values).ToHashSet();
             }
             else if (predecessor.Successors.Count != 1) break;
@@ -236,17 +237,82 @@ public static class ConstantTableLookupRecovery
         return result;
     }
 
-    // (gap-typetail-b) the values a root can hold at the chain's guards and its access: none of its definitions inside the chain;
-    // several definitions all constants -> those constants; otherwise (one definition / a parameter) every value (empty set = no
-    // restriction, the caller enumerates bits as before); null = refused
-    private static HashSet<long>? RootValuesOutside(ISILControlFlowGraph graph, LocalVariable root, List<Block> chain,
-        Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
+    // (gap-typetail-b) for the proof only: a right shift that takes exactly one lane out of a value packed from zero-extended
+    // lanes (x = a | b << 8 | c << 16; x >> 16 when nothing lies above c; (lo | hi << 32) >> 32) is that lane - so the index and
+    // its guards depend on one leaf (the lane's source) instead of every lane's (HoneyWork pair returns, packed list elements)
+    private static Dictionary<LocalVariable, Instruction?> LaneSimplified(Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        Dictionary<LocalVariable, Instruction?>? copy = null;
+        foreach (var (local, d) in definitions)
+        {
+            if (d is not { OpCode: OpCode.ShiftRightUnsigned, Operands: [_, LocalVariable packed, Immediate { Value: > 0 and < 64 and var k }] }
+                || local.Type == null || Width(local.Type) <= 0 || Lanes(packed, definitions, 0) is not { Count: >= 2 } lanes) continue;
+            var at = lanes.Where(l => l.Shift == k).ToList();
+            if (at.Count != 1 || lanes.Any(l => l.Shift != k && l.Shift + l.Width > k) || at[0].Width > Width(local.Type)) continue;
+            copy ??= new Dictionary<LocalVariable, Instruction?>(definitions);
+            copy[local] = new Instruction(-1, OpCode.Move, local, at[0].Lane);
+        }
+        return copy ?? definitions;
+    }
+
+    // the zero-extended lanes a value is packed from (Or of lanes shifted left by constants), null when it is not such a value
+    private static List<(LocalVariable Lane, long Shift, int Width)>? Lanes(LocalVariable value, Dictionary<LocalVariable, Instruction?> definitions, int depth)
+    {
+        if (depth > 12 || definitions.GetValueOrDefault(value) is not { } d) return null;
+        switch (d)
+        {
+            case { OpCode: OpCode.Or, Operands: [_, LocalVariable a, LocalVariable b] }:
+                return Lanes(a, definitions, depth + 1) is { } la && Lanes(b, definitions, depth + 1) is { } lb ? [.. la, .. lb] : null;
+            case { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable a, Immediate { Value: >= 0 and < 64 and var s }] }:
+                return Lanes(a, definitions, depth + 1) is { } shifted ? shifted.Select(l => (l.Lane, l.Shift + s, l.Width)).ToList() : null;
+            case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable a] }:
+                return Lanes(a, definitions, depth + 1);
+            case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext target, TypeAnalysisContext from, LocalVariable x] }:
+            {
+                var tw = Width(target); var fw = Width(from);
+                if (tw <= 0 || fw <= 0) return null;
+                // a pack seen through a conversion that keeps every lane
+                if (Lanes(x, definitions, depth + 1) is { Count: >= 2 } inner && inner.All(l => l.Shift + l.Width <= Math.Min(tw, fw))) return inner;
+                // a zero extension: one lane of the source's width
+                if (Unsigned(from) && fw < tw) return [(value, 0, fw)];
+                return null;
+            }
+            default: return null;
+        }
+    }
+
+    // (gap-typetail-b) the values a root can hold at the chain's guards and its access: none of its definitions inside the chain
+    // (else null = refused); all definitions constants (or copies of locals chosen among constants) -> those constants; otherwise
+    // every value (empty set = no restriction: the caller enumerates the root's bits as for a single definition)
+    private static HashSet<long>? RootValuesOutside(ISILControlFlowGraph graph, LocalVariable root, IEnumerable<LocalVariable> nodes,
+        List<Block> chain, Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
     {
         var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, root)).ToList();
         if (defs.Any(d => chain.Any(b => b.Instructions.Contains(d)))) return null;
         if (defs.Count <= 1) return [];
-        if (defs.Any(d => d is not { OpCode: OpCode.Move, Operands: [_, Immediate] })) return null;
-        return defs.Select(d => ((Immediate)d.Operands[1]).Value).ToHashSet();
+        // a root assigned in several places: every value computed from it on the way (the index, the conditions) is computed
+        // inside the chain, i.e. from the value the root holds there - not from an earlier assignment
+        foreach (var node in nodes)
+            if (!ReferenceEquals(node, root) && definitions.GetValueOrDefault(node) is { } nd && !chain.Any(b => b.Instructions.Contains(nd)))
+                return null;
+        // constants, directly or through register copies of locals defined only by constants (x8 = 2 on one path, x8 = x8' on
+        // another where x8' is itself chosen among constants)
+        var constants = new HashSet<long>();
+        var seen = new HashSet<LocalVariable> { root };
+        var pending = new Queue<Instruction>(defs);
+        while (pending.Count > 0)
+        {
+            var d = pending.Dequeue();
+            if (d is { OpCode: OpCode.Move, Operands: [_, Immediate k] }) { constants.Add(k.Value); continue; }
+            // anything else: not a constant choice - the value is unknown but the same at every guard and at the access (no
+            // definition in the chain): every value, enumerated by bits as for a single definition
+            if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] } || seen.Count > 16) return [];
+            if (!seen.Add(source)) continue;
+            var sourceDefs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, source)).ToList();
+            if (sourceDefs.Count == 0 || method.ParameterLocals.Contains(source)) return [];
+            foreach (var x in sourceDefs) pending.Enqueue(x);
+        }
+        return constants;
     }
 
     // the condition on the one edge every path to the block takes: up a chain of single-predecessor blocks to a conditional jump
@@ -282,7 +348,7 @@ public static class ConstantTableLookupRecovery
 
     private static HashSet<long>? IndexValues(LocalVariable index, LocalVariable condition, bool polarity,
         Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method,
-        System.Func<LocalVariable, HashSet<long>?>? rootValues = null)
+        System.Func<LocalVariable, IEnumerable<LocalVariable>, HashSet<long>?>? rootValues = null)
     {
         // the leaves: locals that are not pure single definitions; exactly one (the root)
         var leaves = new HashSet<LocalVariable>();
@@ -310,7 +376,7 @@ public static class ConstantTableLookupRecovery
         // (gap-typetail-b) the chain fallback: the root's definitions checked against the chain; constants enumerated directly
         if (root != null && rootValues != null)
         {
-            if (rootValues(root) is not { } constants) return null;
+            if (rootValues(root, visited) is not { } constants) return null;
             if (constants.Count > 0)
             {
                 if (constants.Count > 4096) return null;
@@ -328,7 +394,7 @@ public static class ConstantTableLookupRecovery
                 return picked;
             }
         }
-        if (root != null && !method.ParameterLocals.Contains(root) && definitions.GetValueOrDefault(root) == null) return null;
+        if (root != null && rootValues == null && !method.ParameterLocals.Contains(root) && definitions.GetValueOrDefault(root) == null) return null;
         var lowPreserving = new Dictionary<LocalVariable, bool>();
         var determined = new Dictionary<LocalVariable, int>();
         int RootBits() => root?.Type is { } t && Width(t) is var w and > 0 && w <= 64 ? w : 64;
