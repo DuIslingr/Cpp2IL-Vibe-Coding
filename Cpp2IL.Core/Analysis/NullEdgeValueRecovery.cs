@@ -59,17 +59,71 @@ public static class NullEdgeValueRecovery
                 var copy=guard.Instructions[n];
                 if(copy is not {Index:-1,OpCode:OpCode.Move,ImplicitDefinition:null,NativeReadSize:0,NativeWriteSize:0,
                     NativeRegisterCopySize:0,NativeIntegerSourceView:false,Operands:[LocalVariable output,LocalVariable input]}
-                    ||!ReferenceEquals(input,source)||!Integral(output.Type)||ReferenceEquals(output,source)
+                    ||!ReferenceEquals(input,source)||ReferenceEquals(output,source)
                     ||copy.NativeArithmeticSize!=0||copy.NativeFloatingPointSize!=0
                     ||escaping.Contains(output))continue;
+                // (gap-rejects r9) a coalesced local typed by the reference copy - x == null ? IntPtr.Zero : x.swigCPtr, whose phi took
+                // x's class before the field load resolved - is a native word: every other write is one, every read takes one
+                var word=Integral(output.Type)||Word(output.Type)?null:WordRetype(method,graph,output,copy);
+                if(!Integral(output.Type)&&!Word(output.Type)&&word==null)continue;
                 if(sourceWrite!=null&&!snapshot.DefinitionDominates(sourceWrite,copy))continue;
                 var tail=guard.Instructions.Skip(n+1).ToArray();
                 if(tail.Any(i=>Reads(i,output)||ReferenceEquals(i.Destination,output)))continue;
                 if(!DeadUntilKilled(nonnull,output,new HashSet<Block>(),new Dictionary<Block,bool>()))continue;
                 copy.SetOperand(1,new Immediate(0));changed++;
+                if(word!=null)output.Type=word;
             }
         }
         return changed;
+    }
+    static bool Word(TypeAnalysisContext? type)=>type?.FullName is "System.IntPtr" or "System.UIntPtr";
+    // (gap-rejects r9) the native-word type W of a reference-typed local all of whose other writes are W values and whose every
+    // read is a plain W operand (a W call argument / return / copy into a W or untyped local / zero compare) - null otherwise.
+    // Never when the local is dereferenced or passed where a reference is wanted: then the class type is the real one.
+    static TypeAnalysisContext? WordRetype(MethodAnalysisContext method,ISILControlFlowGraph graph,LocalVariable output,Instruction nullCopy)
+    {
+        if(output.Type is not {IsValueType:false}||output.Type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+            or RuntimeClassTypeAnalysisContext or GenericParameterTypeAnalysisContext||output.IsThis||output.ParameterIndex>=0||output.IsReturnBuffer)return null;
+        TypeAnalysisContext? word=null;
+        bool Accept(TypeAnalysisContext? type){if(!Word(type))return false;if(word==null){word=type;return true;}return ReferenceEquals(word,type)||word!.FullName==type!.FullName;}
+        foreach(var instruction in graph.Instructions)
+        {
+            if(ReferenceEquals(instruction,nullCopy))continue;
+            if(ReferenceEquals(instruction.Destination,output))
+            {
+                var produced=instruction switch
+                {
+                    {OpCode:OpCode.Move,NativeReadSize:0 or 8,Operands:[_,FieldReference {Field.IsStatic:false} field]}=>field.Field.FieldType,
+                    {OpCode:OpCode.Move,NativeReadSize:0,Operands:[_,LocalVariable {Type:var t}]}=>t,
+                    {OpCode:OpCode.Call,Operands:[MethodAnalysisContext callee,..]}=>callee.ReturnType,
+                    _=>null
+                };
+                if(!Accept(produced))return null;
+                if(instruction.Operands.Skip(1).Any(o=>Contains(o,output)))return null;
+                continue;
+            }
+            for(var n=0;n<instruction.Operands.Count;n++)
+            {
+                var operand=instruction.Operands[n];
+                if(!Contains(operand,output))continue;
+                if(operand is not LocalVariable)return null;
+                switch(instruction)
+                {
+                    case {OpCode:OpCode.Call or OpCode.CallVoid,Operands:[MethodAnalysisContext callee,..]}:
+                        var first=(instruction.OpCode==OpCode.CallVoid?1:2)+(callee.IsStatic?0:1);
+                        if(n<first||n-first>=callee.Parameters.Count||!Accept(callee.Parameters[n-first].ParameterType))return null;
+                        break;
+                    case {OpCode:OpCode.Return}:
+                        if(!Accept(method.ReturnType))return null;break;
+                    case {OpCode:OpCode.Move,Operands:[LocalVariable target,_]} when n==1&&Word(target.Type):
+                        if(!Accept(target.Type))return null;break;
+                    case {OpCode:OpCode.CheckEqual or OpCode.CheckNotEqual,Operands:[_,var a,var b]} when n>0&&(a is Immediate {Value:0}||b is Immediate {Value:0}):
+                        break;
+                    default:return null;
+                }
+            }
+        }
+        return word;
     }
     static bool DeadUntilKilled(Block block,LocalVariable local,HashSet<Block> visiting,Dictionary<Block,bool> memo)
     {
