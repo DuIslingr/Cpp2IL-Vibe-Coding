@@ -609,6 +609,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-rejects r10) the float argument lanes of virtual calls resolved since the typed stage (their raw slots remapped
         // late) are checked too: repaired from the last call's result, or refused when proven stale
         if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-rejects r11) a null-tested reference register passed on the zero edge where an integer / bool is wanted: 0
+        NullEdgePhiConstant.RunCallArguments(this); _prof?.Mark();
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
