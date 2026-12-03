@@ -185,19 +185,27 @@ public static class SelectClassTestRecovery
         var zeroJump = fail.Successors.Count == 1 && (ReferenceEquals(fail.Successors[0], join) || ReferenceEquals(fail.Successors[0], joinTarget))
             && Real(fail) is var failReal && (failReal.Length == 2 && failReal[1].OpCode == OpCode.Jump ? failReal[..1] : failReal) is
                 [{ OpCode: OpCode.Move, Operands: [LocalVariable zeroed, Immediate { Value: 0 }] }] && ReferenceEquals(zeroed, result);
-        if (!(join.Predecessors.Count == 2 || zeroJump && join.Predecessors.Count == 3 && join.Predecessors.Contains(fail))
-            || ReferenceEquals(join, fail)) return false;
+        // (gap-eh round 10) or the depth block itself ends by setting R = 0 (the join's phi copy, run on both its edges) and its
+        // failure IS the join (LoadObjectCreate_Asset): the failure edge is the null arm's twin
+        var depthZeroWrite = ReferenceEquals(join, fail) ? depth.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, result)) : null;
+        var depthZero = depthZeroWrite is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }
+            && depth.Instructions.Skip(depth.Instructions.IndexOf(depthZeroWrite) + 1)
+                .All(i => !i.Operands.Where((o, n) => !(n == 0 && ReferenceEquals(o, i.Destination))).Any(o => Uses(o, result)))
+            && join.Predecessors.Count == 3 && join.Predecessors.Contains(depth);
+        if (!(join.Predecessors.Count == 2 || zeroJump && join.Predecessors.Count == 3 && join.Predecessors.Contains(fail) || depthZero)
+            || ReferenceEquals(join, fail) && !depthZero) return false;
         // (gap-eh round 4) or the depth failure runs a copy of what follows the join, with null in place of R
         // (NullSelectTailEquivalence): then it may as well go through the null arm and the join
-        var duplicate = zeroJump || NullSelectTailEquivalence.Same(cfg, fail, join, result, [ancestor, nullArm, valueArm]);
+        var duplicate = zeroJump || depthZero || NullSelectTailEquivalence.Same(cfg, fail, join, result, [ancestor, nullArm, valueArm]);
         var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } filter && method.FullName.Contains(filter);
         void Trace(string why)
         {
             if (trace) System.Console.Error.WriteLine($"selecttest {method.FullName} b{depth.ID}: duplicate={duplicate} miss L{NullSelectTailEquivalence.MissLine}: {why}");
         }
         var writes = cfg.Instructions.Count(i => ReferenceEquals(i.Destination, result));
-        if (duplicate) writes -= fail.Instructions.Count(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable d, Immediate { Value: 0 }] }
+        if (duplicate && !depthZero) writes -= fail.Instructions.Count(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable d, Immediate { Value: 0 }] }
             && ReferenceEquals(d, result));
+        if (depthZero) writes--;
         // the null test before the kernel may set R = x for its null way (x is null there: R = 0); on the way into the kernel R
         // is written again before anything reads it (the arms, or the null arm the depth failure now goes to)
         Instruction? guardCopy = null;
