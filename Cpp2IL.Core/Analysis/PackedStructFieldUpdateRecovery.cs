@@ -13,11 +13,96 @@ namespace Cpp2IL.Core.Analysis;
 // Lifted as integer arithmetic on the struct-typed value (verify: `and` on V:SaveUgItem and I8). It is
 //   tmp = s; tmp.f = (F)v;
 // Only when the mask clears whole integral/bool/enum fields and keeps every other byte of the struct, the cleared fields are
-// exactly one (or, with nothing or'ed in, any number set to 0), the value or'ed in is that field's value at its offset (a
-// local of an integral type no wider than the field, shifted left by 8*offset, or a constant), and the masked value is used
-// only by that or. Runs in SSA form, after typing.
+// exactly one, the value or'ed in is that field's value at its offset (a
+// local of an integral type no wider than the field, shifted left by 8*offset, or a constant), the masked value is used only
+// by that or, and the or's result is typed as the struct by its use. Runs in SSA form, after typing.
 public static class PackedStructFieldUpdateRecovery
 {
+    // (gap-calls r14) the struct BUILT in a register: `orr x1, x8, #0x900000000` (SessionEventData { int stationIndex; type } =
+    // index | 9 << 32) typed as the struct - every part of the or (and of nested ors) is one field's value at its offset (a local
+    // no wider than the field, shifted by 8*offset) or constant bytes; fields no part covers are 0; constant bits in padding
+    // refuse. tmp = default(T); tmp.f = part ...; result = tmp
+    private static int Constructions(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph,
+        Dictionary<LocalVariable, List<Instruction>> uses, Dictionary<LocalVariable, Instruction> definitions, ref int serial)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var or in block.Instructions.ToList())
+        {
+            if (or is not { OpCode: OpCode.Or, Operands: [LocalVariable built, _, _] } || built.Type is not { IsValueType: true, IsEnumType: false } structType
+                || TypeSizes.IsScalarValueType(structType) || structType.HasAnyGenericParameters() || structType is GenericInstanceTypeAnalysisContext
+                || Arm64HfaLayout.Fields(structType) != null) continue;
+            var size = TypeSizes.UnboxedSize(structType, 8);
+            if (size is <= 0 or > 8 || PackedStructArgumentRecovery.Lanes(structType, size) is not { } lanes) continue;
+            // the parts: or operands, through nested ors used only here
+            var parts = new List<IOperand>();
+            var consumed = new List<Instruction>();
+            bool Collect(IOperand operand, int depth)
+            {
+                if (depth < 4 && operand is LocalVariable local && definitions.TryGetValue(local, out var d) && d is { OpCode: OpCode.Or, Operands: [_, var l, var r] }
+                    && uses.TryGetValue(local, out var u) && u.Count == 1)
+                { consumed.Add(d); return Collect(l, depth + 1) && Collect(r, depth + 1); }
+                // a register a constant was moved into (mov x9, #0x900000000: propagated only later)
+                if (operand is LocalVariable constantLocal && definitions.TryGetValue(constantLocal, out var cd) && cd is { OpCode: OpCode.Move, Operands: [_, Immediate constantValue] })
+                { parts.Add(constantValue); return true; }
+                parts.Add(operand); return true;
+            }
+            if (!Collect(or.Operands[1], 0) || !Collect(or.Operands[2], 0)) continue;
+            ulong constant = 0;
+            var values = new Dictionary<long, IOperand>();   // field offset -> value
+            var shifts = new List<Instruction>();
+            var valid = true;
+            foreach (var part in parts)
+            {
+                if (part is Immediate { Value: var bits }) { constant |= unchecked((ulong)bits); continue; }
+                if (part is not LocalVariable value) { valid = false; break; }
+                long offset = 0; var inner = value;
+                if (definitions.TryGetValue(value, out var shift) && shift is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable shifted, Immediate { Value: var amount }] }
+                    && amount % 8 == 0 && uses.TryGetValue(value, out var su) && su.Count == 1)
+                { offset = amount / 8; inner = shifted; shifts.Add(shift); }
+                var lane = lanes.FirstOrDefault(l => l.Offset == offset);
+                var innerType = inner.Type is { IsEnumType: true } e ? e.EnumUnderlyingType : inner.Type;
+                if (lane.Field == null || values.ContainsKey(offset) || innerType == null || !TypeSizes.IsScalarValueType(innerType)
+                    || innerType.FullName is "System.Single" or "System.Double"
+                    || TypeSizes.UnboxedSize(innerType, 8) > TypeSizes.UnboxedSize(lane.Storage, 8)) { valid = false; break; }
+                values[offset] = inner;
+            }
+            if (!valid || values.Count == 0) continue;
+            // the constant's bytes: inside fields no value covers, nothing in padding or under a value
+            var covered = new bool[8];
+            foreach (var lane in lanes) for (var b = lane.Offset; b < lane.Offset + TypeSizes.UnboxedSize(lane.Storage, 8); b++) covered[b] = true;
+            for (var b = 0; b < 8; b++)
+            {
+                var byteValue = (constant >> (8 * b)) & 0xFF;
+                if (byteValue == 0) continue;
+                if (!covered[b] || b >= size) { valid = false; break; }
+                var owner = lanes.First(l => l.Offset <= b && b < l.Offset + TypeSizes.UnboxedSize(l.Storage, 8));
+                if (values.ContainsKey(owner.Offset)) { valid = false; break; }
+            }
+            if (!valid) continue;
+            var temp = new LocalVariable("packed_build_" + serial, new Register(null, "packed_build_" + serial), structType);
+            serial++;
+            method.Locals.Add(temp);
+            var built2 = new List<Instruction> { new(or.Index, OpCode.Move, temp, new DefaultStructValue(structType)) };
+            foreach (var lane in lanes)
+            {
+                var width = TypeSizes.UnboxedSize(lane.Storage, 8);
+                if (values.TryGetValue(lane.Offset, out var v)) built2.Add(new(or.Index, OpCode.Move, new FieldReference(lane.Field, temp, (int)lane.Offset), v));
+                else
+                {
+                    var bits = (constant >> (int)(8 * lane.Offset)) & (width >= 8 ? ulong.MaxValue : (1UL << (int)(8 * width)) - 1);
+                    if (bits != 0) built2.Add(new(or.Index, OpCode.Move, new FieldReference(lane.Field, temp, (int)lane.Offset), new Immediate(unchecked((long)bits))));
+                }
+            }
+            var at = block.Instructions.IndexOf(or);
+            block.Instructions.InsertRange(at, built2);
+            or.OpCode = OpCode.Move; or.SetOperands(built, temp);
+            foreach (var dead in consumed.Concat(shifts)) { dead.OpCode = OpCode.Nop; dead.SetOperands(); }
+            count++;
+        }
+        return count;
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
@@ -39,6 +124,7 @@ public static class PackedStructFieldUpdateRecovery
         }
         var count = 0;
         var serial = 0;
+        count += Constructions(method, graph, uses, definitions, ref serial);
         foreach (var block in graph.Blocks)
         foreach (var and in block.Instructions.ToList())
         {
@@ -69,7 +155,10 @@ public static class PackedStructFieldUpdateRecovery
             var stores = new List<Instruction>();
             LocalVariable result;
             Instruction replaced;
-            if (next is { OpCode: OpCode.Or, Operands: [LocalVariable orResult, var a, var b] } && (ReferenceEquals(a, masked) || ReferenceEquals(b, masked)))
+            // (the or's result is typed as the struct by its use: an argument / store of the struct; a masked lane READ - and with
+            // a field's mask feeding an int - is no update)
+            if (next is { OpCode: OpCode.Or, Operands: [LocalVariable orResult, var a, var b] } && (ReferenceEquals(a, masked) || ReferenceEquals(b, masked))
+                && orResult.Type != null && TrivialConstructorRecovery.SameType(orResult.Type, structType))
             {
                 if (cleared.Count != 1) continue;
                 var lane = cleared[0];
@@ -104,16 +193,7 @@ public static class PackedStructFieldUpdateRecovery
                 result = orResult;
                 replaced = next;
             }
-            else
-            {
-                // nothing or'ed in: the cleared fields are zero, the masked value itself is the struct
-                result = masked;
-                replaced = and;
-                foreach (var lane in cleared)
-                    stores.Add(new Instruction(and.Index, OpCode.Move, new FieldReference(lane.Field, temp, (int)lane.Offset), new Immediate(0)));
-                if (!ReferenceEquals(next, and) && next.OpCode is OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Add or OpCode.Subtract
-                    or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.NumericConvert) continue;   // still arithmetic
-            }
+            else continue;
             method.Locals.Add(temp);
             // tmp = s at the and; the field stores and `result = tmp` where the or was
             var andBlock = block;
