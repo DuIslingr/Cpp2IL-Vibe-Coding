@@ -456,7 +456,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // single-assignment and a type, once known, is stable for that value.
         // (gap-eh round 6) accesses through a pre-index written-back interior pointer ([p - 8], p = b + 0x18) onto b
         InteriorPointerFold.Run(this); _prof?.Mark();
-        MetadataResolver.ResolveAll(this); TraceAnalysis("metadata-resolved"); _prof?.Mark();
+        MetadataResolver.ResolveAll(this); _prof?.Mark();
+        // (gap-e2e) a load through a phi of GOT slots of different string literals / classes: the phi of their values
+        GotSelectValueRecovery.Run(this); TraceAnalysis("metadata-resolved"); _prof?.Mark();
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
         KeyFunctionRecovery.Run(this); _prof?.Mark();
