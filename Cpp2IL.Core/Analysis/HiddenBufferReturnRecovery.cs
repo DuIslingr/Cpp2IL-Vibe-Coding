@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -44,8 +45,9 @@ public static class HiddenBufferReturnRecovery
                 // (gap-memory r9) nothing defines it at all (the last call before the RET was the write barrier, removed as a key
                 // function: RELARIVE_POKE_OPTION.Factory returned an unassigned local) and it is no parameter
                 || definitions.Length == 0 && value.ParameterIndex < 0 && !value.IsThis && !method.ParameterLocals.Contains(value)
-                // (gap-memory r9) only copies of values of another type (the X0 of a loop's last call, merged into the return:
-                // ShadowCastObject.Factory returned a ShadowCastingMode, verify "stores I4 into a V local")
+                // (gap-memory r9 / gap-typetail r5) only copies of values of another known type: the out-of-SSA copies of X0 at a
+                // join (ShadowCastObject.Factory: a loop's last call's ShadowCastingMode; FieldObjWork.Get: the call's
+                // _FIELDOBJ_SAVE on one path, a bool on the other) - no value of the return type ever reaches it
                 || definitions.Length > 0 && value.ParameterIndex < 0 && !method.ParameterLocals.Contains(value)
                    && definitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } source }] }
                        && !TrivialConstructorRecovery.SameType(source, returned) && source.FullName != returned.FullName);
@@ -63,16 +65,71 @@ public static class HiddenBufferReturnRecovery
             if (arithmetic && !graph.Instructions.Any(i => !definitions.Contains(i) && i.Operands.Any(o => ReferenceEquals(o, value)
                     || o is MemoryOperand { Base: var b } && ReferenceEquals(b, value))))
                 foreach (var definition in definitions) { definition.OpCode = OpCode.Nop; definition.SetOperands(); }
-            // (gap-memory r9) copies into the leftover nothing reads any more: gone (a value of another type in a local typed as
-            // the struct is invalid IL)
-            if (!graph.Instructions.Any(i => i.Operands.Skip(ReferenceEquals(i.Destination, value) ? 1 : 0)
-                    .Any(o => ReferenceEquals(o, value) || o is MemoryOperand { Base: var mb } && ReferenceEquals(mb, value)
-                        || o is AddressOf { Target: var at } && ReferenceEquals(at, value) || o is FieldReference fr && ReferenceEquals(Root(fr), value))))
-                foreach (var definition in definitions.Where(d => d.OpCode == OpCode.Move)) { definition.OpCode = OpCode.Nop; definition.SetOperands(); }
+            // (gap-memory r9 / gap-typetail r5) the copies that only carried the stale X0 to this return go (a value of another type
+            // in a local typed as the struct, or in the join's bool local, is invalid IL - "stores I4 into a V local", "stores V
+            // into a I4 local"): a copy into the leftover itself, then on back through the copies into its sources whose types
+            // differ from what they copy - each only when its written local is not read again on any path before it is
+            // redefined (a leftover nothing reads at all qualifies everywhere)
+            {
+                var pending = new Queue<Instruction>(definitions.Where(d => d.OpCode == OpCode.Move));
+                var seen = new HashSet<Instruction>();
+                while (pending.TryDequeue(out var copy))
+                {
+                    if (!seen.Add(copy) || copy is not { OpCode: OpCode.Move, Operands: [LocalVariable copyTarget, var copiedOperand] }) continue;
+                    if (!ReferenceEquals(copyTarget, value)
+                        && (copiedOperand is not LocalVariable { Type: { } copiedType } || copyTarget.Type is not { } writtenType
+                            || TrivialConstructorRecovery.SameType(writtenType, copiedType))) continue;
+                    if (graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(copy)) is not { } home
+                        || !DeadAfter(home, home.Instructions.IndexOf(copy), copyTarget)) continue;
+                    copy.OpCode = OpCode.Nop; copy.SetOperands();
+                    // the copied local's own copies into it may now be dead in turn
+                    if (copiedOperand is LocalVariable copied)
+                        foreach (var source in graph.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable w, LocalVariable] } && ReferenceEquals(w, copied)))
+                            pending.Enqueue(source);
+                }
+            }
             buffer.IsReturn = true;
             count++;
         }
         return count;
+    }
+
+    // no path from just after (block, index) reads `local` before writing it again
+    private static bool DeadAfter(Cpp2IL.Core.Graphs.Block start, int index, LocalVariable local)
+    {
+        static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+        {
+            LocalVariable l => ReferenceEquals(l, local),
+            MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+            FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+            AddressOf a => Mentions(a.Target, local),
+            ArrayAccess a => ReferenceEquals(a.Array, local) || Mentions(a.Index, local),
+            ArrayLength a => ReferenceEquals(a.Array, local),
+            _ => false,
+        };
+        var work = new Stack<(Cpp2IL.Core.Graphs.Block Block, int From)>();
+        var visited = new HashSet<Cpp2IL.Core.Graphs.Block>();
+        work.Push((start, index + 1));
+        while (work.TryPop(out var item))
+        {
+            var (block, from) = item;
+            var killed = false;
+            for (var k = from; k < block.Instructions.Count; k++)
+            {
+                var i = block.Instructions[k];
+                var writes = ReferenceEquals(i.Destination, local);
+                for (var o = 0; o < i.Operands.Count; o++)
+                {
+                    if (o == 0 && writes && i.Operands[0] is LocalVariable) continue;
+                    if (Mentions(i.Operands[o], local)) return false;
+                }
+                if (writes) { killed = true; break; }
+            }
+            if (killed) continue;
+            foreach (var next in block.Successors)
+                if (visited.Add(next)) work.Push((next, 0));
+        }
+        return true;
     }
 
     private static LocalVariable Root(FieldReference field)
