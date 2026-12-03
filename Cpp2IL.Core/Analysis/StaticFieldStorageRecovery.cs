@@ -417,7 +417,7 @@ public static class StaticFieldStorageRecovery
                     if (whole != null && ReferenceEquals(store.Destination, whole)) ok = false;
                     continue;
                 }
-                if (!ReferenceEquals(piece.Storage, head.Storage) || !ReferenceEquals(piece.Field, head.Field)
+                if (!ReferenceEquals(piece.Storage, head.Storage) || piece.FieldStart != head.FieldStart
                     || store.Operands[1] is not LocalVariable value || Source(instructions, m, value, store.NativeWriteSize) is not { } source)
                 { ok = false; break; }
                 var (z, offset, readAt) = source;
