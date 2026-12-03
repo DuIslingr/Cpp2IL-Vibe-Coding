@@ -562,7 +562,9 @@ public static class ArrayRecovery
                         // A real native whole-width scalar/vector transfer can
                         // be either a typed whole element, or the sole scalar
                         // field of a wrapper. Never guess from the width alone.
-                        if(width is not (1 or 2 or 4 or 8 or 16)
+                        // (gap-typetail) wider than any native transfer: only a recovered whole-value read (ByRefReturnCopyRecovery's
+                        // X0 = [P + B] of a returned struct) - the value's type below must still be the element's
+                        if(width is not (1 or 2 or 4 or 8 or 16) && !(slot==1 && width>16)
                             || terms.Where(t=>t.Value!=0).Any(t=>!StableFullWidthTerm(t.Key,instruction))
                             || !FullWidthAddressStable(memory.Base,instruction)
                             || !FullWidthAddressStable(memory.Index,instruction))continue;
