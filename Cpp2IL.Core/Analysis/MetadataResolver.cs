@@ -410,6 +410,12 @@ public static class MetadataResolver
                         field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
                             && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
                             && f.BackingData?.FieldOffset == memory.Addend);
+                    // (gap-dispatch) an explicit-layout union (FloatBits: float fp, int bits, uint ubits all at 0): the field whose
+                    // storage class matches the native register the value moves through - FP (V*) for float/double, general
+                    // (X*/W*) or an immediate for integral - of the access's exact width
+                    if (field != null && staticOwner == null && nativeWidth > 0 && instruction.OpCode == OpCode.Move && instruction.Operands.Count == 2
+                        && UnionFieldByRegisterClass(field, memory.Addend, nativeWidth, instruction.Operands[1 - i]) is { } unionField)
+                        field = unionField;
                 }
 
                 if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
@@ -1585,5 +1591,29 @@ public static class MetadataResolver
 
             instr.SetOperand(0, new FieldReference(field, local, (int)memory.Addend));
         }
+    }
+
+    // (gap-dispatch) see the union note at the plain field lookup: null unless the owner has several instance fields at this offset
+    private static FieldAnalysisContext? UnionFieldByRegisterClass(FieldAnalysisContext first, long offset, int width, IOperand other)
+    {
+        var siblings = first.DeclaringType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+            && f.BackingData?.FieldOffset == offset).ToList();
+        if (siblings.Count < 2) return null;
+        bool? wantFloat = other switch
+        {
+            Immediate => false,
+            LocalVariable { Register.Name: { Length: > 0 } reg } when reg[0] == 'V' => true,
+            LocalVariable { Register.Name: { Length: > 0 } reg } when reg[0] is 'X' or 'W' => false,
+            _ => null,
+        };
+        if (wantFloat == null) return null;
+        static bool IsFloat(TypeAnalysisContext t) => t.FullName is "System.Single" or "System.Double";
+        static bool IsIntegral(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType : t)?.FullName is "System.Int32" or "System.UInt32"
+            or "System.Int64" or "System.UInt64" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte";
+        static long Width(TypeAnalysisContext t) => TypeSizes.UnboxedSize(t.IsEnumType ? t.EnumUnderlyingType ?? t : t, 8);
+        var matching = siblings.Where(f => f.FieldType.IsValueType && (wantFloat.Value ? IsFloat(f.FieldType) : IsIntegral(f.FieldType))
+            && Width(f.FieldType) == width).ToList();
+        if (matching.Count == 0 || matching.Contains(first)) return null;
+        return matching[0];
     }
 }

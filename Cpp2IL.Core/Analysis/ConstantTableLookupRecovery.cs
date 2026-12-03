@@ -297,6 +297,8 @@ public static class ConstantTableLookupRecovery
                 if (taken == null || predecessor.Successors.Count != 2 || predecessor.Successors.Distinct().Count() != 2) break;
                 var values = IndexValues(index, guard, ReferenceEquals(taken, current), ChainReachingDefinitions(simplified, chain, access), method,
                     (root, nodes) => RootValuesOutside(graph, root, nodes, chain, definitions, method));
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE_CHAIN") == "1")
+                    Console.Error.WriteLine($"  chain guard {guard} in {predecessor.ID}: {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(12)))}");
                 if (values != null) result = result == null ? values : result.Intersect(values).ToHashSet();
             }
             else if (predecessor.Successors.Count != 1) break;
@@ -349,34 +351,51 @@ public static class ConstantTableLookupRecovery
         }
     }
 
-    // (gap-typetail-b) a register assigned in several places (x8 = w20 - 2 on one way, x8 = w20 - 5 on another) and assigned
-    // inside the chain: in the chain it holds the value of its last assignment there (the chain is one path) - that assignment is
-    // its definition for the proof, provided nothing in the chain reads it before that assignment (no guard saw an older value)
+    // (gap-typetail-b) registers assigned in several places and also inside the chain (x8 = w20 - 2 on one way, x8 = w20 - 5 on
+    // another; x8 = x8 - 1; ...; x8 = sxtb w8): the chain is one path, so it is renamed for the proof like SSA - each assignment in
+    // the chain a new version, every read in the chain the version current there, the value on entry a fresh leaf (unknown but
+    // one value). A register then means its last version in the chain (the one the access reads). Instructions of the chain
+    // that read or write such registers take part as renamed copies (the graph is untouched).
     private static Dictionary<LocalVariable, Instruction?> ChainReachingDefinitions(Dictionary<LocalVariable, Instruction?> definitions,
         List<Block> chain, Instruction access)
     {
         // the chain in execution order: farthest block first; the access block (chain[0]) last, up to the access
-        var ordered = Enumerable.Reverse(chain).Skip(0).Take(chain.Count - 1).SelectMany(b => b.Instructions)
+        var ordered = Enumerable.Reverse(chain).Take(chain.Count - 1).SelectMany(b => b.Instructions)
             .Concat(chain[0].Instructions.TakeWhile(i => !ReferenceEquals(i, access))).ToList();
-        Dictionary<LocalVariable, Instruction?>? copy = null;
-        var candidates = ordered.Where(i => i.Destination is LocalVariable l && definitions.TryGetValue(l, out var d) && d == null)
-            .Select(i => (LocalVariable)i.Destination!).Distinct().ToList();
-        foreach (var local in candidates)
+        var tracked = ordered.Where(i => i.Destination is LocalVariable l && definitions.TryGetValue(l, out var d) && d == null)
+            .Select(i => (LocalVariable)i.Destination!).ToHashSet();
+        if (tracked.Count == 0) return definitions;
+        var copy = new Dictionary<LocalVariable, Instruction?>(definitions);
+        var current = tracked.ToDictionary(l => l, l => new LocalVariable(l.Name + "_entry", new Register(null, l.Name + "_entry"), l.Type));
+        foreach (var i in ordered)
         {
-            var defs = ordered.Select((i, k) => (i, k)).Where(t => ReferenceEquals(t.i.Destination, local)).ToList();
-            var (last, at) = defs[^1];
-            if (ordered.Take(at).Any(i => i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => Mentions(o, local)))) continue;
-            copy ??= new Dictionary<LocalVariable, Instruction?>(definitions);
-            copy[local] = last;
+            var hasDestination = i.Destination != null;
+            var reads = i.Operands.Skip(hasDestination ? 1 : 0).Any(o => o is LocalVariable l && tracked.Contains(l));
+            var writes = i.Destination is LocalVariable w && tracked.Contains(w);
+            // a tracked register used in an address: not renamed (left as it is, so the proof refuses through it)
+            if (!reads && !writes) continue;
+            var operands = i.Operands.Select((o, k) => k == 0 && hasDestination ? o : o is LocalVariable l && current.TryGetValue(l, out var v) ? v : o).ToList();
+            if (writes)
+            {
+                var written = (LocalVariable)i.Destination!;
+                var version = new LocalVariable(written.Name + "_v" + copy.Count, new Register(null, written.Name + "_v" + copy.Count), written.Type);
+                operands[0] = version;
+                copy[version] = Renamed(i, operands);
+                current[written] = version;
+            }
+            else if (i.Destination is LocalVariable d)
+                copy[d] = Renamed(i, operands);
         }
-        return copy ?? definitions;
+        foreach (var l in tracked) copy[l] = copy.GetValueOrDefault(current[l]);
+        return copy;
 
-        static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+        // the same instruction (its comparison signedness, read width ...) on renamed operands, outside the graph
+        static Instruction Renamed(Instruction original, List<IOperand> operands)
         {
-            LocalVariable l => ReferenceEquals(l, local),
-            MemoryOperand m => ReferenceEquals(m.Base, local) || ReferenceEquals(m.Index, local),
-            _ => false,
-        };
+            var clone = original.CloneWithIndex(-1);
+            clone.SetOperands(operands);
+            return clone;
+        }
     }
 
     // (gap-typetail-b) the values a root can hold at the chain's guards and its access: none of its definitions inside the chain
@@ -398,10 +417,22 @@ public static class ConstantTableLookupRecovery
         var constants = new HashSet<long>();
         var seen = new HashSet<LocalVariable> { root };
         var pending = new Queue<Instruction>(defs);
+        // values of a narrow type (a byte / short field read, a conversion from one): every value its register can hold
+        var narrow = true;
+        void Narrow(TypeAnalysisContext? type)
+        {
+            var t = type is { IsEnumType: true } ? type.EnumUnderlyingType : type;
+            if (t == null || Width(t) is not (8 or 16) || !narrow) { narrow = false; return; }
+            // both extensions (the native load may zero- or sign-extend whatever the declared signedness): a superset
+            var w = Width(t);
+            for (var v = -(1L << (w - 1)); v < (1L << w); v++) constants.Add(v);
+        }
         while (pending.Count > 0)
         {
             var d = pending.Dequeue();
             if (d is { OpCode: OpCode.Move, Operands: [_, Immediate k] }) { constants.Add(k.Value); continue; }
+            if (d is { OpCode: OpCode.Move, Operands: [_, FieldReference f] }) { Narrow(f.Field.FieldType); if (!narrow) return []; continue; }
+            if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext, TypeAnalysisContext from, _] }) { Narrow(from); if (!narrow) return []; continue; }
             // anything else: not a constant choice - the value is unknown but the same at every guard and at the access (no
             // definition in the chain): every value, enumerated by bits as for a single definition
             if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] } || seen.Count > 16) return [];

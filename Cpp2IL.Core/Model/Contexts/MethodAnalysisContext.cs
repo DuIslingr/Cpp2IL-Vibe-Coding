@@ -427,6 +427,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
         HiddenStructReturnRecovery.Run(this); _prof?.Mark();
         WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) memcpy/memset of large frame structs (from a hidden return buffer): whole moves, field slots as [slot + k]
+        StackMemcpyAggregateRecovery.Run(this); _prof?.Mark();
         ByRefReturnCopyRecovery.Run(this); _prof?.Mark();
         WholeStructInitializationRecovery.Run(this); _prof?.Mark();
         AddressedStackFieldStoreRecovery.Run(this); _prof?.Mark();
@@ -693,7 +695,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // stack-field reads and the induction rewrite: a Vector2 built in a slot that held a Vector3 (ProceduralPlane) is then
         // one Vector2 local whose constructor writes the y slot read later, and a pointer-loop store copies from it
         StructReturnSlotSplit.Run(this); _prof?.Mark();
-        StackFieldRecovery.Run(this); _prof?.Mark();
+        // (gap-typetail r5b) slots used as pointers that became reference leaves: their arrays' Length / element reads
+        if (StackFieldRecovery.Run(this, out var slotPointerLeaves) && slotPointerLeaves > 0) ArrayRecovery.RecoverSplitAccesses(this);
+        _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();
         NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
@@ -735,6 +739,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             ArrayRecovery.RecoverSplitAccesses(this);
         }
         _prof?.Mark();
+        // (gap-dispatch) constant-offset element / Length accesses of arrays typed after ArrayRecovery.Run (late field loads,
+        // arrays read out of induction elements: pointer_element.tokusei[0..3])
+        ArrayRecovery.RecoverLateConstantAccesses(this); _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("covariant-stores");
