@@ -1,0 +1,144 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+
+namespace Cpp2IL.Core.Analysis;
+
+/// <summary>
+/// (BDSP gap-classmeta r5) A struct field copied into another object's field of the same struct type in register-sized pieces
+/// (`ldr x9, [x19, #0x30]; ldr w10, [x19, #0x38]; str x9, [x8, #0x40]; str w10, [x8, #0x48]`: msgWindowParam.wndAnchorPos =
+/// this.wndAnchorPos for a 12-byte Nullable&lt;Vector2&gt;) was read as a copy of its first member plus an unmanaged 4-byte store
+/// (refused), or worse, with the first piece typed as a store of the whole into its first field. When, in one block, the pieces
+/// loaded from [src + F + k] are stored, each with its own width, to [dst + G + k] for every k of exactly F's size, F and G direct
+/// instance fields of the two roots' types with the same value type, and nothing between the first load and the last store calls,
+/// writes other memory or redefines a root, the copy is `dst.G = src.F`; the piece temporaries must have no other use.
+/// </summary>
+public static class SplitFieldCopyRecovery
+{
+    private sealed record Piece(Instruction Load, Instruction Store, LocalVariable Temp, LocalVariable SourceRoot, long SourceOffset,
+        LocalVariable TargetRoot, long TargetOffset, int Width);
+
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        {
+            var pieces = new List<Piece>();
+            for (var i = 0; i < block.Instructions.Count; i++)
+            {
+                var store = block.Instructions[i];
+                if (store is not { OpCode: OpCode.Move, NativeWriteSize: > 0, Operands: [var target, LocalVariable temp] }) continue;
+                var (targetRoot, targetOffset) = Locate(target);
+                if (targetRoot == null) continue;
+                var load = block.Instructions.Take(i).LastOrDefault(x => ReferenceEquals(x.Destination, temp));
+                if (load is not { OpCode: OpCode.Move, Operands: [_, var source] } || load.NativeReadSize != store.NativeWriteSize) continue;
+                var (sourceRoot, sourceOffset) = Locate(source);
+                if (sourceRoot == null) continue;
+                pieces.Add(new(load, store, temp, sourceRoot, sourceOffset, targetRoot, targetOffset, store.NativeWriteSize));
+            }
+            foreach (var group in pieces.GroupBy(p => (p.SourceRoot, p.TargetRoot)))
+            {
+                foreach (var first in group.OrderBy(p => p.SourceOffset).ToList())
+                {
+                    if (!block.Instructions.Contains(first.Store)) continue;
+                    if (FieldAt(first.SourceRoot, first.SourceOffset) is not { } from || FieldAt(first.TargetRoot, first.TargetOffset) is not { } to
+                        || !TrivialConstructorRecovery.SameType(from.FieldType, to.FieldType) || !from.FieldType.IsValueType
+                        || from.FieldType.IsEnumType || TypeSizes.IsScalarValueType(from.FieldType)) continue;
+                    var size = TypeSizes.UnboxedSize(from.FieldType, 8);
+                    if (size <= 0 || size > 64) continue;
+                    // the pieces of exactly [0, size), each once, at the same relative offset on both sides
+                    var run = new List<Piece>(); long covered = 0;
+                    foreach (var piece in group.Where(p => p.SourceOffset - first.SourceOffset == p.TargetOffset - first.TargetOffset)
+                                 .OrderBy(p => p.SourceOffset))
+                    {
+                        if (piece.SourceOffset - first.SourceOffset != covered) continue;
+                        run.Add(piece); covered += piece.Width;
+                        if (covered >= size) break;
+                    }
+                    if (covered != size || run.Count < 2) continue;
+                    var all = run.SelectMany(p => new[] { p.Load, p.Store }).ToHashSet();
+                    var start = run.Min(p => block.Instructions.IndexOf(p.Load));
+                    var end = run.Max(p => block.Instructions.IndexOf(p.Store));
+                    var clean = true;
+                    for (var k = start; k <= end && clean; k++)
+                    {
+                        var x = block.Instructions[k];
+                        if (all.Contains(x)) continue;
+                        if (x.IsCall || x.NativeWriteSize > 0 || x.Destination is FieldReference or MemoryOperand or ArrayAccess or PointerAccess
+                            || ReferenceEquals(x.Destination, first.SourceRoot) || ReferenceEquals(x.Destination, first.TargetRoot)) clean = false;
+                    }
+                    // each temporary: defined once (its load) and read only by its store
+                    if (!clean || run.Any(p => graph.Instructions.Count(x => ReferenceEquals(x.Destination, p.Temp)) != 1
+                            || graph.Instructions.Count(x => !ReferenceEquals(x, p.Load) && x.Operands.Any(o => Mentions(o, p.Temp))) != 1)) continue;
+                    var name = "field_copy_" + block.ID + "_" + start;
+                    var whole = new LocalVariable(name, new Register(null, name), from.FieldType);
+                    method.Locals.Add(whole);
+                    var firstLoad = run.OrderBy(p => block.Instructions.IndexOf(p.Load)).First().Load;
+                    var lastStore = run.OrderBy(p => block.Instructions.IndexOf(p.Store)).Last().Store;
+                    firstLoad.SetOperands(whole, new FieldReference(from, first.SourceRoot, (int)from.Offset));
+                    firstLoad.NativeReadSize = (int)size;
+                    lastStore.SetOperands(new FieldReference(to, first.TargetRoot, (int)to.Offset), whole);
+                    lastStore.NativeWriteSize = (int)size;
+                    foreach (var piece in run)
+                    {
+                        if (!ReferenceEquals(piece.Load, firstLoad)) block.Instructions.Remove(piece.Load);
+                        if (!ReferenceEquals(piece.Store, lastStore)) block.Instructions.Remove(piece.Store);
+                    }
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    // the root local and the absolute byte offset an access reaches: [root + c] or a field chain root.F.f... (offsets summed)
+    private static (LocalVariable? Root, long Offset) Locate(IOperand operand)
+    {
+        switch (operand)
+        {
+            case MemoryOperand { Base: LocalVariable root, Index: null, Scale: 0 } memory when root.Type is { IsValueType: false } and not
+                (StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext):
+                return (root, memory.Addend);
+            case FieldReference field when !field.Field.IsStatic:
+            {
+                long offset = 0; var current = field;
+                for (var depth = 0; current != null && depth < 8; depth++)
+                {
+                    if (current.Field.IsStatic) return (null, 0);
+                    offset += current.Offset;
+                    if (current.Parent == null) break;
+                    current = current.Parent;
+                }
+                return current?.Local is { Type: { IsValueType: false } and not (StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext
+                    or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext) } root ? (root, offset) : (null, 0);
+            }
+            default:
+                return (null, 0);
+        }
+    }
+
+    // the direct instance field of the root's class (or a base class) starting exactly at the offset, of a struct type
+    private static FieldAnalysisContext? FieldAt(LocalVariable root, long offset)
+    {
+        for (var type = root.Type; type != null; type = type.BaseType)
+        {
+            if (type is GenericInstanceTypeAnalysisContext) return null;
+            var hits = type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == offset).ToArray();
+            if (hits.Length > 0) return hits is [var only] && only.FieldType.IsValueType ? only : null;
+        }
+        return null;
+    }
+
+    private static bool Mentions(IOperand? operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => Mentions(m.Base, local) || Mentions(m.Index, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || Mentions(a.Index, local),
+        AddressOf a => Mentions(a.Target, local),
+        _ => false
+    };
+}

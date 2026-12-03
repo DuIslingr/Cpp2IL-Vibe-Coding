@@ -504,6 +504,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-dispatch r3b) a constrained interface call made through a stack box: the struct's own method on the local
         if (Cpp2IL.Core.Analysis.StackBoxConstrainedCallRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-typetail-b) early part (the rest runs after SelectedFieldOffsetRecovery): arrays held in locals typed IList / Object
+        if (TypeTailBRecovery.RunEarly(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read
         // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
         // (foreach over a struct enumerator: Current read as null, the loop body folded away)
@@ -564,7 +566,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
         // make joins explicit, so forwarding a value is an unconditional global substitution.
-        if (PhiMemoryLoadRecovery.Run(this) > 0)
+        // (gap-classmeta) twice at most: a class-handle phi's static storage read, then the static field read through the new phi
+        for (var round = 0; round < 2 && PhiMemoryLoadRecovery.Run(this, staticOnly: round > 0) > 0; round++)
         {
             // The per-edge reads did not exist during ResolveAll. Resolve exact
             // original metadata globals before their pointer phis are removed.
@@ -750,6 +753,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaticStorageRefArgumentRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
+        // (gap-classmeta r5) a struct field copied to another object's field in register-sized pieces: one field copy
+        SplitFieldCopyRecovery.Run(this); _prof?.Mark();
         NullableFieldReadRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) another assembly's non-public field read inline: the public getter its native code proves (List`1._size -> Count)
         ForeignFieldReadRecovery.Run(this); _prof?.Mark();
