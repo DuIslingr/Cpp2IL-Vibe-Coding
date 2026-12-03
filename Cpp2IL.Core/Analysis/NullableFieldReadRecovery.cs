@@ -45,6 +45,12 @@ public static class NullableFieldReadRecovery
                 || owner.HasAnyGenericParameters()) continue;
             var pair = owner.GenericType.FullName == "System.Collections.Generic.KeyValuePair`2";
             if (owner.GenericArguments.Count != (pair ? 2 : 1)) continue;
+            // (a pair inside another BCL struct's private field - Dictionary.Enumerator.current - is left to the passes that read it
+            // through that struct's own getter: only a pair in a local or a field the generated code may name)
+            if (pair && read.Parent is { } holderField
+                && ((holderField.Field is ConcreteGenericFieldAnalysisContext hc ? hc.BaseFieldContext : holderField.Field).Attributes
+                    & System.Reflection.FieldAttributes.FieldAccessMask) != System.Reflection.FieldAttributes.Public
+                && !ReferenceEquals(holderField.Field.DeclaringType?.DeclaringAssembly, method.DeclaringType?.DeclaringAssembly)) continue;
             var wanted = (pair, declared.Name) switch
             {
                 (false, "has_value") => "get_HasValue", (false, "value") => "GetValueOrDefault",

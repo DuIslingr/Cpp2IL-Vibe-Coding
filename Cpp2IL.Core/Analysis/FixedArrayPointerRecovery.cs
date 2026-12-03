@@ -91,8 +91,28 @@ public static class FixedArrayPointerRecovery
                 grew = true;
             }
         }
-        foreach (var instruction in graph.Instructions)
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions.ToArray())
         {
+            // (gap-dispatch r5) `fixed (int* p = args) f(p + 1)`: array + 0x20 + k*size folded into one add (add x3, x20, #0x24 -
+            // BTL_CLIENT.scProc_MSG_Std): the pinned address of array[0], then + k*size as pointer arithmetic
+            if (instruction is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: PointerTypeAnalysisContext beyondPointer } beyondTarget,
+                    LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true } beyondElement } } beyondArray,
+                    Immediate { Value: > 0x20 and < 0x10000 } beyond] }
+                && (beyondElement.IsEnumType ? beyondElement.EnumUnderlyingType : beyondElement) is { } beyondScalar
+                && TypeSizes.IsScalarValueType(beyondScalar) && TrivialConstructorRecovery.SameType(beyondPointer.ElementType, beyondElement)
+                && TypeSizes.UnboxedSize(beyondScalar, 8) is > 0 and var elementSize && (beyond.Value - 0x20) % elementSize == 0)
+            {
+                var name = "pinned_base_" + nextIndex;
+                var pinnedBase = new LocalVariable(name, new Register(null, name), beyondPointer);
+                method.Locals.Add(pinnedBase);
+                block.Instructions.Insert(block.Instructions.IndexOf(instruction),
+                    new Instruction(nextIndex++, OpCode.Move, pinnedBase, new PinnedArrayAddress(beyondArray, beyondElement)));
+                instruction.SetOperands(beyondTarget, pinnedBase, new Immediate(beyond.Value - 0x20));
+                count++;
+                continue;
+            }
             if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable { Type: PointerTypeAnalysisContext pointer } target,
                     LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Immediate { Value: 0x20 }] }) continue;
             var element = arrayType.ElementType;
