@@ -26,12 +26,13 @@ public static class Arm64HfaRecovery
         }
         var changed=false;
         var entry=new List<Instruction>();
-        var incoming=resolver.ResolveForManaged(method);
+        // (gap-e2e) this method's own parameters: closed generic pairs included
+        var incoming=resolver is Arm64CallingConventionResolver arm64Own?arm64Own.ResolveForOwnParameters(method):resolver.ResolveForManaged(method);
         changed |= RecoverIncomingStackHfas(method, incoming);
         foreach(var item in Parameters(method,incoming))
             for(var lane=0;lane<item.Fields.Length;lane++)
                 entry.Add(LaneMove(new Register(null,"V"+(item.FirstLane+lane)),new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),item.Fields[lane]));
-        foreach(var pair in Pairs(method,incoming))
+        foreach(var pair in Pairs(method,incoming,generic:true))
             entry.AddRange(PackPair(method,pair,ref serial));
         if(entry.Count>0)
         {
@@ -322,14 +323,14 @@ public static class Arm64HfaRecovery
     internal sealed record Pair(Register Storage, TypeAnalysisContext Type, int FirstRegister, (FieldAnalysisContext Field, long Offset, int Size, TypeAnalysisContext Storage)[] Fields);
 
     // the pair arguments Pairs() cannot project (PairFields null), with their first X register
-    private static IEnumerable<(Register Storage, int First)> UnlanedPairs(MethodAnalysisContext method, IOperand[] operands, bool all = false)
+    private static IEnumerable<(Register Storage, int First)> UnlanedPairs(MethodAnalysisContext method, IOperand[] operands, bool all = false, bool generic = false)
     {
         var integer = method.IsStatic ? 0 : 1;
         for (var p = 0; p < method.Parameters.Count && integer < 8; p++)
         {
             var type = method.Parameters[p].ParameterType;
             var ordinal = p + (method.IsStatic ? 0 : 1);
-            if (Arm64CallingConventionResolver.PairSize(type) > 0)
+            if (Arm64CallingConventionResolver.PairSize(type, generic) > 0)
             {
                 if (operands.Length > ordinal && operands[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_")
                     && (all || PairFields(type) == null))
@@ -475,7 +476,7 @@ public static class Arm64HfaRecovery
         var low = EntryCopyOf(block, callIndex, "X" + first, []);
         var high = EntryCopyOf(block, callIndex, "X" + (first + 1), []);
         if (low is not { } l || high is not { } h || l == "" || h == "") return null;
-        foreach (var (storage, register) in UnlanedPairs(method, incoming, all: true))
+        foreach (var (storage, register) in UnlanedPairs(method, incoming, all: true, generic: true))
             if (l == "X" + register && h == "X" + (register + 1)) return storage;
         return null;
     }
@@ -553,14 +554,14 @@ public static class Arm64HfaRecovery
         return new MemoryOperand(lo.Base, addend: lo.Addend);
     }
 
-    private static IEnumerable<Pair> Pairs(MethodAnalysisContext method, IOperand[] operands)
+    private static IEnumerable<Pair> Pairs(MethodAnalysisContext method, IOperand[] operands, bool generic = false)
     {
         var integer = method.IsStatic ? 0 : 1;
         for (var p = 0; p < method.Parameters.Count && integer < 8; p++)
         {
             var type = method.Parameters[p].ParameterType;
             var ordinal = p + (method.IsStatic ? 0 : 1);
-            if (Arm64CallingConventionResolver.PairSize(type) > 0)
+            if (Arm64CallingConventionResolver.PairSize(type, generic) > 0)
             {
                 if (operands.Length > ordinal && operands[ordinal] is Register { Name: var name } storage && name.StartsWith("pair_arg_")
                     && PairFields(type) is { } fields)
@@ -574,6 +575,8 @@ public static class Arm64HfaRecovery
     // the direct scalar fields of a 9..16-byte struct (argument pairs: a nested struct is left to UnlanedPairs' whole-struct loads)
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? PairFields(TypeAnalysisContext type)
     {
+        // (gap-e2e) a closed generic pair argument: laid out per instantiation
+        if (type is GenericInstanceTypeAnalysisContext) return GenericReturnPairFields(type);
         // (gap-classmeta r5) a float field travels as its bits in the integer half (UnionSaveData {bool, int, float} passed to
         // set_unionSaveData in X0:X1: the caller's `and x1, x1, #0xffffffff` keeps penartyTime's bits) - packed with
         // SingleToInt32Bits, unpacked with Int32BitsToSingle
