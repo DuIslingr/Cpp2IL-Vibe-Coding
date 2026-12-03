@@ -839,6 +839,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch) element addresses whose index terms are typed only by the late scalar typing (&hits[i] with a 64-bit
+        // counter, the receiver of RaycastHit.get_transform)
+        ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
         // Field/property and literal recovery may establish floating operands
         // only after the early SSA proof. Reapply the identical four-outcome
         // proof, retaining unique writes, dominance and escape rejection even
