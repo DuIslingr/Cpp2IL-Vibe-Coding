@@ -27,6 +27,7 @@ public static class StackSlotCopyChainRecovery
     {
         if (method.AppContext.InstructionSet is not NewArmV8InstructionSet || method.ControlFlowGraph is not { } graph
             || method.AppContext.InstructionSet.CallingConventionResolver is not Arm64CallingConventionResolver resolver) return 0;
+        _barrier = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
         var count = 0;
         foreach (var block in graph.Blocks.ToList())
         foreach (var call in block.Instructions.ToList())
@@ -56,53 +57,85 @@ public static class StackSlotCopyChainRecovery
     // the chain of whole copies ending in region `destination` (written before `before` in `block`); returns how many it made
     private static int Chain(ISILControlFlowGraph graph, Block block, int before, int destination, long size, TypeAnalysisContext type)
     {
-        var made = 0;
-        var regions = new List<int>();
+        // the chain first, nothing changed yet
+        var hops = new List<(int Destination, int Source, List<Instruction> Pieces, Instruction Last, Block Block)>();
         for (var depth = 0; depth < 4; depth++)
         {
             if (FindCopy(graph, ref block, ref before, destination, size) is not var (source, pieces, lastPiece) || pieces == null) break;
-            // the whole move at the last piece; the others go
-            foreach (var piece in pieces.Where(x => !ReferenceEquals(x, lastPiece))) { piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0; }
-            lastPiece!.SetOperands(new Register(null, SlotName(destination)), new Register(null, SlotName(source)));
-            lastPiece.NativeWriteSize = lastPiece.NativeReadSize = 0;
-            regions.Add(destination);
-            made++;
+            hops.Add((destination, source, pieces, lastPiece!, block));
             destination = source;
-            before = block.Instructions.IndexOf(lastPiece);
+            before = block.Instructions.IndexOf(lastPiece!);
         }
-        if (made == 0) return 0;
-        // the region the chain ends at: built in place - every narrower slot access inside it is the struct's bytes
-        var root = destination;
-        if (graph.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: Register r } && Offset(r, out var k) && k >= root && k < root + size))) return made;
+        // frame structs whose address a call receives (filled by ref, `SetupSealTemplate(ref data)`): the register an AddressOf wrote,
+        // passed straight on to a call (GC write barriers aside, which take field addresses of structs built in place)
+        var addressTaken = new HashSet<int>();
+        foreach (var b in graph.Blocks)
+        for (var n = 0; n < b.Instructions.Count; n++)
+        {
+            var call = b.Instructions[n];
+            if (!call.IsCall || call.Operands.Count < 2 || call.Operands[0] is not Immediate) continue;
+            foreach (var argument in call.Operands.Skip(1).OfType<Register>())
+                if (Last(b, n, argument.Name) is { Operands: [_, AddressOf { Target: Register ar }] } && Offset(ar, out var ak)
+                    && !(n + 1 <= b.Instructions.Count && IsBarrierLike(call)))
+                    addressTaken.Add(ak);
+        }
+        // the region it ends at must be built in ONE block by plain slot stores covering all of it, and be touched nowhere else
+        // but by the chain's own loads (then it is exactly that struct); else one hop shorter
+        while (hops.Count > 0)
+        {
+            var root = hops[^1].Source;
+            var loads = hops[^1].Pieces.Select(p => LoadOf(hops[^1].Block, hops[^1].Block.Instructions.IndexOf(p), ((Register)p.Operands[1]).Name)).ToHashSet();
+            Block? home = null; var bytes = new bool[size]; var ok = true; Instruction? first = null;
+            foreach (var b in graph.Blocks)
+            foreach (var i in b.Instructions)
+            {
+                if (!i.Operands.Any(o => Touches(o, root, size))) continue;
+                if (loads.Contains(i)) continue;
+                if (i is { OpCode: OpCode.Move, Operands: [Register { Name: var n } r, _] } && Offset(r, out var k) && i.NativeWriteSize is 1 or 2 or 4 or 8
+                    && k >= root && k + i.NativeWriteSize <= root + size && !i.Operands.Skip(1).Any(o => Touches(o, root, size)) && (home == null || ReferenceEquals(home, b)))
+                {
+                    // a value loaded from heap memory makes this a heap-to-frame copy (HeapFieldStackCopy's): not ours
+                    if (i.Operands[1] is Register { Name: var vn } && HeapLoadOf(b, b.Instructions.IndexOf(i), vn)) { ok = false; continue; }
+                    // ... and a value loaded from a frame struct whose address is taken (a struct a call filled by ref): a copy of
+                    // that struct, which the existing copy passes model whole
+                    if (i.Operands[1] is Register { Name: var fn } && LoadOf(b, b.Instructions.IndexOf(i), fn) is { Operands: [_, Register fromSlot] }
+                        && Offset(fromSlot, out var fromOffset) && addressTaken.Any(z => z <= fromOffset && fromOffset < z + size)) { ok = false; continue; }
+                    home = b; first ??= i;
+                    for (var x = 0; x < i.NativeWriteSize; x++) bytes[k - root + x] = true;
+                    continue;
+                }
+                ok = false;
+            }
+            if (ok && home != null && bytes.All(x => x)) break;
+            hops.RemoveAt(hops.Count - 1);
+        }
+        if (hops.Count == 0) return 0;
+        foreach (var hop in hops)
+        {
+            foreach (var piece in hop.Pieces.Where(x => !ReferenceEquals(x, hop.Last))) { piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0; }
+            hop.Last.SetOperands(new Register(null, SlotName(hop.Destination)), new Register(null, SlotName(hop.Source)));
+            hop.Last.NativeWriteSize = hop.Last.NativeReadSize = 0;
+        }
+        var rootRegion = hops[^1].Source;
+        Instruction? firstStore = null;
         foreach (var instruction in graph.Instructions)
             for (var slot = 0; slot < instruction.Operands.Count; slot++)
             {
-                if (instruction.Operands[slot] is not Register r || !Offset(r, out var k) || k < root || k >= root + size) continue;
+                if (instruction.Operands[slot] is not Register r || !Offset(r, out var k) || k < rootRegion || k >= rootRegion + size) continue;
                 var width = slot == 0 && instruction.Destination != null ? instruction.NativeWriteSize : instruction.NativeReadSize;
-                if (k == root && (width == 0 || width >= size)) continue;
-                if (width <= 0 || k + width > root + size) continue;
-                instruction.SetOperand(slot, new MemoryOperand(new Register(null, SlotName(root)), addend: k - root));
+                if (width <= 0 || k + width > rootRegion + size) continue;
+                if (slot == 0) firstStore ??= instruction;
+                instruction.SetOperand(slot, new MemoryOperand(new Register(null, SlotName(rootRegion)), addend: k - rootRegion));
             }
-        // the region's type for the typing passes: when one block's stores write every byte of it, a dead `stack_R = default(T)`
-        // before the first of them (the struct is then exactly those stores; nothing else names its type)
-        foreach (var b in graph.Blocks)
+        // the type for the typing passes: a dead `stack_R = default(T)` before the stores (they write every byte of it)
+        if (firstStore != null && graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(firstStore)) is { } storeBlock)
         {
-            var stores = b.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: Register { Name: var n } } m, _] }
-                && n == SlotName(root) && i.NativeWriteSize > 0).ToList();
-            if (stores.Count == 0) continue;
-            var bytes = new bool[size];
-            foreach (var st in stores)
-            {
-                var m = (MemoryOperand)st.Operands[0];
-                for (var k = 0; k < st.NativeWriteSize && m.Addend + k < size; k++) if (m.Addend + k >= 0) bytes[m.Addend + k] = true;
-            }
-            if (!bytes.All(x => x)) continue;
-            var at = b.Instructions.IndexOf(stores[0]);
-            b.Instructions.Insert(at, new Instruction(stores[0].Index, OpCode.Move, new Register(null, SlotName(root)), new DefaultStructValue(type))
-                { NativeAddress = stores[0].NativeAddress });
-            break;
+            var at = storeBlock.Instructions.Where(x => x.Operands.Count > 0 && x.Operands[0] is MemoryOperand { Base: Register { Name: var bn } } && bn == SlotName(rootRegion))
+                .Select(x => storeBlock.Instructions.IndexOf(x)).Min();
+            storeBlock.Instructions.Insert(at, new Instruction(firstStore.Index, OpCode.Move, new Register(null, SlotName(rootRegion)), new DefaultStructValue(type))
+                { NativeAddress = firstStore.NativeAddress });
         }
-        return made;
+        return hops.Count;
     }
 
     // the stores covering [destination, destination + size) before `before` (in `block`, else back through single predecessors when
@@ -177,6 +210,23 @@ public static class StackSlotCopyChainRecovery
         MemoryOperand { Base: Register b } => Offset(b, out var k3) && k3 >= start && k3 < start + size,
         _ => false,
     };
+
+    // a call of the GC write barrier: (x0 = field address, x1 = value), nothing returned - recognised by its key function address
+    private static ulong _barrier;
+    private static bool IsBarrierLike(Instruction call) => call.Operands[0] is Immediate { UnsignedValue: var t } && t == _barrier && t != 0;
+
+    // the register's last write before `at` in `block` is a load through a non-frame base ([x21, #0x18])
+    private static bool HeapLoadOf(Block block, int at, string name)
+    {
+        for (var n = at - 1; n >= 0; n--)
+        {
+            var i = block.Instructions[n];
+            if (i.IsCall) return false;
+            if (i.Destination is Register { Name: var w } && w == name)
+                return i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: Register { Name: var bn } }] } && !bn.StartsWith("stack_", StringComparison.Ordinal);
+        }
+        return false;
+    }
 
     // the load that last wrote register `name` before position `at` in `block`, when nothing else wrote it between
     private static Instruction? LoadOf(Block block, int at, string name)
