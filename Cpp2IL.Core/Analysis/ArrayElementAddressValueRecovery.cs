@@ -24,8 +24,15 @@ public static class ArrayElementAddressValueRecovery
         var changed = 0;
         foreach (var add in graph.Instructions.ToArray())
         {
+            // (gap-dispatch r7) a result typed as the element VALUE but used only as the receiver of that value type's instance
+            // methods is its address (Byte.CompareTo(ref bytes[i], b), RaycastHit.get_transform on &hits[i]): ref T
+            var receiverOnly = add is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: { IsValueType: true } valueType } valueResult, _, _] }
+                && valueType is not ByRefTypeAnalysisContext && definitions.GetValueOrDefault(valueResult) != null
+                && OnlyReceiver(graph, valueResult, valueType);
+            TypeAnalysisContext? wanted = receiverOnly ? ((LocalVariable)add.Operands[0]).Type
+                : add is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } byRefElement } }, _, _] } ? byRefElement : null;
             // (BDSP fork) or a sealed reference element (ref GRights g = ref arr[i]: ldelema cannot hit an array-covariance mismatch)
-            if (add is not { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } wanted } } result, _, _] }
+            if (wanted == null || add.Operands[0] is not LocalVariable result
                 || !wanted.IsValueType && !((wanted.IsSealed || !HasDerivedTypes(wanted)) && !wanted.IsInterface && !wanted.HasAnyGenericParameters()
                     && wanted is not GenericInstanceTypeAnalysisContext)) continue;
             // (gap-dispatch r5) the result may have other definitions (`return ref ok ? ref arr[i] : ref this.Dummy`: GetBallDeco):
@@ -51,6 +58,7 @@ public static class ArrayElementAddressValueRecovery
             add.SetOperands(result, new AddressOf(new ArrayAccess(array, index)));
             add.NativeArithmeticSize = 0;
             changed++;
+            if (receiverOnly) result.Type = new ByRefTypeAnalysisContext(wanted);
         }
         changed += RunSelected(method, graph);
         changed += RunMerged(method, graph);
@@ -116,6 +124,7 @@ public static class ArrayElementAddressValueRecovery
         // &colors[k].g), and elements of a sealed reference type (string[]: ldelema cannot hit an array-covariance mismatch)
         var candidates = new Dictionary<Instruction, (ArrayAccess Target, FieldAnalysisContext? Field, TypeAnalysisContext Type, LocalVariable Array, IOperand K)>();
         var definitions = writes.ToDictionary(p => p.Key, p => p.Value.Count == 1 ? p.Value[0] : null);
+        _definitions = definitions;
         foreach (var def in graph.Instructions)
         {
             // (gap-dispatch r5) a variable element: `p = array + (i << log2(size)) + 0x20` (ldr w8, [x20, #0x20]! after
@@ -332,6 +341,26 @@ public static class ArrayElementAddressValueRecovery
         return changed;
     }
 
+    // every use of the local is the `this` of an instance method of that value type (a struct receiver is passed by reference)
+    private static bool OnlyReceiver(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable local, TypeAnalysisContext type)
+    {
+        var used = false;
+        foreach (var instruction in graph.Instructions)
+        {
+            for (var slot = instruction.Destination != null ? 1 : 0; slot < instruction.Operands.Count; slot++)
+            {
+                if (!ReferenceEquals(instruction.Operands[slot], local)
+                    && !(instruction.Operands[slot] is MemoryOperand m && ReferenceEquals(m.Base, local))
+                    && !(instruction.Operands[slot] is FieldReference f && ReferenceEquals(f.Local, local))) continue;
+                if (!instruction.IsCall || instruction.Operands[0] is not MethodAnalysisContext { IsStatic: false } callee
+                    || !TrivialConstructorRecovery.SameType(callee.DeclaringType!, type)
+                    || slot != (instruction.OpCode == OpCode.CallVoid ? 1 : 2)) return false;
+                used = true;
+            }
+        }
+        return used;
+    }
+
     private static bool AccessedEarlier(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction def, LocalVariable array, IOperand k)
     {
         var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
@@ -349,7 +378,21 @@ public static class ArrayElementAddressValueRecovery
     private static bool SameElement(IOperand o, LocalVariable array, IOperand k)
         => (o is AddressOf { Target: ArrayAccess a } ? a : o as ArrayAccess) is { } access && ReferenceEquals(access.Array, array)
             && (access.Index is Immediate { Value: var seen } && k is Immediate { Value: var wanted } ? seen == wanted
-                : access.Index is LocalVariable && ReferenceEquals(access.Index, k));
+                : access.Index is LocalVariable && (ReferenceEquals(access.Index, k) || ReferenceEquals(Root(access.Index), Root(k))));
+
+    // (gap-dispatch r7) an index seen through its widenings (v52[(ulong)b] beside the sum's b << 2): the narrow value it widens
+    [System.ThreadStatic] private static Dictionary<LocalVariable, Instruction?>? _definitions;
+    private static IOperand Root(IOperand operand)
+    {
+        for (var depth = 0; depth < 6 && operand is LocalVariable local && _definitions?.GetValueOrDefault(local) is
+                 { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, LocalVariable source] }
+                 && to.FullName is "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32"
+                 && (TypeSizes.UnboxedSize(to, 8) > TypeSizes.UnboxedSize(from, 8) && (Narrow(from) || from.FullName == "System.Byte")
+                     || TypeSizes.UnboxedSize(to, 8) == TypeSizes.UnboxedSize(from, 8) && TypeSizes.UnboxedSize(to, 8) == 8)
+                 && TypeSizes.UnboxedSize(from, 8) <= TypeSizes.UnboxedSize(source.Type ?? from, 8); depth++)
+            operand = source;
+        return operand;
+    }
 
     private static (ArrayAccess, FieldAnalysisContext?, TypeAnalysisContext, LocalVariable, IOperand)? VariableElement(Instruction def,
         Dictionary<LocalVariable, Instruction?> definitions, Dictionary<LocalVariable, List<Instruction>> writes, MethodAnalysisContext method)
