@@ -104,12 +104,25 @@ public static class Arm64HfaRecovery
                 // (BDSP fork) a pair whose fields are not all scalars (Playable { PlayableHandle }) has no lanes to unpack; when both
                 // halves were loaded from one struct in memory (ldp x0, x1, [x19, #0x20]) that storage is the argument
                 foreach(var (storage,first) in UnlanedPairs(target,arguments))
-                    if(AdjacentPairLoad(block,index,first) is { } source)
-                        prefix.Add(new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16});
+                    if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source)
+                    {
+                        var read=new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16};
+                        if(earlyAt<0) prefix.Add(read);
+                        else {block.Instructions.Insert(earlyAt,read);index++;}
+                    }
                     else if(first==0 && PairFromCallResult(method,block,index,storage.Name) is { } x0)
                         prefix.Add(new Instruction(-1,OpCode.Move,storage,x0));   // the previous call's struct result, still in X0:X1
                     else if(PairFromIncoming(method,incoming,block,index,first) is { } parameter)
                         prefix.Add(new Instruction(-1,OpCode.Move,storage,parameter));   // the method's own pair parameter, passed on
+                    // (gap-classmeta) X0:X1 arriving from several predecessors, each an earlier call's struct result or a zeroed
+                    // pair (`currentPlayable` inlined: op_Explicit(GetInput(..)) or default): the argument is set at the end of each
+                    else if(first==0 && PairFromPredecessors(method,block,index,storage) is { } perPredecessor)
+                        foreach(var (predecessor,value) in perPredecessor)
+                        {
+                            var at=predecessor.Instructions.Count;
+                            if(at>0 && predecessor.Instructions[^1].OpCode is OpCode.Jump) at--;
+                            predecessor.Instructions.Insert(at,new Instruction(-1,OpCode.Move,storage,value));
+                        }
                 if(prefix.Count>0 || renamed)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
@@ -307,6 +320,84 @@ public static class Arm64HfaRecovery
         }
     }
 
+    // (gap-classmeta) the pair argument in X0:X1 at a call whose block has several predecessors and writes neither register before
+    // the call: per predecessor (each with this block as its only successor) the value X0:X1 hold at its end - an earlier call's
+    // result of the argument's type (PairResultBefore), or both registers last set to 0 there (default). Null unless every one is.
+    private static List<(Block, IOperand)>? PairFromPredecessors(MethodAnalysisContext method, Block block, int callIndex, Register storage)
+    {
+        if (block.Predecessors.Count < 2 || block.Instructions.Take(callIndex).Any(i => i.IsCall
+                || i.Destination is Register { Name: "X0" or "X1" })) return null;
+        var call = block.Instructions[callIndex];
+        if (call.Operands[0] is not Immediate address || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var callees)
+            || callees.Count == 0) return null;
+        var callee = Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet.RepresentativeCallee(callees);
+        var args = method.AppContext.InstructionSet.CallingConventionResolver!.ResolveForManaged(callee);
+        var ordinal = -1;
+        for (var k = 0; k < args.Length; k++)
+            if (args[k] is Register { Name: var n } && storage.Name.StartsWith(n + "_c")) { ordinal = k; break; }
+        var paramIndex = ordinal - (callee.IsStatic ? 0 : 1);
+        if (ordinal < 0 || paramIndex < 0 || paramIndex >= callee.Parameters.Count) return null;
+        var wanted = callee.Parameters[paramIndex].ParameterType;
+        if (!wanted.IsValueType) return null;
+        var result = new List<(Block, IOperand)>();
+        foreach (var predecessor in block.Predecessors.Distinct())
+        {
+            if (predecessor.Successors.Count != 1) return null;
+            IOperand? value = ZeroPairAtEnd(predecessor) ? new DefaultStructValue(wanted)
+                : PairResultBefore(method, predecessor, predecessor.Instructions.Count, wanted, allowOwnX1: true);
+            if (value == null) return null;
+            result.Add((predecessor, value));
+        }
+        return result;
+    }
+
+    // X0 and X1 both last written as 0 in this block (mov x0, xzr; mov x1, xzr), nothing called after
+    private static bool ZeroPairAtEnd(Block block)
+    {
+        bool? x0 = null, x1 = null;
+        for (var k = block.Instructions.Count - 1; k >= 0 && (x0 == null || x1 == null); k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall) return false;
+            if (i.Destination is Register { Name: "X0" } && x0 == null) x0 = i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] };
+            if (i.Destination is Register { Name: "X1" } && x1 == null) x1 = i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] };
+        }
+        return x0 == true && x1 == true;
+    }
+
+    // (gap-classmeta) PairFromCallResult's walk from an arbitrary point: X0 last written by a call returning `wanted`, X1 since only
+    // by that call's projection (a later block)
+    private static Register? PairResultBefore(MethodAnalysisContext method, Block block, int end, TypeAnalysisContext wanted, bool allowOwnX1)
+    {
+        var x1Writers = 0;
+        var current = block;
+        for (var hop = 0; hop < 4 && current != null; hop++)
+        {
+            for (var k = end - 1; k >= 0; k--)
+            {
+                var i = current.Instructions[k];
+                if (i.IsCall)
+                {
+                    if (i.Destination is not Register { Name: "X0" } || i.Operands[0] is not Immediate producerAddress
+                        || !method.AppContext.MethodsByAddress.TryGetValue(producerAddress.UnsignedValue, out var producers) || producers.Count == 0
+                        || !producers.All(producer => TrivialConstructorRecovery.SameType(producer.ReturnType, wanted))) return null;
+                    // X1 may only have been written in a block after the call's (its projection)
+                    return x1Writers == 0 || hop >= 1 ? new Register(null, "X0") : null;
+                }
+                if (i.Destination is Register { Name: "X0" }) return null;
+                if (i.Destination is Register { Name: "X1" })
+                {
+                    if (hop == 0 && !allowOwnX1) return null;
+                    if (hop == 0) return null; // a write of X1 in the predecessor itself is not a projection we can prove
+                    x1Writers++;
+                }
+            }
+            if (current.Predecessors.Count != 1) return null;
+            current = current.Predecessors[0]; end = current.Instructions.Count;
+        }
+        return null;
+    }
+
     // (BDSP fork) a pair argument in X0:X1 that is the result of an earlier call: X0 last written (this block, then up to three
     // single-predecessor blocks back - the pair projection block sits between) by a call returning that very struct type, and
     // X1 written since only by that call's projection (its upper half). Then the argument is that result: X0. Anything else:
@@ -402,8 +493,11 @@ public static class Arm64HfaRecovery
 
     // X[first] and X[first+1] last written, in this block before the call, by 8-byte loads [B + off] and [B + off + 8] of one
     // base register B (not SP/FP), with no call and no write of B between those loads and the call: [B + off]
-    private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first)
+    private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first) => AdjacentPairLoad(block, callIndex, first, out _);
+
+    private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first, out int insertAt)
     {
+        insertAt = -1;
         string low = "X" + first, high = "X" + (first + 1);
         MemoryOperand? lowLoad = null, highLoad = null; var lowAt = -1; var highAt = -1;
         for (var k = callIndex - 1; k >= 0 && (lowLoad == null || highLoad == null); k--)
@@ -427,7 +521,15 @@ public static class Arm64HfaRecovery
         var baseName = ((Register)lo.Base!).Name;
         if (baseName is "X31" or "SP" or "X29") return null;
         for (var k = System.Math.Min(lowAt, highAt) + 1; k < callIndex; k++)
-            if (block.Instructions[k].Destination is Register { Name: var w } && w == baseName) return null;
+            if (block.Instructions[k].Destination is Register { Name: var w } && w == baseName)
+            {
+                // (gap-classmeta) the base is rewritten after both halves were loaded (a tail call's epilogue restores x19:
+                // `ldp x0, x1, [x19, #0x20]; ...; ldp x20, x19, [sp, #0x10]; b SetSpeed<Playable>`): the argument is read where
+                // the halves were, provided the base is not rewritten between the two loads
+                if (k < System.Math.Max(lowAt, highAt)) return null;
+                insertAt = System.Math.Max(lowAt, highAt) + 1;
+                return new MemoryOperand(lo.Base, addend: lo.Addend);
+            }
         return new MemoryOperand(lo.Base, addend: lo.Addend);
     }
 
