@@ -118,7 +118,8 @@ public static class GotSelectValueRecovery
     };
 
     // the metadata usage a GOT slot points to, as the operand MetadataResolver.ResolveMetadataUsages gives such a usage
-    private static IOperand? Resolve(MethodAnalysisContext method, ulong slot)
+    // (gap-typetail-b: internal - ConstantTableLookupRecovery's literal slot tables read their entries the same way)
+    internal static IOperand? Resolve(MethodAnalysisContext method, ulong slot)
     {
         var binary = method.AppContext.Binary;
         var lib = method.AppContext.LibCpp2IlContext;

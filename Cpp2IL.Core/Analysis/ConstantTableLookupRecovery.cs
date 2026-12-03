@@ -33,18 +33,23 @@ public static class ConstantTableLookupRecovery
             if (access is { OpCode: OpCode.Move, Operands: [LocalVariable or FieldReference, MemoryOperand] }) { slot = 1; width = access.NativeReadSize; }
             else if (access is { OpCode: OpCode.Return, Operands: [MemoryOperand] }) { slot = 0; width = ReturnWidth(method); }
             else continue;
+            // (gap-typetail-b) a table of 8-byte pointers to string literal slots: LiteralSlotTable
+            if (width == 8 && slot == 1)
+            {
+                if (LiteralSlotTable(method, graph, block, access, definitions, ref nextIndex)) count++;
+                continue;
+            }
             if (width is not (1 or 2 or 4)) continue;
             var memory = (MemoryOperand)access.Operands[slot];
             if (memory is not { Base: LocalVariable tableBase, Index: LocalVariable index }) continue;
             if (memory.Scale != width && !(width == 1 && memory.Scale is 0 or 1)) continue;
-            var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE") == method.UnderlyingPointer.ToString("X");
+            var trace = ("," + Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE") + ",").Contains("," + method.UnderlyingPointer.ToString("X") + ",");
             if (trace) Console.Error.WriteLine($"table access {access} width={width}");
             if (Constant(tableBase, definitions, 0) is not { } baseAddress) continue;
             var table = baseAddress + memory.Addend;
             if (table <= 0) continue;
             if (trace) Console.Error.WriteLine($"table base {table:X} guard {Guard(graph, block)}");
-            if (Guard(graph, block) is not var (condition, polarity) || condition == null) continue;
-            var values = IndexValues(index, condition, polarity, definitions, method);
+            var values = ProvenIndexValues(graph, block, index, definitions, method);
             if (trace) Console.Error.WriteLine($"table values {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(20)))}");
             if (values == null || values.Count == 0 || values.Min() < 0 || values.Max() >= 4096) continue;
             var n = (int)values.Max() + 1;
@@ -95,6 +100,82 @@ public static class ConstantTableLookupRecovery
         return count;
     }
 
+    // (gap-typetail-b) `switch (x) { case A: s = "a"; ... }` with string results compiles to a table of POINTERS in relocated data:
+    //     cmp w8, #8; b.hi default; adrp x9, T; add x9, x9, #off; ldr x8, [x9, w8, sxtw #3]; ldr x21, [x8]
+    // each entry the address of a string literal's metadata slot (what a GOT slot holds), the second load the literal. With the
+    // index range proven exactly as for the scalar tables, every entry 0..n-1 resolving to a string literal usage (the GOT-slot
+    // reading GotSelectValueRecovery uses), and the pointer y read from the table used ONLY by full-width loads at offset 0 later
+    // in the same block (the index not redefined in between), y = new string[n] { ... }[i] and each such load a copy of y.
+    private static bool LiteralSlotTable(MethodAnalysisContext method, ISILControlFlowGraph graph, Block block, Instruction access,
+        Dictionary<LocalVariable, Instruction?> definitions, ref int nextIndex)
+    {
+        if (access.Operands is not [LocalVariable pointer, MemoryOperand { Base: LocalVariable tableBase, Index: LocalVariable index, Scale: 8 } memory]
+            || ReferenceEquals(pointer, index) || ReferenceEquals(pointer, tableBase) || definitions.GetValueOrDefault(pointer) == null) return false;
+        var trace = ("," + Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE") + ",").Contains("," + method.UnderlyingPointer.ToString("X") + ",");
+        if (Constant(tableBase, definitions, 0) is not { } baseAddress) return false;
+        var table = baseAddress + memory.Addend;
+        if (table <= 0) return false;
+        var values = ProvenIndexValues(graph, block, index, definitions, method);
+        if (trace) Console.Error.WriteLine($"literal table {table:X} values {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(20)))}");
+        if (values == null || values.Count == 0 || values.Min() < 0 || values.Max() >= 512) return false;
+        var n = (int)values.Max() + 1;
+        var literals = new List<IOperand>();
+        for (var k = 0; k < n; k++)
+        {
+            if (GotSelectValueRecovery.Resolve(method, (ulong)(table + 8L * k)) is not StringLiteral literal) return false;
+            literals.Add(literal);
+        }
+        // every use of the pointer: a full-width read through it at offset 0, after the access in this block
+        var at = block.Instructions.IndexOf(access);
+        var consumers = new List<Instruction>();
+        foreach (var instruction in graph.Instructions)
+        {
+            if (ReferenceEquals(instruction, access)) continue;
+            var uses = instruction.Operands.Select((o, k) => (o, k)).Where(t => !(t.k == 0 && instruction.Destination != null) && Names(t.o, pointer)).ToList();
+            if (instruction.Destination is MemoryOperand target && Names(target, pointer)) return false;
+            if (uses.Count == 0) continue;
+            if (instruction is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable b, Index: null, Addend: 0 }] }
+                || !ReferenceEquals(b, pointer) || block.Instructions.IndexOf(instruction) is var position && position <= at) return false;
+            // nothing between the access and the read redefines the pointer or the index
+            if (block.Instructions.Skip(at + 1).Take(position - at - 1).Any(i => ReferenceEquals(i.Destination, pointer) || ReferenceEquals(i.Destination, index)
+                || i.ImplicitDefinition is { } r && (r.Number == pointer.Register.Number && r.Name == pointer.Register.Name))) return false;
+            consumers.Add(instruction);
+        }
+        if (consumers.Count == 0) return false;
+        var stringType = method.AppContext.SystemTypes.SystemStringType;
+        var arrayType = stringType.MakeSzArrayType();
+        var name = "literal_table_" + nextIndex;
+        var tableLocal = new LocalVariable(name, new Register(null, name), arrayType);
+        method.Locals.Add(tableLocal);
+        var prefix = new List<Instruction> { new(nextIndex++, OpCode.NewArr, tableLocal, arrayType, new Immediate(n)) };
+        for (var k = 0; k < n; k++)
+            prefix.Add(new Instruction(nextIndex++, OpCode.Move, new ArrayAccess(tableLocal, new Immediate(k)), literals[k]));
+        block.Instructions.InsertRange(at, prefix);
+        foreach (var branch in graph.Instructions)
+        for (var s = 0; s < branch.Operands.Count; s++)
+            if (ReferenceEquals(branch.Operands[s], access)) branch.SetOperand(s, prefix[0]);
+        access.SetOperand(1, new ArrayAccess(tableLocal, index));
+        access.NativeReadSize = 0;
+        pointer.Type = stringType;
+        foreach (var read in consumers)
+        {
+            read.SetOperand(1, pointer);
+            read.NativeReadSize = 0;
+        }
+        return true;
+
+        static bool Names(IOperand operand, LocalVariable local) => operand switch
+        {
+            LocalVariable l => ReferenceEquals(l, local),
+            MemoryOperand m => ReferenceEquals(m.Base, local) || ReferenceEquals(m.Index, local),
+            FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Names(f.Parent, local),
+            AddressOf a => Names(a.Target, local),
+            ArrayAccess a => ReferenceEquals(a.Array, local) || Names(a.Index, local),
+            ArrayLength a => ReferenceEquals(a.Array, local),
+            _ => false,
+        };
+    }
+
     private static int ReturnWidth(MethodAnalysisContext method)
     {
         var type = method.ReturnType;
@@ -117,6 +198,55 @@ public static class ConstantTableLookupRecovery
                 && Constant(right, definitions, depth + 1) is { } b => a + b,
             _ => null,
         };
+    }
+
+    // the index values on the way to the access: the nearest guard's proof (IndexValues); when that guard proves nothing,
+    // (gap-typetail-b) every guard up the chain of single-predecessor blocks (up to 12) that proves something on its own, the
+    // sets intersected - each set holds every index value its guard lets through, so the intersection still holds every value
+    // that reaches the access. A guard on another value (an array length tested between the range check and the access:
+    // Message_SideEffectOff) proves nothing and is skipped. Here a root with several definitions is allowed when all of them are
+    // constants and none lies in the chain (the same value at every guard and at the access: an index chosen per path, then
+    // range-checked - TrainerWork.IsTagTranier); a root with one definition must not have it in the chain either.
+    private static HashSet<long>? ProvenIndexValues(ISILControlFlowGraph graph, Block block, LocalVariable index,
+        Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
+    {
+        if (Guard(graph, block) is var (condition, polarity) && condition != null
+            && IndexValues(index, condition, polarity, definitions, method) is { } first) return first;
+        HashSet<long>? result = null;
+        var chain = new List<Block> { block };
+        var current = block;
+        for (var depth = 0; depth < 12; depth++)
+        {
+            if (current.Predecessors.Count != 1) break;
+            var predecessor = current.Predecessors[0];
+            if (predecessor.Instructions.Count == 0 || chain.Contains(predecessor)) break;
+            chain.Add(predecessor);
+            var last = predecessor.Instructions[^1];
+            if (last is { OpCode: OpCode.ConditionalJump, Operands: [var target, LocalVariable guard] })
+            {
+                var taken = target switch { Block b => b, Instruction i => graph.FindBlockByInstruction(i), _ => null };
+                if (taken == null || predecessor.Successors.Count != 2 || predecessor.Successors.Distinct().Count() != 2) break;
+                var values = IndexValues(index, guard, ReferenceEquals(taken, current), definitions, method,
+                    root => RootValuesOutside(graph, root, chain, definitions, method));
+                if (values != null) result = result == null ? values : result.Intersect(values).ToHashSet();
+            }
+            else if (predecessor.Successors.Count != 1) break;
+            current = predecessor;
+        }
+        return result;
+    }
+
+    // (gap-typetail-b) the values a root can hold at the chain's guards and its access: none of its definitions inside the chain;
+    // several definitions all constants -> those constants; otherwise (one definition / a parameter) every value (empty set = no
+    // restriction, the caller enumerates bits as before); null = refused
+    private static HashSet<long>? RootValuesOutside(ISILControlFlowGraph graph, LocalVariable root, List<Block> chain,
+        Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
+    {
+        var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, root)).ToList();
+        if (defs.Any(d => chain.Any(b => b.Instructions.Contains(d)))) return null;
+        if (defs.Count <= 1) return [];
+        if (defs.Any(d => d is not { OpCode: OpCode.Move, Operands: [_, Immediate] })) return null;
+        return defs.Select(d => ((Immediate)d.Operands[1]).Value).ToHashSet();
     }
 
     // the condition on the one edge every path to the block takes: up a chain of single-predecessor blocks to a conditional jump
@@ -151,7 +281,8 @@ public static class ConstantTableLookupRecovery
     ];
 
     private static HashSet<long>? IndexValues(LocalVariable index, LocalVariable condition, bool polarity,
-        Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
+        Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method,
+        System.Func<LocalVariable, HashSet<long>?>? rootValues = null)
     {
         // the leaves: locals that are not pure single definitions; exactly one (the root)
         var leaves = new HashSet<LocalVariable>();
@@ -176,6 +307,27 @@ public static class ConstantTableLookupRecovery
         if (!Walk(index, 0) || !Walk(condition, 0) || leaves.Count > 1) return null;
         var root = leaves.SingleOrDefault();
         // a leaf must be a parameter or have a single definition: the same value at the guard and at the access
+        // (gap-typetail-b) the chain fallback: the root's definitions checked against the chain; constants enumerated directly
+        if (root != null && rootValues != null)
+        {
+            if (rootValues(root) is not { } constants) return null;
+            if (constants.Count > 0)
+            {
+                if (constants.Count > 4096) return null;
+                var picked = new HashSet<long>();
+                foreach (var r in constants)
+                {
+                    var cache = new Dictionary<LocalVariable, long> { [root] = Wrap(r, root.Type) };
+                    var c = Evaluate(condition, cache, definitions);
+                    if (c == null) return null;
+                    if ((c.Value != 0) != polarity) continue;
+                    var i = Evaluate(index, cache, definitions);
+                    if (i == null) return null;
+                    picked.Add(i.Value);
+                }
+                return picked;
+            }
+        }
         if (root != null && !method.ParameterLocals.Contains(root) && definitions.GetValueOrDefault(root) == null) return null;
         var lowPreserving = new Dictionary<LocalVariable, bool>();
         var determined = new Dictionary<LocalVariable, int>();
