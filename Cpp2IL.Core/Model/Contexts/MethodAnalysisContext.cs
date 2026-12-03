@@ -470,6 +470,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         AllocatedObjectArrayHelperRecovery.Run(this); _prof?.Mark();
         ForwardNullCheckRecovery.Run(this); _prof?.Mark();
         if(RuntimeHelperArgumentPaddingRecovery.Run(this)>0)DeadCodeEliminator.Run(this); _prof?.Mark();
+        // (gap-dispatch) the checks removed above (a null check's throw call falling through into the next lookup's code) took
+        // their edges' phi inputs with them: a register holding one GOT pointer on every remaining path (the interface class
+        // cell, reused by duplicated lookups) is now an exact pointer phi ResolveAll could not prove - resolve those loads again
+        MetadataResolver.ResolveMetadataUsages(this); _prof?.Mark();
         // Preserve early dispatch binding before stale raw return registers
         // can acquire a managed type from a later use of the same native bank.
         var interfaceDispatchState=InterfaceDispatchRecovery.RunWithState(this); _prof?.Mark();

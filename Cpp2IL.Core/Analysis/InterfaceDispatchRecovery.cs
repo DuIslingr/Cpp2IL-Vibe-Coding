@@ -81,7 +81,11 @@ public static class InterfaceDispatchRecovery
 
                 if(trace) System.Console.Error.WriteLine($"INTERFACE MATCHED index={instruction.Index}: "+match.Resolved.FullName);
 
-                RewriteDispatch(method, instruction, block, match, definitions);
+                if (!RewriteDispatch(method, instruction, block, match, definitions))
+                {
+                    if(trace) System.Console.Error.WriteLine($"INTERFACE REJECT index={instruction.Index} gate=aggregate-arguments");
+                    continue;
+                }
                 matchedLookups.Add((instruction,match));
                 changed = true;
             }
@@ -312,7 +316,8 @@ public static class InterfaceDispatchRecovery
                     pending.Push(copied);
                     break;
                 case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable obj }] }
-                    when obj.Type is { IsValueType: false } && (owner == null || ReferenceEquals(owner, obj)):
+                    // (gap-dispatch) an untyped object too (before typing): the single-load path above takes any [o] as well
+                    when obj.Type is null or { IsValueType: false } && (owner == null || ReferenceEquals(owner, obj)):
                     owner = obj;
                     break;
                 default:
@@ -669,7 +674,8 @@ public static class InterfaceDispatchRecovery
                         && p.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } && p.Successors.Count == 2);
                     if (head == null) { if (trace) System.Console.Error.WriteLine("INTERFACE SPLIT NO-HEAD index=" + dispatch.Index); continue; }
 
-                    RewriteDispatch(method, dispatch, block, new Match(resolved, slowCall, block, slowCall, helperResult), definitions);
+                    if (!RewriteDispatch(method, dispatch, block, new Match(resolved, slowCall, block, slowCall, helperResult), definitions))
+                    { if (trace) System.Console.Error.WriteLine("INTERFACE SPLIT AGGREGATE index=" + dispatch.Index); continue; }
                     slowCall.OpCode = OpCode.Nop; slowCall.SetOperands();
                     var other = head.Successors.First(x => !ReferenceEquals(x, block));
                     cfg.RemoveEdge(head, other);
@@ -699,11 +705,31 @@ public static class InterfaceDispatchRecovery
         }
     }
 
-    private static void RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
+    // false (and the dispatch left exactly as it was) when the arguments cannot be mapped: an HFA / 9..16-byte struct parameter
+    // whose lanes are not provably this call's (MetadataResolver's virtual-call rule) or that the remap could not assemble
+    private static bool RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
     {
         var resolved = match.Resolved;
         var callingConventions = resolved.AppContext.InstructionSet.CallingConventionResolver;
         var isTailCall = dispatch.OpCode == OpCode.IndirectJump;
+        var originalOpCode = dispatch.OpCode;
+        var originalOperands = dispatch.Operands.ToList();
+        var originalVirtual = dispatch.NativeVirtualDispatch;
+        var wasRaw = callingConventions?.HasRawArgumentLayout(dispatch, resolved.AppContext) == true;
+        // (gap-dispatch) float lanes of an HFA parameter (SetRotationVec(Vector3) in s0..s2): an earlier call's HFA return lane
+        // is named as that call's result; every lane must be written after the last call before this one (else refused)
+        if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null))
+        {
+            if (!wasRaw || dispatch.Operands.Count != 18) return false;
+            var snapshot = dispatch.Operands.ToList();
+            LateHfaReturnRecovery.DefineRawCallLanes(method, dispatch, MetadataResolver.HfaLaneCount(resolved),
+                lane => !MetadataResolver.LaneWrittenSinceLastCall(method, dispatch, snapshot[2 + 8 + lane]));
+            if (!MetadataResolver.HfaLanesFresh(method, dispatch, resolved, dispatch.Operands.ToList()))
+            {
+                dispatch.SetOperands(originalOperands);
+                return false;
+            }
+        }
 
         // an IndirectJump's return register operand is a stale use rather than a return slot, so rebuild from scratch
         if (isTailCall)
@@ -726,7 +752,16 @@ public static class InterfaceDispatchRecovery
 
         dispatch.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
         dispatch.NativeVirtualDispatch = true;
-        callingConventions?.RemapRawArguments(dispatch, resolved);
+        // the caller lets an aggregate parameter be assembled into a typed temp (without it the call stayed raw and its
+        // arguments were read one register each: SetRotationVec got the receiver and 0)
+        callingConventions?.RemapRawArguments(dispatch, resolved, method);
+        if (wasRaw && callingConventions!.HasRawArgumentLayout(dispatch, resolved.AppContext))
+        {
+            dispatch.OpCode = originalOpCode;
+            dispatch.SetOperands(originalOperands);
+            dispatch.NativeVirtualDispatch = originalVirtual;
+            return false;
+        }
 
         // name [phi+8] as the hidden MethodInfo param, like ResolveVirtualCalls. A tail call's target
         // register doubles as an argument slot, so a stale [phi] load can turn up as an argument too,
@@ -754,6 +789,7 @@ public static class InterfaceDispatchRecovery
             block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
             block.CalculateBlockType();
         }
+        return true;
     }
 
     // Bailing here is fine, it just leaves the (already resolved) call with dead lookup around it
@@ -765,7 +801,11 @@ public static class InterfaceDispatchRecovery
         if (!homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
         { trace?.Invoke("slow-block"); return; }
 
-        if (Definition(definitions, match.KlassLocal) is not { } klassDefinition
+        // (gap-dispatch) a one-input phi (the other edge was a removed check's throw path) is the klass load it copies
+        var klassDefinition = Definition(definitions, match.KlassLocal);
+        for (var hops = 0; hops < 8 && klassDefinition is { OpCode: OpCode.Phi, Operands: [_, LocalVariable only] }; hops++)
+            klassDefinition = Definition(definitions, only);
+        if (klassDefinition == null
             || !homeBlock.TryGetValue(klassDefinition, out var head) || head == merge)
         { trace?.Invoke("head-block"); return; }
 
