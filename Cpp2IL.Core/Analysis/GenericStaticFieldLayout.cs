@@ -23,9 +23,10 @@ public static class GenericStaticFieldLayout
             return null;
         var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
         if (pointerSize is not (4 or 8)) return null;
-        // a value-type argument (or a parameter that must be one) changes T's storage: shared code is reference-only
+        // closed arguments (EmptyArray<long>) give exact field types; an open parameter stands for a reference type in shared
+        // code (IL2CPP shares generic code only over references) unless it is constrained to a value type
         foreach (var argument in owner.GenericArguments)
-            if (argument.IsValueType || argument is GenericParameterTypeAnalysisContext parameter
+            if (argument is GenericParameterTypeAnalysisContext parameter
                 && (parameter.Attributes & GenericParameterAttributes.NotNullableValueTypeConstraint) != 0)
                 return null;
         var statics = definition.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();

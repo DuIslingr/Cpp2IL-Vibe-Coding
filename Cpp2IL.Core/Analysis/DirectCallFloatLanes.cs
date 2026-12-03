@@ -51,11 +51,49 @@ public static class DirectCallFloatLanes
                 }
                 else if (type.IsValueType && !type.IsEnumType && !TypeSizes.IsScalarValueType(type)) ok = false;
             }
+            // only lanes some earlier call returned something in: on every path the last call before this one is a resolved call
+            // returning a float (lane 0) or an HFA with that lane. After a void or integer call the lane is dead garbage the
+            // callee ignores (BaseEntity.OnEnable passes OnDisable's leftover s0 to OnPostLateUpdate): not a lane to repair
+            if (LastCalls(graph, call) is not { Count: > 0 } last) continue;
+            lanes.RemoveAll(l => !last.All(c => c is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext t, ..] } && ReturnsLane(t, l.Lane, method)));
             if (!ok || lanes.Count == 0 || !IsBl(nso, call.NativeAddress)) continue;
             BaseCallingConventionResolver.FloatArgumentLanes.AddOrUpdate(call, lanes);
             count++;
         }
         return count;
+    }
+
+    private static bool ReturnsLane(MethodAnalysisContext target, int lane, MethodAnalysisContext method)
+    {
+        var system = method.AppContext.SystemTypes;
+        if (target.ReturnType == system.SystemSingleType || target.ReturnType == system.SystemDoubleType) return lane == 0;
+        return Arm64HfaLayout.Fields(target.ReturnType) is { } hfa && lane < hfa.Length;
+    }
+
+    private static bool IsCall(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall or OpCode.IndirectJump;
+
+    // the last call on every IR path into `at` (null: a path reaches the entry without one)
+    private static List<Instruction>? LastCalls(Graphs.ISILControlFlowGraph graph, Instruction at)
+    {
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(at));
+        if (block == null) return null;
+        var found = new List<Instruction>();
+        var seen = new HashSet<Graphs.Block>();
+        var pending = new Queue<(Graphs.Block Block, int End)>();
+        pending.Enqueue((block, block.Instructions.IndexOf(at)));
+        while (pending.TryDequeue(out var item))
+        {
+            if (item.Block.Instructions.Take(item.End).LastOrDefault(IsCall) is { } call)
+            {
+                if (!found.Contains(call)) found.Add(call);
+                continue;
+            }
+            if (ReferenceEquals(item.Block, graph.EntryBlock) || item.Block.Predecessors.Count == 0) return null;
+            foreach (var predecessor in item.Block.Predecessors)
+                if (seen.Add(predecessor)) pending.Enqueue((predecessor, predecessor.Instructions.Count));
+            if (seen.Count > 256) return null;
+        }
+        return found;
     }
 
     private static bool IsBl(LibCpp2IL.NintendoSwitch.NsoFile nso, ulong address)

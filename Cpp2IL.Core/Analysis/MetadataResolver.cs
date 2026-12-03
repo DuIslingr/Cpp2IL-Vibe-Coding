@@ -314,7 +314,7 @@ public static class MetadataResolver
                 }
                 // (gap-classmeta) a static field of a generic instance (shared generic code: the class came from the RGCTX);
                 // the metadata offsets of a generic definition are all 0, so the instantiation's static storage is recomputed
-                if (staticOwner is GenericInstanceTypeAnalysisContext genericStatic)
+                if (staticOwner is GenericInstanceTypeAnalysisContext genericStatic && GenericStaticFieldLayout.Fields(genericStatic) != null)
                 {
                     if (GenericStaticFieldLayout.FindAtOffset(genericStatic, memory.Addend, nativeWidth) is { } genericStaticField)
                     {
@@ -417,7 +417,9 @@ public static class MetadataResolver
     {
         var containing = owner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.BackingData != null
             && f.FieldType.IsValueType && !f.FieldType.IsEnumType && !TypeSizes.IsScalarValueType(f.FieldType)
-            && !f.FieldType.HasAnyGenericParameters() && f.FieldType is not GenericInstanceTypeAnalysisContext
+            && !f.FieldType.HasAnyGenericParameters()
+            // (gap-classmeta) a closed generic struct (static Nullable<DateTime>: .hasValue at +8) by its recomputed layout
+            && (f.FieldType is not GenericInstanceTypeAnalysisContext || ClosedGenericValueLayout.Fields(f.FieldType, 8) != null)
             && f.BackingData.FieldOffset <= offset && offset + width <= f.BackingData.FieldOffset + TypeSizes.UnboxedSize(f.FieldType, 8)).ToArray();
         if (containing is not [var outer] || TypeSizes.UnboxedSize(outer.FieldType, 8) == width) return null;
         var start = (long)outer.BackingData!.FieldOffset;
