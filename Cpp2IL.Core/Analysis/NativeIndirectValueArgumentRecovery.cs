@@ -68,6 +68,7 @@ public static class NativeIndirectValueArgumentRecovery
         // Native vector intrinsics are outside this reviewed IL2CPP contract.
         var seen = new HashSet<TypeAnalysisContext>();
         var nonFloating = false;
+        var leaves = 0;
         bool Inspect(TypeAnalysisContext current, int depth)
         {
             if (depth > 12 || current.FullName.StartsWith("System.Runtime.Intrinsics.")
@@ -75,6 +76,7 @@ public static class NativeIndirectValueArgumentRecovery
                 || current.FullName.StartsWith("Unity.Burst.Intrinsics.")) return false;
             if (TypeSizes.IsScalarValueType(current))
             {
+                leaves++;
                 nonFloating |= !BaseCallingConventionResolver.IsFloatingPoint(current);
                 return true;
             }
@@ -96,6 +98,8 @@ public static class NativeIndirectValueArgumentRecovery
             seen.Remove(current);
             return valid;
         }
-        return Inspect(type, 0) && nonFloating;
+        // (gap-calls r8) or only floating leaves, more than four of them: no HFA has more than four members (AAPCS64 4.3.5),
+        // so a known layout of five or more float/double leaves is not one either (Matrix4x4: sixteen floats, DrawMesh's copy)
+        return Inspect(type, 0) && (nonFloating || leaves > 4);
     }
 }
