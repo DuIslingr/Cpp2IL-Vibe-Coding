@@ -669,7 +669,8 @@ public static class IlGenerator
                 if (instruction.Operands[1] is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } }, Index: null, Scale: 0, Addend: 0 }
                     && instruction.NativeReadSize > 0
                     && instruction.NativeReadSize != (referent.IsValueType ? TypeSizes.UnboxedSize(referent, context.AppContext.Binary.PointerSizeBytes) : context.AppContext.Binary.PointerSizeBytes))
-                    throw new DecompilerException("Unresolved partial managed-byref load");
+                    throw new DecompilerException("Unresolved partial managed-byref load"
+                        + (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_BYREF_LOAD") == "1" ? $" ({instruction.NativeReadSize} of {referent.FullName})" : ""));
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     // (BDSP fork 2026-12-02) an integer constant stored whole into a struct field whose instance fields are all

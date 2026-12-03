@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
@@ -158,6 +159,26 @@ public static class ArrayElementPiecewiseCopyRecovery
             }
         }
         count += ToStorage(method, graph, definitions);
+        count += ToReference(graph, definitions);
+        // (BDSP fork) a by-value struct parameter over 16 bytes arrives as a pointer to the caller's copy (AAPCS64): a whole read
+        // through that pointer ([sourceRT], all of RenderTargetIdentifier's bytes) is the parameter's value
+        var traceParameters = Environment.GetEnvironmentVariable("CPP2IL_TRACE_BYVALUE") == method.UnderlyingPointer.ToString("X");
+        foreach (var read in graph.Instructions)
+        {
+            if (traceParameters && read is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable tb }] } && method.ParameterLocals.Contains(tb))
+                Console.Error.WriteLine($"byvalue {read} read={read.NativeReadSize} defined={definitions.ContainsKey(tb)} size={(tb.Type == null ? -1 : TypeSizes.UnboxedSize(tb.Type, 8))}");
+            if (read is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable { Type: { IsValueType: true, IsEnumType: false } pt } parameter, Index: null, Addend: 0 }] }
+                && method.ParameterLocals.Contains(parameter) && !definitions.ContainsKey(parameter) && !TypeSizes.IsScalarValueType(pt)
+                && !pt.HasAnyGenericParameters() && pt is not GenericInstanceTypeAnalysisContext
+                && TypeSizes.UnboxedSize(pt, 8) is var psize and > 16 && read.NativeReadSize is var r && (r == 0 || r == psize)
+                && read.Operands[0] is LocalVariable destination && (destination.Type == null || TrivialConstructorRecovery.SameType(destination.Type, pt)))
+            {
+                destination.Type ??= pt;
+                read.SetOperand(1, parameter);
+                read.NativeReadSize = 0;
+                count++;
+            }
+        }
         if (count > 0) DeadCodeEliminator.Run(graph);
         return count;
 
@@ -244,6 +265,79 @@ public static class ArrayElementPiecewiseCopyRecovery
                 copy.SetOperands(storage, new ArrayAccess(array, indexLocal != null ? indexLocal : new Immediate(index)));
                 copy.NativeWriteSize = 0; copy.NativeReadSize = 0;
                 foreach (var member in members.Where(m => !ReferenceEquals(m, copy))) { member.OpCode = OpCode.Nop; member.SetOperands(); }
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // (BDSP fork) `*ref = s` written in pieces through a `ref T` (resultRT = rt: [ref] = first 8 bytes of rt, ref.m_InstanceID =
+    // rt.m_InstanceID, ..., [ref + 0x18] = rt.m_MipLevel and the field after it): every piece from one struct local S (S whole at
+    // byte 0, S.f at its own offset, or a register read from one of them), together covering every field of T, one block, no call,
+    // branch, other mention of the reference or write to S between -> one stobj of S
+    private static int ToReference(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        {
+            var groups = new Dictionary<LocalVariable, (List<Instruction> Pieces, List<Instruction> Reads, HashSet<FieldAnalysisContext> Fields, List<(long, long)> Bytes, LocalVariable? Source, bool Bad)>();
+            foreach (var store in block.Instructions)
+            {
+                if (store.OpCode != OpCode.Move || store.Operands.Count != 2) continue;
+                LocalVariable? reference = null; long offset = 0; int width = 0; FieldAnalysisContext? storedField = null;
+                if (store.Operands[0] is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext } b, Index: null } m && store.NativeWriteSize > 0)
+                { reference = b; offset = m.Addend; width = store.NativeWriteSize; }
+                else if (store.Operands[0] is FieldReference { Parent: null, Local: { Type: ByRefTypeAnalysisContext } fb } fr && !fr.Field.IsStatic)
+                { reference = fb; storedField = fr.Field; offset = fr.Field.Offset; width = (int)FieldWidth(fr.Field); }
+                if (reference == null || ((ByRefTypeAnalysisContext)reference.Type!).ElementType is not { IsValueType: true, IsEnumType: false } referent
+                    || TypeSizes.IsScalarValueType(referent) || referent.HasAnyGenericParameters() || referent is GenericInstanceTypeAnalysisContext) continue;
+                if (!groups.TryGetValue(reference, out var g)) g = ([], [], [], [], null, false);
+                g.Pieces.Add(store);
+                var value = store.Operands[1];
+                Instruction? read = null;
+                if (value is LocalVariable temp && definitions.GetValueOrDefault(temp) is { OpCode: OpCode.Move, Operands: [_, LocalVariable or FieldReference] } copy
+                    && !(temp.Type != null && TrivialConstructorRecovery.SameType(temp.Type, referent) && copy.Operands[1] is FieldReference))
+                { read = copy; value = copy.Operands[1]; }
+                else if (value is LocalVariable converted && Unconverted(converted, definitions, width) is var (origin, originRead) && origin != null)
+                { read = originRead; value = origin; }
+                LocalVariable? source = null;
+                if (value is LocalVariable { Type: { } st } whole && TrivialConstructorRecovery.SameType(st, referent) && offset == 0 && storedField == null)
+                { source = whole; g.Bytes.Add((0, width)); }
+                else if (value is FieldReference { Parent: null, Local: { Type: { } fst } sl } f && !f.Field.IsStatic && TrivialConstructorRecovery.SameType(fst, referent)
+                         && f.Field.Offset == offset && (storedField == null ? FieldWidth(f.Field) <= width : ReferenceEquals(storedField, f.Field)))
+                { source = sl; g.Fields.Add(f.Field); g.Bytes.Add((offset, offset + Math.Max(width, FieldWidth(f.Field)))); }
+                if (source == null || g.Source != null && !ReferenceEquals(g.Source, source)) g.Bad = true;
+                else g.Source = source;
+                if (read != null) g.Reads.Add(read);
+                groups[reference] = g;
+            }
+            foreach (var (reference, g) in groups)
+            {
+                if (g.Bad || g.Source is not { } source || g.Pieces.Count < 2 || !g.Pieces.Any(p => p.Operands[0] is MemoryOperand)) continue;
+                var referent = ((ByRefTypeAnalysisContext)reference.Type!).ElementType;
+                var size = TypeSizes.UnboxedSize(referent, 8);
+                var fields = referent.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+                if (fields.Count == 0 || g.Bytes.Any(r => r.Item2 > size)
+                    || fields.Any(f => !g.Fields.Contains(f) && !g.Bytes.Any(r => r.Item1 <= f.Offset && f.Offset + FieldWidth(f) <= r.Item2))) continue;
+                var positions = g.Pieces.Concat(g.Reads).Select(i => block.Instructions.IndexOf(i)).ToList();
+                if (positions.Any(p => p < 0)) continue;
+                var first = positions.Min(); var last = g.Pieces.Select(i => block.Instructions.IndexOf(i)).Max();
+                var members = new HashSet<Instruction>(g.Pieces.Concat(g.Reads));
+                var clean = true;
+                for (var n = first; n <= last && clean; n++)
+                {
+                    var i = block.Instructions[n];
+                    if (members.Contains(i) || i.OpCode == OpCode.Nop) continue;
+                    if (i.IsCall || i.OpCode is OpCode.Return or OpCode.Jump or OpCode.ConditionalJump
+                        || i.Operands.Any(o => Names(o, reference))
+                        || i.Destination is { } d && Names(d, source)
+                        || i.Operands.Count > 0 && i.Operands[0] is MemoryOperand or FieldReference && Names(i.Operands[0], source)) clean = false;
+                }
+                if (!clean) continue;
+                var copy = block.Instructions[last];
+                copy.SetOperands(new MemoryOperand(reference, null, 0, 0), source);
+                copy.NativeWriteSize = 0; copy.NativeReadSize = 0;
+                foreach (var piece in g.Pieces.Where(p => !ReferenceEquals(p, copy))) { piece.OpCode = OpCode.Nop; piece.SetOperands(); }
                 count++;
             }
         }
