@@ -777,6 +777,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeValuePropertyRecovery.Run(this); _prof?.Mark();
         NativeAggregateFieldAccessorRecovery.Run(this); _prof?.Mark();
         NativeSelectorCloneRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the whole value read through a > 16-byte struct parameter's register (the caller's copy): the parameter
+        IndirectStructParameterRead.Run(this); _prof?.Mark();
         // (gap-eh verify r3) a local holding unrelated values of different kinds (an int constant and later an object): one per web
         MixedValueLocalSplit.Run(this); _prof?.Mark();
         // (gap-eh verify r3) the first-8-bytes register piece of a struct copy whose rest is copied field by field: the whole copy
