@@ -29,6 +29,10 @@ public static class MethodInfoTailRecovery
         var resolver = method.AppContext.InstructionSet.CallingConventionResolver;
         if (resolver is not Arm64CallingConventionResolver) return false;
         var changed = false;
+        // opt-in diagnostics (CPP2IL_TRACE_RGCTX_RVAS): why a MethodInfo-pointer call stays indirect
+        var traceRgctx = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_RGCTX_RVAS")?.Split(',')
+            .Any(r => string.Equals(r.Trim(), method.UnderlyingPointer.ToString("X"), System.StringComparison.OrdinalIgnoreCase)) == true;
+        void Trace(Instruction at, string gate) { if (traceRgctx) System.Console.Error.WriteLine($"RGCTX {method.FullName} index={at.Index} gate={gate}: {at}"); }
         foreach (var block in graph.Blocks)
         {
           foreach (var jump in block.Instructions.ToArray())
@@ -42,12 +46,16 @@ public static class MethodInfoTailRecovery
             {
                 // Require a local, preceding SSA definition, not a load from an unrelated branch.
                 if (!block.Instructions.Contains(load) || block.Instructions.IndexOf(load) >= block.Instructions.IndexOf(jump))
-                    continue;
+                { Trace(jump, "load-not-before-in-block"); continue; }
                 pointer = load.Operands[1];
             }
             if (pointer is not MemoryOperand { Addend: 0, Index: null, Scale: 0 } memory
                 || Info(memory.Base) is not { RepresentedMethod: { } target } info)
+            {
+                if (traceRgctx && pointer is MemoryOperand { Base: LocalVariable mb } && definitions.TryGetValue(mb, out var mdef)) Trace(jump, "not-methodinfo-pointer " + pointer + " def " + mdef);
+                else Trace(jump, "not-methodinfo-pointer " + pointer);
                 continue;
+            }
             // Exact return identity makes the tail result ABI identical, including open T.
             // Never invent a conversion, discarded return value, or hidden-buffer remapping.
             // (gap-calls r2) a void method tail-calling a value-returning one (CacheList<T>.Remove(item) => _caches.Remove(item)):
@@ -55,19 +63,21 @@ public static class MethodInfoTailRecovery
             var discardedTail = tail && method.IsVoid && !target.IsVoid;
             if (tail && !discardedTail && !TrivialConstructorRecovery.SameType(method.ReturnType, target.ReturnType) || resolver.ReturnsViaHiddenBuffer(target)
                 || target.Parameters.Any(p => p.ParameterType is GenericParameterTypeAnalysisContext && !PassThroughGeneric(p)
+                    && !SharedGenericContext.IsReferenceShared(method, p.ParameterType)
                     || p.ParameterType.IsValueType && !BaseCallingConventionResolver.IsFloatingPoint(p.ParameterType)
                     && !IsSupportedWordValue(p.ParameterType)))
-                continue;
+            { Trace(jump, "signature " + target.FullName); continue; }
             // Unknown indirect calls define X0 only in upstream ISIL. A float,
             // HFA, aggregate or open-T result requires SSA repair of the actual
             // return register, not a rename of that X0 local.
             var oldResult = jump.Destination as LocalVariable;
             if (!tail && (!target.IsVoid && (target.ReturnType is GenericParameterTypeAnalysisContext genericReturn && !HasReferenceOnlyConstraint(genericReturn)
+                    && !SharedGenericContext.IsReferenceShared(method, genericReturn)
                     || resolver.ReturnRegister(target).Name != "X0"
                     || target.ReturnType.IsValueType && !IsSupportedWordValue(target.ReturnType)
                     || oldResult?.Register.Name != "X0")
                 || target.IsVoid && oldResult != null && graph.Instructions.Any(i => i.Sources.Contains(oldResult))))
-                continue;
+            { Trace(jump, "result " + target.FullName); continue; }
             var slots = resolver.ResolveForManaged(target);
             var args = new List<IOperand>();
             var valid = true;
@@ -87,7 +97,7 @@ public static class MethodInfoTailRecovery
                     || register.Name[0] == 'V' && operand is FloatLiteral or DoubleLiteral
                     || Info(operand) is { } hidden && ReferenceEquals(hidden.RepresentedMethod, target))
                     args.Add(operand);
-                else { valid = false; break; }
+                else { valid = false; Trace(jump, "argument-slot " + register.Name + " " + operand); break; }
             }
             // (gap-calls) an open-T parameter is taken only when the caller passes its OWN parameter of that very type in that
             // very register (VectorHash<TKey,..>.DeleteVector(key) => _elements.Remove(key)): the value is whatever the caller
@@ -100,6 +110,9 @@ public static class MethodInfoTailRecovery
                     if (at >= args.Count || args[at] is not LocalVariable passed
                         || slots[at] is not Register { Name: var slotName } || passed.Register.Name != slotName)
                     { valid = false; break; }
+                    // (gap-dispatch r3) a T that is a reference in every instantiation sharing this body: the register is that
+                    // pointer, whatever produced it (a get_Item result passed to Action<T>.Invoke / List<T>.Remove)
+                    if (SharedGenericContext.IsReferenceShared(method, parameter.ParameterType)) continue;
                     // through register copies (first -> x21 across the base constructor call -> x1)
                     var origin = passed;
                     for (var hop = 0; hop < 8 && !method.ParameterLocals.Contains(origin)
@@ -107,10 +120,10 @@ public static class MethodInfoTailRecovery
                         origin = source;
                     if (!method.ParameterLocals.Contains(origin) || origin.Type == null
                         || !TrivialConstructorRecovery.SameType(origin.Type, parameter.ParameterType))
-                    { valid = false; break; }
+                    { valid = false; Trace(jump, "open-T-argument " + passed); break; }
                 }
             if (!valid || args.Count == 0 || Info(args.Last()) is not { } passedInfo
-                || !ReferenceEquals(passedInfo.RepresentedMethod, info.RepresentedMethod)) continue;
+                || !ReferenceEquals(passedInfo.RepresentedMethod, info.RepresentedMethod)) { if (valid) Trace(jump, "hidden-methodinfo"); continue; }
             LocalVariable? result = null;
             var operands = new List<IOperand> { target };
             if (!target.IsVoid)
@@ -122,6 +135,7 @@ public static class MethodInfoTailRecovery
                 operands.Add(result);
             }
             operands.AddRange(args);
+            Trace(jump, "resolved " + target.FullName);
             jump.SetOperands(operands);
             jump.OpCode = target.IsVoid ? OpCode.CallVoid : OpCode.Call;
             if (tail)
