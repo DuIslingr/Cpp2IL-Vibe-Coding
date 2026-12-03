@@ -36,8 +36,12 @@ public static class PackedStructLaneRecovery
             for (var depth = 0; depth < 8 && operand is LocalVariable local; depth++)
             {
                 if (local.Type is { IsValueType: true, IsEnumType: false } t && !TypeSizes.IsScalarValueType(t)) return local;
-                if (!definitions.TryGetValue(local, out var d)
-                    || d is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, NativeBitCast: 0, Operands: [_, LocalVariable copied] }
+                if (!definitions.TryGetValue(local, out var d)) return null;
+                // (gap-dispatch r5) or a 64-bit identity conversion of it (tst x20, #0xff00000000: the flag test's (ulong) view)
+                if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" },
+                        TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, LocalVariable viewed] })
+                { operand = viewed; continue; }
+                if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, NativeBitCast: 0, Operands: [_, LocalVariable copied] }
                     || d.NativeRegisterCopySize is not (0 or 8))
                     return null;
                 operand = copied;
@@ -53,6 +57,20 @@ public static class PackedStructLaneRecovery
                 if (operand is not LocalVariable local || !definitions.TryGetValue(local, out var d)
                     || d is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var inner] }) return null;
                 operand = inner;
+            }
+            return null;
+        }
+        // a constant directly or through single-definition copies / 64-bit identity conversions
+        Immediate? Constant(IOperand operand)
+        {
+            for (var depth = 0; depth < 6; depth++)
+            {
+                if (operand is Immediate immediate) return immediate;
+                if (operand is not LocalVariable local || !definitions.TryGetValue(local, out var d)) return null;
+                if (d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var inner] }) { operand = inner; continue; }
+                if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" },
+                        TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, var converted] }) { operand = converted; continue; }
+                return null;
             }
             return null;
         }
@@ -98,6 +116,47 @@ public static class PackedStructLaneRecovery
                 }
                 continue;
             }
+            // (gap-dispatch r5) a constant mask on the struct whose set bits all lie in one field: that field, zero-extended and moved
+            // to its offset (the other bits the mask clears)
+            if (instruction is { OpCode: OpCode.And, Operands.Count: 3 })
+            {
+                for (var slot = 1; slot <= 2; slot++)
+                {
+                    if (StructOf(instruction.Operands[slot]) is not { } masked || Constant(instruction.Operands[3 - slot]) is not { } mask
+                        || MaskLane(masked.Type, mask.Value) is not { } maskLane) continue;
+                    var unsignedStorage = Unsigned(maskLane.Storage);
+                    if (unsignedStorage == null) continue;
+                    var u64 = method.AppContext.SystemTypes.SystemUInt64Type;
+                    var lane = Read(maskLane.Field, masked, maskLane.Storage);
+                    var wide = Temp(u64);
+                    Insert(new Instruction(nextIndex++, OpCode.NumericConvert, wide, u64, unsignedStorage, lane));
+                    var placed = wide;
+                    if (maskLane.Offset > 0) { placed = Temp(u64); Insert(new Instruction(nextIndex++, OpCode.ShiftLeft, placed, wide, new Immediate(8 * maskLane.Offset))); }
+                    var replaced = instruction.Operands[slot];
+                    instruction.SetOperand(slot, placed);
+                    // the (ulong) view of the struct it read is dead now (a conversion of a struct IL cannot hold)
+                    if (replaced is LocalVariable view && definitions.TryGetValue(view, out var viewDefinition)
+                        && viewDefinition.OpCode == OpCode.NumericConvert && !graph.Instructions.Any(i => i.Sources.Any(o => ReferenceEquals(o, view))))
+                    { viewDefinition.OpCode = OpCode.Nop; viewDefinition.SetOperands(); }
+                    // the 64-bit mask applies to the 64-bit lane value
+                    if (instruction.NativeLogicalSize == 0 && instruction.NativeArithmeticSize == 0) instruction.NativeLogicalSize = 8;
+                    count++;
+                    break;
+                }
+                continue;
+            }
+            // (gap-dispatch r5) a narrowing of the struct to its low n bytes (uxtb w19 of a KeyValuePair<int, int>): the field at
+            // offset 0 holding those bytes, narrowed the same way
+            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable, TypeAnalysisContext { FullName: "System.Byte" or "System.SByte"
+                    or "System.UInt16" or "System.Int16" or "System.UInt32" or "System.Int32" } narrowTo, _, LocalVariable narrowed] }
+                && StructOf(narrowed) is { } narrowedStruct
+                && MaskLane(narrowedStruct.Type, TypeSizes.UnboxedSize(narrowTo, 8) == 4 ? 0xFFFFFFFFL : (1L << (8 * (int)TypeSizes.UnboxedSize(narrowTo, 8))) - 1) is { Offset: 0 } low)
+            {
+                instruction.SetOperand(2, low.Storage);
+                instruction.SetOperand(3, Read(low.Field, narrowedStruct, low.Storage));
+                count++;
+                continue;
+            }
             // (ulong)s >> 8*offset: the field ending the struct, zero-extended
             if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable converted, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, _, LocalVariable copyOrStruct] }
                 && StructOf(copyOrStruct) is { } structValue
@@ -134,6 +193,11 @@ public static class PackedStructLaneRecovery
                 count++;
             }
 
+            TypeAnalysisContext? Unsigned(TypeAnalysisContext storage) => TypeSizes.UnboxedSize(storage, 8) switch
+            {
+                1 => method.AppContext.SystemTypes.SystemByteType, 2 => method.AppContext.SystemTypes.SystemUInt16Type,
+                4 => method.AppContext.SystemTypes.SystemUInt32Type, 8 => method.AppContext.SystemTypes.SystemUInt64Type, _ => null,
+            };
             LocalVariable Packed(List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)> fields, LocalVariable owner)
             {
                 var u64 = method.AppContext.SystemTypes.SystemUInt64Type;
@@ -177,15 +241,53 @@ public static class PackedStructLaneRecovery
         return count;
     }
 
-    private static long Size(TypeAnalysisContext type) => TypeSizes.UnboxedSize(type, 8);
+    private static long Size(TypeAnalysisContext type) => type is GenericInstanceTypeAnalysisContext
+        ? ClosedGenericValueLayout.TryGet(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
+
+    // (gap-dispatch r5) the lanes of a closed generic struct too (Nullable<DispachFlag> {value @0, has_value @4}, KeyValuePair<int,
+    // int>): its per-instantiation layout, every field an integral / bool / enum scalar
+    private static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? AllLanes(TypeAnalysisContext type, long size)
+    {
+        if (type is not GenericInstanceTypeAnalysisContext) return PackedStructArgumentRecovery.Lanes(type, size);
+        if (ClosedGenericValueLayout.Fields(type, 8) is not { } fields || fields.Count == 0) return null;
+        var lanes = new List<(FieldAnalysisContext, long, TypeAnalysisContext)>();
+        foreach (var f in fields)
+        {
+            var storage = f.Field.FieldType.IsEnumType ? f.Field.FieldType.EnumUnderlyingType : f.Field.FieldType;
+            if (storage?.FullName is not ("System.SByte" or "System.Byte" or "System.Boolean" or "System.Int16" or "System.UInt16"
+                    or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+                || TypeSizes.UnboxedSize(storage, 8) != f.Size || f.Offset + f.Size > size) return null;
+            lanes.Add((f.Field, f.Offset, storage));
+        }
+        return lanes;
+    }
+
+    // (gap-dispatch r5) the one field whose bytes hold every set bit of a mask (tbnz w0, #31 / and w8, w0, #0xff /
+    // tst x1, #0xff00000000 on a packed struct), with its offset
+    private static (FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)? MaskLane(TypeAnalysisContext? type, long mask)
+    {
+        if (mask == 0 || type == null) return null;
+        var size = Size(type);
+        if (size is <= 0 or > 8) return null;
+        var low = System.Numerics.BitOperations.TrailingZeroCount((ulong)mask) / 8;
+        var high = (63 - System.Numerics.BitOperations.LeadingZeroCount((ulong)mask)) / 8;
+        if (high >= size) return null;
+        var lanes = type is { IsValueType: true, IsEnumType: false } && !TypeSizes.IsScalarValueType(type) && !type.HasAnyGenericParameters()
+            && (type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) == null) ? AllLanes(type, size) : null;
+        if (lanes == null) return null;
+        var inside = lanes.Where(l => l.Offset <= low && high < l.Offset + TypeSizes.UnboxedSize(l.Storage, 8)).ToList();
+        // and no other field overlaps the masked bytes
+        if (inside is not [var only] || lanes.Count(l => l.Offset <= high && low < l.Offset + TypeSizes.UnboxedSize(l.Storage, 8)) != 1) return null;
+        return only;
+    }
 
     // the lanes of a packed struct whose fields cover every byte exactly once (no padding whose native bits are unknown)
     private static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? FullLanes(TypeAnalysisContext type)
     {
         if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
-            || type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) != null) return null;
+            || type is not GenericInstanceTypeAnalysisContext && Arm64HfaLayout.Fields(type) != null) return null;
         var size = Size(type);
-        if (PackedStructArgumentRecovery.Lanes(type, size) is not { } lanes) return null;
+        if (AllLanes(type, size) is not { } lanes) return null;
         var covered = new bool[size];
         foreach (var (_, offset, storage) in lanes)
             for (var b = offset; b < offset + TypeSizes.UnboxedSize(storage, 8); b++)
@@ -200,11 +302,11 @@ public static class PackedStructLaneRecovery
     private static (FieldAnalysisContext Field, TypeAnalysisContext Storage)? Lane(TypeAnalysisContext? type, long offset, long width)
     {
         if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
-            || type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) != null) return null;
+            || type is not GenericInstanceTypeAnalysisContext && Arm64HfaLayout.Fields(type) != null) return null;
         var size = Size(type);
         // (up to 16 bytes: an X0:X1 pair - a returned EvCallData {int, int, int} - keeps bytes 0..7 in the struct's own register;
         // every lane asked for lies inside those 8 bytes)
-        if (size is <= 0 or > 16 || offset + width > 8 || PackedStructArgumentRecovery.Lanes(type, size) is not { } lanes) return null;
+        if (size is <= 0 or > 16 || offset + width > 8 || AllLanes(type, size) is not { } lanes) return null;
         // nothing else may share those bytes (a union-like layout or a smaller field inside them)
         var inside = lanes.Where(l => l.Offset < offset + width && l.Offset + TypeSizes.UnboxedSize(l.Storage, 8) > offset).ToList();
         if (inside is not [var only] || only.Offset != offset || TypeSizes.UnboxedSize(only.Storage, 8) != width) return null;

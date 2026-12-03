@@ -56,18 +56,53 @@ public static class FlagConditionRecovery
             }
         }
 
-        // (gap-dispatch r5) a condition used as DATA (cset ge; a bool and of it) keeps the flag arithmetic, whose overflow xor
-        // mixes the two widths of an X compare of a 64-bit and a 32-bit operand (BoxWindow.IsHitSelectType, UgLightStoneCount):
-        // each relational value read by anything but another such condition becomes that comparison. Never the sign flag alone
-        // (N of a - b is a < b only against zero)
+    }
+
+    // (gap-dispatch r5) after typing: the conditions the early pass leaves as flag arithmetic that IL cannot express as it is - the
+    // compare's operands of different stack widths (a W/X compare of a 32-bit and a 64-bit value: the overflow xor mixes I4 and
+    // I8) or not integers at all (cset eq of two references: a subtract of objects). Only those; a flag expression that verifies
+    // stays as it was. Two shapes the early pass does not fold: the NEGATION of a recognised condition (an ARM64 csel branches on
+    // the inverse of its condition: csel gt -> !((SF==OF) && !ZF) => <=, csel lt -> !!(SF==OF) => >=: EventVar.MulValue,
+    // WazaRec.Add), and a relational value used as DATA (cset ge; a bool and of it: BoxWindow.IsHitSelectType, UgLightStoneCount,
+    // PokemonPartyItem.Setup) - each value read by anything but another such condition becomes that comparison (never the sign
+    // flag alone: N of a - b is a < b only against zero).
+    public static int RunTyped(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } cfg) return 0;
+        var defOf = BuildDefMap(cfg);
+        var ambiguous = cfg.Instructions.Where(i => i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() != 1).Select(g => g.Key).ToHashSet();
+        static int Width(IOperand o) => o switch
+        {
+            Immediate => -1,
+            LocalVariable { Type: null } => -2,
+            LocalVariable { Type: { } t } => (t.IsEnumType ? t.EnumUnderlyingType?.FullName : t.FullName) switch
+            {
+                "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32" or "System.Boolean" => 4,
+                "System.Int64" or "System.UInt64" => 8,
+                _ => 0,
+            },
+            _ => -2,
+        };
+        // the flag arithmetic of this compare cannot be emitted as it is
+        static bool Broken(IOperand a, IOperand b)
+        {
+            int x = Width(a), y = Width(b);
+            if (x == -2 || y == -2) return false;
+            if (x == 0 || y == 0) return true;
+            return x > 0 && y > 0 && x != y;
+        }
         var classified = new Dictionary<LocalVariable, (Instruction Definition, OpCode Relop, IOperand Op0, IOperand Op1)>();
         foreach (var instruction in cfg.Instructions)
         {
             if (instruction is not { OpCode: OpCode.Not or OpCode.CheckEqual or OpCode.And or OpCode.Or, Destination: LocalVariable value }
                 || ambiguous.Contains(value) || !ReferenceEquals(Def(value, defOf), instruction)) continue;
             if (instruction.OpCode == OpCode.Not && Def(AsLocal(instruction.Operands[1]), defOf) is { OpCode: OpCode.CheckLess }) continue;
-            if (!TryClassify(value, defOf, out var relop, out var op0, out var op1) || op0 == null || op1 == null) continue;
+            if (!TryClassify(value, defOf, out var relop, out var op0, out var op1, 0, negations: true) || op0 == null || op1 == null) continue;
             if (relop is OpCode.CheckLess or OpCode.CheckGreaterOrEqual && IsSignFlag(value, defOf, out _, out _)) continue;
+            // ... or both 32-bit under an X compare (the subtract is 64-bit, the overflow xor mixes it with an I4 operand)
+            var size = ProveComparisonSize(value, defOf, ambiguous, op0, op1);
+            if (!Broken(op0, op1) && !(size == 8 && (Width(op0) == 4 || Width(op1) == 4))) continue;
             classified[value] = (instruction, relop, op0, op1);
         }
         var rewrites = new List<(Instruction Definition, OpCode Relop, IOperand Op0, IOperand Op1, int Size)>();
@@ -75,7 +110,6 @@ public static class FlagConditionRecovery
         {
             var uses = cfg.Instructions.Where(i => !ReferenceEquals(i, definition) && i.Sources.Any(o => ReferenceEquals(o, value))).ToList();
             if (uses.Count == 0 || uses.All(u => u.Destination is LocalVariable d && classified.ContainsKey(d))) continue;
-            if (uses.Any(u => u.OpCode == OpCode.ConditionalJump)) continue;
             rewrites.Add((definition, relop, op0, op1, ProveComparisonSize(value, defOf, ambiguous, op0, op1)));
         }
         foreach (var (definition, relop, op0, op1, size) in rewrites)
@@ -84,6 +118,8 @@ public static class FlagConditionRecovery
             definition.SetOperands(definition.Operands[0], op0, op1);
             definition.NativeComparisonSize = size;
         }
+        if (rewrites.Count > 0) DeadCodeEliminator.Run(method);
+        return rewrites.Count;
     }
 
     // Preserve the originating operation's width before flag temporaries die.
@@ -137,7 +173,7 @@ public static class FlagConditionRecovery
     }
 
     private static bool TryClassify(LocalVariable condition, Dictionary<LocalVariable, Instruction> defOf,
-        out OpCode relop, out IOperand? op0, out IOperand? op1, int depth = 0)
+        out OpCode relop, out IOperand? op0, out IOperand? op1, int depth = 0, bool negations = false)
     {
         relop = default;
         op0 = op1 = null;
@@ -162,7 +198,7 @@ public static class FlagConditionRecovery
                 // (gap-dispatch r5) the negation of any recognised condition (an ARM64 csel branches on the INVERSE of its
                 // condition: csel gt -> !((SF==OF) && !ZF) => <=, csel lt -> !!(SF==OF) => >=); left as flag arithmetic it
                 // mixed a W compare's 32-bit and 64-bit operands in the overflow xor (EventVar.MulValue, WazaRec.Add)
-                if (inner != null && TryClassify(inner, defOf, out var innerRelop, out op0, out op1, depth + 1))
+                if (negations && inner != null && TryClassify(inner, defOf, out var innerRelop, out op0, out op1, depth + 1, negations))
                 {
                     relop = innerRelop switch
                     {

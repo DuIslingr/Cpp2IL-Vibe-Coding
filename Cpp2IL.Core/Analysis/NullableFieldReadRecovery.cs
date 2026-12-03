@@ -31,7 +31,8 @@ public static class NullableFieldReadRecovery
                 count++;
                 continue;
             }
-            if (declared.DeclaringType?.FullName != "System.Nullable`1" || declared.IsStatic) continue;
+            // (gap-dispatch r5) KeyValuePair<K, V>'s private key / value as well (a pair returned packed in X0, its lanes read)
+            if (declared.DeclaringType?.FullName is not ("System.Nullable`1" or "System.Collections.Generic.KeyValuePair`2") || declared.IsStatic) continue;
             // the Nullable<T> instance: the parent field (a field of that type) or the local itself (a T? value local)
             TypeAnalysisContext? holder;
             IOperand receiver;
@@ -40,15 +41,25 @@ public static class NullableFieldReadRecovery
             { holder = valueLocal; receiver = new AddressOf(read.Local); }
             else if (read.Local.Type is ByRefTypeAnalysisContext { ElementType: GenericInstanceTypeAnalysisContext byref }) { holder = byref; receiver = read.Local; }
             else continue;
-            if (holder is not GenericInstanceTypeAnalysisContext owner || owner.GenericType.FullName != "System.Nullable`1"
-                || owner.GenericArguments.Count != 1 || owner.HasAnyGenericParameters()) continue;
-            var argument = owner.GenericArguments[0];
-            var wanted = declared.Name switch { "has_value" => "get_HasValue", "value" => "GetValueOrDefault", _ => null };
+            if (holder is not GenericInstanceTypeAnalysisContext owner || owner.GenericType.FullName != declared.DeclaringType!.FullName
+                || owner.HasAnyGenericParameters()) continue;
+            var pair = owner.GenericType.FullName == "System.Collections.Generic.KeyValuePair`2";
+            if (owner.GenericArguments.Count != (pair ? 2 : 1)) continue;
+            var wanted = (pair, declared.Name) switch
+            {
+                (false, "has_value") => "get_HasValue", (false, "value") => "GetValueOrDefault",
+                (true, "key") => "get_Key", (true, "value") => "get_Value", _ => null,
+            };
             if (wanted == null) continue;
             var definition = owner.GenericType.Methods.FirstOrDefault(m => m.Name == wanted && m.Parameters.Count == 0 && !m.IsStatic);
             if (definition == null) continue;
             var target = new ConcreteGenericMethodAnalysisContext(definition, owner.GenericArguments, []);
-            var returned = wanted == "get_HasValue" ? method.AppContext.SystemTypes.SystemBooleanType : argument;
+            var returned = wanted switch
+            {
+                "get_HasValue" => method.AppContext.SystemTypes.SystemBooleanType,
+                "get_Value" => owner.GenericArguments[1],
+                _ => owner.GenericArguments[0],
+            };
             if (destination.Type != null && !TrivialConstructorRecovery.SameType(destination.Type, returned)) continue;
             instruction.OpCode = OpCode.Call;
             instruction.SetOperands(target, destination, receiver);

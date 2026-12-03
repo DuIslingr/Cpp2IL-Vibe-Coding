@@ -502,6 +502,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-calls r11) a stack-passed struct parameter read lane by lane from its incoming slots
         if (StackParameterLaneRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
+        // (gap-dispatch r5) flag conditions whose arithmetic IL cannot hold (mixed widths, references), folded now types are known
+        FlagConditionRecovery.RunTyped(this); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
         // (gap-classmeta) ... also the lanes of direct calls the lifter shaped by signature (no raw remap recorded them)
@@ -630,6 +632,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
 
         LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
+        LocalVariables.TypeStringLiteralLocals(this); _prof?.Mark();
 
         NativeWord32LoopRecovery.Run(this); _prof?.Mark();
 
