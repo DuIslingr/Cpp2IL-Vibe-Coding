@@ -139,6 +139,8 @@ public static class WholeStructInitializationRecovery
             changed |= ArgumentAggregateAssembly.Run(method,target.Block,target.Call,target.Storage,target.Type);
             changed |= TypeArgumentCopy(method,target.Block,target.Call,target.Storage,target.Type);
         }
+        // (gap-calls r12) by-value struct parameters copied lane by lane into frame slots
+        changed |= ArgumentAggregateAssembly.ParameterCopies(method);
         // a tail-merged copy: proven (or assembled) at the end of every predecessor, then one value handed to the call
         foreach(var (pointer,type,block,call,copies) in mergedByValue)
         {

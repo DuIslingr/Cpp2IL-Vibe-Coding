@@ -91,20 +91,67 @@ public static class FixedArrayPointerRecovery
                 grew = true;
             }
         }
-        foreach (var instruction in graph.Instructions)
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions.ToArray())
         {
+            // (gap-dispatch r5) `fixed (int* p = args) f(p + 1)`: array + 0x20 + k*size folded into one add (add x3, x20, #0x24 -
+            // BTL_CLIENT.scProc_MSG_Std): the pinned address of array[0], then + k*size as pointer arithmetic
+            if (instruction is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: PointerTypeAnalysisContext beyondPointer } beyondTarget,
+                    LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true } beyondElement } } beyondArray,
+                    Immediate { Value: > 0x20 and < 0x10000 } beyond] }
+                && (beyondElement.IsEnumType ? beyondElement.EnumUnderlyingType : beyondElement) is { } beyondScalar
+                && TypeSizes.IsScalarValueType(beyondScalar) && TrivialConstructorRecovery.SameType(beyondPointer.ElementType, beyondElement)
+                && TypeSizes.UnboxedSize(beyondScalar, 8) is > 0 and var elementSize && (beyond.Value - 0x20) % elementSize == 0)
+            {
+                var name = "pinned_base_" + nextIndex;
+                var pinnedBase = new LocalVariable(name, new Register(null, name), beyondPointer);
+                method.Locals.Add(pinnedBase);
+                block.Instructions.Insert(block.Instructions.IndexOf(instruction),
+                    new Instruction(nextIndex++, OpCode.Move, pinnedBase, new PinnedArrayAddress(beyondArray, beyondElement)));
+                instruction.SetOperands(beyondTarget, pinnedBase, new Immediate(beyond.Value - 0x20));
+                count++;
+                continue;
+            }
             if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable { Type: PointerTypeAnalysisContext pointer } target,
                     LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Immediate { Value: 0x20 }] }) continue;
             var element = arrayType.ElementType;
             var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
-            if (scalar == null || !element.IsValueType || !TypeSizes.IsScalarValueType(scalar)) continue;
-            _ = pointer;
+            // (gap-dispatch r5) or a struct element when the pointer is to exactly that struct (`fixed (BTL_ACTION_PARAM* p = arr)`:
+            // calcSendData_RECORD_ACTION) - ldelema of a value-type element has no covariance check, the pin is the same
+            if (scalar == null || !element.IsValueType) continue;
+            if (!TypeSizes.IsScalarValueType(scalar) && (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext
+                    || !TrivialConstructorRecovery.SameType(pointer.ElementType, element)
+                    // ... only a pointer the code hands on as a POINTER (a T* parameter): a struct element address used as a
+                    // receiver / ref stays the managed &array[0] the later passes make of it
+                    || !PassedAsPointer(graph, target))) continue;
             instruction.OpCode = OpCode.Move;
             instruction.SetOperands(target, new PinnedArrayAddress(array, element));
             instruction.NativeArithmeticSize = 0;
             count++;
         }
         return count;
+    }
+
+    // the local, or a copy of it, is an argument of a call whose parameter there is a pointer type
+    private static bool PassedAsPointer(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable local)
+    {
+        var set = new System.Collections.Generic.HashSet<LocalVariable> { local };
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var copy in graph.Instructions)
+                if (copy is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable from] } && set.Contains(from) && set.Add(to)) grew = true;
+        }
+        foreach (var call in graph.Instructions)
+        {
+            if (!call.IsCall || call.Operands.FirstOrDefault() is not MethodAnalysisContext callee) continue;
+            var first = (call.OpCode == OpCode.CallVoid ? 1 : 2) + (callee.IsStatic ? 0 : 1);
+            for (var p = 0; p < callee.Parameters.Count && first + p < call.Operands.Count; p++)
+                if (call.Operands[first + p] is LocalVariable argument && set.Contains(argument)
+                    && callee.Parameters[p].ParameterType is PointerTypeAnalysisContext) return true;
+        }
+        return false;
     }
 
     private static bool SamePointer(TypeAnalysisContext a, TypeAnalysisContext b)
