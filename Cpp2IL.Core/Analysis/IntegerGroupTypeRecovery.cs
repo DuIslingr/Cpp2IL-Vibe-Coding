@@ -97,6 +97,31 @@ public static class IntegerGroupTypeRecovery
                     width = d.NativeArithmeticSize; arithmetic = true; arithmetic4 |= width == 4;
                     continue;
                 }
+                // (gap-eh r4) W/X bitwise of group members and integral values (Sequencer.GetLogs: `(start + i) & mask` of a counter
+                // pair): integer arithmetic at the recorded logical width, like add/sub
+                // a W op's 32-bit mask above int.MaxValue (and w9, w9, #0xffffff00) is those 32 bits: the same operation at W width
+                if (d is { OpCode: OpCode.And or OpCode.Or or OpCode.Xor, Operands.Count: 3, NativeFloatingPointSize: 0 }
+                    && (d.NativeLogicalSize != 0 ? d.NativeLogicalSize : d.NativeArithmeticSize) == 4)
+                    for (var k = 1; k <= 2; k++)
+                        if (d.Operands[k] is Immediate { Value: > int.MaxValue and <= uint.MaxValue } mask)
+                            d.SetOperand(k, new Immediate(unchecked((int)(uint)mask.Value)));
+                if (d is { OpCode: OpCode.And or OpCode.Or or OpCode.Xor, Operands: [_, var la, var lb], NativeFloatingPointSize: 0 }
+                    && Value(la) && Value(lb) && (d.NativeLogicalSize != 0 ? d.NativeLogicalSize : d.NativeArithmeticSize) is var logical && logical is 4 or 8)
+                {
+                    if (width != null && width != logical) { ok = false; break; }
+                    width = logical; arithmetic = true; arithmetic4 |= width == 4;
+                    continue;
+                }
+                // (gap-eh r4) a bitwise complement of an integer value (mvn / the inverted operand of bic / orn) - not a boolean Not:
+                // its operand is a member or an integral local, never a flag
+                if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inverted], NativeFloatingPointSize: 0 }
+                    && (members.Contains(inverted) || Integral(inverted.Type)))
+                    continue;
+                // (gap-eh r4) the lowered flags of a compare (`(a ^ b) & (a ^ (a - b))` for V, no native width of their own): bitwise
+                // of members and integral values at the width the rest of the group sets
+                if (d is { OpCode: OpCode.And or OpCode.Or or OpCode.Xor, Operands: [_, var fa, var fb], NativeFloatingPointSize: 0,
+                        NativeLogicalSize: 0, NativeArithmeticSize: 0, NativeReadSize: 0, NativeWriteSize: 0 } && Value(fa) && Value(fb))
+                    continue;
                 if (trace) System.Console.Error.WriteLine("int-group def refused: " + d + " arith=" + d.NativeArithmeticSize + " read=" + d.NativeReadSize + " write=" + d.NativeWriteSize);
                 ok = false; break;
             }
@@ -129,6 +154,29 @@ public static class IntegerGroupTypeRecovery
             if (wide && ok)
             {
                 var narrowOnly = true;
+                // (gap-eh r4) a W group (every arithmetic 32-bit) holding a zero-extended W constant (`mov w22, #-1` lifted as
+                // 0xFFFFFFFF): when every read of every member sees only 32 bits (W arithmetic, member copies, 32-bit conversions,
+                // 32-bit compares, <= 4-byte stores) the constant is its low 32 bits (BoxParty.Apply's EH leave counter)
+                var zeroExtendedW = width == 4 && arithmetic4 && members.SelectMany(m => defs.GetValueOrDefault(m) ?? new())
+                    .All(d => d is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: < int.MinValue or > int.MaxValue }] }
+                        || d.Operands[1] is Immediate { Value: > int.MaxValue and <= uint.MaxValue });
+                if (zeroExtendedW && members.All(m => (uses.GetValueOrDefault(m) ?? new()).All(u =>
+                        // an array index (the W bounds check reads 32 bits; past it the value is the same either way)
+                        u.Instruction.Operands[u.Slot] is ArrayAccess { Index: LocalVariable ix } && ReferenceEquals(ix, m)
+                        || u.Slot > 0 && (
+                        u.Instruction is { OpCode: OpCode.And or OpCode.Or or OpCode.Xor, NativeFloatingPointSize: 0, Operands: [LocalVariable br, _, _] }
+                            && (u.Instruction.NativeLogicalSize != 0 ? u.Instruction.NativeLogicalSize : u.Instruction.NativeArithmeticSize) == 4
+                            && (members.Contains(br) || Integral(br.Type))
+                        ||
+                        u.Instruction is { OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply, NativeArithmeticSize: 4, NativeFloatingPointSize: 0,
+                            Operands: [LocalVariable r, _, _] } && (members.Contains(r) || Integral(r.Type))
+                        || u.Instruction is { OpCode: OpCode.Move or OpCode.Not, Operands: [LocalVariable to, LocalVariable], NativeReadSize: 0, NativeWriteSize: 0 } && members.Contains(to)
+                        || u.Instruction is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext target, _, _] } && u.Slot == 3
+                            && target.FullName is "System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte"
+                        || u.Instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckLessOrEqual
+                            or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual, NativeComparisonSize: 4 }))))
+                { truncate = true; width = 4; }
+                else
                 foreach (var member in members)
                 {
                     var memberDefs = defs.GetValueOrDefault(member) ?? new();
@@ -142,7 +190,8 @@ public static class IntegerGroupTypeRecovery
                                 && StorageSize(target) is var stored and > 0 and <= 4 && (u.Instruction.NativeWriteSize == 0 || u.Instruction.NativeWriteSize == stored))))
                         narrowOnly = false;
                 }
-                if (narrowOnly && width != 8) { truncate = true; width ??= 4; }
+                if (truncate) { }
+                else if (narrowOnly && width != 8) { truncate = true; width ??= 4; }
                 else if (arithmetic4 || copied4 != null) ok = false;
                 else width = 8;
             }
@@ -169,6 +218,8 @@ public static class IntegerGroupTypeRecovery
                     // (gap-eh verify r3) the value a method with an integral return type returns
                     OpCode.Return => slot == 0 && Integral(method.ReturnType),
                     OpCode.Add or OpCode.Subtract => instruction.Destination is LocalVariable dest2 && (members.Contains(dest2) || Integral(dest2.Type)),
+                    // (gap-eh r4) a complement into a member (the group's own bitwise value)
+                    OpCode.Not => instruction.Destination is LocalVariable dest4 && members.Contains(dest4),
                     // (gap-eh verify r3) other integer arithmetic into an integral result (`mul w23, w8, w26` of a counter 1 or 2)
                     OpCode.Multiply or OpCode.Divide or OpCode.Modulo or OpCode.And or OpCode.Or or OpCode.Xor
                         or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
