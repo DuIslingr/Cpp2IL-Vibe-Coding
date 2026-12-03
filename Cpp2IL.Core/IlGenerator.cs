@@ -1008,7 +1008,14 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Ldflda, firstField.ToFieldDescriptor());
                     }
                     else if ((instruction.Operands.Count - 1) >= thisParamIndex)
+                    {
                         LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
+                        // (gap-dispatch r3) a receiver typed by a generic parameter T calling a method of T's class constraint: box !T
+                        // (for a reference T a no-op the verifier needs; the call stays virtual)
+                        if (DestinationType(instruction.Operands[thisParamIndex]) is GenericParameterTypeAnalysisContext genericReceiver
+                            && targetMethod.DeclaringType is { IsValueType: false } and not GenericParameterTypeAnalysisContext)
+                            instructions.Add(CilOpCodes.Box, genericReceiver.ToTypeSignature().ToTypeDefOrRef());
+                    }
                     else
                     {
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})"));

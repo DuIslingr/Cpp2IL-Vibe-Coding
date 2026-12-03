@@ -986,6 +986,15 @@ public static class MetadataResolver
                 continue;
 
             var slot = (int)(offset / invokeDataSize);
+            // (gap-dispatch r3) the class of a value of a generic parameter T (shared code: obj->klass of a T): its vtable starts
+            // with its class constraint's (every T derives from it), so a slot inside that class's vtable is that class's method
+            // - called virtually, it runs T's override
+            if (receiverType is GenericParameterTypeAnalysisContext genericReceiver)
+            {
+                if (genericReceiver.ConstraintTypes.Where(c => !c.IsInterface && c is not GenericParameterTypeAnalysisContext && !c.IsValueType)
+                        .ToList() is not [var constraintClass]) continue;
+                receiverType = constraintClass;
+            }
             var implementation = receiverType is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext
                 ? pointerSize == 8 && layout.IsVerified64
                     ? ResolveArrayObjectSlot(method.AppContext, receiverType, slot) : null
