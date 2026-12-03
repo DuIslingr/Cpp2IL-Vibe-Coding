@@ -653,6 +653,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Split the complete native write before converting its low lane into
         // a floating literal. Otherwise a float-first packed store loses the
         // upper fields and no longer matches the bit-preserving splitter.
+        // (gap-dispatch r11) a stored local defined once as <immediate> +/- <immediate> is that constant at the store
+        StoredConstantSumFold.Run(this); _prof?.Mark();
         PackedScalarConstantStoreRecovery.Run(this); _prof?.Mark();
         FloatLiteralRecovery.Run(this); _prof?.Mark();
         PackedConstantFieldStoreRecovery.Run(this); _prof?.Mark();
