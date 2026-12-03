@@ -905,6 +905,13 @@ public static class IlGenerator
                 break;
 
             case OpCode.Throw:
+                // (fixpass-C) a raise of a local nothing assigns throws null (a NullReferenceException): its value was lost on the
+                // way (IlcaNetSidePort.Update: the typed catch's rethrow of the caught exception, a phi whose copies out of SSA
+                // dropped). Refused
+                if (instruction.Operands is [LocalVariable { IsThis: false, ParameterIndex: < 0 } raised]
+                    && !context.ControlFlowGraph!.Instructions.Any(i => ReferenceEquals(i.Destination, raised)
+                                                                         || i.Operands.Any(o => o is AddressOf { Target: var t } && ReferenceEquals(t, raised))))
+                    throw new DecompilerException("Raise of a value nothing assigns (would throw null)");
                 if (instruction.Operands is [TypeAnalysisContext exceptionType]
                     && exceptionType.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0) is { } exceptionCtor)
                     instructions.Add(CilOpCodes.Newobj, exceptionCtor.ToMethodDescriptor());
