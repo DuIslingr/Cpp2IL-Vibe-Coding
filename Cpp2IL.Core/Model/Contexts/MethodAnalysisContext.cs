@@ -429,6 +429,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
         // (gap-e2e) memcpy/memset of large frame structs (from a hidden return buffer): whole moves, field slots as [slot + k]
         StackMemcpyAggregateRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) a by-value struct argument copied slot by slot from frame copies of the local built in place: whole moves
+        StackSlotCopyChainRecovery.Run(this); _prof?.Mark();
         ByRefReturnCopyRecovery.Run(this); _prof?.Mark();
         WholeStructInitializationRecovery.Run(this); _prof?.Mark();
         AddressedStackFieldStoreRecovery.Run(this); _prof?.Mark();
