@@ -296,4 +296,32 @@ public static class IntegerGroupTypeRecovery
             case ArrayLength al: yield return al.Array; break;
         }
     }
+
+    // (gap-dispatch) an X-register logical op (orr/and/eor x...) typed as a 32-bit integer although one operand is a 64-bit value
+    // (BTL_CLIENT.SubProc_AI_SelectAction: `csel x12, xzr, #0x100000000; orr x10, x10, x12; ...; str x9, [x8, #0x20]` packed into a
+    // 64-bit BTL_ACTION_PARAM.raw, the chain typed Int32 - bit 32 would be cut): a local every definition of which is such an
+    // op is 64-bit, to a fixpoint along the chain. Its 32-bit uses then show as width mismatches (refused), never truncate.
+    public static int WidenWideLogic(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        static bool Wide(IOperand o) => o is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" }
+            || o is Immediate { Value: > uint.MaxValue or < int.MinValue };
+        var count = 0;
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var (local, list) in defs)
+            {
+                if (local.Type?.FullName is not ("System.Int32" or "System.UInt32") || method.ParameterLocals.Contains(local)) continue;
+                if (!list.All(d => d is { OpCode: OpCode.Or or OpCode.Xor or OpCode.And, NativeLogicalSize: 8, Operands.Count: 3 })) continue;
+                // AND keeps a value narrow when either side is narrow; OR / XOR widen when either side is wide
+                if (!list.Any(d => d.OpCode == OpCode.And ? Wide(d.Operands[1]) && Wide(d.Operands[2]) : Wide(d.Operands[1]) || Wide(d.Operands[2]))) continue;
+                local.Type = local.Type.FullName == "System.UInt32" ? method.AppContext.SystemTypes.SystemUInt64Type : method.AppContext.SystemTypes.SystemInt64Type;
+                changed = true; count++;
+            }
+        }
+        return count;
+    }
 }
