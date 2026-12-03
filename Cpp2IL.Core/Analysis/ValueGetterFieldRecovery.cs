@@ -40,7 +40,16 @@ public static class ValueGetterFieldRecovery
                 {
                     // ... unless it only repeats a piece of a whole copy just made (S = E; S.current = E.current - the last
                     // piece of a native struct copy kept apart): then it writes nothing new and goes
-                    if(RedundantCopyPiece(method,block,index,field)){instruction.OpCode=OpCode.Nop;instruction.SetOperands();count++;break;}
+                    if(RedundantCopyPiece(method,block,index,field) is {} pieceRead)
+                    {
+                        var piece=(LocalVariable)instruction.Operands[1];
+                        instruction.OpCode=OpCode.Nop;instruction.SetOperands();count++;
+                        // the piece's read has no other use now: it goes too (else a getter call - e.Current right after
+                        // GetEnumerator, before any MoveNext - stays behind as a dead read)
+                        if(!graph.Instructions.Any(o=>!ReferenceEquals(o,pieceRead) && o.Operands.Any(x=>Mentions(x,piece))))
+                        {pieceRead.OpCode=OpCode.Nop;pieceRead.SetOperands();}
+                        break;
+                    }
                     continue;
                 }
                 // The chain root..leaf (enumerator.current.value): every link private, each
@@ -99,11 +108,11 @@ public static class ValueGetterFieldRecovery
     // `S.f = v` at `index` where, in the same block, S = E (a whole copy of a struct local of the same type) came earlier and v
     // was read from E.f (the field itself, or its proven getter on &E), with nothing between the first of the two and the write
     // touching S or E: the copy already put E.f into S.f, so the write is redundant
-    private static bool RedundantCopyPiece(MethodAnalysisContext method,Block block,int index,FieldReference destination)
+    private static Instruction? RedundantCopyPiece(MethodAnalysisContext method,Block block,int index,FieldReference destination)
     {
-        if(destination.Parent!=null || block.Instructions[index] is not {OpCode:OpCode.Move,Operands:[_,LocalVariable value]})return false;
+        if(destination.Parent!=null || block.Instructions[index] is not {OpCode:OpCode.Move,Operands:[_,LocalVariable value]})return null;
         var root=destination.Local;
-        if(root.Type is not GenericInstanceTypeAnalysisContext {IsValueType:true} closed)return false;
+        if(root.Type is not GenericInstanceTypeAnalysisContext {IsValueType:true} closed)return null;
         int copyAt=-1,valueAt=-1;LocalVariable? source=null;
         for(var k=index-1;k>=0 && (copyAt<0 || valueAt<0);k--)
         {
@@ -112,7 +121,7 @@ public static class ValueGetterFieldRecovery
                 && from.Type!=null && TrivialConstructorRecovery.SameType(from.Type,closed)){copyAt=k;source=from;}
             if(valueAt<0 && ReferenceEquals(candidate.Destination,value))valueAt=k;
         }
-        if(copyAt<0 || valueAt<0 || source==null)return false;
+        if(copyAt<0 || valueAt<0 || source==null)return null;
         var read=block.Instructions[valueAt];
         var fromSource=read switch
         {
@@ -123,24 +132,25 @@ public static class ValueGetterFieldRecovery
                 && TrivialConstructorRecovery.SameType(getter.DeclaringType!,closed),
             _=>false
         };
-        if(!fromSource)return false;
-        static bool Mentions(IOperand operand,LocalVariable local)=>operand switch
-        {
-            LocalVariable l=>ReferenceEquals(l,local),
-            AddressOf a=>Mentions(a.Target,local),
-            MemoryOperand m=>m.Base!=null && Mentions(m.Base,local) || m.Index!=null && Mentions(m.Index,local),
-            FieldReference f=>ReferenceEquals(f.Local,local) || f.Parent!=null && Mentions(f.Parent,local),
-            _=>false
-        };
+        if(!fromSource)return null;
         for(var k=Math.Min(copyAt,valueAt)+1;k<index;k++)
         {
             if(k==copyAt || k==valueAt)continue;
-            if(block.Instructions[k].Operands.Any(o=>Mentions(o,root) || Mentions(o,source)))return false;
+            if(block.Instructions[k].Operands.Any(o=>Mentions(o,root) || Mentions(o,source)))return null;
         }
         // the read before the copy must not be separated from it by a write of E (checked above); a read after the copy reads E
         // after S = E, equally E.f
-        return true;
+        return read;
     }
+
+    private static bool Mentions(IOperand operand,LocalVariable local)=>operand switch
+    {
+        LocalVariable l=>ReferenceEquals(l,local),
+        AddressOf a=>Mentions(a.Target,local),
+        MemoryOperand m=>m.Base!=null && Mentions(m.Base,local) || m.Index!=null && Mentions(m.Index,local),
+        FieldReference f=>ReferenceEquals(f.Local,local) || f.Parent!=null && Mentions(f.Parent,local),
+        _=>false
+    };
 
     private static bool IsWriteTarget(Instruction instruction,int operand)=>instruction.OpCode switch
     {

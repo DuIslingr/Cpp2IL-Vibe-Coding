@@ -116,7 +116,7 @@ public static class StackFieldRecovery
         // (gap-calls r13 report) every writer: a whole write through the slot's address (a ctor, a hidden return buffer, an out
         // parameter) must reach the lanes too - SSA otherwise resolves a lane read to a stale store of another path
         foreach (var writer in writers.ToList())
-                changed |= FoldLanes(method, graph, writer, ref dominance, trace);
+                changed |= FoldLanes(method, graph, writer, Address, ref dominance, trace);
         void ResolveReads()
         {
             foreach (var block in graph.Blocks)
@@ -248,7 +248,8 @@ public static class StackFieldRecovery
     // every access of the lane becomes an access of the struct's field: the slot IS that memory, so the struct carries the
     // lane's value into the call and the read after it sees the callee's write. Only lanes read after the call (in its block or
     // one it dominates) are rewritten.
-    private static bool FoldLanes(MethodAnalysisContext method, ISILControlFlowGraph graph, Writer writer, ref DominatorInfo? dominance, bool trace)
+    private static bool FoldLanes(MethodAnalysisContext method, ISILControlFlowGraph graph, Writer writer, Func<IOperand, IOperand> address,
+        ref DominatorInfo? dominance, bool trace)
     {
         var storage = writer.Storage;
         if (storage.Type is not { IsValueType: true } type || type.IsEnumType || type is GenericParameterTypeAnalysisContext
@@ -265,6 +266,32 @@ public static class StackFieldRecovery
         };
         var all = graph.Instructions.SelectMany(i => i.Operands).SelectMany(Mentioned).Distinct().ToList();
         if (all.Any(l => !ReferenceEquals(l, storage) && l.Register.Name == storage.Register.Name)) { if (trace) Console.Error.WriteLine("fold: storage split " + storage); return false; }
+        // (r10 recheck) the slot also holds a struct of ANOTHER type: its address handed as `this` of another struct's method or to a
+        // ref / out parameter of another struct type (clang reuses the frame slot: a Vector2, later a Color built by Color..ctor) -
+        // a lane there is the other variable's field, folding would name it as this type's (Demo_PokeViewer.<Enter>: Vector2.y read
+        // through the Color; FieldConnector.OnUpdate: Color.g/b/a through a Matrix4x4)
+        bool OtherStruct(TypeAnalysisContext? seen) => seen is { IsValueType: true } && !seen.IsEnumType && !TypeSizes.IsScalarValueType(seen)
+            && seen is not GenericParameterTypeAnalysisContext && !TrivialConstructorRecovery.SameType(seen, type);
+        foreach (var use in graph.Instructions)
+        {
+            // (a whole value of another struct type put into the slot: a call returning it there - the hidden buffer of
+            // Transform.get_localToWorldMatrix into the slot of a Color - or a copy of another struct local)
+            if (use.IsCall && use.Operands[0] is MethodAnalysisContext producer && ReferenceEquals(use.Destination, storage)
+                && OtherStruct(producer.ReturnType)
+                || use is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable from] } && ReferenceEquals(to, storage) && OtherStruct(from.Type))
+            { if (trace) Console.Error.WriteLine("fold: slot also gets another struct " + use); return false; }
+            if (!use.IsCall || use.Operands[0] is not MethodAnalysisContext callee) continue;
+            var firstArgument = use.OpCode == OpCode.CallVoid ? 1 : 2;
+            for (var o = firstArgument; o < use.Operands.Count; o++)
+            {
+                if (address(use.Operands[o]) is not AddressOf { Target: LocalVariable taken } || !ReferenceEquals(taken, storage)) continue;
+                var position = o - firstArgument - (callee.IsStatic ? 0 : 1);
+                TypeAnalysisContext? seen = position < 0 ? (callee.DeclaringType is { IsValueType: true } d ? d : null)
+                    : position < callee.Parameters.Count && callee.Parameters[position].ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } e } ? e : null;
+                if (seen != null && !seen.IsEnumType && !TypeSizes.IsScalarValueType(seen) && !TrivialConstructorRecovery.SameType(seen, type))
+                { if (trace) Console.Error.WriteLine("fold: slot also a " + seen.FullName + " " + use); return false; }
+            }
+        }
         var callIndex = writer.Block.Instructions.IndexOf(writer.Call);
         // the struct is never read whole except by address (the calls): a lane write placed later than the native store (an
         // out-of-SSA copy at a block end) cannot be seen early through a whole read; such a copy must not follow a call handed
@@ -375,6 +402,10 @@ public static class StackFieldRecovery
                     || NestedFieldAccess.Find(type, storage, 0, instruction.NativeWriteSize, method) is not { } first || ChainOffset(first) != 0
                     || !(Scalars.Contains(first.Field.FieldType.FullName) || first.Field.FieldType.IsEnumType)
                     || value.Type != null && !TrivialConstructorRecovery.SameType(value.Type, first.Field.FieldType)) continue;
+                // untyped yet (the SSA run): the register class must be the leaf's - clang reuses the slot for other temporaries
+                // (an int boxed for String.Format at a Vector3's slot: GMSCamera.PerformRotate, CreateRoadsignTextureArray)
+                var floatLeaf = first.Field.FieldType.FullName is "System.Single" or "System.Double";
+                if (value.Type == null && floatLeaf != value.Register.Name.StartsWith("V", StringComparison.Ordinal)) continue;
                 if (trace) Console.Error.WriteLine("fold: first leaf write " + instruction);
                 instruction.SetOperand(0, first);
             }
