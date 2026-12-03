@@ -23,6 +23,22 @@ public static class SingleFieldStructIntegerRecovery
             for (var n = 0; n < block.Instructions.Count; n++)
             {
                 var instruction = block.Instructions[n];
+                // (gap-dispatch r11) a float operation reading a struct local whole (`ldp s11, s0, [sp, #0x90]` of a Matrix4x4 in a
+                // frame slot: the first register's read of the slot start kept the slot itself - EffectInstance._UpdateTransform,
+                // MatrixMultiply4x3 inlined): the struct's field at offset 0 when it is a float of the operation's width
+                if (instruction.NativeFloatingPointSize is 4 or 8 && instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                        or OpCode.Divide)
+                    for (var slot = instruction.Destination != null ? 1 : 0; slot < instruction.Operands.Count; slot++)
+                        if (instruction.Operands[slot] is LocalVariable { Type: { IsValueType: true, IsEnumType: false } floatStruct } wholeRead
+                            && !TypeSizes.IsScalarValueType(floatStruct) && LeadFloat(floatStruct, instruction.NativeFloatingPointSize) is { } leadFloat)
+                        {
+                            instruction.SetOperand(slot, new FieldReference(leadFloat, wholeRead, 0));
+                            changed++;
+                            // the result the typing could not see through the struct operand: the float, when nothing else defines it
+                            if (instruction.Destination is LocalVariable { Type: null } floatResult
+                                && graph.Instructions.Count(i => ReferenceEquals(i.Destination, floatResult)) == 1)
+                                floatResult.Type = leadFloat.FieldType;
+                        }
                 // integer reads of the struct local: its field
                 if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft
                         or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.CheckEqual or OpCode.CheckNotEqual)
@@ -100,6 +116,14 @@ public static class SingleFieldStructIntegerRecovery
             leadSize = TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType ?? only.FieldType : only.FieldType, 8);
         }
         return lead != null && Integral(lead.FieldType) && leadSize == width ? lead : null;
+    }
+
+    // the non-generic struct's one instance field at offset 0, a float of exactly width bytes
+    private static FieldAnalysisContext? LeadFloat(TypeAnalysisContext type, int width)
+    {
+        if (type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext) return null;
+        var atZero = type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == 0).ToList();
+        return atZero is [var only] && only.FieldType.FullName == (width == 4 ? "System.Single" : "System.Double") ? only : null;
     }
 
     private static LocalVariable Temp(MethodAnalysisContext method, TypeAnalysisContext type, ref int nextIndex)
