@@ -36,6 +36,22 @@ public static class Arm64HfaRecovery
                 entry.Add(LaneMove(new Register(null,"V"+(item.FirstLane+lane)),new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),item.Fields[lane]));
         foreach(var pair in Pairs(method,incoming,generic:true))
             entry.AddRange(PackPair(method,pair,ref serial));
+        // (gap-calls r15) a pair parameter with nested struct fields (KeyValuePair<TypeAndSize, int>: TypeAndSize's three ints and
+        // the int value): its halves projected from its leaves too - X[n+1] read raw was never assigned (UgPokeLottery
+        // .<GetFilteredListWithTypeAndSize>b__1: x2 >> 32 = x.Value lost, list[0] added). The projections count as the entry
+        // registers themselves for EntryCopyOf (the parameter passed on whole stays whole)
+        foreach(var (storage,first) in UnlanedPairs(method,incoming,generic:true).ToList())
+        {
+            TypeAnalysisContext? type=null;
+            for(var p=0;p<method.Parameters.Count;p++)
+                if(incoming.Length>p+(method.IsStatic?0:1) && incoming[p+(method.IsStatic?0:1)] is Register {Name:var own} && own==storage.Name) type=method.Parameters[p].ParameterType;
+            if(type==null || NestedPairLeaves(type) is not { } leaves) continue;
+            var packed=PackPair(method,new Pair(storage,type,first,leaves),ref serial).ToList();
+            foreach(var instruction in packed)
+                if(instruction is {OpCode:OpCode.Move,Operands:[Register {Name:var half},_]} && (half=="X"+first || half=="X"+(first+1)))
+                    EntryHalves.AddOrUpdate(instruction,half);
+            entry.AddRange(packed);
+        }
         if(entry.Count>0)
         {
             // Synthetic Entry is omitted by CIL emission. Project arguments
@@ -483,6 +499,35 @@ public static class Arm64HfaRecovery
         return null;
     }
 
+    // (gap-calls r15) entry-prologue moves that only project a pair parameter's halves into X[n], X[n+1]: the entry registers
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, string> EntryHalves = new();
+
+    // (gap-calls r15) a pair's leaves through nested non-generic structs (each a scalar, a reference or a float inside one 8-byte
+    // half), a closed generic pair by its per-instantiation top fields; null otherwise
+    internal static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? NestedPairLeaves(TypeAnalysisContext type)
+    {
+        var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
+        if (type is GenericInstanceTypeAnalysisContext)
+        {
+            if (!type.IsValueType || Arm64HfaLayout.Fields(type) != null || ClosedGenericValueLayout.Fields(type, 8) is not { } fields) return null;
+            foreach (var field in fields)
+            {
+                var fieldType = field.Field.FieldType.IsEnumType ? field.Field.FieldType.EnumUnderlyingType! : field.Field.FieldType;
+                if (fieldType.IsValueType && !TypeSizes.IsScalarValueType(fieldType))
+                {
+                    if (fieldType is GenericInstanceTypeAnalysisContext || fieldType.HasAnyGenericParameters()
+                        || !Leaves(fieldType, field.Offset, list, 1, true, allowFloat: true)) return null;
+                    continue;
+                }
+                var size = !fieldType.IsValueType ? 8 : (int)TypeSizes.UnboxedSize(fieldType, 8);
+                if (size is not (1 or 2 or 4 or 8) || fieldType.FullName == "System.Double" || field.Offset / 8 != (field.Offset + size - 1) / 8 || field.Offset + size > 16) return null;
+                list.Add((field.Field, field.Offset, size, fieldType));
+            }
+        }
+        else if (!Leaves(type, 0, list, 0, true, allowFloat: true)) return null;
+        return list.Count > 0 ? list.OrderBy(l => l.Item2).ToArray() : null;
+    }
+
     // (gap-calls r15) for PairParameterStoreRecovery: the entry register a register holds at (block, index), null when not one
     internal static string? EntryCopyOfAt(Block block, int index, string name) => EntryCopyOf(block, index, name, []) is { Length: > 0 } entry ? entry : null;
 
@@ -496,6 +541,7 @@ public static class Arm64HfaRecovery
             if (i.IsCall && CallerSaved(name)) return null;
             if (i.Destination is Register { Name: var written } && written == name)
             {
+                if (EntryHalves.TryGetValue(i, out var projected) && projected == name) return name;
                 if (i is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } || !source.StartsWith('X')) return null;
                 name = source;
             }
