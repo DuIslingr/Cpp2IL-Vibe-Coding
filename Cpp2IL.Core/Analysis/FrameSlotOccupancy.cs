@@ -210,6 +210,8 @@ public static class FrameSlotOccupancy
                     if (w <= 0 || start < basis || start - basis + w > size) return false;
                     var o = start - basis;
                     if (Enumerable.Range(o, w).All(k => covered[k])) continue;   // rewritten before the consumer
+                    // the whole value in one store (a one-field struct copied in a register): already a value of its own type
+                    if (o == 0 && w == size && !covered.Any(c => c)) return false;
                     if (Enumerable.Range(o, w).Any(k => covered[k])) return false;
                     if (AddressedStackFieldStoreRecovery.Pieces(current, i, storage, type) is not { } pieces)
                     {
@@ -373,8 +375,15 @@ public static class FrameSlotOccupancy
             }
             if (!ok) continue;
             var defs = all.Where(i => ReferenceEquals(i.Destination, local)).ToList();
-            var typedDefs = defs.Where(d => d is { OpCode: OpCode.Move, Operands: [_, DefaultStructValue] })
-                .Select(d => ((DefaultStructValue)d.Operands[1]).Type).Concat(consumers.Values.Select(c => c.Type)).ToList();
+            // the struct a definition writes whole: a default(T), or a call's struct result (the hidden return buffer)
+            TypeAnalysisContext? WholeType(Instruction d) => d switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, DefaultStructValue zero] } => zero.Type,
+                { OpCode: OpCode.Call } when Callee(d) is { ReturnType: { IsValueType: true } returned } && !returned.IsEnumType
+                    && !TypeSizes.IsScalarValueType(returned) && !returned.HasAnyGenericParameters() => returned,
+                _ => null,
+            };
+            var typedDefs = defs.Select(WholeType).OfType<TypeAnalysisContext>().Concat(consumers.Values.Select(c => c.Type)).ToList();
             if (typedDefs.Count < 2 || typedDefs.All(t => TrivialConstructorRecovery.SameType(t, typedDefs[0]))) continue;
             var defining = consumers.Values.Where(c => c.Defines).Select(c => c.Call).ToHashSet();
             var reading = consumers.Values.Where(c => !c.Defines).GroupBy(c => c.Call).ToDictionary(g => g.Key, g => g.First().Type);
@@ -427,8 +436,7 @@ public static class FrameSlotOccupancy
             }
             foreach (var d in allDefs)
             {
-                var type = d is { OpCode: OpCode.Move, Operands: [_, DefaultStructValue zero] } ? zero.Type
-                    : defining.Contains(d) ? consumers.Values.First(c => ReferenceEquals(c.Call, d)).Type : null;
+                var type = defining.Contains(d) ? consumers.Values.First(c => ReferenceEquals(c.Call, d)).Type : WholeType(d);
                 if (type != null && !Type(Find(defId[d]), type)) { ok = false; break; }
             }
             if (!ok) continue;
@@ -447,7 +455,7 @@ public static class FrameSlotOccupancy
                 replacement[web] = target;
             }
             foreach (var d in defs)
-                if (replacement[Find(defId[d])] is var target && !ReferenceEquals(target, local)) d.SetOperand(0, target);
+                if (replacement[Find(defId[d])] is var target && !ReferenceEquals(target, local)) d.Destination = target;
             foreach (var (use, def) in webUses)
             {
                 var target = replacement[Find(def)];
