@@ -483,6 +483,43 @@ public static class LocalVariables
         return true;
     }
 
+    // the one class whose handle every definition of the local is (typeof(C), directly or through phis / copies), or null
+    private static TypeAnalysisContext? ClassHandleOf(Graphs.ISILControlFlowGraph cfg, LocalVariable local, HashSet<LocalVariable> seen)
+    {
+        if (!seen.Add(local) || seen.Count > 16) return null;
+        TypeAnalysisContext? found = null;
+        var any = false;
+        foreach (var definition in cfg.Instructions)
+        {
+            if (!ReferenceEquals(definition.Destination, local)) continue;
+            any = true;
+            TypeAnalysisContext? here = definition switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext klass] } => klass,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var represented } }] } => represented,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] } => ClassHandleOf(cfg, copied, seen),
+                { OpCode: OpCode.Phi } => definition.Operands.Skip(1).All(o => o is LocalVariable) ? PhiHandle(cfg, definition, seen) : null,
+                _ => null
+            };
+            if (here == null || found != null && !ReferenceEquals(found, here) && found.FullName != here.FullName) return null;
+            found = here;
+        }
+        return any ? found : null;
+    }
+
+    private static TypeAnalysisContext? PhiHandle(Graphs.ISILControlFlowGraph cfg, Instruction phi, HashSet<LocalVariable> seen)
+    {
+        TypeAnalysisContext? found = null;
+        foreach (LocalVariable input in phi.Operands.Skip(1))
+        {
+            if (seen.Contains(input)) continue;   // a loop back to a value already being proven
+            var here = input.Type is RuntimeClassTypeAnalysisContext { RepresentedType: var represented } ? represented : ClassHandleOf(cfg, input, seen);
+            if (here == null || found != null && found.FullName != here.FullName) return null;
+            found = here;
+        }
+        return found;
+    }
+
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)
     {
         var staticFieldsOffset = RuntimeMetadataLayout.For(method).StaticFields;
@@ -499,7 +536,13 @@ public static class LocalVariables
             if (instruction.Operands[1] is not MemoryOperand { Index: null, Scale: 0 } memory || memory.Addend != staticFieldsOffset)
                 continue;
 
-            if (memory.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var owner } })
+            TypeAnalysisContext? owner = memory.Base is LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var typed } } ? typed : null;
+            // (gap-classmeta) a class pointer the class-init check left in a register shared with other values: a local (or a phi of
+            // locals) every definition of which is the handle of one class C, typed by its other lives (this, a stale argument) -
+            // still C's class, so [it + static_fields] is C's static storage (SecretBaseController.OnUpdate: GameController)
+            if (owner == null && memory.Base is LocalVariable untyped)
+                owner = ClassHandleOf(method.ControlFlowGraph!, untyped, new HashSet<LocalVariable>());
+            if (owner == null)
                 continue;
 
             destination.Type = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);

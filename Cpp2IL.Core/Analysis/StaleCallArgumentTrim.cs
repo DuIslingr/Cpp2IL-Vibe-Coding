@@ -54,9 +54,18 @@ public static class StaleCallArgumentTrim
         if (local.Type is { IsValueType: true }) return true;
         var defs = cfg.Instructions.Where(x => ReferenceEquals(x.Destination, local)).ToArray();
         var typeIsOwner = owner.FullName is "System.Object" or "System.Type" or "System.Reflection.MemberInfo" or "System.Reflection.TypeInfo";
+        // (gap-classmeta) a class handle on some paths and the caller's own this on the others (SecretBaseController.OnUpdate ->
+        // IsEnableInput: X0 still GameController's class after its class-init check): on the handle paths the callee never read x0
+        // (else the native code would have set it), on the others it is this - in C# the receiver is this
+        bool ClassHandle(Instruction d) => !typeIsOwner && (d is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] }
+            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext }] });
+        bool ThisCopy(Instruction d) => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { IsThis: true }] }
+            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable copy] } && !ReferenceEquals(copy, local)
+               && cfg.Instructions.Where(x => ReferenceEquals(x.Destination, copy)).ToArray() is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { IsThis: true }] }];
+        if (defs.Length > 0 && defs.Any(ClassHandle) && defs.All(d => ClassHandle(d) || ThisCopy(d))) return true;
         return defs.Length > 0 && defs.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { IsValueType: true } } source] }
                 && source.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
-            || d is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] } && !typeIsOwner);
+            || ClassHandle(d));
     }
 
     private static bool DerivesFrom(TypeAnalysisContext? type, TypeAnalysisContext owner)

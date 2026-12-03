@@ -270,8 +270,30 @@ public static class ForeignFieldReadRecovery
             case MemoryOperand m: return Collect(m.Base, into) && Collect(m.Index, into);
             case Immediate or StringLiteral or FloatLiteral or DoubleLiteral or TypeAnalysisContext or MethodAnalysisContext
                 or FieldAnalysisContext or DefaultStructValue or Register or StackOffset or Cpp2IL.Core.Graphs.Block: return true;
-            default: return false;
+            case ArrayLength or PinnedArrayAddress or ConstantTable: return CollectShallow(operand, into);
+            default: return CollectShallow(operand, into);
         }
+    }
+
+    // an operand kind not listed above: the locals its own public fields / properties hold (one level, no recursion); any other
+    // operand inside it that could name a local makes the answer unknown
+    private static bool CollectShallow(IOperand operand, HashSet<LocalVariable> into)
+    {
+        var values = operand.GetType().GetFields().Select(f => f.GetValue(operand))
+            .Concat(operand.GetType().GetProperties().Where(p => p.GetIndexParameters().Length == 0 && p.CanRead).Select(p => { try { return p.GetValue(operand); } catch { return null; } }));
+        foreach (var value in values)
+        {
+            switch (value)
+            {
+                case LocalVariable l: into.Add(l); break;
+                case null or string or Immediate or TypeAnalysisContext or MethodAnalysisContext or FieldAnalysisContext: break;
+                case IOperand: return false;
+                case System.Collections.IEnumerable list when value is not string:
+                    foreach (var item in list) { if (item is LocalVariable li) into.Add(li); else if (item is IOperand) return false; }
+                    break;
+            }
+        }
+        return true;
     }
 
     // the instance an access goes through: a nested field's container (its parent field's type, e.g. ValueTuple<int, Vector2Int>
