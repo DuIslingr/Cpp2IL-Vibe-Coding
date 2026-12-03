@@ -720,6 +720,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         }
         // (BDSP gap-classmeta) static struct fields zeroed piecewise, static field addresses returned by ref
         StaticFieldStorageRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) the storage pointer itself passed to a ref/out parameter: &the static field at offset 0
+        StaticStorageRefArgumentRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
         NullableFieldReadRecovery.Run(this); _prof?.Mark();
@@ -784,6 +786,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeValuePropertyRecovery.Run(this); _prof?.Mark();
         NativeAggregateFieldAccessorRecovery.Run(this); _prof?.Mark();
         NativeSelectorCloneRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the whole value read through a > 16-byte struct parameter's register (the caller's copy): the parameter
+        IndirectStructParameterRead.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) a local holding unrelated values of different kinds (an int constant and later an object): one per web
+        MixedValueLocalSplit.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the first-8-bytes register piece of a struct copy whose rest is copied field by field: the whole copy
+        StructPieceCopyTyping.Run(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
@@ -813,7 +821,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
         // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
-        NullPageAccessRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the faulting read it removes was often a second definition of a local (the null array's Length read
+        // into the register Length also lives in): with one definition left, the late scalar typing can type it now
+        if (NullPageAccessRecovery.Run(this) > 0)
+        {
+            DeadCodeEliminator.Run(this);
+            LateScalarTypeRecovery.Run(this);
+            IntegerGroupTypeRecovery.Run(this);
+        }
+        _prof?.Mark();
         // (gap-rejects r10) a local holding the address of one of several same-typed struct locals by path: ref T
         StructAddressLocalRecovery.Run(this); _prof?.Mark();
         // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default

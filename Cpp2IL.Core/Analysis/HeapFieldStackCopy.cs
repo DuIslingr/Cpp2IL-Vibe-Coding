@@ -56,21 +56,43 @@ public static class HeapFieldStackCopy
                     foreach (var p in group) for (var k = 0; k < p.Width; k++) covered.Add(p.Slot - start + k);
                     var n = 0; while (covered.Contains(n)) n++;
                     var slotName = start < 0 ? "stack_-" + (-start).ToString("X") : "stack_" + start.ToString("X");
-                    if (n < 16 || !passed.Contains(slotName)) continue;
+                    if (n < 16) continue;
                     var last = group.Max(p => p.Index);
                     var firstLoad = group.Min(p => p.Load);
                     // the base register holds the same object from the loads to the insertion point
-                    if (block.Instructions.Skip(firstLoad).Take(last - firstLoad + 1).Any(x => x.Destination is Register { Name: var d } && d == group.Key.Base)) continue;
+                    var lastLoad = group.Max(p => p.Load);
+                    var insertAt = last + 1;
+                    if (block.Instructions.Skip(firstLoad).Take(last - firstLoad + 1).Any(x => x.Destination is Register { Name: var d } && d == group.Key.Base))
+                    {
+                        // (gap-eh verify r3) the base register reused for an argument after the last load (mov x3, x8 before the
+                        // call): the whole read goes right after the last load, while the base still holds it
+                        if (block.Instructions.Skip(firstLoad).Take(lastLoad - firstLoad + 1).Any(x => x.Destination is Register { Name: var d2 } && d2 == group.Key.Base)) continue;
+                        insertAt = lastLoad + 1;
+                    }
                     var offset = start + group.Key.Delta;
                     // only `this`'s own struct field of exactly that size (its type is known before typing; anything else could
                     // leave a read nothing resolves, with the pieces gone)
                     // (BDSP fork) or exactly one ldp + one stp of 16 bytes through another pointer (a walk over a struct array:
                     // ldp x8, x9, [x22, #-0x8]; stp x8, x9, [sp]; Update(&slot)): the whole 16-byte value - left an unmanaged read,
                     // refused, unless the pointer's element resolves it; never the first 8 bytes alone, the rest dead to SSA
-                    var pairCopy = n == 16 && group.Count() == 2 && group.Select(p => block.Instructions[p.Load].NativeAddress).Distinct().Count() == 1
+                    // (BDSP fork) or a whole `ref T` parameter's referent copied out in pieces (*resultRT into a spill slot:
+                    // ldr x8, [x20]; ldp x8, x9, [x20, #0x8]; ldp x10, x11, [x20, #0x18] -> str ...): exactly sizeof(T) from 0
+                    var refCopy = offset == 0 && RefParameterReferent(method, EntryRegister(block, firstLoad, group.Key.Base)) is { } referent
+                        && TypeSizes.UnboxedSize(referent, 8) == n;
+                    var pairCopy = refCopy || n == 16 && group.Count() == 2 && group.Select(p => block.Instructions[p.Load].NativeAddress).Distinct().Count() == 1
                         && group.Select(p => block.Instructions[p.Index].NativeAddress).Distinct().Count() == 1
                         && block.Instructions[group.First().Load].NativeAddress != 0 && EntryRegister(block, firstLoad, group.Key.Base) != "X0";
-                    if (!pairCopy && (method.IsStatic || EntryRegister(block, firstLoad, group.Key.Base) != "X0" || method.DeclaringType is not { IsValueType: false } owner
+                    // (gap-eh verify r3) or the whole value of a > 16-byte struct parameter: its register is the address of the
+                    // caller's copy (AAPCS64 B.4), every byte of it copied into a slot a call receives (FieldEncount forwarding its
+                    // ENC_FLD_SPA) - IndirectStructParameterRead makes the full-width read the parameter itself
+                    var parameterCopy = offset == 0 && EntryRegister(block, firstLoad, group.Key.Base) is { } entry
+                        && method.Parameters.Select((parameter, p) => (parameter, p)).Any(q =>
+                            method.ParameterOperands.Count > q.p + (method.IsStatic ? 0 : 1)
+                            && method.ParameterOperands[q.p + (method.IsStatic ? 0 : 1)] is Register { Name: var name } && name == entry
+                            && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(q.parameter.ParameterType)
+                            && TypeSizes.UnboxedSize(q.parameter.ParameterType, 8) == n);
+                    if (!refCopy && !passed.Contains(slotName)) continue;
+                    if (!pairCopy && !parameterCopy && (method.IsStatic || EntryRegister(block, firstLoad, group.Key.Base) != "X0" || method.DeclaringType is not { IsValueType: false } owner
                         || NestedFieldAccess.Find(owner, new LocalVariable("layout-proof", new Register(null, "X0"), owner), offset, n, method) is not { Parent: null } field
                         || !field.Field.FieldType.IsValueType || TypeSizes.UnboxedSize(field.Field.FieldType, 8) != n)) continue;
                     // the pieces are superseded by the whole value (no read of the slot's bytes between them): dropping them keeps
@@ -83,7 +105,7 @@ public static class HeapFieldStackCopy
                         var piece = block.Instructions[p.Index];
                         piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0;
                     }
-                    block.Instructions.Insert(last + 1, new Instruction(-1, OpCode.Move, new Register(null, slotName),
+                    block.Instructions.Insert(insertAt, new Instruction(-1, OpCode.Move, new Register(null, slotName),
                         new MemoryOperand(new Register(null, group.Key.Base), addend: offset)) { NativeReadSize = n });
                     count++;
                 }
@@ -91,6 +113,22 @@ public static class HeapFieldStackCopy
             }
         }
         return count;
+    }
+
+    // the value type T of a `ref T` parameter arriving in this register (AAPCS64 placement), null otherwise
+    private static TypeAnalysisContext? RefParameterReferent(MethodAnalysisContext method, string? register)
+    {
+        if (register == null || method.AppContext.InstructionSet.CallingConventionResolver is not Arm64CallingConventionResolver resolver) return null;
+        var operands = resolver.ResolveForManaged(method);
+        var first = method.IsStatic ? 0 : 1;
+        for (var k = 0; k < method.Parameters.Count && first + k < operands.Length; k++)
+            if (operands[first + k] is Register { Name: var name } && name == register
+                // a `ref T` (a by-value struct over 16 bytes, also passed as a pointer, is ArgumentAggregateAssembly's)
+                && (method.Parameters[k].ParameterType is ByRefTypeAnalysisContext { ElementType: { } r } ? r : null)
+                    is { IsValueType: true, IsEnumType: false } referent
+                && !TypeSizes.IsScalarValueType(referent) && !referent.HasAnyGenericParameters() && referent is not GenericInstanceTypeAnalysisContext)
+                return referent;
+        return null;
     }
 
     private static bool Offset(Register register, out int offset)
@@ -112,7 +150,7 @@ public static class HeapFieldStackCopy
         void Walk(Cpp2IL.Core.Graphs.Block current, int end, string reg, int depth)
         {
             if (failed) return;
-            if (depth > 64) { failed = true; return; }
+            if (depth > 1024) { failed = true; return; }   // (BDSP fork) was 64: big methods (Bloom.Build) spill the ref to the stack early
             for (var k = end - 1; k >= 0; k--)
             {
                 var i = current.Instructions[k];

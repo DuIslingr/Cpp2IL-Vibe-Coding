@@ -669,7 +669,8 @@ public static class IlGenerator
                 if (instruction.Operands[1] is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } }, Index: null, Scale: 0, Addend: 0 }
                     && instruction.NativeReadSize > 0
                     && instruction.NativeReadSize != (referent.IsValueType ? TypeSizes.UnboxedSize(referent, context.AppContext.Binary.PointerSizeBytes) : context.AppContext.Binary.PointerSizeBytes))
-                    throw new DecompilerException("Unresolved partial managed-byref load");
+                    throw new DecompilerException("Unresolved partial managed-byref load"
+                        + (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_BYREF_LOAD") == "1" ? $" ({instruction.NativeReadSize} of {referent.FullName})" : ""));
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     // (BDSP fork 2026-12-02) an integer constant stored whole into a struct field whose instance fields are all
@@ -1949,7 +1950,9 @@ public static class IlGenerator
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
                         // An unconstrained generic parameter may be a value
                         // type at runtime. ldind.ref would misread its storage.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        // (gap-eh verify) an unmanaged pointer referent (SEND_DATA_BUFFER*&) is a native int: ldind.i, not ldind.ref
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Ldind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
@@ -2337,7 +2340,8 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Ldloc, value);
                         // stobj !0 is valid for both generic instantiation
                         // kinds; stind.ref is valid only for known references.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Stind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Stind_Ref));
                     }

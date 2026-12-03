@@ -370,6 +370,14 @@ public static class AsmResolverAssemblyPopulator
             if (ilTypeDefinition.IsExplicitLayout && !fieldContext.IsStatic)
                 managedField.FieldOffset = fieldContext.Offset;
 
+            // (BDSP fork) [MarshalAs] from the dump (NativeFieldMarshal): ByValArray / ByValTStr / U1 / Bool
+            if ((managedField.Attributes & FieldAttributes.HasFieldMarshal) != 0)
+            {
+                var descriptor = NativeFieldMarshal.Descriptor(fieldContext);
+                if (descriptor != null) managedField.MarshalDescriptor = descriptor;
+                NativeFieldMarshal.Trace(fieldContext, descriptor);
+            }
+
             fieldContext.PutExtraData("AsmResolverField", managedField);
 
             ilTypeDefinition.Fields.Add(managedField);
