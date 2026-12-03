@@ -215,6 +215,19 @@ public static class KeyFunctionRecovery
         return byParameterCount.Count == 1 ? byParameterCount[0] : null;
     }
 
+    // (gap-dispatch r3) is_inst calls left by Run whose class operand the RGCTX resolution has typed since
+    internal static bool RewriteLateIsInsts(MethodAnalysisContext method)
+    {
+        var changed = false;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.Call, Operands: [StringLiteral { Value: nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_is_inst) }, ..] })
+            {
+                RewriteIsInst(instruction);
+                changed |= instruction.OpCode == OpCode.IsInst;
+            }
+        return changed;
+    }
+
     private static void RewriteIsInst(Instruction instruction)
     {
         if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, var value, var handle, ..])
