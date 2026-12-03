@@ -422,8 +422,9 @@ public static class ArrayElementPiecewiseCopyRecovery
                         key = (o, root.Field); target = root; type = root.Field.FieldType; offset = 0; width = store.NativeWriteSize; break;
                     case FieldReference { Parent: { Parent: null, Local: { } o } root } child when !root.Field.IsStatic && Referent(o) == null:
                         key = (o, root.Field); target = root; type = root.Field.FieldType; leaf = child.Field; offset = child.Offset; width = FieldWidth(child.Field); break;
-                    case MemoryOperand { Base: LocalVariable r2, Index: null, Addend: 0 } when Referent(r2) != null:
-                        key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); offset = 0; width = store.NativeWriteSize; break;
+                    // (any offset: `*dest = src` as ldp/stp pairs at +0, +0x10 - ServerSendData.RAIDBOSS_CAPTURE_RESULT_Copy)
+                    case MemoryOperand { Base: LocalVariable r2, Index: null } m2 when Referent(r2) != null && m2.Addend >= 0:
+                        key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); offset = m2.Addend; width = store.NativeWriteSize; break;
                     case FieldReference { Parent: null, Local: { } r2 } f2 when Referent(r2) != null && !f2.Field.IsStatic:
                         key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); leaf = f2.Field; offset = f2.Offset; width = FieldWidth(f2.Field); break;
                     default: continue;
@@ -435,7 +436,7 @@ public static class ArrayElementPiecewiseCopyRecovery
                 LocalVariable? reference = null;
                 var read = definitions.GetValueOrDefault(value);
                 if (leaf == null
-                    && read is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable r, Index: null, Addend: 0 }] }
+                    && read is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable r, Index: null } rm] } && rm.Addend == offset
                     && Referent(r) is { } rt && TrivialConstructorRecovery.SameType(rt, type) && read.NativeReadSize == width)
                     reference = r;
                 else if (leaf != null && read is { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null, Local: { } lr } source] }
@@ -450,8 +451,11 @@ public static class ArrayElementPiecewiseCopyRecovery
                 if (g.Bad || g.Reference is not { } reference || g.Pieces.Count < 2 || ReferenceEquals(reference, owner)) continue;
                 var size = TypeSizes.UnboxedSize(g.Type, 8);
                 var fields = g.Type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
-                if (fields.Count == 0 || g.Bytes.Any(r => r.Item2 > size)
-                    || fields.Any(f => !g.Bytes.Any(r => r.Item1 <= f.Offset && f.Offset + FieldWidth(f) <= r.Item2))) continue;
+                // every field's bytes covered by the union of the pieces (a fixed buffer spans two 8-byte pieces)
+                var covered = new bool[Math.Max(0, size)];
+                if (fields.Count == 0 || size <= 0 || g.Bytes.Any(r => r.Item1 < 0 || r.Item2 > size)) continue;
+                foreach (var (lo, hi) in g.Bytes) for (var b = lo; b < hi; b++) covered[b] = true;
+                if (fields.Any(f => FieldWidth(f) <= 0 || Enumerable.Range((int)f.Offset, (int)FieldWidth(f)).Any(b => b >= size || !covered[b]))) continue;
                 var positions = g.Pieces.Concat(g.Reads).Select(i => block.Instructions.IndexOf(i)).ToList();
                 if (positions.Any(p => p < 0)) continue;
                 var first = positions.Min(); var last = g.Pieces.Select(i => block.Instructions.IndexOf(i)).Max();
@@ -472,7 +476,7 @@ public static class ArrayElementPiecewiseCopyRecovery
                         var at = n;
                         if (g.Reads.Any(r => block.Instructions.IndexOf(r) < at && r.Operands[1] switch
                             {
-                                MemoryOperand => (0L, (long)r.NativeReadSize) is var (a, b) && a < hi && lo < b,
+                                MemoryOperand rmo => rmo.Addend < hi && lo < rmo.Addend + r.NativeReadSize,
                                 FieldReference rf => rf.Offset < hi && lo < rf.Offset + FieldWidth(rf.Field),
                                 _ => true
                             })) clean = false;
