@@ -28,6 +28,8 @@ public static class MethodInfoTailRecovery
             .ToDictionary(g => g.Key, g => g.Single());
         var resolver = method.AppContext.InstructionSet.CallingConventionResolver;
         if (resolver is not Arm64CallingConventionResolver) return false;
+        var phis = graph.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         var changed = false;
         // opt-in diagnostics (CPP2IL_TRACE_RGCTX_RVAS): why a MethodInfo-pointer call stays indirect
         var traceRgctx = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_RGCTX_RVAS")?.Split(',')
@@ -45,10 +47,19 @@ public static class MethodInfoTailRecovery
             if (pointer is LocalVariable local && definitions.TryGetValue(local, out var load))
             {
                 // Require a local, preceding SSA definition, not a load from an unrelated branch.
-                if (!block.Instructions.Contains(load) || block.Instructions.IndexOf(load) >= block.Instructions.IndexOf(jump))
+                // (gap-dispatch r3) in SSA the single definition dominates every use: the methodPointer load may sit in an earlier
+                // block (hoisted above a class-init check or out of a loop: PlayerPrefsProvider<T>.Save loads get_instance's
+                // pointer before the init branch); in the same block it must come first
+                if (block.Instructions.Contains(load) && block.Instructions.IndexOf(load) >= block.Instructions.IndexOf(jump)
+                    || !graph.Blocks.Any(b => b.Instructions.Contains(load)))
                 { Trace(jump, "load-not-before-in-block"); continue; }
                 pointer = load.Operands[1];
             }
+            // (gap-dispatch r3) a phi of methodPointer loads of the same method (the class-init path reloads it:
+            // PlayerPrefsProvider<T>.Save / Load): that method
+            else if (pointer is LocalVariable merged && phis.TryGetValue(merged, out var phi)
+                     && PhiPointerLoad(phi, definitions, phis) is { } mergedLoad)
+                pointer = mergedLoad;
             if (pointer is not MemoryOperand { Addend: 0, Index: null, Scale: 0 } memory
                 || Info(memory.Base) is not { RepresentedMethod: { } target } info)
             {
@@ -95,7 +106,7 @@ public static class MethodInfoTailRecovery
                         || jump.HasArm64IndirectArgumentSnapshot)
                     || register.Name[0] == 'X' && operand is Immediate
                     || register.Name[0] == 'V' && operand is FloatLiteral or DoubleLiteral
-                    || Info(operand) is { } hidden && ReferenceEquals(hidden.RepresentedMethod, target))
+                    || Info(operand) is { } hidden && SameMethod(hidden.RepresentedMethod, target))
                     args.Add(operand);
                 else { valid = false; Trace(jump, "argument-slot " + register.Name + " " + operand); break; }
             }
@@ -123,7 +134,7 @@ public static class MethodInfoTailRecovery
                     { valid = false; Trace(jump, "open-T-argument " + passed); break; }
                 }
             if (!valid || args.Count == 0 || Info(args.Last()) is not { } passedInfo
-                || !ReferenceEquals(passedInfo.RepresentedMethod, info.RepresentedMethod)) { if (valid) Trace(jump, "hidden-methodinfo"); continue; }
+                || !SameMethod(passedInfo.RepresentedMethod, info.RepresentedMethod)) { if (valid) Trace(jump, "hidden-methodinfo"); continue; }
             LocalVariable? result = null;
             var operands = new List<IOperand> { target };
             if (!target.IsVoid)
@@ -189,6 +200,39 @@ public static class MethodInfoTailRecovery
         return parameter.ConstraintTypes.Any(t => !t.IsInterface && !t.IsValueType
             && t.Type is Il2CppTypeEnum.IL2CPP_TYPE_CLASS or Il2CppTypeEnum.IL2CPP_TYPE_STRING or Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST
             && t.FullName is not ("System.Object" or "System.ValueType" or "System.Enum"));
+    }
+
+    // (gap-dispatch r3) one method, whichever RGCTX read produced its context: each read inflates a new concrete context
+    internal static bool SameMethod(MethodAnalysisContext? a, MethodAnalysisContext? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is not ConcreteGenericMethodAnalysisContext ca || b is not ConcreteGenericMethodAnalysisContext cb) return false;
+        return ReferenceEquals(ca.BaseMethodContext, cb.BaseMethodContext)
+            && ca.TypeGenericParameters.Count == cb.TypeGenericParameters.Count && ca.MethodGenericParameters.Count == cb.MethodGenericParameters.Count
+            && ca.TypeGenericParameters.Zip(cb.TypeGenericParameters).All(p => TrivialConstructorRecovery.SameType(p.First, p.Second))
+            && ca.MethodGenericParameters.Zip(cb.MethodGenericParameters).All(p => TrivialConstructorRecovery.SameType(p.First, p.Second));
+    }
+
+    // every input of the phi (through phis) a single-definition [mi] load of one MethodInfo: that load's operand
+    private static MemoryOperand? PhiPointerLoad(Instruction phi, Dictionary<LocalVariable, Instruction> definitions, Dictionary<LocalVariable, Instruction> phis)
+    {
+        MemoryOperand? first = null;
+        var seen = new HashSet<Instruction>();
+        var pending = new Stack<Instruction>(); pending.Push(phi);
+        while (pending.TryPop(out var current))
+        {
+            if (!seen.Add(current) || seen.Count > 16) { if (seen.Count > 16) return null; continue; }
+            foreach (var input in current.Operands.Skip(1))
+            {
+                if (input is not LocalVariable local) return null;
+                if (phis.TryGetValue(local, out var inner)) { pending.Push(inner); continue; }
+                if (!definitions.TryGetValue(local, out var load) || load.Operands is not [_, MemoryOperand { Addend: 0, Index: null, Scale: 0 } memory]
+                    || Info(memory.Base) is not { RepresentedMethod: { } represented }) return null;
+                if (first == null) first = memory;
+                else if (Info(first.Value.Base) is not { RepresentedMethod: var firstMethod } || !SameMethod(firstMethod, represented)) return null;
+            }
+        }
+        return first;
     }
 
     private static RuntimeMethodInfoAnalysisContext? Info(IOperand? operand) => operand switch
