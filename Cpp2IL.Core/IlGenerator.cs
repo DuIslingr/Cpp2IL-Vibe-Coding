@@ -1608,6 +1608,8 @@ public static class IlGenerator
     // CIL evaluation-stack widths must agree with the exact managed field,
     // element, parameter or result contract. Never coerce references, pointer
     // carriers, bools, floats or unknown storage into integers to silence IL.
+    static bool UnsignedIntegral(string? type)=>type is "System.Byte" or "System.UInt16" or "System.Char" or "System.UInt32" or "System.UInt64";
+
     static int IntegralStackWidth(string? type)=>type switch
     {
         "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
@@ -1672,6 +1674,12 @@ public static class IlGenerator
         if(instruction.NativeComparisonSize==4 && (IntegralStackWidth(a?.FullName)==8 || IntegralStackWidth(b?.FullName)==8)
             && (a ?? b)?.AppContext.SystemTypes is {} system)
             return instruction.UnsignedComparison ? system.SystemUInt32Type : system.SystemInt32Type;
+        // (gap-dispatch r5) a native X comparison of two 32-bit values of different signedness (mov w9, w0 of a uint, ldrsw x8
+        // of an int; cmp x9, x8): each register holds its value widened by its own type - compare both at 64 bits (as C# does
+        // for uint >= int), not as two I4s
+        if(instruction.NativeComparisonSize==8 && IntegralStackWidth(a?.FullName)==4 && IntegralStackWidth(b?.FullName)==4
+            && UnsignedIntegral(a!.FullName)!=UnsignedIntegral(b!.FullName))
+            return a.AppContext.SystemTypes.SystemInt64Type;
         // Widen the I4 side; never independently swap/narrow the two stack
         // widths or truncate an I8 index just to compare against an I4 length.
         return (IntegralStackWidth(a?.FullName),IntegralStackWidth(b?.FullName)) switch

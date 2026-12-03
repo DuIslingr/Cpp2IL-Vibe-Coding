@@ -55,6 +55,35 @@ public static class FlagConditionRecovery
                 definition.NativeComparisonSize=comparisonSize;
             }
         }
+
+        // (gap-dispatch r5) a condition used as DATA (cset ge; a bool and of it) keeps the flag arithmetic, whose overflow xor
+        // mixes the two widths of an X compare of a 64-bit and a 32-bit operand (BoxWindow.IsHitSelectType, UgLightStoneCount):
+        // each relational value read by anything but another such condition becomes that comparison. Never the sign flag alone
+        // (N of a - b is a < b only against zero)
+        var classified = new Dictionary<LocalVariable, (Instruction Definition, OpCode Relop, IOperand Op0, IOperand Op1)>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Not or OpCode.CheckEqual or OpCode.And or OpCode.Or, Destination: LocalVariable value }
+                || ambiguous.Contains(value) || !ReferenceEquals(Def(value, defOf), instruction)) continue;
+            if (instruction.OpCode == OpCode.Not && Def(AsLocal(instruction.Operands[1]), defOf) is { OpCode: OpCode.CheckLess }) continue;
+            if (!TryClassify(value, defOf, out var relop, out var op0, out var op1) || op0 == null || op1 == null) continue;
+            if (relop is OpCode.CheckLess or OpCode.CheckGreaterOrEqual && IsSignFlag(value, defOf, out _, out _)) continue;
+            classified[value] = (instruction, relop, op0, op1);
+        }
+        var rewrites = new List<(Instruction Definition, OpCode Relop, IOperand Op0, IOperand Op1, int Size)>();
+        foreach (var (value, (definition, relop, op0, op1)) in classified)
+        {
+            var uses = cfg.Instructions.Where(i => !ReferenceEquals(i, definition) && i.Sources.Any(o => ReferenceEquals(o, value))).ToList();
+            if (uses.Count == 0 || uses.All(u => u.Destination is LocalVariable d && classified.ContainsKey(d))) continue;
+            if (uses.Any(u => u.OpCode == OpCode.ConditionalJump)) continue;
+            rewrites.Add((definition, relop, op0, op1, ProveComparisonSize(value, defOf, ambiguous, op0, op1)));
+        }
+        foreach (var (definition, relop, op0, op1, size) in rewrites)
+        {
+            definition.OpCode = relop;
+            definition.SetOperands(definition.Operands[0], op0, op1);
+            definition.NativeComparisonSize = size;
+        }
     }
 
     // Preserve the originating operation's width before flag temporaries die.
@@ -108,9 +137,11 @@ public static class FlagConditionRecovery
     }
 
     private static bool TryClassify(LocalVariable condition, Dictionary<LocalVariable, Instruction> defOf,
-        out OpCode relop, out IOperand? op0, out IOperand? op1)
+        out OpCode relop, out IOperand? op0, out IOperand? op1, int depth = 0)
     {
         relop = default;
+        op0 = op1 = null;
+        if (depth > 4) return false;
 
         // ZF on its own  =>  a == b   (je)
         if (IsZeroFlag(condition, defOf, out op0, out op1)) { relop = OpCode.CheckEqual; return true; }
@@ -128,6 +159,21 @@ public static class FlagConditionRecovery
                 if (IsZeroFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckNotEqual; return true; }          // !ZF        => !=  (jne)
                 if (IsSignFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckGreaterOrEqual; return true; }    // !SF        => >=  (jns)
                 if (IsSignEqualsOverflow(inner, defOf, out op0, out op1)) { relop = OpCode.CheckLess; return true; }    // !(SF==OF)  => <   (jl/jb)
+                // (gap-dispatch r5) the negation of any recognised condition (an ARM64 csel branches on the INVERSE of its
+                // condition: csel gt -> !((SF==OF) && !ZF) => <=, csel lt -> !!(SF==OF) => >=); left as flag arithmetic it
+                // mixed a W compare's 32-bit and 64-bit operands in the overflow xor (EventVar.MulValue, WazaRec.Add)
+                if (inner != null && TryClassify(inner, defOf, out var innerRelop, out op0, out op1, depth + 1))
+                {
+                    relop = innerRelop switch
+                    {
+                        OpCode.CheckEqual => OpCode.CheckNotEqual, OpCode.CheckNotEqual => OpCode.CheckEqual,
+                        OpCode.CheckLess => OpCode.CheckGreaterOrEqual, OpCode.CheckGreaterOrEqual => OpCode.CheckLess,
+                        OpCode.CheckGreater => OpCode.CheckLessOrEqual, OpCode.CheckLessOrEqual => OpCode.CheckGreater,
+                        _ => OpCode.Invalid,
+                    };
+                    if (relop != OpCode.Invalid) return true;
+                }
+                op0 = op1 = null;
                 return false;
 
             case OpCode.CheckEqual:
