@@ -143,7 +143,22 @@ public static class DeadArgumentDefaulting
     }
 
     // On every native path from `entry` the register is written before it is read (or the function returns)
+    // (gap-classmeta r6) per (function, register): the proofs of direct callees, reused across call sites
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<(ulong, string), bool>> Proofs = new();
+
     internal static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName)
+        => DeadOnEntry(nso, app, entry, registerName, 0);
+
+    private static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName, int depth)
+    {
+        var proofs = Proofs.GetValue(app, _ => new());
+        if (proofs.TryGetValue((entry, registerName), out var known)) return known;
+        var result = DeadOnEntryWalk(nso, app, entry, registerName, depth);
+        proofs[(entry, registerName)] = result;
+        return result;
+    }
+
+    private static bool DeadOnEntryWalk(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName, int depth)
     {
         if (Parse(registerName) is not { } wanted) return false;
         var keys = app.GetOrCreateKeyFunctionAddresses();
@@ -155,6 +170,12 @@ public static class DeadArgumentDefaulting
         Helper(keys.il2cpp_runtime_class_init_actual, 1); Helper(keys.il2cpp_runtime_class_init_export, 1); Helper(keys.il2cpp_codegen_runtime_class_init, 1);
         Helper(keys.il2cpp_codegen_object_new, 1); Helper(keys.il2cpp_vm_object_new, 1); Helper(keys.il2cpp_object_new, 1);
         Helper(keys.il2cpp_codegen_write_barrier, 2); Helper(keys.SzArrayNew, 2); Helper(keys.il2cpp_vm_array_new_specific, 2);
+        // (gap-classmeta r6) the exception factories of injected checks (IndexOutOfRange, ArrayTypeMismatch, Overflow: their own
+        // constants only; InvalidCast(obj, klass) reads two) - counted as reading x0, x1 - and the raisers, which read x0, x1
+        // (exception, method) and never return: past a raise the register is dead (storeBestScoredActions' bounds-check throw)
+        foreach (var factory in keys.ExceptionHelperOverrides.Keys) Helper(factory, 2);
+        var raisers = new HashSet<ulong>(keys.KnownRaisers) { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise, keys.il2cpp_codegen_raise_exception };
+        raisers.Remove(0);
         var visited = new HashSet<ulong>();
         var pending = new Stack<ulong>();
         pending.Push(entry);
@@ -169,9 +190,22 @@ public static class DeadArgumentDefaulting
             var mnemonic = n.Mnemonic.ToString();
             // a runtime helper (metadata/class init, object/array allocation, write barrier) reads only its own argument registers;
             // the rest of x0..x7 / v0..v7 it clobbers (caller-saved) - the register is dead on this path from here
+            if (n.Mnemonic == Arm64Mnemonic.BL && raisers.Contains(n.BranchTarget))
+            {
+                if (!wanted.Float && wanted.Number < 2) return false;
+                continue;   // never returns: no successor
+            }
             if (n.Mnemonic == Arm64Mnemonic.BL && helpers.TryGetValue(n.BranchTarget, out var helperArguments))
             {
                 if (!wanted.Float && wanted.Number < helperArguments) return false;
+                continue;
+            }
+            // (gap-classmeta r6) a direct call of a managed method (CheckMapBgmState -> get_ZoneData with x0 still the entry value):
+            // the register is read only if that callee reads it on entry (the same walk, a few levels deep); past the call it is
+            // clobbered (an argument register is caller-saved)
+            if (n.Mnemonic == Arm64Mnemonic.BL && depth < 3 && app.MethodsByAddress.ContainsKey(n.BranchTarget))
+            {
+                if (!DeadOnEntry(nso, app, n.BranchTarget, registerName, depth + 1)) return false;
                 continue;
             }
             if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK)
@@ -208,7 +242,14 @@ public static class DeadArgumentDefaulting
                 : null;
             if (target is { } t)
             {
-                if (app.MethodsByAddress.ContainsKey(t)) return false; // tail call into another method: it may read the register
+                // tail call into another method: the register is read if that method reads it on entry
+                if (app.MethodsByAddress.ContainsKey(t))
+                {
+                    if (depth >= 3 || !DeadOnEntry(nso, app, t, registerName, depth + 1)) return false;
+                    if (n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL) continue;
+                    pending.Push(address + 4);
+                    continue;
+                }
                 pending.Push(t);
             }
             var unconditional = n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
