@@ -445,7 +445,8 @@ public static class LocalVariables
             if (!calledMethod.IsStatic && firstArg < instruction.Operands.Count
                 && instruction.Operands[firstArg] is AddressOf { Target: LocalVariable receiver }
                 && calledMethod.DeclaringType is { IsValueType: true } declaringType)
-                changed |= SetTypeIfUnknown(receiver, declaringType);
+                changed |= SetTypeIfUnknown(receiver, receiver.Type == null && WholeStructHeld(method, receiver) is { } receiverHolder
+                    && FirstFieldIs(receiverHolder, declaringType) ? receiverHolder : declaringType);
 
             var paramOffset = firstArg + (calledMethod.IsStatic ? 0 : 1);
 
@@ -999,7 +1000,9 @@ public static class LocalVariables
                 && Addressed(instruction.Operands[thisParamIndex]) is { } addressedReceiver
                 && calledMethod.DeclaringType is { IsValueType: true } valueType)
             {
-                changed |= SetTypeIfUnknown(addressedReceiver, valueType);
+                // (gap-calls r15) a local holding a whole struct whose first field is the receiver: the struct (see TypeAddressedLocals)
+                changed |= SetTypeIfUnknown(addressedReceiver, addressedReceiver.Type == null && WholeStructHeld(method, addressedReceiver) is { } receiverHolder
+                    && FirstFieldIs(receiverHolder, valueType) ? receiverHolder : valueType);
             }
 
             // Remaining arguments map positionally onto the callee's declared parameters.

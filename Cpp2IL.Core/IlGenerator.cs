@@ -1016,6 +1016,20 @@ public static class IlGenerator
                         LoadLocalAddress(outerStruct, method, locals);
                         instructions.Add(CilOpCodes.Ldflda, firstField.ToFieldDescriptor());
                     }
+                    // (gap-calls r15) the address of a struct local as the receiver of a method of its offset-0 field's type (a
+                    // scalar included): that field's address (UIPofinCase.LoadPoffin3DModel: data.MstID.ToString("00") through &data,
+                    // the PoffinData spilled whole)
+                    else if ((instruction.Operands.Count - 1) >= thisParamIndex
+                        && targetMethod.DeclaringType is { IsValueType: true } fieldReceiver && !fieldReceiver.HasAnyGenericParameters()
+                        && instruction.Operands[thisParamIndex] is AddressOf { Target: LocalVariable { Type: { IsValueType: true, IsEnumType: false } spilledType } spilled }
+                        && !TypeSizes.IsScalarValueType(spilledType) && spilledType is not GenericInstanceTypeAnalysisContext && !spilledType.HasAnyGenericParameters()
+                        && !TrivialConstructorRecovery.SameType(spilledType, fieldReceiver)
+                        && spilledType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).FirstOrDefault() is { Offset: 0 } receiverField
+                        && TrivialConstructorRecovery.SameType(receiverField.FieldType, fieldReceiver))
+                    {
+                        LoadLocalAddress(spilled, method, locals);
+                        instructions.Add(CilOpCodes.Ldflda, receiverField.ToFieldDescriptor());
+                    }
                     else if ((instruction.Operands.Count - 1) >= thisParamIndex)
                     {
                         // (a T receiver of a class-constraint method is boxed there: box !T)

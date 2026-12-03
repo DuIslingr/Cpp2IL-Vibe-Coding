@@ -36,6 +36,9 @@ public static class PairParameterStoreRecovery
                     if (Arm64HfaRecovery.EntryCopyOfAt(block, i, low.Value) != "X" + first) continue;
                     var j = Partner(block, i, low, first, size);
                     if (j < 0) continue;
+                    // through a base: an object (a parameter, `this`, or what a call just returned) - not a computed element address
+                    // (PlayerWork.SetItem: items[i] = item through madd x8, i, #12, array: its halves stay element lane stores)
+                    if (low.Base != null && !ObjectBase(block, Math.Min(i, j), low.Base)) continue;
                     var at = Math.Min(i, j); var other = Math.Max(i, j);
                     IOperand target = low.Target is Register slot ? new Register(null, slot.Name)
                         : new MemoryOperand(((MemoryOperand)low.Target).Base, addend: ((MemoryOperand)low.Target).Addend);
@@ -53,7 +56,10 @@ public static class PairParameterStoreRecovery
                     var removed = block.Instructions[other];
                     removed.OpCode = OpCode.Nop; removed.SetOperands(); removed.NativeReadSize = removed.NativeWriteSize = 0;
                     var kept = block.Instructions[at];
-                    kept.SetOperands(target, operand); kept.NativeReadSize = 0;
+                    // a parameter held in a real register (a closed generic pair's X[n]): the stored register, an unmodified copy of it
+                    // here (X[n] itself may be overwritten by then: CreateSlots b__2 stores x22 = X1 after a constructor call)
+                    var value = operand.Name.StartsWith("pair_arg_", StringComparison.Ordinal) ? operand : new Register(null, low.Value);
+                    kept.SetOperands(target, value); kept.NativeReadSize = 0;
                     // a frame slot takes the value whole (no width); through a base the struct's width finds the field it fills,
                     // nested ones included (PlayerWork.instance._saveData.unionSaveData)
                     kept.NativeWriteSize = target is MemoryOperand ? (int)size : 0;
@@ -123,6 +129,28 @@ public static class PairParameterStoreRecovery
             list.Add((field.Offset, field.FieldType.IsValueType ? TypeSizes.UnboxedSize(field.FieldType, 8) : 8));
         }
         return list;
+    }
+
+    private static bool ObjectBase(Block block, int index, string name)
+    {
+        if (Arm64HfaRecovery.EntryCopyOfAt(block, index, name) != null) return true;
+        for (var k = index - 1; k >= 0; k--)
+        {
+            var instruction = block.Instructions[k];
+            if (instruction.IsCall)
+            {
+                if (instruction.Destination is Register { Name: var result } && result == name) return true;
+                // a callee-saved register (X19..X28) lives across the call
+                if (!(name.Length > 1 && name[0] == 'X' && int.TryParse(name.Substring(1), out var n) && n is >= 19 and <= 28)) return false;
+                continue;
+            }
+            if (instruction.Destination is Register { Name: var written } && written == name)
+            {
+                if (instruction is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var copied }] }) return false;
+                name = copied;
+            }
+        }
+        return false;
     }
 
     private sealed record StoreShape(IOperand Target, string? Base, long Offset, int Width, string Value);
