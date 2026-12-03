@@ -720,6 +720,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
         NullableFieldReadRecovery.Run(this); _prof?.Mark();
+        // (gap-classmeta) another assembly's non-public field read inline: the public getter its native code proves (List`1._size -> Count)
+        ForeignFieldReadRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) dead class-metadata loads a coalesced local kept alive (a resolved virtual call's MethodInfo)
         DeadClassMetadataReadRemoval.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
@@ -825,6 +827,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             IntegerGroupTypeRecovery.Run(this);
         }
         _prof?.Mark();
+        // (gap-classmeta) List<T>._items element loads -> list[i]; Int32.m_value & co. through a ref / on the value: the storage itself
+        ForeignFieldReadRecovery.RunLate(this); _prof?.Mark();
         // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default
         WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
