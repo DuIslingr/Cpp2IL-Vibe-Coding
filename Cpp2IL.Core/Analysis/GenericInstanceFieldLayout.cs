@@ -102,6 +102,10 @@ public static class GenericInstanceFieldLayout
     private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
         => GetSizeAndAlignment(fieldType, pointerSize, new HashSet<TypeAnalysisContext>());
 
+    // (gap-classmeta) the same storage rule for a static field of a generic instance (GenericStaticFieldLayout)
+    internal static (long Size, long Alignment)? SizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
+        => GetSizeAndAlignment(fieldType, pointerSize);
+
     private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize,
         HashSet<TypeAnalysisContext> active)
     {
