@@ -54,6 +54,53 @@ public static class ArgumentAggregateAssembly
         return changed || proven;
     }
 
+    // (gap-calls r12) a by-value struct parameter (> 16 bytes: the address of the caller's copy) copied into a frame slot lane by
+    // lane (`ldr x8, [x22]; stur x8, [x29, #-0xe0]; ldp x8, x9, [x22, #8]; stp ...`: RadialBlur.Build's `RenderTargetIdentifier
+    // copy = sourceRT`): when the byte simulation shows the slot holding exactly the parameter's bytes right after the last lane
+    // store, the slot is `slot = parameter` there (the same assembly as for a call's copy, without a call). Candidates: a slot
+    // written in a block by a register loaded there through offset 0 of another register
+    public static bool ParameterCopies(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.InstructionSet.CallingConventionResolver is not Arm64CallingConventionResolver) return false;
+        var types = method.Parameters.Select(p => p.ParameterType).Where(NativeIndirectValueArgumentRecovery.IsIndirectAggregate)
+            .Where(t => !t.HasAnyGenericParameters()).Distinct().ToList();
+        if (types.Count == 0) return false;
+        var changed = false;
+        foreach (var block in graph.Blocks.ToList())
+        {
+            var loadedAtZero = new HashSet<string>();
+            var candidates = new List<(Register Slot, int Offset)>();
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction is { OpCode: OpCode.Move, Operands: [Register { Name: var loaded }, MemoryOperand { Base: Register { Name: var through }, Index: null, Addend: 0 }] }
+                    && !through.StartsWith("stack_", StringComparison.Ordinal) && !loaded.StartsWith("stack_", StringComparison.Ordinal))
+                    loadedAtZero.Add(loaded);
+                else if (instruction is { OpCode: OpCode.Move, Operands: [Register slot, Register { Name: var stored }], NativeWriteSize: > 0 } && Offset(slot, out var slotOffset)
+                    && loadedAtZero.Contains(stored))
+                    candidates.Add((slot, slotOffset));
+                else if (instruction.Destination is Register { Name: var overwritten }) loadedAtZero.Remove(overwritten);
+            }
+            foreach (var (slot, at) in candidates)
+                foreach (var type in types)
+                {
+                    var size = (int)TypeSizes.UnboxedSize(type, 8);
+                    // right after the last store into the slot's bytes in this block
+                    var last = -1;
+                    for (var k = 0; k < block.Instructions.Count; k++)
+                        if (block.Instructions[k] is { OpCode: OpCode.Move, NativeWriteSize: > 0 } store
+                            && (store.Operands[0] is Register written && Offset(written, out var w) ? w
+                                : store.Operands[0] is MemoryOperand { Base: Register writtenBase, Index: null } through && Offset(writtenBase, out var wb) ? wb + (int)through.Addend : int.MinValue)
+                                is var wa && wa >= at && wa < at + size) last = k;
+                    if (last < 0) continue;
+                    var position = last + 1 < block.Instructions.Count ? block.Instructions[last + 1] : null;
+                    if (position == null && block.BlockType is BlockType.Call or BlockType.TailCall) continue;
+                    if (Assemble(method, block, position, slot, type, false, out _, parameterCopy: true)) { changed = true; goto nextBlock; }
+                }
+            nextBlock: ;
+        }
+        return changed;
+    }
+
     private static int EndOf(Block block)
     {
         var end = block.Instructions.Count;
@@ -68,7 +115,8 @@ public static class ArgumentAggregateAssembly
     // the region's first load is what the native code copied: the copy's base or field is that read, taken right there into a
     // temporary (PfxParam p = postEffects._pfxParam; ...; p.isDofEnabled = true; SetPfxParam(p, true) with p read in a block before
     // the call and only its head and tail bytes moved through two memcpys and the frame)
-    private static bool Assemble(MethodAnalysisContext method, Block block, Instruction? call, Register storage, TypeAnalysisContext type, bool wide, out bool proven)
+    private static bool Assemble(MethodAnalysisContext method, Block block, Instruction? call, Register storage, TypeAnalysisContext type, bool wide, out bool proven,
+        bool parameterCopy = false)
     {
         proven = false;
         if (method.AppContext.InstructionSet.CallingConventionResolver is not Arm64CallingConventionResolver resolver
@@ -464,6 +512,8 @@ public static class ArgumentAggregateAssembly
         // of the slot's bytes; such a call that writes only bytes of the slot is itself dead under the whole write (removed)
         var deadCopies = new List<Instruction>();
         var deadValues = new List<(Block Block, int Before, string Register)>();
+        // (r12) a parameter copy: loads through the parameter's own holder register read the caller's copy, never the frame
+        string? holderLoads = null;
         void RemoveDeadLanes(int before)
         {
             var current = block;
@@ -496,6 +546,16 @@ public static class ArgumentAggregateAssembly
                         continue;
                     }
                     if (earlier.IsCall || !wide && earlier.OpCode is not OpCode.Move || earlier.OpCode is OpCode.ConditionalJump or OpCode.Return) return;
+                    if (holderLoads != null && earlier is { OpCode: OpCode.Move, Operands: [Register { Name: var loadedLane }, MemoryOperand { Base: Register { Name: var laneBase }, Index: null }] }
+                        && laneBase == holderLoads && !loadedLane.StartsWith("stack_", StringComparison.Ordinal)) continue;
+                    // (r12) a lane stored through the slot's own name (`[slot + 8] = x8`, a store an earlier pass gave the field form)
+                    // is dead under the whole write like one into the slot itself
+                    if (earlier is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: Register { Name: var laneSlotBase }, Index: null } laneAt, Register or Immediate], NativeWriteSize: > 0 }
+                        && laneSlotBase == storage.Name && laneAt.Addend >= 0 && laneAt.Addend + earlier.NativeWriteSize <= size)
+                    {
+                        earlier.OpCode = OpCode.Nop; earlier.SetOperands(); earlier.NativeWriteSize = 0;
+                        continue;
+                    }
                     if (earlier.Operands.Any(o => o is MemoryOperand)) return;
                     if (earlier.OpCode is not OpCode.Move && earlier.Operands.Any(o => o is not (Register or Immediate or TypeAnalysisContext))) return;
                     if (earlier.Operands.Skip(1).Any(o => o is Register { Name: var readName } && readName == storage.Name)) return;
@@ -723,6 +783,20 @@ public static class ArgumentAggregateAssembly
                     {
                         assignments.Add((k, width, OperandOf(bytes[0].Region)!)); k += width; matched = true; break;
                     }
+                    // (gap-calls r13) a field whose bytes are, at the same width, one field of another value: a `ref T` parameter's
+                    // referent (SetTownMapPos: save.TownMapLocation.posX = pos.x) or a frame value of its own, unchanged since
+                    // (`copy.f = value.g`, read through a temporary at the call)
+                    if (bytes[0].Region >= 0 && regions[bytes[0].Region] is { Scalar: false, Heap: false } sub && (bytes[0].Offset > 0 || sub.Size != width)
+                        && bytes.Select((b, j) => b.Region == bytes[0].Region && b.Offset == bytes[0].Offset + j).All(x => x)
+                        && bytes[0].Offset + width <= sub.Size && Intact(bytes[0].Region)
+                        && FieldsAt(sub.Type, new LocalVariable("layout-proof", sub.Slot, sub.Type), bytes[0].Offset, method)
+                            .Any(f => f.Width == width && TrivialConstructorRecovery.SameType(f.Type, fieldType))
+                        && (sub.Parameter < 0 ? new MemoryOperand(sub.Slot, addend: bytes[0].Offset)
+                            : OperandOf(bytes[0].Region) is MemoryOperand { Base: Register referentHolder, Addend: 0 } ? new MemoryOperand(referentHolder, addend: bytes[0].Offset) : (MemoryOperand?)null)
+                            is { } subField)
+                    {
+                        assignments.Add((k, width, subField)); k += width; matched = true; break;
+                    }
                     if (bytes.All(b => b.Region == -1) && TypeSizes.IsScalarValueType(fieldType) && width <= 8
                         && Decode(bytes.Select((b, j) => (ulong)b.Offset << (8 * j)).Aggregate(0UL, (x, y) => x | y), fieldType) is { } constant)
                     {
@@ -782,6 +856,8 @@ public static class ArgumentAggregateAssembly
                 }
             }
             if (baseRegion < 0 && assignments.Count == 0) return Refuse("nothing");
+            // (r12) a parameter copy: exactly the whole parameter, nothing assembled from other values
+            if (parameterCopy && (baseRegion < 0 || heapBase || regions[baseRegion].Parameter < 0 || OperandOf(baseRegion) is not Register)) return Refuse("not the parameter");
             // nothing new: the copy is already a whole move of the base
             if (assignments.Count == 0 && !heapBase && lastWholeWrite is { Operands: [Register lastTarget, Register lastSource] }
                 && lastTarget.Name == storage.Name && baseRegion >= 0 && lastSource.Name == regions[baseRegion].Slot.Name) { provenHere = true; return Refuse("already whole"); }
@@ -825,6 +901,7 @@ public static class ArgumentAggregateAssembly
                 }
                 else emitted.Add(new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), a.Value) { NativeWriteSize = a.Width });
             }
+            if (parameterCopy) holderLoads = ((Register)OperandOf(baseRegion)!).Name;
             RemoveDeadLanes(at2);
             if (wide) { RemoveDeadCopies(); RemoveDeadValues(); }
             block.Instructions.InsertRange(at2, emitted);

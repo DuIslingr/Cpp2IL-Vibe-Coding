@@ -101,21 +101,40 @@ public static class SsaFieldAddressRecovery
     {
         // (gap-typetail) a step may be negative (`p = this + 0x18; q = p - 8`: this.m_writePtr at 0x10) when the chain's total
         // is not: the sum of exact 64-bit adds is the same address
-        if (address is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [var destination, LocalVariable { Type: null } inner, Immediate { Value: > -0x10000 and < int.MaxValue } outer] })
+        // (gap-dispatch r5) a step may be a SUBTRACT of a constant, and an intermediate base may carry a struct value type
+        // (`p = this + 0x70` typed SixAxisSensorState, then `p - 0x50` passed to Vector3.Set: SensorState.Update) - a struct
+        // made by 64-bit pointer arithmetic on a reference is that struct's address, the chain goes on to the reference root
+        if (Step(address) is not ({ } inner, var outer) || inner.Type != null && !AddressTypedAsStruct(inner, definitions))
             return address;
-        long total = outer.Value;
+        long total = outer;
         var current = inner;
         for (var depth = 0; depth < 4; depth++)
         {
             if (!definitions.TryGetValue(current, out var definition)
-                || definition is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [_, LocalVariable next, Immediate { Value: > -0x10000 and < int.MaxValue } step] }
-                || total > int.MaxValue - step.Value) return address;
-            total += step.Value;
-            if (next.Type != null)
+                || Step(definition) is not ({ } next, var step)
+                || total > int.MaxValue - step) return address;
+            total += step;
+            if (next.Type != null && !AddressTypedAsStruct(next, definitions))
                 return total < 0 ? address
-                    : new Instruction(address.Index, OpCode.Add, destination, next, new Immediate(total)) { NativeArithmeticSize = 8 };
+                    : new Instruction(address.Index, OpCode.Add, address.Operands[0], next, new Immediate(total)) { NativeArithmeticSize = 8 };
             current = next;
         }
         return address;
     }
+
+    private static (LocalVariable? Inner, long Step) Step(Instruction instruction) => instruction switch
+    {
+        { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [_, LocalVariable inner, Immediate { Value: > -0x10000 and < int.MaxValue } step] } => (inner, step.Value),
+        { OpCode: OpCode.Subtract, NativeArithmeticSize: 8, Operands: [_, LocalVariable inner, Immediate { Value: >= 0 and < 0x10000 } step] } => (inner, -step.Value),
+        _ => (null, 0),
+    };
+
+    // a local typed as a (non-scalar) struct VALUE whose only definition is 64-bit constant arithmetic on a reference or
+    // another such address: no struct value is ever made by an add
+    private static bool AddressTypedAsStruct(LocalVariable local, System.Collections.Generic.IReadOnlyDictionary<LocalVariable, Instruction> definitions, int depth = 0)
+        => depth < 4 && local.Type is { IsValueType: true, IsEnumType: false } type && !TypeSizes.IsScalarValueType(type)
+           && definitions.TryGetValue(local, out var definition) && Step(definition) is ({ } from, _) && !ReferenceEquals(from, local)
+           && (from.Type == null || from.Type is ByRefTypeAnalysisContext || from.IsThis
+               || from.Type is { IsValueType: false } and not PointerTypeAnalysisContext
+               || AddressTypedAsStruct(from, definitions, depth + 1));
 }

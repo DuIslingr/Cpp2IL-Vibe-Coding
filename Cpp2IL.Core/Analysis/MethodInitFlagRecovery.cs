@@ -125,7 +125,8 @@ public static class MethodInitFlagRecovery
             var dominance = new DominatorInfo(cfg);
             if (!init.Predecessors.All(p => found.Any(f => ReferenceEquals(f.Guard, p) && ReferenceEquals(f.Init, init) && f.Address == address))
                 || !stores.Any(s => StoreAddress(s) == address
-                    && cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(s)) is { } home && dominance.Dominates(init, home)))
+                    && cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(s)) is { } home
+                    && (dominance.Dominates(init, home) || SharedInitStore(cfg, found.Where(f => f.Address == address).Select(f => (f.Guard, f.Init)).ToList(), init, home))))
                 continue;
             jump.OpCode = OpCode.Jump;
             jump.SetOperands(initialized);
@@ -135,6 +136,37 @@ public static class MethodInitFlagRecovery
         }
         if (changes > 0) cfg.RemoveUnreachableBlocks();
         if (changes > 0) DeadCodeEliminator.Run(cfg);
+        // (gap-e2e) a guard whose clear arm is the shared store block itself qualifies only once the other guards' arms into
+        // that block are gone: again until nothing changes
+        if (changes > 0) changes += Run(method);
         return changes;
+    }
+
+    // (gap-e2e) several guards of one inlined callee's flag whose clear arms (phi copies only) meet in ONE flag-store block
+    // (BOPokemon.UpdateAnimSpeed: three copies of the inlined guard, store block preds 62, 84, 122): no single arm dominates the
+    // store, but the arms together do - every path from the entry to it takes the clear side of a guard of this flag - and this
+    // arm reaches it
+    private static bool SharedInitStore(Graphs.ISILControlFlowGraph cfg, List<(Block Guard, Block Init)> guards, Block init, Block home)
+    {
+        // the clear arms (the store block itself may be one: a guard jumping straight to it) and the guard -> store edges
+        var arms = guards.Select(g => g.Init).Where(b => !ReferenceEquals(b, home)).ToHashSet();
+        var direct = guards.Where(g => ReferenceEquals(g.Init, home)).Select(g => g.Guard).ToHashSet();
+        bool Reaches(Block from, bool blocking)
+        {
+            var seen = new HashSet<Block>(); var work = new Stack<Block>(); work.Push(from);
+            while (work.Count > 0)
+            {
+                var b = work.Pop();
+                if (!seen.Add(b)) continue;
+                if (blocking && arms.Contains(b)) continue;
+                foreach (var next in b.Successors)
+                {
+                    if (ReferenceEquals(next, home)) { if (!(blocking && direct.Contains(b))) return true; continue; }
+                    work.Push(next);
+                }
+            }
+            return false;
+        }
+        return Reaches(init, false) && !Reaches(cfg.EntryBlock, true);
     }
 }

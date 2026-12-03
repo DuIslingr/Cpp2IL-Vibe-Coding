@@ -37,15 +37,13 @@ public static class ForeignFieldReadRecovery
         var count = 0;
         foreach (var instruction in graph.Instructions)
         {
-            if (instruction is not { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable destination, FieldReference { Parent: null } read] }) continue;
+            if (instruction is not { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable destination, FieldReference read] }) continue;
             var declared = read.Field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : read.Field;
             if (declared.IsStatic || !catalog.TryGetValue(declared, out var getter)
-                || declared.DeclaringType?.GenericParameters.Count == 0 && read.Offset != declared.Offset
+                || read.Parent == null && declared.DeclaringType?.GenericParameters.Count == 0 && read.Offset != declared.Offset
                 || declared.DeclaringType is not { } owner || ReferenceEquals(owner.DeclaringAssembly, method.DeclaringType?.DeclaringAssembly)) continue;
             // the receiver: the owner itself (a generic owner: an instantiation of it), its address (a struct by ref), or the struct
-            var receiverType = read.Local.Type;
-            var byRef = receiverType is ByRefTypeAnalysisContext { ElementType: { } element } ? element : null;
-            var holder = byRef ?? receiverType;
+            var (holder, byRef) = Holder(read);
             if (holder == null) continue;
             MethodAnalysisContext target = getter;
             if (owner.GenericParameters.Count > 0)
@@ -54,9 +52,7 @@ public static class ForeignFieldReadRecovery
                 target = new ConcreteGenericMethodAnalysisContext(getter, instance.GenericArguments, []);
             }
             else if (!TrivialConstructorRecovery.SameType(holder, owner)) continue;
-            IOperand receiver = read.Local;
-            if (owner.IsValueType && byRef == null) receiver = new AddressOf(read.Local);
-            else if (!owner.IsValueType && byRef != null) continue;
+            if (Receiver(read, owner, byRef) is not { } receiver) continue;
             instruction.OpCode = OpCode.Call;
             instruction.SetOperands(target, destination, receiver);
             instruction.NativeReadSize = 0;
@@ -94,8 +90,12 @@ public static class ForeignFieldReadRecovery
                 if (ReferenceEquals(other, read)) continue;
                 if (other.Destination is LocalVariable written && ReferenceEquals(written, array)) { ok = false; break; }
                 if (!Mentions(other, array)) continue;
-                if (other is not { OpCode: OpCode.Move, Operands: [LocalVariable, ArrayAccess access] } || !ReferenceEquals(access.Array, array)
-                    || Mentions(access.Index, array) || !block.Instructions.Contains(other) || block.Instructions.IndexOf(other) < index) { ok = false; break; }
+                // an element READ: the source of a copy, or an operand (a call's receiver / argument, a compare...) - never the
+                // destination, never the array itself or its length
+                var reads = other.Operands.Where(o => o is ArrayAccess a && ReferenceEquals(a.Array, array)).ToArray();
+                if (reads.Length == 0 || reads.Any(o => ReferenceEquals(o, other.Destination) || Mentions(((ArrayAccess)o).Index, array))
+                    || other.Operands.Count(o => Mentions(o, array)) != reads.Length
+                    || !block.Instructions.Contains(other) || block.Instructions.IndexOf(other) < index) { ok = false; break; }
                 loads.Add(other);
             }
             if (!ok || loads.Count == 0) continue;
@@ -104,12 +104,26 @@ public static class ForeignFieldReadRecovery
                 if (block.Instructions[k].Destination is LocalVariable redefined && ReferenceEquals(redefined, list)) listRedefined = true;
             if (listRedefined) continue;
             var target = new ConcreteGenericMethodAnalysisContext(getItem, instance.GenericArguments, []);
+            var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
             foreach (var load in loads)
             {
-                var access = (ArrayAccess)load.Operands[1];
-                load.OpCode = OpCode.Call;
-                load.SetOperands(target, load.Operands[0], list, access.Index);
-                load.NativeReadSize = 0;
+                if (load is { OpCode: OpCode.Move, Operands: [LocalVariable, ArrayAccess whole] })
+                {
+                    load.OpCode = OpCode.Call;
+                    load.SetOperands(target, load.Operands[0], list, whole.Index);
+                    load.NativeReadSize = 0;
+                    continue;
+                }
+                // an element used in place: read it into a fresh local just before
+                for (var slot = 0; slot < load.Operands.Count; slot++)
+                {
+                    if (load.Operands[slot] is not ArrayAccess access || !ReferenceEquals(access.Array, array)) continue;
+                    var name = "list_item_" + serial;
+                    var element = new LocalVariable(name, new Register(null, name), target.ReturnType);
+                    method.Locals.Add(element);
+                    block.Instructions.Insert(block.Instructions.IndexOf(load), new Instruction(serial++, OpCode.Call, target, element, list, access.Index));
+                    load.SetOperand(slot, element);
+                }
             }
             block.Instructions.RemoveAt(index);
             index--;
@@ -127,7 +141,7 @@ public static class ForeignFieldReadRecovery
         if (method.ControlFlowGraph is not { } graph) return 0;
         // List<T> element loads run here too: by now every access through the element is field-resolved with the element's type
         // (run early, the element local lost its array-element type to a later re-typing: NotesLane.DeactiveNotesBg)
-        var count = ListElementReads(method, graph) + SetterWrites(method, graph);
+        var count = WholeStructFirstField(graph) + ListElementReads(method, graph) + SetterWrites(method, graph) + DeadCopies(graph);
         foreach (var instruction in graph.Instructions)
         {
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
@@ -156,17 +170,15 @@ public static class ForeignFieldReadRecovery
         var count = 0;
         foreach (var instruction in graph.Instructions)
         {
-            if (instruction is not { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null } write, var value] }) continue;
+            if (instruction is not { OpCode: OpCode.Move, Operands: [FieldReference write, var value] }) continue;
             var declared = write.Field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : write.Field;
             if (declared.IsStatic || !catalog.TryGetValue(declared, out var setter)
-                || declared.DeclaringType?.GenericParameters.Count == 0 && write.Offset != declared.Offset
+                || write.Parent == null && declared.DeclaringType?.GenericParameters.Count == 0 && write.Offset != declared.Offset
                 || declared.DeclaringType is not { } owner || ReferenceEquals(owner.DeclaringAssembly, method.DeclaringType?.DeclaringAssembly)) continue;
             var floating = Expected(declared.FieldType).Kind == 'f';
             if (value is not (LocalVariable or FloatLiteral or DoubleLiteral) && !(value is Immediate && !floating)
                 || value is FloatLiteral or DoubleLiteral && !floating) continue;
-            var receiverType = write.Local.Type;
-            var byRef = receiverType is ByRefTypeAnalysisContext { ElementType: { } element } ? element : null;
-            var holder = byRef ?? receiverType;
+            var (holder, byRef) = Holder(write);
             if (holder == null) continue;
             MethodAnalysisContext target = setter;
             if (owner.GenericParameters.Count > 0)
@@ -175,15 +187,109 @@ public static class ForeignFieldReadRecovery
                 target = new ConcreteGenericMethodAnalysisContext(setter, instance.GenericArguments, []);
             }
             else if (!TrivialConstructorRecovery.SameType(holder, owner)) continue;
-            IOperand receiver = write.Local;
-            if (owner.IsValueType && byRef == null) receiver = new AddressOf(write.Local);
-            else if (!owner.IsValueType && byRef != null) continue;
+            if (Receiver(write, owner, byRef) is not { } receiver) continue;
             instruction.OpCode = OpCode.CallVoid;
             instruction.SetOperands(target, receiver, value);
             instruction.NativeWriteSize = 0;
             count++;
         }
         return count;
+    }
+
+    // (gap-classmeta) a whole struct copied into / out of its own FIRST field: `param.wndAnchorPos.value = anchorPos` where anchorPos
+    // is the whole Nullable<Vector2> (ShowMessageWindow.SetWndAnchorPos: `this.wndAnchorPos = anchorPos` as a 16-byte copy read as
+    // a store of a Nullable into its T field - a wrong body). When the other side's type IS the containing struct (the parent field's
+    // type, or the receiver local's), the copy targets the container itself; a field at offset 0 of a struct never has its
+    // container's type, so nothing else matches.
+    private static int WholeStructFirstField(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
+            for (var slot = 0; slot < 2; slot++)
+            {
+                if (instruction.Operands[slot] is not FieldReference { Field: { IsStatic: false, Offset: 0 } field } reference
+                    || field.DeclaringType is not { IsValueType: true, IsEnumType: false } declaring) continue;   // an enum's value__ is its value already
+                var other = instruction.Operands[1 - slot];
+                var otherType = other switch { LocalVariable l => l.Type, FieldReference f => f.Field.FieldType, _ => null };
+                if (otherType == null || !otherType.IsValueType) continue;
+                // the container: the parent field's storage, or the receiver local (a value, or a ref to one)
+                IOperand? container = null; TypeAnalysisContext? containerType = null;
+                if (reference.Parent != null) { container = reference.Parent; containerType = reference.Parent.Field.FieldType; }
+                else if (reference.Local.Type is ByRefTypeAnalysisContext { ElementType: { } referent }) { container = new MemoryOperand(reference.Local); containerType = referent; }
+                else if (reference.Local.Type is { IsValueType: true } valueType) { container = reference.Local; containerType = valueType; }
+                if (container == null || containerType == null || !TrivialConstructorRecovery.SameType(containerType, otherType)) continue;
+                // the field's owner IS the container's type (a concrete generic field names its instance, a definition field the open type)
+                var generic = containerType is GenericInstanceTypeAnalysisContext g ? g.GenericType : containerType;
+                var declaringDefinition = declaring is GenericInstanceTypeAnalysisContext d ? d.GenericType : declaring;
+                if (!TrivialConstructorRecovery.SameType(containerType, declaring) && !TrivialConstructorRecovery.SameType(generic, declaringDefinition)
+                    || TrivialConstructorRecovery.SameType(field.FieldType, containerType)) continue;
+                instruction.SetOperand(slot, container);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // (gap-classmeta) a local no instruction ever reads: its side-effect-free copies go (a phi of X0 that merged CheckRockClimbing's
+    // bool with a class-init's typeof(Math) left `V = bool` and `V = typeof(Math)` in an object local nothing loads:
+    // EvDataManager.CanContact2 "stores I4 into a O local")
+    private static int DeadCopies(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var read = new HashSet<LocalVariable>();
+        foreach (var instruction in graph.Instructions)
+            for (var slot = 0; slot < instruction.Operands.Count; slot++)
+            {
+                var operand = instruction.Operands[slot];
+                if (instruction.OpCode == OpCode.Move && slot == 0 && operand is LocalVariable) continue;   // the copy's own destination
+                if (!Collect(operand, read)) return 0;
+            }
+        var count = 0;
+        foreach (var block in graph.Blocks)
+            count += block.Instructions.RemoveAll(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable destination, var source] }
+                && !read.Contains(destination)
+                && source is LocalVariable or Immediate or TypeAnalysisContext or StringLiteral or FloatLiteral or DoubleLiteral);
+        return count;
+    }
+
+    // false: an operand kind this does not know (it may name locals) - the caller then removes nothing
+    private static bool Collect(IOperand? operand, HashSet<LocalVariable> into)
+    {
+        switch (operand)
+        {
+            case null: return true;
+            case LocalVariable l: into.Add(l); return true;
+            case ArrayAccess a: into.Add(a.Array); return Collect(a.Index, into);
+            case FieldReference f:
+                for (var current = f; current != null; current = current.Parent) into.Add(current.Local);
+                return true;
+            case AddressOf a: return Collect(a.Target, into);
+            case PointerAccess p: into.Add(p.Base); return Collect(p.Index, into);
+            case ArrayLength l: into.Add(l.Array); return true;
+            case MemoryOperand m: return Collect(m.Base, into) && Collect(m.Index, into);
+            case Immediate or StringLiteral or FloatLiteral or DoubleLiteral or TypeAnalysisContext or MethodAnalysisContext
+                or FieldAnalysisContext or DefaultStructValue or Register or StackOffset or Cpp2IL.Core.Graphs.Block: return true;
+            default: return false;
+        }
+    }
+
+    // the instance an access goes through: a nested field's container (its parent field's type, e.g. ValueTuple<int, Vector2Int>
+    // .Item2 for `.Item2.m_X`), else the receiver local's type (a ref: its referent, flagged)
+    private static (TypeAnalysisContext? Holder, TypeAnalysisContext? ByRef) Holder(FieldReference access)
+    {
+        if (access.Parent != null) return (access.Parent.Field.FieldType, null);
+        var type = access.Local.Type;
+        var byRef = type is ByRefTypeAnalysisContext { ElementType: { } element } ? element : null;
+        return (byRef ?? type, byRef);
+    }
+
+    // the call's `this`: a struct by address (a nested one: the address of its parent field), a class reference as it is
+    private static IOperand? Receiver(FieldReference access, TypeAnalysisContext owner, TypeAnalysisContext? byRef)
+    {
+        if (access.Parent != null) return owner.IsValueType ? new AddressOf(access.Parent) : access.Parent;
+        if (owner.IsValueType) return byRef != null ? access.Local : new AddressOf(access.Local);
+        return byRef != null ? null : access.Local;
     }
 
     private static bool IsPrimitiveStorage(FieldAnalysisContext field)

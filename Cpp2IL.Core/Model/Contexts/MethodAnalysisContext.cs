@@ -87,6 +87,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     // (gap-calls r11) call sites (native address) whose target is known only from an earlier attempt's late resolution (a virtual
     // call, a shared generic address): the by-value copy assembly before SSA takes them as direct calls of that method
     public Dictionary<ulong, MethodAnalysisContext>? ByValueCallHints;
+    // (gap-typetail r5) class elements the pointer inductions typed after the type fixpoint (InductionArrayAccessRecovery)
+    public HashSet<Cpp2IL.Core.ISIL.LocalVariable>? LateTypedElements;
 
     /// <summary>
     /// Does this method return void?
@@ -409,6 +411,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeStoreLeafExpansion.Run(this); _prof?.Mark();
         NativeFloatingLoadLeafExpansion.Run(this); _prof?.Mark();
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
+        // (gap-memory r9) mov + movk = one constant, before the stack byte models look at the stores
+        MoveKeepConstantFold.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
         // (gap-dispatch r3b) RGCTX MethodInfo calls of shared generic code as the direct calls of their shared bodies, before the
         // ABI passes below (a struct returned through X8, HFA and pair arguments) look for direct calls
@@ -430,6 +434,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-calls r3) a returning tail shared by switch cases that each select a MethodInfo: one copy per case
         MetadataSelectTailDuplication.Run(this); _prof?.Mark();
         StackAddressStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r9) loads of stack bytes written by stores of other widths / start offsets (struct built field-wise, copied
+        // out in 8-byte pieces): constants or 4-byte halves, before SSA names the slots by start offset only
+        MixedWidthStackLoadRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("stack-recovered"); _prof?.Mark();
 
         // Dominator info must be computed after stack analysis, which removes unreachable/empty
@@ -507,6 +514,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // new Color(r, g, b, 0f) - resolved only after SsaSimplifier, their returned lanes were the stale entry V0/V2)
         if (SsaFieldAddressRecovery.Run(this, receiversOnly: true) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
+        // (gap-dispatch r5) flag conditions whose arithmetic IL cannot hold (mixed widths, references), folded now types are known
+        FlagConditionRecovery.RunTyped(this); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
         // (gap-classmeta) ... also the lanes of direct calls the lifter shaped by signature (no raw remap recorded them)
@@ -602,6 +611,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-rejects r10) the float argument lanes of virtual calls resolved since the typed stage (their raw slots remapped
         // late) are checked too: repaired from the last call's result, or refused when proven stale
         if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-rejects r11) a null-tested reference register passed on the zero edge where an integer / bool is wanted: 0
+        NullEdgePhiConstant.RunCallArguments(this); _prof?.Mark();
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
@@ -643,6 +654,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
 
         LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
+        LocalVariables.TypeStringLiteralLocals(this); _prof?.Mark();
 
         NativeWord32LoopRecovery.Run(this); _prof?.Mark();
 
@@ -710,6 +722,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
             CovariantArrayStoreRecovery.Run(this);
+            // (gap-typetail r5) class elements loaded into locals typed only now: the fields read through them (a chain)
+            InductionArrayAccessRecovery.ResolveThroughTypedElements(this);
             // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
             ArrayRecovery.RecoverSplitAccesses(this);
         }
@@ -788,6 +802,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) memset over whole struct fields of an object; a register-pair struct stored into a field in pieces
+        HeapFieldAggregateRecovery.Run(this); _prof?.Mark();
         PackedFieldConstantSplit.Run(this); _prof?.Mark();
         // (gap-typetail) the constant stores it could not split: padding, partial fields, struct array elements, struct pointers
         ConstantStoreLaneRecovery.Run(this); _prof?.Mark();
@@ -846,6 +862,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StructAddressLocalRecovery.Run(this); _prof?.Mark();
         // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default
         WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
+        SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
