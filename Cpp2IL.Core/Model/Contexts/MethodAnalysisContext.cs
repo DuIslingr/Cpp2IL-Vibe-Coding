@@ -780,6 +780,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ValueGetterFieldRecovery.Run(this); _prof?.Mark();
         SingleDefinitionTypeRefinement.RunLate(this); _prof?.Mark();
         SelectedFieldOffsetRecovery.Run(this); _prof?.Mark();
+        // (gap-typetail-b) ---- the gap-typetail-b passes (Analysis/TypeTailBRecovery.cs) all run from this one spot ----
+        TypeTailBRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
         PointerAccessRecovery.Run(this); _prof?.Mark();
         // (BDSP fork, fix pass) narrow field accesses resolved since the first run
