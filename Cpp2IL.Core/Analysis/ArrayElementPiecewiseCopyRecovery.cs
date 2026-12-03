@@ -202,6 +202,7 @@ public static class ArrayElementPiecewiseCopyRecovery
         }
         count += ToStorage(method, graph, definitions);
         count += ToReference(graph, definitions);
+        count += FromReference(graph, definitions);
         // (BDSP fork) a by-value struct parameter over 16 bytes arrives as a pointer to the caller's copy (AAPCS64): a whole read
         // through that pointer ([sourceRT], all of RenderTargetIdentifier's bytes) is the parameter's value
         var traceParameters = Environment.GetEnvironmentVariable("CPP2IL_TRACE_BYVALUE") == method.UnderlyingPointer.ToString("X");
@@ -388,6 +389,109 @@ public static class ArrayElementPiecewiseCopyRecovery
                 copy.SetOperands(new MemoryOperand(reference, null, 0, 0), source);
                 copy.NativeWriteSize = 0; copy.NativeReadSize = 0;
                 foreach (var piece in g.Pieces.Where(p => !ReferenceEquals(p, copy))) { piece.OpCode = OpCode.Nop; piece.SetOperands(); }
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // (gap-memory r11) the reverse: `D = *ref` read in pieces, D a struct field O.F or the referent of another `ref T`
+    // (FieldObjectMoveCode.MoveCodeUpdate: playerPosition = pWorld is `ldr x8, [x22]; ldr w9, [x22, #8]; stur x8, [x19, #0x34];
+    // str w9, [x19, #0x3c]` - lifted as this.playerPosition = (8 bytes of *pWorld) and this.playerPosition.z = pWorld.z, the
+    // 8-byte read of a 12-byte referent a partial managed-byref load the IL cannot express; CalcRockClimbingTargetPosition:
+    // standPos = climbEnd the same way between two refs). Every piece a store into D (its first bytes, or one of its leaves) of
+    // a value read from the same `ref T` R at the same offset (its first bytes, or the same leaf), together covering every field
+    // of T, one block, no call or branch between the first read and the last store, no other store except into R's own leaves
+    // whose bytes no earlier piece read covers (climbEnd.z = v before standPos.z = climbEnd.z: the copy at the end sees it too),
+    // no redefinition of R or D's root -> D = *R, the reads gone when nothing else uses them.
+    private static int FromReference(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        var count = 0;
+        static TypeAnalysisContext? Referent(LocalVariable l) => l.Type is ByRefTypeAnalysisContext { ElementType: { } e } ? e : null;
+        foreach (var block in graph.Blocks)
+        {
+            // key: (root local, field or null for a ref destination)
+            var groups = new Dictionary<(LocalVariable, FieldAnalysisContext?), (IOperand Target, TypeAnalysisContext Type, List<Instruction> Pieces, List<Instruction> Reads, List<(long, long)> Bytes, LocalVariable? Reference, bool Bad)>();
+            foreach (var store in block.Instructions)
+            {
+                if (store is not { OpCode: OpCode.Move, Operands: [var destination, LocalVariable value] }) continue;
+                (LocalVariable, FieldAnalysisContext?) key; IOperand target; TypeAnalysisContext? type; long offset; long width; FieldAnalysisContext? leaf = null;
+                switch (destination)
+                {
+                    case FieldReference { Parent: null, Local: { } o } root when !root.Field.IsStatic && Referent(o) == null:
+                        key = (o, root.Field); target = root; type = root.Field.FieldType; offset = 0; width = store.NativeWriteSize; break;
+                    case FieldReference { Parent: { Parent: null, Local: { } o } root } child when !root.Field.IsStatic && Referent(o) == null:
+                        key = (o, root.Field); target = root; type = root.Field.FieldType; leaf = child.Field; offset = child.Offset; width = FieldWidth(child.Field); break;
+                    // (any offset: `*dest = src` as ldp/stp pairs at +0, +0x10 - ServerSendData.RAIDBOSS_CAPTURE_RESULT_Copy)
+                    case MemoryOperand { Base: LocalVariable r2, Index: null } m2 when Referent(r2) != null && m2.Addend >= 0:
+                        key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); offset = m2.Addend; width = store.NativeWriteSize; break;
+                    case FieldReference { Parent: null, Local: { } r2 } f2 when Referent(r2) != null && !f2.Field.IsStatic:
+                        key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); leaf = f2.Field; offset = f2.Offset; width = FieldWidth(f2.Field); break;
+                    default: continue;
+                }
+                if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
+                    || type is GenericInstanceTypeAnalysisContext || width <= 0) continue;
+                if (!groups.TryGetValue(key, out var g)) g = (target, type, [], [], [], null, false);
+                g.Pieces.Add(store);
+                LocalVariable? reference = null;
+                var read = definitions.GetValueOrDefault(value);
+                if (leaf == null
+                    && read is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable r, Index: null } rm] } && rm.Addend == offset
+                    && Referent(r) is { } rt && TrivialConstructorRecovery.SameType(rt, type) && read.NativeReadSize == width)
+                    reference = r;
+                else if (leaf != null && read is { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null, Local: { } lr } source] }
+                    && Referent(lr) is { } lt && TrivialConstructorRecovery.SameType(lt, type) && source.Field.Name == leaf.Name && source.Offset == offset)
+                    reference = lr;
+                if (reference == null || g.Reference != null && !ReferenceEquals(g.Reference, reference)) g.Bad = true;
+                else { g.Reference = reference; g.Reads.Add(read!); g.Bytes.Add((offset, offset + width)); }
+                groups[key] = g;
+            }
+            foreach (var ((owner, _), g) in groups)
+            {
+                if (g.Bad || g.Reference is not { } reference || g.Pieces.Count < 2 || ReferenceEquals(reference, owner)) continue;
+                var size = TypeSizes.UnboxedSize(g.Type, 8);
+                var fields = g.Type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+                // every field's bytes covered by the union of the pieces (a fixed buffer spans two 8-byte pieces)
+                var covered = new bool[Math.Max(0, size)];
+                if (fields.Count == 0 || size <= 0 || g.Bytes.Any(r => r.Item1 < 0 || r.Item2 > size)) continue;
+                foreach (var (lo, hi) in g.Bytes) for (var b = lo; b < hi; b++) covered[b] = true;
+                if (fields.Any(f => FieldWidth(f) <= 0 || Enumerable.Range((int)f.Offset, (int)FieldWidth(f)).Any(b => b >= size || !covered[b]))) continue;
+                var positions = g.Pieces.Concat(g.Reads).Select(i => block.Instructions.IndexOf(i)).ToList();
+                if (positions.Any(p => p < 0)) continue;
+                var first = positions.Min(); var last = g.Pieces.Select(i => block.Instructions.IndexOf(i)).Max();
+                if (g.Reads.Any(r => block.Instructions.IndexOf(r) > last)) continue;
+                var members = new HashSet<Instruction>(g.Pieces.Concat(g.Reads));
+                var clean = true;
+                for (var n = first; n <= last && clean; n++)
+                {
+                    var i = block.Instructions[n];
+                    if (members.Contains(i) || i.OpCode == OpCode.Nop) continue;
+                    if (i.IsCall || i.OpCode is OpCode.Return or OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectCall
+                        || i.Destination is { } d && (Names(d, reference) || Names(d, owner))) { clean = false; break; }
+                    if (i.Operands.Count == 0 || i.Operands[0] is not (MemoryOperand or FieldReference or ArrayAccess)) continue;
+                    // a store into one of R's own leaves: fine when no piece read before it covers its bytes
+                    if (i.Operands[0] is FieldReference { Parent: null, Local: { } sl } sf && ReferenceEquals(sl, reference) && !sf.Field.IsStatic)
+                    {
+                        var (lo, hi) = (sf.Offset, sf.Offset + FieldWidth(sf.Field));
+                        var at = n;
+                        if (g.Reads.Any(r => block.Instructions.IndexOf(r) < at && r.Operands[1] switch
+                            {
+                                MemoryOperand rmo => rmo.Addend < hi && lo < rmo.Addend + r.NativeReadSize,
+                                FieldReference rf => rf.Offset < hi && lo < rf.Offset + FieldWidth(rf.Field),
+                                _ => true
+                            })) clean = false;
+                        continue;
+                    }
+                    clean = false;
+                }
+                if (!clean) continue;
+                var values = new HashSet<LocalVariable>(g.Reads.Select(r => (LocalVariable)r.Operands[0]));
+                if (graph.Instructions.Any(i => !members.Contains(i) && i.Operands.Any(o => o is LocalVariable l && values.Contains(l)))) continue;
+                var copy = block.Instructions[last];
+                var target = g.Target is FieldReference root ? new FieldReference(root.Field, root.Local, root.Offset) : g.Target;
+                copy.SetOperands(target, new MemoryOperand(reference, null, 0, 0));
+                copy.NativeWriteSize = 0; copy.NativeReadSize = 0;
+                foreach (var dead in members.Where(p => !ReferenceEquals(p, copy))) { dead.OpCode = OpCode.Nop; dead.SetOperands(); }
                 count++;
             }
         }
