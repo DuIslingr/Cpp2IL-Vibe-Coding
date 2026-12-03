@@ -39,11 +39,62 @@ public static class DeadArgumentDefaulting
             var receiver = target.IsStatic ? 0 : 1;
             for (var p = 0; p < target.Parameters.Count; p++)
             {
+                var type = target.Parameters[p].ParameterType;
+                // (round 4) a class-init's type handle still in the argument register (`ldr x0, [klass]; ... bl class_init` then the
+                // call without setting x0): an Il2CppClass is never a managed argument of a managed parameter type - default when the
+                // callee never reads it, else the call is refused (EncountTools.OnPostBattle passed typeof(EncountTools) as bsp)
+                if (call.Operands[first + p] is TypeAnalysisContext or LocalVariable { Type: RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext }
+                    && type.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.Type" or "System.Object" or "System.Reflection.MemberInfo"
+                        or "System.Reflection.IReflect" or "System.Reflection.ICustomAttributeProvider" or "System.Runtime.InteropServices._MemberInfo"
+                        or "System.Runtime.InteropServices._Type" or "System.Reflection.TypeInfo")
+                    && !type.FullName.StartsWith("System.Runtime", System.StringComparison.Ordinal)
+                    // only where a class handle can never be the value: a managed class/interface/array, an enum or a number
+                    && (type is ByRefTypeAnalysisContext { ElementType.IsValueType: false } || !type.IsValueType && type is not ByRefTypeAnalysisContext
+                        || type.IsEnumType || TypeSizes.IsScalarValueType(type) && type.FullName is not ("System.Int64" or "System.UInt64"))
+                    && type is not PointerTypeAnalysisContext
+                    && abi.Length > receiver + p && abi[receiver + p] is Register { Name: var handleRegister })
+                {
+                    if (DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, handleRegister)
+                        && (type is ByRefTypeAnalysisContext || !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type)))
+                    {
+                        if (type is ByRefTypeAnalysisContext { ElementType: { } handleElement })
+                        {
+                            var handleName = "dead_ref_arg_" + method.Locals.Count;
+                            var handleLocal = new LocalVariable(handleName, new Register(null, handleName), handleElement);
+                            method.Locals.Add(handleLocal);
+                            call.SetOperand(first + p, new AddressOf(handleLocal));
+                        }
+                        else call.SetOperand(first + p, new Immediate(0));
+                    }
+                    else if (call.Operands[first + p] is TypeAnalysisContext) continue;   // a typeof() the callee reads: left as it was
+                    else
+                    {
+                        call.OpCode = OpCode.NotImplemented;
+                        call.SetOperands(new StringLiteral($"Class metadata handle passed as argument {p} ({type.Name}) of {target.Name}"));
+                        count++;
+                        break;
+                    }
+                    count++;
+                    continue;
+                }
                 if (call.Operands[first + p] is not LocalVariable stale || written.Contains(stale) || parameters.Contains(stale) && !stale.IsMethodInfo
                     || stale.IsThis || abi.Length <= receiver + p || abi[receiver + p] is not Register { Name: var registerName }) continue;
-                var type = target.Parameters[p].ParameterType;
-                if (type is ByRefTypeAnalysisContext || type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) continue;
-                IOperand? value = !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) ? new Immediate(0)
+                if (type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) continue;
+                IOperand? value;
+                if (type is ByRefTypeAnalysisContext { ElementType: { } element })
+                {
+                    // a dead `ref` argument (Execute(result, ref desc) reached by a lone tail b): a fresh local of its element type
+                    if (element is GenericParameterTypeAnalysisContext || element.HasAnyGenericParameters()) continue;
+                    var name = "dead_ref_arg_" + method.Locals.Count;
+                    var local = new LocalVariable(name, new Register(null, name), element);
+                    value = new AddressOf(local);
+                    if (!DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName)) continue;
+                    method.Locals.Add(local);
+                    call.SetOperand(first + p, value);
+                    count++;
+                    continue;
+                }
+                value = !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) ? new Immediate(0)
                     : null;
                 if (value == null || !DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName)) continue;
                 call.SetOperand(first + p, value);
