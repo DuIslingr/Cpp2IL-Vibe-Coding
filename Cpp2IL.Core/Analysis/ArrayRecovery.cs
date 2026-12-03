@@ -65,7 +65,10 @@ public static class ArrayRecovery
                     if(indices.Length==0 && delta>=0 && delta%stride==0) index=new Immediate(delta/stride);
                     else if(indices.Length==1 && indices[0].Value==stride && delta==0) index=indices[0].Key;
                     // (BDSP fork) arr[i + q]: the next element read through the same scaled index (CreateWorpPoint)
+                    // (only where the extra elements are the access's own displacement - an index computed as i + 1 elsewhere
+                    // stays that index's: FieldStatus.RemoveDependPoke's pinned pointer walk)
                     else if(indices.Length==1 && indices[0].Value==stride && delta>0 && delta%stride==0 && delta/stride<65536
+                        && memory.Addend-ElementsOffset(pointerSize)==delta
                         && indices[0].Key.Type?.FullName is "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
                         && !lanes.Any(l=>ReferenceEquals(l.Destination,indices[0].Key)))
                     {
@@ -565,6 +568,7 @@ public static class ArrayRecovery
                     }
                     // (BDSP fork) arr[i + q].f: [arr + i*size + 0x20 + q*size + f] (CreateWorpPoint reads the next element)
                     else if (indices.Length == 1 && indices[0].Value == stride && delta / stride is var q and > 0 and < 65536
+                        && memory.Addend - ElementsOffset(pointerSize) - delta % stride == q * stride
                         && indices[0].Key.Type?.FullName is "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
                         && !laneIndices.Any(l => ReferenceEquals(l.Destination, indices[0].Key)))
                     {
