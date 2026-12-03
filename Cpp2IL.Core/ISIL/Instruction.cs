@@ -125,7 +125,7 @@ public class Instruction : IOperand
     // NONvirtual method. This does not claim vtable or interface dispatch.
     public bool NativeNullCheckedCall;
     // (BDSP fork) FMOV Sd, Wn / Dd, Xn: the destination gets the source's BITS (not its numeric value)
-    public int NativeBitCast;   // 4 (S <- W) or 8 (D <- X); 0 = not a bit cast
+    public int NativeBitCast;   // 4 (S <- W) or 8 (D <- X); -4 (W <- S) or -8 (X <- D); 0 = not a bit cast
     // Original direct native entry, captured before metadata replaces the raw
     // call operand. Not inferred from a generic definition's boxed wrapper.
     public ulong NativeDirectCallTarget;
