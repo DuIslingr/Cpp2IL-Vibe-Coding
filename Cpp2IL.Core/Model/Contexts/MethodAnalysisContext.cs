@@ -697,6 +697,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP gap-classmeta) static struct fields zeroed piecewise, static field addresses returned by ref
         StaticFieldStorageRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
+        // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
+        NullableFieldReadRecovery.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
         MultiDimensionalArrayRecovery.Run(this); _prof?.Mark();
