@@ -574,6 +574,8 @@ public static class Arm64HfaRecovery
     // the direct scalar fields of a 9..16-byte struct (argument pairs: a nested struct is left to UnlanedPairs' whole-struct loads)
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? PairFields(TypeAnalysisContext type)
     {
+        // (gap-e2e) a closed generic pair argument: laid out per instantiation
+        if (type is GenericInstanceTypeAnalysisContext) return GenericReturnPairFields(type);
         var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
         return Leaves(type, 0, list, 0, false) && list.Count > 0 ? list.ToArray() : null;
     }

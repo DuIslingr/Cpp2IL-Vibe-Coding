@@ -137,6 +137,11 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
     // A struct passed in two X registers: not an HFA, a known non-generic size of 9..16 bytes; 0 otherwise.
     public static long PairSize(TypeAnalysisContext type)
     {
+        // (gap-e2e) a closed generic struct of 9..16 bytes too (ValueTuple`2<int, TickCallback> in x1:x2 of a lambda: before, x2
+        // was taken for the MethodInfo), when its per-instantiation layout projects onto the two halves
+        if (type is GenericInstanceTypeAnalysisContext && !type.HasAnyGenericParameters())
+            return Cpp2IL.Core.Analysis.Arm64HfaRecovery.GenericReturnPairFields(type) != null
+                && ClosedGenericValueLayout.TryGet(type, PtrSize) is { Size: var genericSize and >= 9 and <= 16 } ? genericSize : 0;
         if (!type.IsValueType || type.IsEnumType || IsFloatingPoint(type) || TypeSizes.IsScalarValueType(type)
             || type is GenericInstanceTypeAnalysisContext || type.HasAnyGenericParameters() || Arm64HfaLayout.Fields(type) != null) return 0;
         var size = TypeSizes.UnboxedSize(type, PtrSize);
