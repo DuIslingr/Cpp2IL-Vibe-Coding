@@ -1050,6 +1050,21 @@ public static class IlGenerator
                         throw new ByValueCopyException($"By-value argument {i} of {targetMethod.Name} is the address of a {copiedType.Name} copy, not a {parameterType.Name} (call at 0x{instruction.NativeAddress:X})",
                             instruction.NativeAddress, targetMethod);
 
+                    // (gap-calls r15) a `ref F` argument that is the address of a struct local whose first field (offset 0) is an F:
+                    // the same address is that field's (UgNetworkManager.SetPlayerNameData: CheckNGTrainerName(ref name.nickName, ..)
+                    // handed &name, the NetPlayerName spilled whole) - ldloca + ldflda, not a NetPlayerName& where a String& is wanted
+                    if (i < availableArgs && parameterType is ByRefTypeAnalysisContext { ElementType: { } referentType }
+                        && instruction.Operands[callParamIndex + i] is AddressOf { Target: LocalVariable { Type: { IsValueType: true, IsEnumType: false } holderType } holder }
+                        && !TypeSizes.IsScalarValueType(holderType) && !holderType.HasAnyGenericParameters() && holderType is not GenericInstanceTypeAnalysisContext
+                        && !TrivialConstructorRecovery.SameType(holderType, referentType)
+                        && holderType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).FirstOrDefault() is { Offset: 0 } headField
+                        && TrivialConstructorRecovery.SameType(headField.FieldType, referentType))
+                    {
+                        LoadLocalAddress(holder, method, locals);
+                        instructions.Add(CilOpCodes.Ldflda, headField.ToFieldDescriptor());
+                        continue;
+                    }
+
                     if (i < availableArgs)
                         LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
                     else

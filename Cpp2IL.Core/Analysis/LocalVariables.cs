@@ -457,12 +457,38 @@ public static class LocalVariables
 
                 if (instruction.Operands[i] is AddressOf { Target: LocalVariable referenced }
                     && calledMethod.Parameters[parameterIndex].ParameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType })
-                    changed |= SetTypeIfUnknown(referenced, referencedType);
+                {
+                    // (gap-calls r15) a local that also holds a whole struct (a pair parameter spilled whole into its frame slot) whose
+                    // first field is the referent: the ref is to that field (IlGenerator's ldflda), the local is the struct
+                    if (referenced.Type == null && WholeStructHeld(method, referenced) is { } holderType && FirstFieldIs(holderType, referencedType))
+                        changed |= SetTypeIfUnknown(referenced, holderType);
+                    else
+                        changed |= SetTypeIfUnknown(referenced, referencedType);
+                }
             }
         }
 
         return changed;
     }
+
+    // (gap-calls r15) the struct type a local is given whole by a width-less move from a typed struct local (null if none, or several)
+    private static TypeAnalysisContext? WholeStructHeld(MethodAnalysisContext method, LocalVariable local)
+    {
+        TypeAnalysisContext? found = null;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable to, LocalVariable { Type: { IsValueType: true, IsEnumType: false } held }] }
+                && ReferenceEquals(to, local) && !TypeSizes.IsScalarValueType(held))
+            {
+                if (found != null && !ReferenceEquals(found, held)) return null;
+                found = held;
+            }
+        return found;
+    }
+
+    private static bool FirstFieldIs(TypeAnalysisContext holder, TypeAnalysisContext referent)
+        => holder is not GenericInstanceTypeAnalysisContext && !holder.HasAnyGenericParameters() && !TrivialConstructorRecovery.SameType(holder, referent)
+           && holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).FirstOrDefault() is { Offset: 0 } head
+           && TrivialConstructorRecovery.SameType(head.FieldType, referent);
 
     // Fills in a local's type only when it is currently unknown, keeping propagation monotonic (a
     // type, once set, is never changed) so the fixpoint terminates. Returns whether it set anything.
@@ -949,7 +975,9 @@ public static class LocalVariables
                 if (parameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType }
                     && Addressed(instruction.Operands[i]) is { } referenced)
                 {
-                    changed |= SetTypeIfUnknown(referenced, referencedType);
+                    // (gap-calls r15) the whole struct the local holds, when the ref is to its first field (see TypeAddressedLocals)
+                    changed |= SetTypeIfUnknown(referenced, referenced.Type == null && WholeStructHeld(method, referenced) is { } holderType
+                        && FirstFieldIs(holderType, referencedType) ? holderType : referencedType);
                     continue;
                 }
 
