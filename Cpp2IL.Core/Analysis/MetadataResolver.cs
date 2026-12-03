@@ -312,6 +312,12 @@ public static class MetadataResolver
                 {
                     instruction.SetOperand(i,nested);changed=true;continue;
                 }
+                // (gap-typetail r5) a typed narrower value with padding after it
+                if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner==null && instruction.Operands.Count==2
+                    && TypeTailRecovery.PaddedLeaf(owner,local,memory.Addend,nativeWidth,instruction.Operands[1-i],method) is { } padded)
+                {
+                    instruction.SetOperand(i,padded);changed=true;continue;
+                }
                 // (gap-classmeta) a static field of a generic instance (shared generic code: the class came from the RGCTX);
                 // the metadata offsets of a generic definition are all 0, so the instantiation's static storage is recomputed
                 if (staticOwner is GenericInstanceTypeAnalysisContext genericStatic && GenericStaticFieldLayout.Fields(genericStatic) != null)

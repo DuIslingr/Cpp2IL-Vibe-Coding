@@ -228,6 +228,103 @@ public static class TypeTailRecovery
         load.NativeReadSize = 0;
     }
 
+    // (gap-typetail r5) A W-byte access whose other side is a typed scalar narrower than W, at a leaf of exactly that type whose
+    // following bytes up to W are padding (no leaf there): the leaf (a struct copy's 8-byte piece over a 4-byte enum and its
+    // padding, this.npadState.attributes = p.attributes in StatueVibration.UpdateState). The padding bytes are no value.
+    public static FieldReference? PaddedLeaf(TypeAnalysisContext owner, LocalVariable root, long offset, int width, IOperand other,
+        MethodAnalysisContext method)
+    {
+        if (other is not LocalVariable { Type: { } valueType } || valueType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext) return null;
+        var storage = valueType.IsEnumType ? valueType.EnumUnderlyingType : valueType;
+        if (storage == null || !TypeSizes.IsScalarValueType(storage)) return null;
+        var size = TypeSizes.UnboxedSize(storage, 8);
+        if (size <= 0 || size >= width) return null;
+        if (NestedFieldAccess.Find(owner, root, offset, (int)size, method) is not { } leaf
+            || !TrivialConstructorRecovery.SameType(leaf.Field.FieldType, valueType)) return null;
+        if (ConstantStoreLaneRecovery.LeafRanges(owner) is not { } ranges
+            || ranges.Any(r => r.Offset < offset + width && offset + size < r.Offset + r.Size && !(r.Offset == offset && r.Size == size))) return null;
+        return leaf;
+    }
+
+    // (gap-typetail r5) A pointer chosen between frame structs of one type (`p = cond ? &a : &b`, then [p + 8], [p + 0x10] ...
+    // copied out: StatueVibration.UpdateState reads the NpadState it just filled in one of two locals) is a `ref T`: every
+    // definition of the local (through phis and copies of such locals) is the address of a local of struct type T, and every
+    // use is a memory operand based on it (or a phi / copy into another such local). Typed T&, its accesses resolve as fields.
+    public static bool StructAddressLocals(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return false;
+        var defs = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var i in graph.Instructions)
+            if (i.Destination is LocalVariable d) { if (!defs.TryGetValue(d, out var l)) defs[d] = l = []; l.Add(i); }
+        static bool Aggregate(TypeAnalysisContext? t) => t is { IsValueType: true, IsEnumType: false } && !TypeSizes.IsScalarValueType(t)
+            && !t.HasAnyGenericParameters() && t is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext);
+        // T per candidate: from address-of definitions, then through copies / phis of candidates
+        var kind = new Dictionary<LocalVariable, TypeAnalysisContext>();
+        foreach (var (local, list) in defs)
+        {
+            if (local.Type != null || method.ParameterLocals.Contains(local)) continue;
+            if (list.Any(d => d is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable { Type: var t } }] } && Aggregate(t)))
+                kind[local] = ((LocalVariable)((AddressOf)list.First(d => d.Operands[1] is AddressOf).Operands[1]).Target).Type!;
+        }
+        if (kind.Count == 0) return false;
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var (local, list) in defs)
+            {
+                if (kind.ContainsKey(local) || local.Type != null || method.ParameterLocals.Contains(local)) continue;
+                var sources = list.SelectMany(d => d.OpCode is OpCode.Phi or OpCode.Move ? d.Operands.Skip(1) : []).OfType<LocalVariable>().ToList();
+                if (sources.FirstOrDefault(kind.ContainsKey) is { } seed) { kind[local] = kind[seed]; changed = true; }
+            }
+        }
+        // prune to a consistent set: every definition an address of a T local or a copy / phi of members of the set with T,
+        // every use a memory base of a Move or a copy / phi into a member
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var local in kind.Keys.ToList())
+            {
+                var t = kind[local];
+                bool DefOk(Instruction d) => d switch
+                {
+                    { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable { Type: { } at } }] } => TrivialConstructorRecovery.SameType(at, t),
+                    { OpCode: OpCode.Move, Operands: [_, LocalVariable from] } => kind.TryGetValue(from, out var ft) && TrivialConstructorRecovery.SameType(ft, t),
+                    { OpCode: OpCode.Phi } => d.Operands.Skip(1).All(o => o is LocalVariable from && kind.TryGetValue(from, out var pt) && TrivialConstructorRecovery.SameType(pt, t)),
+                    _ => false,
+                };
+                bool UseOk(Instruction u)
+                {
+                    if (defs[local].Contains(u)) return true;
+                    if (u.OpCode is OpCode.Phi or OpCode.Move && u.Destination is LocalVariable to && kind.ContainsKey(to)
+                        && u.Operands.Skip(1).All(o => o is LocalVariable)) return true;
+                    if (u.OpCode != OpCode.Move || u.Operands.Count != 2) return false;
+                    var based = false;
+                    for (var k = 0; k < 2; k++)
+                    {
+                        if (u.Operands[k] is MemoryOperand { Base: LocalVariable b, Index: null } && ReferenceEquals(b, local)) { based = true; continue; }
+                        if (Mentions(u.Operands[k], local)) return false;
+                    }
+                    return based;
+                }
+                if (!defs[local].All(DefOk) || !graph.Instructions.Where(i => i.Operands.Any(o => Mentions(o, local))).All(UseOk))
+                { kind.Remove(local); changed = true; }
+            }
+        }
+        foreach (var (local, t) in kind) local.Type = new ByRefTypeAnalysisContext(t);
+        return kind.Count > 0;
+
+        static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+        {
+            LocalVariable l => ReferenceEquals(l, local),
+            MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+            FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+            AddressOf a => Mentions(a.Target, local),
+            ArrayAccess a => ReferenceEquals(a.Array, local) || Mentions(a.Index, local),
+            ArrayLength a => ReferenceEquals(a.Array, local),
+            _ => false,
+        };
+    }
+
     // (gap-typetail r5) A struct copied between an array element and another struct of the same type in raw W-byte pieces that
     // cross field boundaries (FieldObjWork.Get: `return arr[i]` of a 68-byte struct as ldr/ldp x from [elem + 0x20 ...] and
     // str/stp x into the hidden return buffer; Set: arr[i] = data from [x19 ...] pieces): one piece is a load into a register

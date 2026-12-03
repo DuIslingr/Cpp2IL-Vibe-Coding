@@ -292,6 +292,7 @@ public static class LocalVariables
             changed |= KeyFunctionRecovery.RewriteLateIsInsts(method); AnalysisProfiler.Here();
             changed |= PropagateStaticFieldStorage(method); AnalysisProfiler.Here();
             changed |= TypeAddressedLocals(method); AnalysisProfiler.Here();
+            changed |= TypeTailRecovery.StructAddressLocals(method); AnalysisProfiler.Here();
             changed |= PropagateTypesOnce(method); AnalysisProfiler.Here();
             // Copies/phis can acquire their exact Il2CppClass type only during
             // this fixpoint. Preserve newly proven allocation metadata before
