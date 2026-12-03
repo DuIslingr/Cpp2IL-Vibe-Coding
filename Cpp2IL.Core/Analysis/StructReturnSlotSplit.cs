@@ -18,27 +18,44 @@ public static class StructReturnSlotSplit
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
         var all = graph.Instructions.ToList();
-        static int DestinationIndex(Instruction i) => i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+        // (BDSP fork) a value-type constructor called on the whole slot (`new Vector3(..)` built in place) writes the slot like a
+        // definition: its receiver is the destination
+        static int CtorReceiver(Instruction i) => i.IsCall && i.Operands.Count > 0
+            && i.Operands[0] is MethodAnalysisContext { Name: ".ctor", IsStatic: false, DeclaringType: { IsValueType: true } }
+            ? (i.OpCode == OpCode.CallVoid ? 1 : 2) : -1;
+        static bool ConstructsWhole(Instruction i, LocalVariable local) => CtorReceiver(i) is var k and >= 0 && k < i.Operands.Count
+            && i.Operands[k] is AddressOf { Target: LocalVariable target } && ReferenceEquals(target, local);
+        static int DestinationIndex(Instruction i) => i.Destination == null && CtorReceiver(i) is var k and >= 0 ? k
+            : i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
         // the type of the value a definition writes, where it is plain: a call's return, a copy of a typed local or field
         static TypeAnalysisContext? CallReturn(Instruction i) => i switch
         {
+            { Operands: [MethodAnalysisContext { Name: ".ctor", IsStatic: false, DeclaringType: { IsValueType: true } } ctor, ..] } when i.IsCall => ctor.DeclaringType,
             { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, ..] } => target.ReturnType,
             { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } t }] } => t,
             { OpCode: OpCode.Move, Operands: [_, FieldReference f] } => f.Field.FieldType,
+            { OpCode: OpCode.Move, Operands: [_, DefaultStructValue zero] } => zero.Type,   // (BDSP fork) the slot zeroed for a constructor
             _ => null,
         };
         static bool Struct(TypeAnalysisContext t) => t.IsValueType && !t.IsEnumType && !Utils.TypeSizes.IsScalarValueType(t);
         // locals written with a struct of one type and something of another (the frame slot reused across lifetimes)
-        var candidates = all.Where(i => i.Destination is LocalVariable)
-            .GroupBy(i => (LocalVariable)i.Destination!)
+        var candidates = all.Select(i => (i, Defined: i.Destination as LocalVariable
+                ?? (CtorReceiver(i) is var k and >= 0 && k < i.Operands.Count && i.Operands[k] is AddressOf { Target: LocalVariable built } ? built : null)))
+            .Where(p => p.Defined != null)
+            .GroupBy(p => p.Defined!, p => p.i)
             .Where(g => g.Select(CallReturn).Where(t => t != null).Select(t => t!.FullName).Distinct().Count() > 1
                         && g.Any(i => CallReturn(i) is { } t && Struct(t)))
             .Select(g => g.Key).ToList();
         var split = 0;
         foreach (var local in candidates)
         {
-            if (all.Any(i => i.Operands.Any(o => o is AddressOf a && Contains(a, local)))) continue;
-            var defs = all.Where(i => i.Destination is LocalVariable d && ReferenceEquals(d, local)).ToList();
+            // (BDSP fork) except as the receiver of a value-type constructor on the whole slot: `new Vector3(..)` built in the frame
+            // slot a HashSet enumerator also uses (ParticleFollowPoke) - the constructor writes the whole slot, so it is a definition
+            // and starts its own web; any other address (MoveNext(ref e), a field's address, a pointer kept) could reach any web, so
+            // it still stops the split
+            if (all.Any(i => i.Operands.Select((o, k) => (o, k)).Any(p => p.o is AddressOf a && Contains(a, local)
+                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i))))) continue;
+            var defs = all.Where(i => (i.Destination is LocalVariable d && ReferenceEquals(d, local)) || ConstructsWhole(i, local)).ToList();
             var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
             // reaching definitions of this one local
             var blocks = graph.Blocks;
@@ -67,8 +84,8 @@ public static class StructReturnSlotSplit
                 var current = new HashSet<int>(inSets[block]);
                 foreach (var i in block.Instructions)
                 {
-                    var destination = i.IsAssignment ? DestinationIndex(i) : -1;
-                    if (i.Operands.Where((o, k) => k != destination || o is not LocalVariable).Any(o => Contains(o, local)))
+                    var destination = i.IsAssignment ? DestinationIndex(i) : ConstructsWhole(i, local) ? CtorReceiver(i) : -1;
+                    if (i.Operands.Where((o, k) => k != destination || o is not LocalVariable and not AddressOf).Any(o => Contains(o, local)))
                     {
                         if (current.Count == 0) { ok = false; break; }
                         uses.Add((i, new HashSet<int>(current)));
@@ -95,14 +112,14 @@ public static class StructReturnSlotSplit
             }
             foreach (var def in defs)
                 if (replacement[Find(defId[def])] is var target && !ReferenceEquals(target, local))
-                    def.SetOperand(DestinationIndex(def), target);
+                    def.SetOperand(DestinationIndex(def), ConstructsWhole(def, local) ? new AddressOf(target) : target);
             foreach (var (use, reaching) in uses)
             {
                 var target = replacement[Find(reaching.First())];
                 if (ReferenceEquals(target, local)) continue;
-                var destination = use.IsAssignment ? DestinationIndex(use) : -1;
+                var destination = use.IsAssignment ? DestinationIndex(use) : ConstructsWhole(use, local) ? CtorReceiver(use) : -1;
                 for (var k = 0; k < use.Operands.Count; k++)
-                    if (!(k == destination && use.Operands[k] is LocalVariable) && Contains(use.Operands[k], local))
+                    if (!(k == destination && use.Operands[k] is LocalVariable or AddressOf) && Contains(use.Operands[k], local))
                         use.SetOperand(k, InlineClassCastRecovery.Replace(use.Operands[k], local, target));
             }
             if (!method.Locals.Contains(local)) { }
