@@ -24,7 +24,7 @@ public static class WholeStructInitializationRecovery
             foreach(var block in graph.Blocks)
             {
                 System.Console.Error.WriteLine(block+"Predecessors: "+string.Join(",",block.Predecessors.Select(b=>b.ID)));
-                foreach(var i in block.Instructions)System.Console.Error.WriteLine("writeWidth="+i.NativeWriteSize+" "+i);
+                foreach(var i in block.Instructions)System.Console.Error.WriteLine("writeWidth="+i.NativeWriteSize+" readWidth="+i.NativeReadSize+" "+i);
             }
         }
         var targets=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();

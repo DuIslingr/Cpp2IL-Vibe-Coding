@@ -54,6 +54,7 @@ public static class StructReturnSlotSplit
                         && g.Any(i => CallReturn(i) is { } t && Struct(t)))
             .Select(g => g.Key).ToList();
         var split = 0;
+        var retyped = new HashSet<LocalVariable>();
         foreach (var local in candidates)
         {
             // (BDSP fork) except as the receiver of a value-type constructor on the whole slot: `new Vector3(..)` built in the frame
@@ -131,15 +132,61 @@ public static class StructReturnSlotSplit
             }
             if (!method.Locals.Contains(local)) { }
             foreach (var target in replacement.Values.Distinct())
+            {
                 if (!method.Locals.Contains(target)) method.Locals.Add(target);
+                retyped.Add(target);
+            }
             // the by-value copies handed on now name a local of the parameter's type: pass the value
             foreach (var (use, _) in uses)
                 if (use.IsCall && use.Operands.Any(o => o is AddressOf { Target: LocalVariable }))
                     NativeIndirectValueArgumentRecovery.Rewrite(method, use, CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext));
             split++;
         }
+        if (retyped.Count > 0) split += RetypeCopies(method, all, retyped, ByValueCopyArgument);
         return split;
     }
+
+    // (gap-calls r9) a local whose only definition is a whole copy of a web that was just given its own type, and which is used
+    // only as the source of whole copies or as a by-value copy argument, carried the old shared type (WaterInteraction.OnUpdate:
+    // `m = web_w7 (Matrix4x4); DrawMesh(.., &m, ..)` with m still typed RenderTargetIdentifier): it takes the web's type, along
+    // copy chains, and its by-value copy arguments are passed as values again
+    private static int RetypeCopies(MethodAnalysisContext method, List<Instruction> all, HashSet<LocalVariable> retyped,
+        System.Func<Instruction, int, LocalVariable, bool> byValueCopyArgument)
+    {
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var i in all)
+            if (i.Destination is LocalVariable d)
+            {
+                if (!definitions.TryGetValue(d, out var list)) definitions[d] = list = [];
+                list.Add(i);
+            }
+        var count = 0;
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var copy in all)
+            {
+                if (copy is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable to, LocalVariable from] }
+                    || !retyped.Contains(from) || retyped.Contains(to) || from.Type is not { } fromType || !Struct(fromType)
+                    || to.Type is not { } toType || !Struct(toType) || TrivialConstructorRecovery.SameType(toType, fromType)
+                    || !definitions.TryGetValue(to, out var defs) || defs.Count != 1 || !ReferenceEquals(defs[0], copy)
+                    || to.IsThis || to.IsMethodInfo || to.IsReturnBuffer || method.ParameterLocals.Contains(to)) continue;
+                var uses = all.Where(i => !ReferenceEquals(i, copy) && i.Operands.Any(o => Contains(o, to))).ToList();
+                if (!uses.All(i => i.Operands.Select((o, k) => (o, k)).Where(p => Contains(p.o, to)).All(p =>
+                        p.o is LocalVariable && i is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0 } && p.k == 1
+                        || byValueCopyArgument(i, p.k, to)))) continue;
+                to.Type = fromType;
+                retyped.Add(to);
+                foreach (var use in uses.Where(u => u.IsCall))
+                    NativeIndirectValueArgumentRecovery.Rewrite(method, use, CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext));
+                changed = true;
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static bool Struct(TypeAnalysisContext t) => t.IsValueType && !t.IsEnumType && !Utils.TypeSizes.IsScalarValueType(t);
 
     private static bool Contains(IOperand operand, LocalVariable local) => operand switch
     {
