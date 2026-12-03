@@ -36,6 +36,9 @@ public static class GotSelectValueRecovery
             // the web: every local the pointer is a phi / copy of, transitively; its leaves must all be GOT slot loads
             var web = new HashSet<LocalVariable>();
             var anchors = new List<Instruction>();
+            // (gap-e2e) field addresses among the arms (`kind < 20 ? &row.msgN : &"" slot`: GetTrainerMsg's jump table of
+            // row + 0x38..0x50 with the empty literal's GOT slot as the default)
+            var fieldAnchors = new List<Instruction>();
             var pending = new Stack<LocalVariable>();
             pending.Push(pointer);
             var valid = true;
@@ -47,6 +50,10 @@ public static class GotSelectValueRecovery
                 var definition = defs[0];
                 if (definition is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: null, Index: null, Scale: 0 }] })
                     anchors.Add(definition);
+                else if (definition is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: { IsValueType: false } rootType }, Immediate { Value: >= 0x10 and < 0x10000 }] }
+                         && rootType is not (SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                             or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext))
+                    fieldAnchors.Add(definition);
                 else if (definition is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] }
                          && (definition.NativeRegisterCopySize == 0 || definition.NativeRegisterCopySize == 8))
                     pending.Push(source);
@@ -55,7 +62,7 @@ public static class GotSelectValueRecovery
                 else valid = false;
             }
             foreach (var local in web) done.Add(local);
-            if (!valid || anchors.Count < 2) continue;
+            if (!valid || anchors.Count + fieldAnchors.Count < 2 || anchors.Count == 0) continue;
             // the anchors' values: one kind, at least two different usages (one usage alone is MetadataResolver's own case)
             var values = new Dictionary<Instruction, IOperand>();
             foreach (var anchor in anchors)
@@ -65,7 +72,9 @@ public static class GotSelectValueRecovery
             }
             // (string literals and classes; MethodInfo selects are MetadataSelectTailDuplication's, before SSA)
             if (!valid || values.Values.Select(Kind).Distinct().ToList() is not [1 or 2]
-                || anchors.Select(a => ((MemoryOperand)a.Operands[1]).Addend).Distinct().Count() < 2) continue;
+                || anchors.Select(a => ((MemoryOperand)a.Operands[1]).Addend).Distinct().Count() + fieldAnchors.Count < 2) continue;
+            // field addresses only as string-literal alternatives (the field read then has the literal's type to agree with)
+            if (fieldAnchors.Count > 0 && values.Values.Any(v => v is not StringLiteral)) continue;
             // no implicit clobber of a web register (a call result landing in it)
             if (all.Any(i => i.ImplicitDefinition is { } clobbered && web.Any(l => l.Register.Number == clobbered.Number && l.Register.Name == clobbered.Name)))
                 continue;
@@ -79,9 +88,37 @@ public static class GotSelectValueRecovery
                 if (uses.Count == 0) continue;
                 if (instruction is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable b, Index: null, Scale: 0, Addend: 0 }] }
                     && web.Contains(b)) { consumers.Add(instruction); continue; }
+                if (instruction is { OpCode: OpCode.Return, Operands: [MemoryOperand { Base: LocalVariable rb, Index: null, Scale: 0, Addend: 0 }] }
+                    && web.Contains(rb) && method.ReturnType is { IsValueType: false }) { consumers.Add(instruction); continue; }
                 valid = false; break;
             }
             if (!valid || consumers.Count == 0) continue;
+            // a field address arm is read where it is computed: its block goes only to the one consumer's block, and neither that
+            // block from the add on nor the consumer's block before the read calls or stores (the read sees the same field value)
+            if (fieldAnchors.Count > 0)
+            {
+                if (consumers is not [var only]) continue;
+                var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(only));
+                static bool Quiet(Instruction i) => !i.IsCall && i.OpCode != OpCode.Phi && i.Destination is not (MemoryOperand or FieldReference or ArrayAccess);
+                if (home == null || home.Instructions.TakeWhile(i => !ReferenceEquals(i, only)).Any(i => i.OpCode != OpCode.Phi && !Quiet(i))) continue;
+                var ok = true;
+                foreach (var add in fieldAnchors)
+                {
+                    var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(add));
+                    if (block == null || block.Successors is not [var next] || !ReferenceEquals(next, home)
+                        || block.Instructions.SkipWhile(i => !ReferenceEquals(i, add)).Skip(1).Any(i => !Quiet(i) && i.OpCode is not (OpCode.Jump))) { ok = false; break; }
+                }
+                if (!ok) continue;
+                foreach (var add in fieldAnchors)
+                {
+                    var root = (LocalVariable)add.Operands[1];
+                    var offset = ((Immediate)add.Operands[2]).Value;
+                    add.OpCode = OpCode.Move;
+                    add.SetOperands(add.Destination!, new MemoryOperand(root, null, offset, 0));
+                    add.NativeArithmeticSize = 0;
+                    add.NativeReadSize = 8;
+                }
+            }
             foreach (var (anchor, value) in values)
             {
                 anchor.SetOperand(1, value);
@@ -89,7 +126,8 @@ public static class GotSelectValueRecovery
             }
             foreach (var read in consumers)
             {
-                read.SetOperand(1, ((MemoryOperand)read.Operands[1]).Base!);
+                var slot = read.OpCode == OpCode.Return ? 0 : 1;
+                read.SetOperand(slot, ((MemoryOperand)read.Operands[slot]).Base!);
                 read.NativeReadSize = 0;
             }
             foreach (var local in web) local.Type = null;
