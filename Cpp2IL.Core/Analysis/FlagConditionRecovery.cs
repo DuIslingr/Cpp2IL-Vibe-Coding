@@ -102,7 +102,11 @@ public static class FlagConditionRecovery
             if (relop is OpCode.CheckLess or OpCode.CheckGreaterOrEqual && IsSignFlag(value, defOf, out _, out _)) continue;
             // ... or both 32-bit under an X compare (the subtract is 64-bit, the overflow xor mixes it with an I4 operand)
             var size = ProveComparisonSize(value, defOf, ambiguous, op0, op1);
-            if (!Broken(op0, op1) && !(size == 8 && (Width(op0) == 4 || Width(op1) == 4))) continue;
+            // == / != read only Z (the subtract, which the native width already types): only non-integer operands break them;
+            // an ordering reads V, whose xor breaks on mixed widths
+            var nonInteger = Width(op0) == 0 || Width(op1) == 0;
+            if (relop is OpCode.CheckEqual or OpCode.CheckNotEqual ? !nonInteger
+                : !Broken(op0, op1) && !(size == 8 && (Width(op0) == 4 || Width(op1) == 4))) continue;
             classified[value] = (instruction, relop, op0, op1);
         }
         var rewrites = new List<(Instruction Definition, OpCode Relop, IOperand Op0, IOperand Op1, int Size)>();
