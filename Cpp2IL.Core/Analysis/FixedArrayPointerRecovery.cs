@@ -97,8 +97,11 @@ public static class FixedArrayPointerRecovery
                     LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Immediate { Value: 0x20 }] }) continue;
             var element = arrayType.ElementType;
             var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
-            if (scalar == null || !element.IsValueType || !TypeSizes.IsScalarValueType(scalar)) continue;
-            _ = pointer;
+            // (gap-dispatch r5) or a struct element when the pointer is to exactly that struct (`fixed (BTL_ACTION_PARAM* p = arr)`:
+            // calcSendData_RECORD_ACTION) - ldelema of a value-type element has no covariance check, the pin is the same
+            if (scalar == null || !element.IsValueType) continue;
+            if (!TypeSizes.IsScalarValueType(scalar) && (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext
+                    || !TrivialConstructorRecovery.SameType(pointer.ElementType, element))) continue;
             instruction.OpCode = OpCode.Move;
             instruction.SetOperands(target, new PinnedArrayAddress(array, element));
             instruction.NativeArithmeticSize = 0;
