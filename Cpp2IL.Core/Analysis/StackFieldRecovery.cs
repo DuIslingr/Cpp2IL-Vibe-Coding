@@ -25,8 +25,13 @@ public static class StackFieldRecovery
     // never-defined slot can be its field
     private sealed record Writer(Instruction Call, Block Block, LocalVariable Storage, int Offset, bool UndefinedOnly = false);
 
-    public static bool Run(MethodAnalysisContext method)
+    public static bool Run(MethodAnalysisContext method) => Run(method, out _);
+
+    // pointerLeaves: slots used as pointers that became a reference leaf of a writer (their arrays / objects are read through
+    // them: the caller re-runs the array recovery)
+    public static bool Run(MethodAnalysisContext method, out int pointerLeaves)
     {
+        pointerLeaves = 0;
         var graph = method.ControlFlowGraph!;
         var definitions = new HashSet<LocalVariable>(graph.Instructions.Select(i=>i.Destination).OfType<LocalVariable>());
         var writers = new List<Writer>();
@@ -81,6 +86,35 @@ public static class StackFieldRecovery
         // (gap-memory r9) the lanes of a struct handed to a `ref` parameter, kept in slots of their own, become its fields
         foreach (var writer in writers.Where(w => w.UndefinedOnly))
                 changed |= FoldLanes(method, graph, writer, ref dominance, trace);
+        // (gap-typetail r5b) an undefined untyped slot used as a POINTER (a memory base, a pointer add) is read whole (8 bytes)
+        // into a temp first, so that read can become the writer's reference leaf (InterviewWork.Check: get_tvData into [sp],
+        // then [sp + 0x48] - MyTopic.int_data - used as the array base); reverted below where no leaf takes it
+        var pointerReads = new List<(Block Block, Instruction Read, Instruction Use, LocalVariable Slot, LocalVariable Temp)>();
+        foreach (var block in graph.Blocks)
+            for (var n = 0; n < block.Instructions.Count; n++)
+            {
+                var use = block.Instructions[n];
+                LocalVariable? slot = null;
+                foreach (var operand in use.Operands.Skip(use.IsAssignment ? 1 : 0).Concat(use.Destination is MemoryOperand ? [use.Operands[0]] : []))
+                {
+                    var candidate = operand is MemoryOperand { Base: LocalVariable b } ? b
+                        : use.OpCode is OpCode.Add or OpCode.Subtract && operand is LocalVariable l ? l : null;
+                    if (candidate is { Type: null } && !definitions.Contains(candidate) && TryOffset(candidate, out _)) { slot = candidate; break; }
+                }
+                if (slot == null) continue;
+                var name = "slotPointer" + n + "_" + pointerReads.Count;
+                var temp = new LocalVariable(name, new Register(null, name));
+                var read = new Instruction(-1, OpCode.Move, temp, slot) { NativeReadSize = 8 };
+                for (var k = 0; k < use.Operands.Count; k++)
+                    if (use.Operands[k] is MemoryOperand { Base: LocalVariable mb } m && ReferenceEquals(mb, slot))
+                        use.SetOperand(k, new MemoryOperand(temp, m.Index, m.Addend, m.Scale));
+                    else if (use.OpCode is OpCode.Add or OpCode.Subtract && k >= 1 && ReferenceEquals(use.Operands[k], slot))
+                        use.SetOperand(k, temp);
+                block.Instructions.Insert(n, read);
+                method.Locals.Add(temp);
+                pointerReads.Add((block, read, use, slot, temp));
+                n++;
+            }
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions)
         for (var i=0;i<instruction.Operands.Count;i++)
@@ -153,6 +187,17 @@ public static class StackFieldRecovery
             if (trace) Console.Error.WriteLine("read " + instruction + " slot " + local + " defined=" + defined + " matches=" + matches.Count);
             if (matches.Count != 1) continue;
             instruction.SetOperand(i,matches[0]); changed = true;
+        }
+        foreach (var (block, read, use, slot, temp) in pointerReads)
+        {
+            if (read.Operands[1] is FieldReference leaf) { temp.Type ??= leaf.Field.FieldType; pointerLeaves++; continue; }
+            // no leaf: the slot back in place, the temp gone
+            for (var k = 0; k < use.Operands.Count; k++)
+                if (use.Operands[k] is MemoryOperand { Base: LocalVariable mb } m && ReferenceEquals(mb, temp))
+                    use.SetOperand(k, new MemoryOperand(slot, m.Index, m.Addend, m.Scale));
+                else if (ReferenceEquals(use.Operands[k], temp)) use.SetOperand(k, slot);
+            block.Instructions.Remove(read);
+            method.Locals.Remove(temp);
         }
         return changed;
     }

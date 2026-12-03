@@ -686,7 +686,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // stack-field reads and the induction rewrite: a Vector2 built in a slot that held a Vector3 (ProceduralPlane) is then
         // one Vector2 local whose constructor writes the y slot read later, and a pointer-loop store copies from it
         StructReturnSlotSplit.Run(this); _prof?.Mark();
-        StackFieldRecovery.Run(this); _prof?.Mark();
+        // (gap-typetail r5b) slots used as pointers that became reference leaves: their arrays' Length / element reads
+        if (StackFieldRecovery.Run(this, out var slotPointerLeaves) && slotPointerLeaves > 0) ArrayRecovery.RecoverSplitAccesses(this);
+        _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();
         NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
