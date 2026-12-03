@@ -127,10 +127,13 @@ public class Instruction : IOperand
     // NONvirtual method. This does not claim vtable or interface dispatch.
     public bool NativeNullCheckedCall;
     // (BDSP fork) FMOV Sd, Wn / Dd, Xn: the destination gets the source's BITS (not its numeric value)
-    public int NativeBitCast;   // 4 (S <- W) or 8 (D <- X); 0 = not a bit cast
+    public int NativeBitCast;   // 4 (S <- W) or 8 (D <- X); -4 (W <- S) or -8 (X <- D); 0 = not a bit cast
     // Original direct native entry, captured before metadata replaces the raw
     // call operand. Not inferred from a generic definition's boxed wrapper.
     public ulong NativeDirectCallTarget;
+    // (gap-rejects r9) `constrained. T callvirt I::M` - an interface method called on a generic-parameter-typed receiver held in
+    // that local (the receiver operand is the T-typed local itself; the emitter takes its address)
+    public TypeAnalysisContext? ConstrainedType;
     // (BDSP 2026-11-30) the native instruction this was lifted from (0: synthetic). Native exception regions are native address
     // spans; membership survives the passes that merge, split or rebuild blocks.
     public ulong NativeAddress;

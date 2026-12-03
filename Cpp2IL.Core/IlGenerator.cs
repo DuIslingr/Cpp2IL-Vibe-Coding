@@ -669,7 +669,8 @@ public static class IlGenerator
                 if (instruction.Operands[1] is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } }, Index: null, Scale: 0, Addend: 0 }
                     && instruction.NativeReadSize > 0
                     && instruction.NativeReadSize != (referent.IsValueType ? TypeSizes.UnboxedSize(referent, context.AppContext.Binary.PointerSizeBytes) : context.AppContext.Binary.PointerSizeBytes))
-                    throw new DecompilerException("Unresolved partial managed-byref load");
+                    throw new DecompilerException("Unresolved partial managed-byref load"
+                        + (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_BYREF_LOAD") == "1" ? $" ({instruction.NativeReadSize} of {referent.FullName})" : ""));
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     // (BDSP fork 2026-12-02) an integer constant stored whole into a struct field whose instance fields are all
@@ -982,7 +983,15 @@ public static class IlGenerator
 
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
 
-                if (!targetMethod.IsStatic) // Load 'this' param
+                if (instruction.ConstrainedType != null)
+                {
+                    // (gap-rejects r9) constrained. T callvirt I::M on the T-typed receiver's address
+                    if (targetMethod.IsStatic || instruction.Operands.Count <= thisParamIndex
+                        || instruction.Operands[thisParamIndex] is not LocalVariable constrainedReceiver)
+                        throw new DecompilerException("Malformed constrained call");
+                    LoadLocalAddress(constrainedReceiver, method, locals);
+                }
+                else if (!targetMethod.IsStatic) // Load 'this' param
                 {
                     // (BDSP fork 2026-12-02) a struct method takes `ref this`: a receiver held as the struct VALUE (a large struct
                     // parameter the native code got by address - AnimatorStateInfo.shortNameHash of OnStateEnter's stateInfo) is
@@ -1050,6 +1059,12 @@ public static class IlGenerator
                 if(instruction.NativeNullCheckedCall && (targetMethod.IsStatic || targetMethod.IsVirtual
                     || targetMethod.Name.StartsWith(".",System.StringComparison.Ordinal) || targetMethod.DeclaringType?.IsValueType!=false))
                     throw new DecompilerException("Proven null-checked direct call contract changed");
+                if (instruction.ConstrainedType != null)
+                {
+                    instructions.Add(CilOpCodes.Constrained, instruction.ConstrainedType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Callvirt, importedMethod);
+                }
+                else
                 instructions.Add(instruction.NativeVirtualDispatch || instruction.NativeNullCheckedCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
 
                 // the lifter's guess at whether the callee returns anything can disagree with the
@@ -1330,6 +1345,22 @@ public static class IlGenerator
                     o is FloatLiteral or DoubleLiteral || DestinationType(o)?.FullName is "System.Single" or "System.Double");
                 var nativeArithmeticType=NativeIntegerArithmeticType(instruction,context);
 
+                // (gap-rejects r9) `x == 0` on a local no pass typed: its CIL local is an object, so the zero is null (ldc.i4 0 beside
+                // it compared O with I4: Viewer.OnUpdate's unbox null check of DebugMenuCell.Item.reference)
+                if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands.Count: 3 } && nativeArithmeticType == null
+                    && (IsZeroConstant(instruction.Operands[1]) && instruction.Operands[2] is LocalVariable { Type: null } untypedRight
+                            && locals.TryGetValue(untypedRight, out var rightLocal) && rightLocal.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object
+                        || IsZeroConstant(instruction.Operands[2]) && instruction.Operands[1] is LocalVariable { Type: null } untypedLeft
+                            && locals.TryGetValue(untypedLeft, out var leftLocal) && leftLocal.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object))
+                {
+                    foreach (var compared in instruction.Operands.Skip(1))
+                        if (IsZeroConstant(compared)) instructions.Add(CilOpCodes.Ldnull);
+                        else LoadOperandCore(compared, method, locals, writeLine, null, coerceIntegral: false);
+                    instructions.Add(CilOpCodes.Ceq);
+                    if (instruction.OpCode == OpCode.CheckNotEqual) { instructions.Add(CilOpCodes.Ldc_I4_0); instructions.Add(CilOpCodes.Ceq); }
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
                 if(nativeArithmeticType!=null)
                     LoadNativeArithmeticOperand(instruction,instruction.Operands[1],context,method,locals,writeLine);
                 else LoadOperandCore(instruction.Operands[1], method, locals, writeLine,
@@ -1927,7 +1958,9 @@ public static class IlGenerator
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
                         // An unconstrained generic parameter may be a value
                         // type at runtime. ldind.ref would misread its storage.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        // (gap-eh verify) an unmanaged pointer referent (SEND_DATA_BUFFER*&) is a native int: ldind.i, not ldind.ref
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Ldind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
@@ -2315,7 +2348,8 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Ldloc, value);
                         // stobj !0 is valid for both generic instantiation
                         // kinds; stind.ref is valid only for known references.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Stind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Stind_Ref));
                     }

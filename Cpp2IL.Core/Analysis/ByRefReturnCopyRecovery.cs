@@ -26,6 +26,10 @@ public static class ByRefReturnCopyRecovery
             ? ClosedGenericValueLayout.TryGet(returned, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(returned, 8);
         if (size is <= 16 or > 512) return 0;
         var count = 0;
+        // (gap-typetail) the same copy from ANY base pointer, in the returning block itself: `return arr[i]` of a 116-byte struct
+        // (SkyColorSettings.GetProperty: ldp/ldr from [x9 + 0x20 ...], stp/str to [x8 ...], ret)
+        foreach (var block in graph.Blocks.ToArray())
+            if (block.Instructions.FindIndex(i => i.OpCode == OpCode.Return) is var ret and >= 0 && RecoverBlockCopy(graph, block, ret, (int)size)) count++;
         foreach (var block in graph.Blocks.ToArray())
             for (var index = 0; index < block.Instructions.Count; index++)
             {
@@ -102,6 +106,71 @@ public static class ByRefReturnCopyRecovery
             block = block.Successors[0]; from = 0;
         }
         return false;
+    }
+
+    // (gap-typetail) The straight run of loads and stores ending at the RET: every byte of the buffer (X8 at entry) stored, in
+    // order, from a register loaded from [P + B + k] for one base register P (one constant B over all bytes), P not changed
+    // before its last load, no call, nothing else reading memory, X0 untouched. The pieces go; X0 = [P + B] (the whole value,
+    // NativeReadSize = size) is read where the run starts, while P still holds the source address. A read that later typing
+    // cannot name (no T[] element, field or ref of the return type there) stays a refused full-width memory read.
+    private static bool RecoverBlockCopy(ISILControlFlowGraph graph, Block block, int ret, int size)
+    {
+        static bool Plain(Instruction i) => i.OpCode is OpCode.Nop
+            || i is { OpCode: OpCode.Move, Operands: [Register, Register or StackOffset or Immediate] };
+        static bool Load(Instruction i) => i is { OpCode: OpCode.Move, Operands: [Register, MemoryOperand { Base: Register, Index: null }] };
+        static bool Store(Instruction i) => i is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: Register, Index: null }, Register] };
+        var start = ret;
+        while (start > 0 && block.Instructions[start - 1] is var prev && (Plain(prev) || Load(prev) || Store(prev))) start--;
+        var first = block.Instructions.Skip(start).Take(ret - start).FirstOrDefault(Load);
+        if (first?.Operands[1] is not MemoryOperand { Base: Register { Name: var p } }) return false;
+        start = block.Instructions.IndexOf(first);
+        var bytes = new Dictionary<string, int[]>();
+        var covered = new bool[size];
+        var stores = new List<Instruction>();
+        long? b = null; var pointerAlive = true;
+        for (var i = start; i < ret; i++)
+        {
+            var instruction = block.Instructions[i];
+            if (instruction.OpCode == OpCode.Nop) continue;
+            if (instruction.Operands.Any(o => o is Register { Name: "X0" })) return false;
+            if (Store(instruction))
+            {
+                var destination = (MemoryOperand)instruction.Operands[0];
+                var value = (Register)instruction.Operands[1];
+                var width = instruction.NativeWriteSize;
+                if (width is not (1 or 2 or 4 or 8 or 16) || !bytes.TryGetValue(value.Name, out var held) || held.Length < width
+                    || destination.Addend < 0 || destination.Addend + width > size
+                    || EntryCopyOf(graph, block, i, ((Register)destination.Base!).Name) != "X8") return false;
+                for (var k = 0; k < width; k++)
+                {
+                    if (held[k] < 0) return false;
+                    var offset = held[k] - (destination.Addend + k);
+                    if (b != null && b != offset) return false;
+                    b = offset; covered[destination.Addend + k] = true;
+                }
+                stores.Add(instruction);
+                continue;
+            }
+            if (instruction.Destination is not Register written) return false;
+            int[]? loaded = null;
+            if (Load(instruction))
+            {
+                var load = (MemoryOperand)instruction.Operands[1];
+                if (((Register)load.Base!).Name != p || !pointerAlive || instruction.NativeReadSize is not (1 or 2 or 4 or 8 or 16)) return false;
+                loaded = Enumerable.Range(0, System.Math.Max(8, instruction.NativeReadSize))
+                    .Select(k => k < instruction.NativeReadSize ? (int)load.Addend + k : -1).ToArray();
+            }
+            else if (!Plain(instruction)) return false;
+            bytes.Remove(written.Name);
+            if (loaded != null) bytes[written.Name] = loaded;
+            else if (instruction.Operands[1] is Register copied && bytes.TryGetValue(copied.Name, out var copy)) bytes[written.Name] = copy;
+            if (written.Name == p) pointerAlive = false;
+        }
+        if (b == null || covered.Any(c => !c) || b < 0) return false;
+        foreach (var store in stores) { store.OpCode = OpCode.Nop; store.SetOperands(); store.NativeReadSize = store.NativeWriteSize = 0; }
+        block.Instructions.Insert(start, new Instruction(-1, OpCode.Move, new Register(null, "X0"),
+            new MemoryOperand(new Register(null, p), null, b.Value, 0)) { NativeReadSize = size });
+        return true;
     }
 
     // the entry register whose value `name` holds at (block, index): register moves back through every predecessor; null if

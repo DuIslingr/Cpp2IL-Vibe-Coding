@@ -462,18 +462,93 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         if (!il2CppDefinition.PackingSizeIsDefault)
             packingSize = (ushort)il2CppDefinition.PackingSize;
 
+        // (BDSP fork, gap-classmeta 2026-12-03) ClassSizeIsDefault false only says the type HAD a ClassLayout row (IL2CPP's
+        // converter takes Cecil's ClassSize, 0 when only Pack was given): it is no proof of a declared .size, and native_size (what
+        // was emitted here) is the MARSHALED size - PlayerWork.SaveData got .size 979108, a ~1 MB managed struct, and 95 more
+        // types a .size uDPR's managed layout does not have. A declared .size shows only where it changed the managed layout: the
+        // instance size IL2CPP computed (unboxed) exceeds the fields' natural extent (offsets + sizes, rounded to their natural
+        // alignment) - fixed buffers, __StaticArrayInitTypeSize=N, padded structs. Then that instance size is the .size.
         if (!il2CppDefinition.ClassSizeIsDefault)
         {
-            if (il2CppDefinition.Size > 1 << 30)
-                throw new Exception($"Got invalid size for type {il2CppDefinition}: {il2CppDefinition.RawSizes}");
-
-            if (il2CppDefinition.Size != -1)
-                classSize = (uint)il2CppDefinition.Size;
-            else
-                classSize = 0; //Not sure what this value actually implies but it seems to work
+            if (DeclaredClassSize(il2CppDefinition) is { } declared)
+                classSize = declared;
         }
 
         if (packingSize != 0 || classSize != 0)
             asmResolverDefinition.ClassLayout = new(packingSize, classSize);
+    }
+
+    private static uint? DeclaredClassSize(Il2CppTypeDefinition definition)
+    {
+        try
+        {
+            var instance = (long)definition.RawSizes.instance_size - 16;   // 64-bit object header (pointer sizes below are 8 as well)
+            if (instance <= 0 || instance > 1 << 30) return null;
+            if (NaturalLayout(definition, 0) is not { } natural) return (uint)instance;   // a field of unknown size: keep the instance size (the managed layout either way)
+            return instance > natural.Size ? (uint)instance : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    // the fields' extent rounded to their natural alignment: the managed size the layout has without a declared .size
+    private static (long Size, int Align)? NaturalLayout(Il2CppTypeDefinition definition, int depth)
+    {
+        if (depth > 8 || definition.FieldInfos is not { } fields) return null;
+        // IL2CPP's managed layout rounds a struct to its fields' natural alignment whatever Pack says (PLAYER_NETWORK_DATA, Pack = 4,
+        // fields ending at 34: instance size 40; TV_STR_DATA, Pack = 1: 16) - Pack only shows in the native (marshaled) layout
+        long end = 0; var align = 1;
+        foreach (var field in fields)
+        {
+            if ((field.Attributes & System.Reflection.FieldAttributes.Static) != 0 || (field.Attributes & System.Reflection.FieldAttributes.Literal) != 0) continue;
+            if (FieldLayout(field.Field.RawFieldType, depth) is not { } layout || field.FieldOffset < 0) return null;
+            end = Math.Max(end, field.FieldOffset + layout.Size);
+            align = Math.Max(align, layout.Align);
+        }
+        return ((end + align - 1) / align * align, align);
+    }
+
+    private static (long Size, int Align)? FieldLayout(LibCpp2IL.BinaryStructures.Il2CppType? type, int depth)
+    {
+        if (type == null) return null;
+        switch (type.Type)
+        {
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_I1:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_U1: return (1, 1);
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CHAR:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_I2:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_U2: return (2, 2);
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_I4:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_U4:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_R4: return (4, 4);
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_I8:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_U8:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_R8:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_I:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_U:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_PTR:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_FNPTR:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_STRING:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_OBJECT:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY:
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_ARRAY: return (8, 8);
+            case LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE:
+            {
+                var nested = type.AsClass();
+                if (nested.IsEnumType)
+                    return nested.FieldInfos?.FirstOrDefault(f => (f.Attributes & System.Reflection.FieldAttributes.Static) == 0) is { } value
+                        ? FieldLayout(value.Field.RawFieldType, depth + 1) : null;
+                // a nested struct takes its instance size (a declared .size included) and its fields' alignment
+                if (NaturalLayout(nested, depth + 1) is not { } layout) return null;
+                var size = (long)nested.RawSizes.instance_size - 16;
+                return (Math.Max(size, layout.Size), layout.Align);
+            }
+            default:
+                return null;   // generic instances, generic parameters: unknown
+        }
     }
 }

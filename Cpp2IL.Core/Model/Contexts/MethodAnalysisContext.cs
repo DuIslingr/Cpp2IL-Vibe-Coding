@@ -657,6 +657,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // fixpoint. Copy propagation exposes &stack storage only later; recover
         // its independently named scalar reads before they become default IL
         // locals and before inlined constructor matching consumes those reads.
+        // (gap-typetail) a frame slot reused for structs of different types is split into its webs here too, before the late
+        // stack-field reads and the induction rewrite: a Vector2 built in a slot that held a Vector3 (ProceduralPlane) is then
+        // one Vector2 local whose constructor writes the y slot read later, and a pointer-loop store copies from it
+        StructReturnSlotSplit.Run(this); _prof?.Mark();
         StackFieldRecovery.Run(this); _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();
@@ -757,6 +761,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UnsignedSmallLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
         SingleFieldStructOperandRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) a small struct in general registers passed where the callee reads its offset-0 field
+        LowLaneStructArgumentRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) one instantiation's direct call on a T-typed receiver: constrained. T callvirt on the interface method
+        GenericReceiverConstrainedCallRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) a struct local that holds a scalar on some paths and is only read as its offset-0 field
+        ScalarStructLocalSplit.Run(this); _prof?.Mark();
         PackedStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
@@ -767,6 +777,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeValuePropertyRecovery.Run(this); _prof?.Mark();
         NativeAggregateFieldAccessorRecovery.Run(this); _prof?.Mark();
         NativeSelectorCloneRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) a local holding unrelated values of different kinds (an int constant and later an object): one per web
+        MixedValueLocalSplit.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the first-8-bytes register piece of a struct copy whose rest is copied field by field: the whole copy
+        StructPieceCopyTyping.Run(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
@@ -796,7 +810,17 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
         // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
-        NullPageAccessRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify r3) the faulting read it removes was often a second definition of a local (the null array's Length read
+        // into the register Length also lives in): with one definition left, the late scalar typing can type it now
+        if (NullPageAccessRecovery.Run(this) > 0)
+        {
+            DeadCodeEliminator.Run(this);
+            LateScalarTypeRecovery.Run(this);
+            IntegerGroupTypeRecovery.Run(this);
+        }
+        _prof?.Mark();
+        // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default
+        WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
