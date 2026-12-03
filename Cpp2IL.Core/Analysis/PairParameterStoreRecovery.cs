@@ -131,24 +131,31 @@ public static class PairParameterStoreRecovery
         return list;
     }
 
+    // (a call ends its block: the walk goes on into a sole predecessor, up to four blocks back)
     private static bool ObjectBase(Block block, int index, string name)
     {
         if (Arm64HfaRecovery.EntryCopyOfAt(block, index, name) != null) return true;
-        for (var k = index - 1; k >= 0; k--)
+        for (var depth = 0; depth < 4; depth++)
         {
-            var instruction = block.Instructions[k];
-            if (instruction.IsCall)
+            for (var k = index - 1; k >= 0; k--)
             {
-                if (instruction.Destination is Register { Name: var result } && result == name) return true;
-                // a callee-saved register (X19..X28) lives across the call
-                if (!(name.Length > 1 && name[0] == 'X' && int.TryParse(name.Substring(1), out var n) && n is >= 19 and <= 28)) return false;
-                continue;
+                var instruction = block.Instructions[k];
+                if (instruction.IsCall)
+                {
+                    if (instruction.Destination is Register { Name: var result } && result == name) return true;
+                    // a callee-saved register (X19..X28) lives across the call
+                    if (!(name.Length > 1 && name[0] == 'X' && int.TryParse(name.Substring(1), out var n) && n is >= 19 and <= 28)) return false;
+                    continue;
+                }
+                if (instruction.Destination is Register { Name: var written } && written == name)
+                {
+                    if (instruction is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var copied }] }) return false;
+                    name = copied;
+                }
             }
-            if (instruction.Destination is Register { Name: var written } && written == name)
-            {
-                if (instruction is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var copied }] }) return false;
-                name = copied;
-            }
+            if (block.Predecessors.Count != 1) return false;
+            block = block.Predecessors[0];
+            index = block.Instructions.Count;
         }
         return false;
     }
