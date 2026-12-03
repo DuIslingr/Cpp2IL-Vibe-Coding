@@ -312,6 +312,17 @@ public static class MetadataResolver
                 {
                     instruction.SetOperand(i,nested);changed=true;continue;
                 }
+                // (gap-classmeta) a static field of a generic instance (shared generic code: the class came from the RGCTX);
+                // the metadata offsets of a generic definition are all 0, so the instantiation's static storage is recomputed
+                if (staticOwner is GenericInstanceTypeAnalysisContext genericStatic && GenericStaticFieldLayout.Fields(genericStatic) != null)
+                {
+                    if (GenericStaticFieldLayout.FindAtOffset(genericStatic, memory.Addend, nativeWidth) is { } genericStaticField)
+                    {
+                        instruction.SetOperand(i, new FieldReference(genericStaticField, local, (int)memory.Addend));
+                        changed = true;
+                    }
+                    continue;
+                }
                 // (BDSP 2026-12-01) a narrower access INSIDE a static struct field (tempPoketore_count.count = 0 is a 4-byte
                 // store at static_fields+4): the inner field under a static parent (ldsflda), not the whole struct
                 if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner!=null && staticOwner.GenericParameters.Count==0
@@ -388,7 +399,9 @@ public static class MetadataResolver
         {
             if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable destination, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext { OwnerType: var staticType } } storage, Immediate { Value: >= 0 and <= int.MaxValue } offset] }
                 || staticType.GenericParameters.Count > 0) continue;
-            var fields = staticType.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+            var fields = staticType is GenericInstanceTypeAnalysisContext genericStatic
+                ? GenericStaticFieldLayout.FindAtOffset(genericStatic, offset.Value, 0) is { } genericField ? [genericField] : []
+                : staticType.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
                 && f.BackingData?.FieldOffset == offset.Value).ToArray();
             if (fields.Length != 1) continue;
             instruction.OpCode = OpCode.Move;
@@ -404,7 +417,9 @@ public static class MetadataResolver
     {
         var containing = owner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.BackingData != null
             && f.FieldType.IsValueType && !f.FieldType.IsEnumType && !TypeSizes.IsScalarValueType(f.FieldType)
-            && !f.FieldType.HasAnyGenericParameters() && f.FieldType is not GenericInstanceTypeAnalysisContext
+            && !f.FieldType.HasAnyGenericParameters()
+            // (gap-classmeta) a closed generic struct (static Nullable<DateTime>: .hasValue at +8) by its recomputed layout
+            && (f.FieldType is not GenericInstanceTypeAnalysisContext || ClosedGenericValueLayout.Fields(f.FieldType, 8) != null)
             && f.BackingData.FieldOffset <= offset && offset + width <= f.BackingData.FieldOffset + TypeSizes.UnboxedSize(f.FieldType, 8)).ToArray();
         if (containing is not [var outer] || TypeSizes.UnboxedSize(outer.FieldType, 8) == width) return null;
         var start = (long)outer.BackingData!.FieldOffset;
