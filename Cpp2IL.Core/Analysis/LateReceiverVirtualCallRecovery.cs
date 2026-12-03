@@ -37,7 +37,7 @@ public static class LateReceiverVirtualCallRecovery
                     Operands: [_, MemoryOperand { Base: LocalVariable klass, Index: null, Scale: 0, Addend: var slotOffset }] } pointerLoad]
                 || !writes.TryGetValue(klass, out var klassWrites) || klassWrites is not [{ OpCode: OpCode.Move, NativeReadSize: 8,
                     Operands: [_, MemoryOperand { Base: LocalVariable source, Index: null, Scale: 0, Addend: 0 }] } klassLoad]
-                || !ReferenceEquals(source, receiver)
+                || !SameValue(source, receiver, writes)
                 || (slotOffset - layout.VTable) is var offset && (offset < 0 || offset % 16 != 0)) continue;
             // the class read, the slot read and the call in one block, the receiver unchanged between them
             var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
@@ -46,7 +46,7 @@ public static class LateReceiverVirtualCallRecovery
             var to = block.Instructions.IndexOf(call);
             if (block.Instructions.IndexOf(pointerLoad) is var p && (p < from || p > to)
                 || block.Instructions.Skip(from + 1).Take(to - from - 1).Any(i => ReferenceEquals(i.Destination, receiver)
-                    || ReferenceEquals(i.Destination, klass) || ReferenceEquals(i.Destination, pointer))) continue;
+                    || ReferenceEquals(i.Destination, klass) || !ReferenceEquals(i, pointerLoad) && ReferenceEquals(i.Destination, pointer))) continue;
             if (StaticType(method, receiver, writes, 0) is not { } receiverType
                 || receiverType.IsValueType || receiverType.IsInterface || receiverType is GenericParameterTypeAnalysisContext
                     or SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
@@ -87,6 +87,19 @@ public static class LateReceiverVirtualCallRecovery
         CallArgumentTrimmer.Run(method);
         DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // the class was read from the receiver itself or from a plain copy of it (`mov x0, x19` between `ldr x8, [x19]` and the blr)
+    private static bool SameValue(LocalVariable a, LocalVariable b, Dictionary<LocalVariable, Instruction[]> writes)
+    {
+        static LocalVariable Root(LocalVariable v, Dictionary<LocalVariable, Instruction[]> writes)
+        {
+            for (var n = 0; n < 8 && writes.TryGetValue(v, out var w) && w is [{ OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0,
+                     Operands: [_, LocalVariable copied] }] && !ReferenceEquals(copied, v); n++)
+                v = copied;
+            return v;
+        }
+        return ReferenceEquals(a, b) || ReferenceEquals(Root(a, writes), Root(b, writes));
     }
 
     private static bool IsSelfOrBase(TypeAnalysisContext candidate, TypeAnalysisContext type)
