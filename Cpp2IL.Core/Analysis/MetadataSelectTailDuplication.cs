@@ -282,7 +282,7 @@ public static class MetadataSelectTailDuplication
     // (gap-calls r8) the GOT slot of the last write of `name` before `before` in `block`, the same on every path reaching it
     // (back through joins; a path to the entry, a call that may clobber a caller-saved register, any other write, or two
     // different slots: null). A path back into a block still being searched adds nothing (the loop writes nothing else)
-    private static ulong? SameLastWrite(ISILControlFlowGraph graph, Block block, string name, int before, HashSet<Block> visited)
+    internal static ulong? SameLastWrite(ISILControlFlowGraph graph, Block block, string name, int before, HashSet<Block> visited)
     {
         var memo = new Dictionary<Block, ulong?>();
         var active = new HashSet<Block>();

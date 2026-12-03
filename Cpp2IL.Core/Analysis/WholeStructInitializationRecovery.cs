@@ -30,9 +30,16 @@ public static class WholeStructInitializationRecovery
         var targets=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();
         var byValue=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();
         var mergedByValue=new List<(Register Pointer,TypeAnalysisContext Type,Block Block,Instruction Call,List<(Block Predecessor,Register Slot)> Copies)>();
+        // (gap-typetail r8) frame-slot occupancies: boxes of a frame struct, the consumers that only write the slot (value
+        // constructors, out arguments), and frame addresses that reach a call from every predecessor alike
+        var boxes=new List<(Register Storage,TypeAnalysisContext Type,Block Block,Instruction Call)>();
+        var writeOnly=new HashSet<Instruction>();
+        var joinedAddresses=new List<(Block Block,Instruction Call,Register Pointer,Register Slot)>();
+        var boxHelpers=FrameSlotOccupancy.BoxHelpers(method);
         foreach(var block in graph.Blocks)
         foreach(var call in block.Instructions)
         {
+            if(FrameSlotOccupancy.Box(method,graph,block,call,boxHelpers) is { } boxed){boxes.Add((boxed.Storage,boxed.Type,block,call));continue;}
             // (gap-calls r11) a call site an earlier attempt resolved late (virtual / shared generic): its target, as a direct call
             MethodAnalysisContext? hinted=null;
             if(call.NativeAddress!=0 && method.ByValueCallHints is {} hints && hints.TryGetValue(call.NativeAddress,out var hint)
@@ -64,6 +71,12 @@ public static class WholeStructInitializationRecovery
                     Register pointer=>HiddenStructReturnRecovery.ResolveStackAddress(block,block.Instructions.IndexOf(call),pointer),
                     _=>(Register?)null
                 };
+                // (gap-typetail r8) the same frame address left in the register by every predecessor (tail-merged calls)
+                if(storage==null && operand is Register joined && FrameSlotOccupancy.SameSlotAtJoin(block,call,joined) is { } joinedSlot)
+                {
+                    storage=joinedSlot;
+                    joinedAddresses.Add((block,call,joined,joinedSlot));
+                }
                 if(storage is { } slot && Offset(slot,out _))
                 {
                     if(value) byValue.Add((slot,type,block,call));
@@ -74,17 +87,30 @@ public static class WholeStructInitializationRecovery
                 else if(value && operand is Register merged && TailMergedCopies(block,call,merged) is { } copies)
                     mergedByValue.Add((merged,type,block,call,copies));
             }
+            var targetCount=targets.Count;
             if(!callee.IsStatic && callee.DeclaringType is {IsValueType:true} receiver) AddTarget(0,receiver);
+            if(callee.Name==".ctor" && targets.Count>targetCount) writeOnly.Add(call);
             for(var p=0;p<callee.Parameters.Count;p++)
                 if(callee.Parameters[p].ParameterType is ByRefTypeAnalysisContext {ElementType:{IsValueType:true} referenced})
+                {
+                    targetCount=targets.Count;
                     AddTarget(p+(callee.IsStatic?0:1),referenced);
+                    if((callee.Parameters[p].Attributes&(System.Reflection.ParameterAttributes.In|System.Reflection.ParameterAttributes.Out))
+                        ==System.Reflection.ParameterAttributes.Out && targets.Count>targetCount) writeOnly.Add(call);
+                }
                 // (BDSP fork) a struct of more than 16 bytes passed by value goes through the address of the caller's copy
                 // (AAPCS64 B.4): that copy is storage of the parameter's type too (TvWork.AddTvWatchCount: memcpy of 136 bytes
                 // into the copy, then stores of its tail fields - independent slots, dropped as dead, without this)
                 else if(NativeIndirectValueArgumentRecovery.IsIndirectAggregate(callee.Parameters[p].ParameterType))
                     AddTarget(p+(callee.IsStatic?0:1),callee.Parameters[p].ParameterType,true);
         }
+        foreach(var (joinBlock,joinCall,pointer,slot) in joinedAddresses)
+            if(joinBlock.Instructions.IndexOf(joinCall) is var at and >=0
+                && !(at>0 && joinBlock.Instructions[at-1] is {OpCode:OpCode.Move,Operands:[Register {Name:var already},AddressOf {Target:Register {Name:var same}}]}
+                    && already==pointer.Name && same==slot.Name))
+                joinBlock.Instructions.Insert(at,new Instruction(-1,OpCode.Move,new Register(null,pointer.Name),new AddressOf(slot)));
         if(trace)foreach(var target in targets)System.Console.Error.WriteLine("Typed struct target: "+target.Storage+" "+target.Type.FullName);
+        if(trace)foreach(var target in boxes)System.Console.Error.WriteLine("Boxed struct target: "+target.Storage+" "+target.Type.FullName);
         if(trace)foreach(var target in byValue)System.Console.Error.WriteLine("By-value copy target: "+target.Storage+" "+target.Type.FullName+" at "+target.Call);
         DominatorInfo? dominance=null;
         var changed=false;
@@ -108,7 +134,8 @@ public static class WholeStructInitializationRecovery
         foreach(var group in targets.GroupBy(t=>t.Storage.Name))
         {
             var types=group.Select(t=>t.Type).Distinct().ToArray();
-            if(types.Length!=1) continue; // reused storage with ambiguous type
+            // reused storage with ambiguous type: (gap-typetail r8) each zero run takes the type of the consumers it reaches first
+            if(types.Length!=1){changed |= FrameSlotOccupancy.RecoverZeroRuns(method,graph,group.Select(t=>(t.Type,t.Block,t.Call)).ToList(),group.First().Storage,positions,wild)>0;continue;}
             var target=group.First();
             var size=TypeSizes.UnboxedSize(target.Type,method.AppContext.Binary.PointerSizeBytes);
             if(size<=0 || size>int.MaxValue) continue;
@@ -133,6 +160,13 @@ public static class WholeStructInitializationRecovery
                         && (p.Attributes&System.Reflection.ParameterAttributes.Out)==0)).ToList())
             changed |= ArgumentAggregateAssembly.Run(method,target.Block,target.Call,target.Storage,target.Type);
         changed |= AddressedStackFieldStoreRecovery.Recover(graph,targets.Select(t=>(t.Storage,t.Type)))>0;
+        // (gap-typetail r8) a frame struct read whole by a box, or by a consumer of a slot reused for other struct types, built
+        // lane by lane right before it: those lanes are its fields (the slot's type at that point is what is stored there)
+        foreach(var target in boxes)
+            changed |= FrameSlotOccupancy.Assemble(method,target.Block,target.Call,target.Storage,target.Type);
+        foreach(var group in targets.GroupBy(t=>t.Storage.Name).Where(g=>g.Select(t=>t.Type).Distinct().Count()>1))
+            foreach(var target in group.Where(t=>!writeOnly.Contains(t.Call)))
+                changed |= FrameSlotOccupancy.Assemble(method,target.Block,target.Call,target.Storage,target.Type);
         foreach(var target in byValue)
         {
             // pieces of other stack values (SROA slices, a ref argument's referent) reassembled first
