@@ -72,7 +72,8 @@ public static class WholeStructInitializationRecovery
                     _=>(Register?)null
                 };
                 // (gap-typetail r8) the same frame address left in the register by every predecessor (tail-merged calls)
-                if(storage==null && operand is Register joined && FrameSlotOccupancy.SameSlotAtJoin(block,call,joined) is { } joinedSlot)
+                if(storage==null && operand is Register joined && !type.IsEnumType && !TypeSizes.IsScalarValueType(type)
+                    && FrameSlotOccupancy.SameSlotAtJoin(block,call,joined) is { } joinedSlot)
                 {
                     storage=joinedSlot;
                     joinedAddresses.Add((block,call,joined,joinedSlot));

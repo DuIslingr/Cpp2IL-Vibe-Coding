@@ -128,6 +128,8 @@ public static class FrameSlotOccupancy
             if (FirstReached(graph, block, start, types.Keys.ToHashSet(), storage.Name) is not { Count: > 0 } reached) continue;
             var reachedTypes = reached.SelectMany(c => types[c]).ToList();
             if (reachedTypes.Any(t => !TrivialConstructorRecovery.SameType(t, reachedTypes[0]))) continue;
+            // structs only: a zero run of a scalar a `ref` argument reads stays a plain zero
+            if (reachedTypes[0].IsEnumType || TypeSizes.IsScalarValueType(reachedTypes[0])) continue;
             var size = TypeSizes.UnboxedSize(reachedTypes[0], 8);
             if (WholeStructInitializationRecovery.RecoverGroup(block, start, storage, reachedTypes[0], (int)size)) count++;
         }
