@@ -79,7 +79,9 @@ public static class StackFieldRecovery
         DominatorInfo? dominance = null;
         var changed = false;
         // (gap-memory r9) the lanes of a struct handed to a `ref` parameter, kept in slots of their own, become its fields
-        foreach (var writer in writers.Where(w => w.UndefinedOnly))
+        // (gap-calls r13 report) every writer: a whole write through the slot's address (a ctor, a hidden return buffer, an out
+        // parameter) must reach the lanes too - SSA otherwise resolves a lane read to a stale store of another path
+        foreach (var writer in writers.ToList())
                 changed |= FoldLanes(method, graph, writer, ref dominance, trace);
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions)
@@ -202,7 +204,7 @@ public static class StackFieldRecovery
         }
         var whole = graph.Instructions.FirstOrDefault(i => i.Operands.Skip(i.IsAssignment ? 1 : 0).Any(o => o is LocalVariable l && ReferenceEquals(l, storage))
             && !FirstLeafRead(i));
-        if (whole != null) { if (trace) Console.Error.WriteLine("fold: whole read " + whole); return false; }
+        if (whole != null && trace) Console.Error.WriteLine("fold: whole read " + whole);
         bool CallsWithStorage(Block block, int after) => block.Instructions.Skip(after + 1)
             .Any(i => (i.IsCall || i.OpCode == OpCode.IndirectCall) && i.Operands.SelectMany(Mentioned).Any(l => ReferenceEquals(l, storage)));
         var changed = false;
@@ -253,6 +255,10 @@ public static class StackFieldRecovery
                         else if (operand is not LocalVariable && Mentioned(operand).Any(group.Contains)) { plain = false; break; }
                     }
                 }
+            // a lane written by an out-of-SSA copy (no native address: a phi's copy at a block end, later than the native store)
+            // cannot be folded while the struct is read whole somewhere - the whole read could see the lane too early
+            if (whole != null && graph.Instructions.Any(i => i.NativeAddress == 0 && i.OpCode == OpCode.Move
+                    && i.Operands.Count > 0 && i.Operands[0] is LocalVariable dl && group.Contains(dl))) plain = false;
             if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} plain={plain} readAfter={readAfter}");
             if (!plain || !readAfter) continue;
             foreach (var phi in phis) { phi.OpCode = OpCode.Nop; phi.SetOperands(); }
