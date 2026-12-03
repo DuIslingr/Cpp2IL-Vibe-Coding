@@ -78,7 +78,7 @@ public static class ArrayRecovery
                     else continue;
                     // (BDSP fork) an index the address computed in the upper 32-bit lane (i + c): materialised before the access
                     var laned=false;
-                    foreach(var lane in lanes.Where(l=>ReferenceEquals(l.Destination,index)))
+                    foreach(var lane in lanes.Any(l=>ReferenceEquals(l.Destination,index)) ? lanes : [])
                     {
                         lane.Index=nextIndex++;
                         block.Instructions.Insert(block.Instructions.IndexOf(instruction),lane);
@@ -182,8 +182,17 @@ public static class ArrayRecovery
                 if(lanes!=null && method!=null)
                 {
                     var name="lane_index_"+lanes.Count;
-                    var sum=new LocalVariable(name,new Register(null,name),method.AppContext.SystemTypes.SystemInt32Type);
-                    lanes.Add(new Instruction(-1,OpCode.Add,sum,laneValue,new Immediate(laneConstant)));
+                    var int32=method.AppContext.SystemTypes.SystemInt32Type;
+                    var sum=new LocalVariable(name,new Register(null,name),int32);
+                    // (a 64-bit register's low half: (int)args[1] first)
+                    if(laneValue is NarrowedLane narrowed)
+                    {
+                        var low=new LocalVariable(name+"_low",new Register(null,name+"_low"),int32);
+                        lanes.Add(new Instruction(-1,OpCode.NumericConvert,low,int32,narrowed.Source.Type!,narrowed.Source));
+                        laneValue=low;
+                    }
+                    lanes.Add(laneConstant==0 ? new Instruction(-1,OpCode.Move,sum,laneValue)
+                        : new Instruction(-1,OpCode.Add,sum,laneValue,new Immediate(laneConstant)));
                     terms[sum]=checked(terms.GetValueOrDefault(sum)+scale);
                     return true;
                 }
@@ -216,7 +225,8 @@ public static class ArrayRecovery
             case {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable shifted,Immediate {Value:32}]}
                 when Low32(shifted,definitions,0) is { } value
                 // the lane's value is read again at the access: one definition (or a parameter), so it is still the same there
-                && (value is not LocalVariable valueLocal || !definitions.TryGetValue(valueLocal,out var valueDefinition) || valueDefinition!=null):
+                && (value is not (LocalVariable or NarrowedLane) || (value as LocalVariable ?? ((NarrowedLane)value).Source) is var valueLocal
+                    && (!definitions.TryGetValue(valueLocal,out var valueDefinition) || valueDefinition!=null)):
                 return (value,0);
             case {OpCode:OpCode.Add,Operands:[_,Immediate {Value:var k},LocalVariable other]} when k%(1L<<32)==0:
                 return UpperLane(other,definitions,depth+1) is var (v,c) && v!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
@@ -226,6 +236,19 @@ public static class ArrayRecovery
                     ? (v2,(int)unchecked((int)(c2+(k>>32)))) : (null,0);
         }
         return (null,0);
+    }
+
+    // (BDSP fork) Int64 / UInt64 (or Int32 / UInt32): the same bits on the IL stack - a register typed by its other uses reads the
+    // sole long field of an element (BTL_SICKCONT.raw into a UInt64 register)
+    private static bool SameWidthInteger(TypeAnalysisContext a, TypeAnalysisContext b)
+    {
+        static string? Width(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName switch
+        {
+            "System.Int64" or "System.UInt64" => "8",
+            "System.Int32" or "System.UInt32" => "4",
+            _ => null,
+        };
+        return Width(a) is { } w && w == Width(b);
     }
 
     // the 32-bit (or narrower) integer whose low 32 bits a value carries: itself, or through widening/same-width integer conversions;
@@ -239,9 +262,23 @@ public static class ArrayRecovery
                 Index:null,Addend:var lengthOffset}]} && lengthOffset==3L*8
             && (!definitions.TryGetValue(array,out var arrayDefinition) || arrayDefinition!=null))
             return new ArrayLength(array);
-        return definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"
+        if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"
                 or "System.Int32" or "System.UInt32"},TypeAnalysisContext,LocalVariable source]}
-            ? Low32(source,definitions,depth+1) : null;
+            && Low32(source,definitions,depth+1) is { } inner) return inner;
+        // (BDSP fork) a 64-bit integer (an Int64[] element: lsl x8, x8, #32 of args[1]): its low half, converted where it is used.
+        // Only a value that IS a 64-bit integer by where it comes from (an element / field of that type) - a register merely typed
+        // UInt64 so far may still turn out to be a packed struct
+        static bool Wide(TypeAnalysisContext? t)=>t?.FullName is "System.Int64" or "System.UInt64";
+        return Wide(local.Type) && definition is {OpCode:OpCode.Move,Operands:[_,ArrayAccess {Array.Type:SzArrayTypeAnalysisContext {ElementType:var e}}]}
+                && Wide(e)
+            || Wide(local.Type) && definition is {OpCode:OpCode.Move,Operands:[_,FieldReference {Field.FieldType:var f}]} && Wide(f)
+            ? new NarrowedLane(local) : null;
+    }
+
+    private sealed class NarrowedLane(LocalVariable source) : IOperand
+    {
+        public readonly LocalVariable Source=source;
+        public override string ToString()=>$"(int){Source}";
     }
 
     private static bool Int32IndexOperand(IOperand operand) => operand is
@@ -464,9 +501,13 @@ public static class ArrayRecovery
                     long offset = memory.Addend;
                     // (BDSP fork) with upper-lane indices (asr of (i + c) << 32), materialised below when they are the index
                     var laneIndices = new List<Instruction>();
+                    // a materialised lane index is computed at the access from values the address computation already read
+                    bool LaneTerm(LocalVariable k) => laneIndices.Any(l => ReferenceEquals(l.Destination, k));
                     if (!AccumulateAddress(memory.Base, 1, terms, ref offset, definitions, 0, laneIndices, method)
                         || !AccumulateAddress(memory.Index, Math.Max(memory.Scale, 1), terms, ref offset, definitions, 0, laneIndices, method)) continue;
                     var arrays = terms.Where(t => t.Value != 0 && t.Key.Type is SzArrayTypeAnalysisContext).ToArray();
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_ARRAY") == method.UnderlyingPointer.ToString("X"))
+                        Console.Error.WriteLine($"array component {instruction} terms={string.Join(";", terms.Select(t => t.Key + "*" + t.Value))} offset={offset:X} lanes={laneIndices.Count}");
                     if (arrays.Length != 1 || arrays[0].Value != 1) continue;
                     var array = arrays[0].Key;
                     var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
@@ -536,7 +577,7 @@ public static class ArrayRecovery
                     }
                     else continue;
                     if (width > stride || component > stride - width) continue;
-                    foreach (var lane in laneIndices.Where(l => ReferenceEquals(l.Destination, index)))
+                    foreach (var lane in laneIndices.Any(l => ReferenceEquals(l.Destination, index)) ? laneIndices : [])
                     {
                         lane.Index = nextIndex++;
                         prefixes.Add(lane);
@@ -559,7 +600,7 @@ public static class ArrayRecovery
                             leafRange = only;
                         }
                         if (index is LocalVariable { Type: null }
-                            || terms.Where(t => t.Value != 0).Any(t => !StableFullWidthTerm(t.Key, instruction))
+                            || terms.Where(t => t.Value != 0).Any(t => !(LaneTerm(t.Key) || StableFullWidthTerm(t.Key, instruction)))
                             || !FullWidthAddressStable(memory.Base, instruction) || !FullWidthAddressStable(memory.Index, instruction)) return false;
                         var elementName = "arrayElementAddress" + nextIndex;
                         var elementAddress = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
@@ -593,7 +634,7 @@ public static class ArrayRecovery
                         // be either a typed whole element, or the sole scalar
                         // field of a wrapper. Never guess from the width alone.
                         if(width is not (1 or 2 or 4 or 8 or 16)
-                            || terms.Where(t=>t.Value!=0).Any(t=>!StableFullWidthTerm(t.Key,instruction))
+                            || terms.Where(t=>t.Value!=0).Any(t=>!(LaneTerm(t.Key)||StableFullWidthTerm(t.Key,instruction)))
                             || !FullWidthAddressStable(memory.Base,instruction)
                             || !FullWidthAddressStable(memory.Index,instruction))continue;
                         var value=instruction.Operands[slot==0?1:0];
@@ -653,7 +694,8 @@ public static class ArrayRecovery
                             && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray();
                         if(fields.Length!=1 || fields[0].Offset!=0 || component!=0
                             || ElementSize(fields[0].FieldType,pointerSize)!=width
-                            || !TrivialConstructorRecovery.SameType(fullValueType,fields[0].FieldType))continue;
+                            || !TrivialConstructorRecovery.SameType(fullValueType,fields[0].FieldType)
+                               && !SameWidthInteger(fullValueType,fields[0].FieldType))continue;
                     }
                     var name = "arrayElementAddress" + nextIndex;
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
@@ -664,6 +706,7 @@ public static class ArrayRecovery
                     // (BDSP fork) a reference field read into a local / field of a base type (FieldPokemonEntity Pokemon into a
                     // UnityEngine.Object local) is the same pointer
                     static bool Holds(TypeAnalysisContext target, TypeAnalysisContext loaded) => Storage(target) == Storage(loaded)
+                        || SameWidthInteger(target, loaded)
                         || !target.IsValueType && !loaded.IsValueType && Extensions.AccessibilityExtensions.IsAssignableTo(loaded, target);
                     if (slot == 1 && instruction.Operands[0] is FieldReference targetField
                         && !Holds(targetField.Field.FieldType, field.Field.FieldType)) continue;
