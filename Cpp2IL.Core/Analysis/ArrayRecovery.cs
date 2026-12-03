@@ -65,10 +65,10 @@ public static class ArrayRecovery
                     if(indices.Length==0 && delta>=0 && delta%stride==0) index=new Immediate(delta/stride);
                     else if(indices.Length==1 && indices[0].Value==stride && delta==0) index=indices[0].Key;
                     // (BDSP fork) arr[i + q]: the next element read through the same scaled index (CreateWorpPoint)
-                    // (only where the extra elements are the access's own displacement - an index computed as i + 1 elsewhere
-                    // stays that index's: FieldStatus.RemoveDependPoke's pinned pointer walk)
+                    // (never where the extra elements come from the INDEX register's own arithmetic - an index computed as
+                    // i + 1 elsewhere stays that index's: FieldStatus.RemoveDependPoke's pinned pointer walk)
                     else if(indices.Length==1 && indices[0].Value==stride && delta>0 && delta%stride==0 && delta/stride<65536
-                        && memory.Addend-ElementsOffset(pointerSize)==delta
+                        && IndexSideOffset(memory,definitions)==0
                         && indices[0].Key.Type?.FullName is "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
                         && !lanes.Any(l=>ReferenceEquals(l.Destination,indices[0].Key)))
                     {
@@ -239,6 +239,15 @@ public static class ArrayRecovery
                     ? (v2,(int)unchecked((int)(c2+(k>>32)))) : (null,0);
         }
         return (null,0);
+    }
+
+    // the constant the index register's own definitions add (w12 = x9 + 1 used as [x10, w12, sxtw #2]): 0 when none, or unknown
+    private static long IndexSideOffset(MemoryOperand memory,Dictionary<LocalVariable,Instruction?> definitions)
+    {
+        if(memory.Index==null) return 0;
+        var terms=new Dictionary<LocalVariable,long>();long offset=0;
+        try { return AccumulateAddress(memory.Index,Math.Max(memory.Scale,1),terms,ref offset,definitions,0) ? offset : -1; }
+        catch(OverflowException) { return -1; }
     }
 
     // (BDSP fork) Int64 / UInt64 (or Int32 / UInt32): the same bits on the IL stack - a register typed by its other uses reads the
@@ -568,7 +577,7 @@ public static class ArrayRecovery
                     }
                     // (BDSP fork) arr[i + q].f: [arr + i*size + 0x20 + q*size + f] (CreateWorpPoint reads the next element)
                     else if (indices.Length == 1 && indices[0].Value == stride && delta / stride is var q and > 0 and < 65536
-                        && memory.Addend - ElementsOffset(pointerSize) - delta % stride == q * stride
+                        && IndexSideOffset(memory, definitions) == 0
                         && indices[0].Key.Type?.FullName is "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
                         && !laneIndices.Any(l => ReferenceEquals(l.Destination, indices[0].Key)))
                     {
