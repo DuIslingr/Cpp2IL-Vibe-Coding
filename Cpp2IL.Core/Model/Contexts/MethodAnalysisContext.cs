@@ -87,6 +87,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     // (gap-calls r11) call sites (native address) whose target is known only from an earlier attempt's late resolution (a virtual
     // call, a shared generic address): the by-value copy assembly before SSA takes them as direct calls of that method
     public Dictionary<ulong, MethodAnalysisContext>? ByValueCallHints;
+    // (gap-typetail r5) class elements the pointer inductions typed after the type fixpoint (InductionArrayAccessRecovery)
+    public HashSet<Cpp2IL.Core.ISIL.LocalVariable>? LateTypedElements;
 
     /// <summary>
     /// Does this method return void?
@@ -697,6 +699,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
             CovariantArrayStoreRecovery.Run(this);
+            // (gap-typetail r5) class elements loaded into locals typed only now: the fields read through them (a chain)
+            InductionArrayAccessRecovery.ResolveThroughTypedElements(this);
             // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
             ArrayRecovery.RecoverSplitAccesses(this);
         }

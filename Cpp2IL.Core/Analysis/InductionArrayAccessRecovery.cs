@@ -384,6 +384,15 @@ public static class InductionArrayAccessRecovery
                 }
                 instruction.SetOperand(slot, new ArrayAccess(array, index));
                 if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+                // (gap-typetail r5) the element loaded into an untyped single-definition local is of the element type (a class
+                // element: WAZA_SET w = waza[i]; then w.truth - resolved by the late field pass after this one)
+                if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1
+                    && array.Type is SzArrayTypeAnalysisContext { ElementType: { IsValueType: false } elementType } && !elementType.HasAnyGenericParameters()
+                    && elementType is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext))
+                {
+                    loaded.Type = elementType;
+                    (method.LateTypedElements ??= []).Add(loaded);
+                }
             }
             foreach (var (instruction, slot, field, addend) in structUses)
             {
@@ -739,6 +748,52 @@ public static class InductionArrayAccessRecovery
         }
         nextIndex = serialNo + 1;
         return count;
+    }
+
+    // (gap-typetail r5) [e + off] through the class elements typed by the pointer inductions (e = arr[c], typed only after the
+    // type fixpoint): the field of exactly that width (a reference: 8 bytes), and on through untyped single-definition locals
+    // those loads define - only accesses rooted at those locals, nothing else is re-resolved here.
+    public static void ResolveThroughTypedElements(MethodAnalysisContext method)
+    {
+        if (method.LateTypedElements is not { Count: > 0 } roots || method.ControlFlowGraph is not { } graph) return;
+        method.LateTypedElements = null;
+        var defCounts = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.Count());
+        for (var round = 0; round < 4 && roots.Count > 0; round++)
+        {
+            var next = new HashSet<LocalVariable>();
+            foreach (var instruction in graph.Instructions)
+            {
+                if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
+                for (var slot = 0; slot < 2; slot++)
+                {
+                    var width = slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
+                    if (width <= 0 || instruction.Operands[slot] is not MemoryOperand { Base: LocalVariable root, Index: null } memory
+                        || !roots.Contains(root) || root.Type is not { IsValueType: false } owner
+                        || owner is GenericInstanceTypeAnalysisContext || owner.GenericParameters.Count > 0) continue;
+                    // the instance field at exactly that offset, through the base chain (as MetadataResolver does for classes)
+                    FieldAnalysisContext? match = null;
+                    for (var candidate = owner; candidate != null && match == null; candidate = candidate.BaseType)
+                        match = candidate.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
+                            && f.BackingData?.FieldOffset == memory.Addend);
+                    if (match == null || match.FieldType.HasAnyGenericParameters()) continue;
+                    var field = new FieldReference(match, root, (int)memory.Addend);
+                    var fieldType = match.FieldType;
+                    var size = !fieldType.IsValueType || fieldType is PointerTypeAnalysisContext ? 8
+                        : TypeSizes.UnboxedSize(fieldType.IsEnumType ? fieldType.EnumUnderlyingType ?? fieldType : fieldType, 8);
+                    if (size != width) continue;
+                    instruction.SetOperand(slot, field);
+                    if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+                    if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: null } loaded && defCounts.GetValueOrDefault(loaded) == 1
+                        && !method.ParameterLocals.Contains(loaded) && !fieldType.HasAnyGenericParameters())
+                    {
+                        loaded.Type = fieldType;
+                        if (!fieldType.IsValueType && fieldType is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext)) next.Add(loaded);
+                    }
+                }
+            }
+            roots = next;
+        }
     }
 
     private sealed record AffineValue(Dictionary<LocalVariable, long> Terms, long Constant);
