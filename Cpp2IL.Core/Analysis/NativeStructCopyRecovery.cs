@@ -293,6 +293,19 @@ public static class NativeStructCopyRecovery
             case LocalVariable parameter when method.ParameterLocals.Contains(parameter) && Fits(parameter.Type)
                 && !definitions.ContainsKey(parameter):
                 return (parameter, parameter.Type!);
+            // (gap-calls r12) or through untyped single-definition addresses that are constant adds themselves (X22 = this + 0x40;
+            // X22' = X22 + 8: &this._cameraData), summed
+            case LocalVariable chained when definitions.TryGetValue(chained, out var chainedAddress)
+                && chainedAddress is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: null } link, Immediate { Value: >= 0 and <= int.MaxValue } linkOffset] }:
+            {
+                var total = linkOffset.Value;
+                for (var hops = 0; hops < 4 && link.Type == null && !method.ParameterLocals.Contains(link) && definitions.TryGetValue(link, out var inner)
+                        && inner is { OpCode: OpCode.Add, Operands: [_, LocalVariable innerRoot, Immediate { Value: >= 0 and <= int.MaxValue } innerOffset] }; hops++)
+                { total += innerOffset.Value; link = innerRoot; }
+                if (link.Type is not { IsValueType: false } linkType || linkType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext || total > int.MaxValue
+                    || NestedFieldAccess.Find(linkType, link, total, (int)size, method) is not { } linkedField || !Fits(linkedField.Field.FieldType)) return null;
+                return (linkedField, linkedField.Field.FieldType);
+            }
             case LocalVariable pointer when definitions.TryGetValue(pointer, out var address)
                 && address is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: { } rootType } root, Immediate { Value: >= 0 and <= int.MaxValue } offset] }:
             {
