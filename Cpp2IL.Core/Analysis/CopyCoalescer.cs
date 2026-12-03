@@ -276,6 +276,14 @@ public static class CopyCoalescer
                 case AddressOf { Target: LocalVariable addressed }:
                     yield return addressed;
                     break;
+                // (BDSP fix pass) &arr[i] reads arr and i where it stands: ArrayRecovery folds `x9 = arr + i*8` into the store
+                // after the native `add x8, x8, #1` (RectangularArrays.RectangularBTL_ACTION_PARAMArray), so the old i stays live
+                // past the increment - unseen, i and i+1 shared one local and the store hit arr[i+1] (IndexOutOfRange)
+                case AddressOf { Target: ArrayAccess addressedElement }:
+                    yield return addressedElement.Array;
+                    if (addressedElement.Index is LocalVariable addressedIndex)
+                        yield return addressedIndex;
+                    break;
                 case AddressOf { Target: FieldReference fieldAddress } when fieldAddress.RequiresReceiver:
                     yield return fieldAddress.Local;
                     break;
@@ -316,6 +324,11 @@ public static class CopyCoalescer
                             break;
                         case AddressOf { Target: LocalVariable addressed } addressOf:
                             addressOf.Target = groups.Find(addressed);
+                            break;
+                        case AddressOf { Target: ArrayAccess addressedElement }:
+                            addressedElement.Array = groups.Find(addressedElement.Array);
+                            if (addressedElement.Index is LocalVariable addressedIndex)
+                                addressedElement.Index = groups.Find(addressedIndex);
                             break;
                         case AddressOf { Target: FieldReference addressField } when addressField.RequiresReceiver:
                             addressField.ReplaceLocal(addressField.Local, groups.Find(addressField.Local));
