@@ -73,7 +73,7 @@ public static class InterfaceDispatchRecovery
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (MatchDispatch(method, instruction, definitions, homeBlock) is not { } match)
+                if (MatchDispatch(method, instruction, definitions, homeBlock, out var siblings) is not { } match)
                 {
                     if(trace) System.Console.Error.WriteLine("INTERFACE UNMATCHED: "+instruction);
                     continue;
@@ -87,6 +87,9 @@ public static class InterfaceDispatchRecovery
                     continue;
                 }
                 matchedLookups.Add((instruction,match));
+                // (gap-dispatch) the other lookups of a merged dispatch: excised like their own
+                foreach (var sibling in siblings ?? [])
+                    matchedLookups.Add((instruction,sibling));
                 changed = true;
             }
         }
@@ -162,8 +165,10 @@ public static class InterfaceDispatchRecovery
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
-    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock,
+        out List<Match>? siblings)
     {
+        siblings = null;
         Match? Reject(string gate)
         {
             if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INTERFACE_RVAS")?.Split(',')
@@ -180,8 +185,61 @@ public static class InterfaceDispatchRecovery
         };
 
         if (targetLoad is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable invokeData })
-            return Reject("invoke-data-load");
+        {
+            // (gap-dispatch) a merged dispatch: clang duplicated one interface call's lookup onto two paths (the argument differs:
+            // `view.M(cond ? 1 : 0)`) and only the call itself is shared - its target is a phi of each lookup's methodPtr load.
+            // Every input must be a complete lookup of the same interface method; each is excised on its own.
+            if (dispatch.OpCode != OpCode.IndirectCall || dispatch.Operands[0] is not LocalVariable mergedTarget
+                || Definition(definitions, mergedTarget) is not { OpCode: OpCode.Phi } targetPhi || targetPhi.Operands.Count < 3)
+                return Reject("invoke-data-load");
+            var parts = new List<Match>();
+            foreach (var input in targetPhi.Operands.Skip(1))
+            {
+                if (input is not LocalVariable loadedTarget
+                    || Definition(definitions, loadedTarget) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable partData }] }
+                    || MatchInvokeData(method, partData, definitions, homeBlock, Reject) is not { } part)
+                    return Reject("merged-dispatch-input");
+                if (parts.Count > 0 && !SameInterfaceMethod(parts[0].Resolved, part.Resolved))
+                    return Reject("merged-dispatch-methods");
+                if (parts.Any(p => ReferenceEquals(p.InvokeDataPhi, part.InvokeDataPhi)))
+                    return Reject("merged-dispatch-shared-lookup");
+                parts.Add(part);
+            }
+            // the same object on every path: each lookup's slow helper and the shared call take one value
+            var receiver = dispatch.Operands.Count > 2 && dispatch.Operands[2] is LocalVariable callReceiver ? CopyRoot(definitions, callReceiver, 0) : null;
+            if (receiver == null || parts.Any(p => p.SlowCall.Operands.Count < 3 || p.SlowCall.Operands[2] is not LocalVariable helperObject
+                    || !ReferenceEquals(CopyRoot(definitions, helperObject, 0), receiver)))
+                return Reject("merged-dispatch-receiver");
+            siblings = parts.Skip(1).ToList();
+            return parts[0];
+        }
 
+        return MatchInvokeData(method, invokeData, definitions, homeBlock, Reject);
+    }
+
+    // the value a local copies: through register copies and phis whose every input is the same value (else the local itself)
+    private static LocalVariable CopyRoot(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local, int depth)
+    {
+        if (depth > 16) return local;
+        switch (Definition(definitions, local))
+        {
+            case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }:
+                return CopyRoot(definitions, copied, depth + 1);
+            case { OpCode: OpCode.Phi } phi when phi.Operands.Count > 1 && phi.Operands.Skip(1).All(o => o is LocalVariable):
+                var roots = phi.Operands.Skip(1).Select(o => CopyRoot(definitions, (LocalVariable)o, depth + 1)).Distinct().ToList();
+                return roots.Count == 1 ? roots[0] : local;
+            default:
+                return local;
+        }
+    }
+
+    private static bool SameInterfaceMethod(MethodAnalysisContext a, MethodAnalysisContext b)
+        => ReferenceEquals(a, b) || a.Definition != null && ReferenceEquals(a.Definition, b.Definition)
+            && a is not ConcreteGenericMethodAnalysisContext && b is not ConcreteGenericMethodAnalysisContext;
+
+    private static Match? MatchInvokeData(MethodAnalysisContext method, LocalVariable invokeData,
+        Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock, System.Func<string, Match?> Reject)
+    {
         if (Definition(definitions, invokeData) is not { OpCode: OpCode.Phi, Operands: [_, LocalVariable first, LocalVariable second] } phi)
             return Reject("invoke-data-phi");
 
