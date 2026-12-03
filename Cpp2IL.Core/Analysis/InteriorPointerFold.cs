@@ -20,7 +20,8 @@ public static class InteriorPointerFold
             if (instruction.Destination is LocalVariable local)
                 definitions[local] = definitions.ContainsKey(local) ? null : instruction;
         var count = 0;
-        foreach (var instruction in graph.Instructions)
+        var phiBases = new Dictionary<Instruction, (LocalVariable, long)?>();
+        foreach (var instruction in graph.Instructions.ToArray())
         {
             if (instruction.OpCode != OpCode.Move) continue;
             for (var slot = 0; slot < instruction.Operands.Count; slot++)
@@ -31,6 +32,12 @@ public static class InteriorPointerFold
                 if (memory.Addend == 0 && definitions.GetValueOrDefault(interior) is not { OpCode: OpCode.Phi }) continue;
                 if (Resolve(interior, definitions, new HashSet<LocalVariable>(), 0) is not { } resolved) continue;
                 var (root, offset) = resolved;
+                // (gap-typetail) phis whose inputs agree on the constant but not on the base (the class pointer reloaded on each
+                // class-init path before `ldr x9, [x8, #0xb8]!`): a parallel phi of the bases carries b, and [p + d] is [q + c + d]
+                if (ReferenceEquals(root, interior) && definitions.GetValueOrDefault(interior) is { OpCode: OpCode.Phi } p0
+                    && (phiBases.TryGetValue(p0, out var known) ? known
+                        : phiBases[p0] = Bases(method, graph, p0, definitions, new Dictionary<Instruction, LocalVariable>(), 0)) is { } based)
+                    (root, offset) = based;
                 var addend = memory.Addend + offset;
                 if (ReferenceEquals(root, interior) || addend is < 0 or > 0x100000) continue;
                 if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_FOLD") != null) System.Console.Error.WriteLine($"fold {method.FullName}: {instruction}");
@@ -39,6 +46,43 @@ public static class InteriorPointerFold
             }
         }
         return count;
+    }
+
+    // p = phi(b1 + c, b2 + c, ...) (inputs through constant adds and nested phis, every non-loop input the same total c != 0)
+    // -> (q, c) with q = phi(b1, b2, ...) inserted beside p's phi; loop-back inputs carry q itself. Null when any input differs.
+    private static (LocalVariable, long)? Bases(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction phi,
+        Dictionary<LocalVariable, Instruction?> definitions, Dictionary<Instruction, LocalVariable> building, int depth)
+    {
+        if (depth > 4) return null;
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(phi));
+        if (block == null || phi.Operands.Count != 1 + block.Predecessors.Count) return null;
+        var name = "interior_base_" + method.Locals.Count + "_" + building.Count;
+        var q = new LocalVariable(name, new Register(null, name), null);
+        method.Locals.Add(q);   // now, so nested phis get other names; removed again on failure
+        building[phi] = q;
+        var sources = new List<IOperand> { q };
+        long? constant = null;
+        
+        foreach (var input in phi.Operands.Skip(1))
+        {
+            if (input is not LocalVariable l) { method.Locals.Remove(q); return null; }
+            if (definitions.GetValueOrDefault(l) is { OpCode: OpCode.Phi } inner && building.TryGetValue(inner, out var loop))
+            { sources.Add(loop); continue; }   // a loop back: carries the same base
+            LocalVariable baseValue; long c;
+            if (Resolve(l, definitions, new HashSet<LocalVariable>(), 0) is { } r && !ReferenceEquals(r.Item1, l)) (baseValue, c) = r;
+            else if (definitions.GetValueOrDefault(l) is { OpCode: OpCode.Phi } nested
+                     && Bases(method, graph, nested, definitions, building, depth + 1) is { } nb) (baseValue, c) = nb;
+            else { method.Locals.Remove(q); return null; }
+            // a base that is one of the phis being rebuilt is a pointer stepping through itself (an induction): not a fold
+            if (building.Keys.Any(k => ReferenceEquals(k.Operands[0], baseValue))
+                || c == 0 || constant != null && constant != c) { method.Locals.Remove(q); return null; }
+            constant = c; sources.Add(baseValue);
+        }
+        if (constant == null) { method.Locals.Remove(q); return null; }
+        // first in the block: out of SSA its edge copy then runs before the other phis' copies, so a base that is another
+        // phi of this block is read before that phi's own copy overwrites it (phis are parallel copies)
+        block.Instructions.Insert(0, new Instruction(-1, OpCode.Phi, sources));
+        return (q, constant.Value);
     }
 
     // p as (b, c): p = b + c through constant adds and phis whose every input is the same (b, c) (the same pre-index store
