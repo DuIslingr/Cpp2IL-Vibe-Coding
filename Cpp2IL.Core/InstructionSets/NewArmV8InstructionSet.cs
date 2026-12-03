@@ -1132,6 +1132,17 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     && ReferenceEquals(m.ReturnType, types.SystemDoubleType)));
         }
 
+        // (gap-calls r8) System.Math.<name>(T, T) returning T exactly (T = Single or Double)
+        MethodAnalysisContext? MathBinary(string name, TypeAnalysisContext type)
+        {
+            var types = context.AppContext.SystemTypes;
+            return MathMethods.GetOrAdd((context.AppContext, name + "/2/" + type.FullName), _ =>
+                types.SystemDoubleType.DeclaringAssembly.GetTypeByFullName("System.Math")?.Methods.FirstOrDefault(m =>
+                    m.IsStatic && m.Name == name && m.Parameters.Count == 2
+                    && ReferenceEquals(m.Parameters[0].ParameterType, type) && ReferenceEquals(m.Parameters[1].ParameterType, type)
+                    && ReferenceEquals(m.ReturnType, type)));
+        }
+
         (TypeAnalysisContext Target, TypeAnalysisContext Source, MethodAnalysisContext Math)? RoundedConversion(Arm64Instruction i)
         {
             var types = context.AppContext.SystemTypes;
@@ -1326,6 +1337,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         Add(address, OpCode.Call, math, ConvertOperand(instruction, 0), input);
                     break;
                 }
+            // (gap-calls r8) scalar FMIN/FMAX = System.Math.Min/Max(T, T): both propagate NaN and order -0 below +0 (IEEE
+            // 754-2019 minimum/maximum, what the runtime's Math.Min/Max(float/double) return); FMINNM/FMAXNM (number wins over
+            // NaN) and vector forms stay gaps
+            case Arm64Mnemonic.FMIN or Arm64Mnemonic.FMAX
+                when instruction.Op0Kind == Arm64OperandKind.Register && instruction.Op1Kind == Arm64OperandKind.Register
+                     && instruction.Op2Kind == Arm64OperandKind.Register && instruction.Op3Kind == default
+                     && ScalarFloat(instruction.Op0Reg) is { } minMaxType
+                     && ReferenceEquals(ScalarFloat(instruction.Op1Reg), minMaxType)
+                     && ReferenceEquals(ScalarFloat(instruction.Op2Reg), minMaxType)
+                     && MathBinary(instruction.Mnemonic == Arm64Mnemonic.FMIN ? "Min" : "Max", minMaxType) is { } minMax:
+                Add(address, OpCode.Call, minMax, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
+                break;
             // A numeric conversion is not a copy and must survive propagation.
             case Arm64Mnemonic.FCVT:
             case Arm64Mnemonic.FCVTZS:
@@ -1823,6 +1846,20 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     Add(address,OpCode.ShiftLeft,ConvertOperand(instruction,0),ConvertOperand(instruction,1),ConvertOperand(instruction,2));break;
                 }
                 Add(address, OpCode.ShiftRight, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
+                break;
+            // (gap-calls r8) rotate right; high half of a 128-bit product
+            case Arm64Mnemonic.ROR:
+                if(Analysis.Arm64ShiftedLogicalRecovery.LowerRotate(instruction,context.AppContext.SystemTypes) is {} rotate)
+                    foreach(var operation in rotate)
+                        Add(address,operation.OpCode,operation.Operands.ToList()).NativeArithmeticSize=operation.NativeArithmeticSize;
+                else Add(address,OpCode.NotImplemented,new StringLiteral("Unproven rotate"));
+                break;
+            case Arm64Mnemonic.SMULH:
+            case Arm64Mnemonic.UMULH:
+                if(Analysis.Arm64MultiplyRecovery.LowerHigh(instruction,context.AppContext.SystemTypes) is {} mulHigh)
+                    foreach(var operation in mulHigh)
+                        Add(address,operation.OpCode,operation.Operands.ToList()).NativeArithmeticSize=operation.NativeArithmeticSize;
+                else Add(address,OpCode.NotImplemented,new StringLiteral("Unproven multiply high"));
                 break;
             case Arm64Mnemonic.BFI:
             case Arm64Mnemonic.BFXIL:

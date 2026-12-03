@@ -37,6 +37,26 @@ public class StackAnalyzer
 
         analyzer.TraverseGraph(graph.EntryBlock);
 
+        // (gap-dispatch) the stack depth at each indirect call: its outgoing stack arguments ([sp + k] at the call) are the slots
+        // NameForSlot(depth + k) - a resolved interface call reads them (IDigFade.FadeStart's float after two Colors in V0-V7)
+        // The writes of those slots in the call's block (nothing reads them in the IR: the raw call lists registers only) are
+        // kept from dead-code elimination until interface recovery has had them (ReleaseOutgoingStores)
+        foreach (var block in graph.Blocks)
+            for (var c = 0; c < block.Instructions.Count; c++)
+            {
+                var call = block.Instructions[c];
+                if (call.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump) || !analyzer._instructionState.TryGetValue(call, out var state)) continue;
+                CallDepth.AddOrUpdate(call, new System.Runtime.CompilerServices.StrongBox<int>(state.Size));
+                for (var k = c - 1; k >= 0; k--)
+                {
+                    var write = block.Instructions[k];
+                    if (write.IsCall || write.OpCode is OpCode.IndirectCall or OpCode.IndirectJump) break;
+                    if (write is { OpCode: OpCode.Move, Operands: [StackOffset { Offset: >= 0 and < 0x80 }, ..] }
+                        && analyzer._instructionState.TryGetValue(write, out var at) && at.Size == state.Size)
+                        OutgoingStores.AddOrUpdate(write, call);
+                }
+            }
+
         // The exit block has no outgoing state if it was never reached (e.g. every path loops or
         // throws). That's fine - just skip the end-of-method stack balance check in that case.
         // (BDSP fork) only a path that RETURNS must leave the frame balanced: a call into a no-return helper (an injected
@@ -254,6 +274,20 @@ public class StackAnalyzer
                 method.ParameterOperands[i] = new Register(null, NameForSlot(offset));
         }
     }
+
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, System.Runtime.CompilerServices.StrongBox<int>> CallDepth = new();
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, Instruction> OutgoingStores = new();
+
+    internal static bool IsHeldOutgoingStore(Instruction instruction) => OutgoingStores.TryGetValue(instruction, out _);
+
+    internal static void ReleaseOutgoingStores(ISILControlFlowGraph graph)
+    {
+        foreach (var instruction in graph.Instructions) OutgoingStores.Remove(instruction);
+    }
+
+    // the slot name of `[sp + offset]` at a call whose stack depth was recorded
+    internal static string? OutgoingSlotName(Instruction call, long offset)
+        => CallDepth.TryGetValue(call, out var depth) ? NameForSlot(new StackOffset((int)(depth.Value + offset))) : null;
 
     private static string NameForSlot(StackOffset offset) => offset.Offset < 0 ? $"stack_-{-offset.Offset:X}" : $"stack_{offset.Offset:X}";
 }

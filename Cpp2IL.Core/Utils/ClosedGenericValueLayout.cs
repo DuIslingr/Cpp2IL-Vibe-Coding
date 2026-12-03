@@ -30,6 +30,24 @@ public static class ClosedGenericValueLayout
         return ((end+complete.Alignment-1)&~(complete.Alignment-1))==complete.Size?fields:null;
     }
 
+    // (gap-typetail) the same per-instantiation field layout WITHOUT the ABI proof (an all-float struct like FromToPair<Vector3>
+    // is a homogeneous floating aggregate, which TryGet/Fields refuse for return classification): for addressing fields in
+    // memory only - an element of an array, a field behind a ref - never for deciding how a value travels in registers
+    public static (IReadOnlyList<FieldStorage> Fields, long Size)? LayoutFields(TypeAnalysisContext type, int pointerSize)
+    {
+        if (pointerSize != 8 || type is not GenericInstanceTypeAnalysisContext generic || !type.IsValueType
+            || Layout(type, pointerSize, new HashSet<TypeAnalysisContext>()) is not { } complete) return null;
+        var fields = new List<FieldStorage>(); long end = 0;
+        foreach (var original in generic.GenericType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0))
+        {
+            var field = new ConcreteGenericFieldAnalysisContext(original, generic);
+            if (Layout(field.FieldType, pointerSize, new HashSet<TypeAnalysisContext>()) is not { } storage) return null;
+            var offset = (end + storage.Alignment - 1) & ~(storage.Alignment - 1);
+            fields.Add(new(field, offset, storage.Size)); end = offset + storage.Size;
+        }
+        return ((end + complete.Alignment - 1) & ~(complete.Alignment - 1)) == complete.Size ? (fields, complete.Size) : null;
+    }
+
     public static (long Size, long Alignment)? TryGet(TypeAnalysisContext type, int pointerSize)
     {
         // This recovery's metadata/ABI evidence is the ARM64/x64 layout only.

@@ -31,6 +31,9 @@ public static class StaticFieldStorageRecovery
         foreach (var block in graph.Blocks)
             changes += ConstantRuns(method, block);
         changes += Addresses(method, graph);
+        foreach (var block in graph.Blocks)
+            changes += PairCopies(block) + PieceCopies(block);
+        changes += Receivers(method, graph);
         if (changes > 0) DeadCodeEliminator.Run(method);
         return changes;
     }
@@ -251,5 +254,247 @@ public static class StaticFieldStorageRecovery
                 changes++;
             }
         return changes;
+    }
+
+    // ---- (round 3) whole struct copies and receivers ----
+
+    private static bool Slot(LocalVariable local, out long offset)
+    {
+        offset = 0;
+        var name = local.Register.Name;
+        if (!name.StartsWith("stack_", System.StringComparison.Ordinal)) return false;
+        var text = name.Substring(6); var negative = text.StartsWith("-", System.StringComparison.Ordinal);
+        if (negative) text = text.Substring(1);
+        if (!long.TryParse(text, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out var v)) return false;
+        offset = negative ? -v : v; return true;
+    }
+
+    // A stack struct copied into a static struct field with one `ldp x10, x9, [sp]; stp x10, x9, [storage, #c]` (16 bytes as two
+    // 8-byte pieces: LastUpdateTime = new DateTime?(..)): the first piece was named `F = slot` (the slot local is named after the
+    // whole value), the rest stays [storage + c + k] = stack_(slot + k). When the pieces are one native store, each piece k is
+    // read from slot + k by one native load, together they cover F's type exactly and the slot holds that type, it is `F = slot`.
+    private static int PairCopies(Block block)
+    {
+        var changes = 0;
+        var instructions = block.Instructions;
+        for (var n = 0; n < instructions.Count; n++)
+        {
+            var head = instructions[n];
+            if (head is not { OpCode: OpCode.Move, NativeWriteSize: > 0 and var width, Operands: [FieldReference leaf, LocalVariable first] }
+                || head.NativeAddress == 0) continue;
+            // the piece may have resolved to the first leaf of the static struct (LastUpdateTime.value): its top-level field, when
+            // every link starts at offset 0 of its parent
+            var field = leaf;
+            while (field.Parent != null && field.Offset == 0) field = field.Parent;
+            if (field.Parent != null || Owner(field.Local) is null) continue;
+            var type = field.Field.FieldType;
+            if (!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type)) continue;
+            var size = TypeSizes.UnboxedSize(type, 8);
+            if (size <= width || size > 64) continue;
+            // the whole-slot source of the first piece: a load of `width` bytes from slot Z (typed exactly F's type)
+            // natively one pair: the load right before the store (ldp at a, stp at a + 4)
+            if (SourceSlot(instructions, n, first, width) is not { } whole || !TrivialConstructorRecovery.SameType(whole.Local.Type, type)
+                || !Slot(whole.Local, out var slotStart) || whole.NativeAddress + 4 != head.NativeAddress) continue;
+            var covered = new bool[size];
+            for (var b = 0; b < width; b++) covered[b] = true;
+            var rest = new List<Instruction>();
+            var ok = true;
+            for (var m = n + 1; m < instructions.Count && ok; m++)
+            {
+                var piece = instructions[m];
+                if (piece.NativeAddress != head.NativeAddress) break;
+                if (piece is not { OpCode: OpCode.Move, NativeWriteSize: > 0 and var pieceWidth, Operands: [MemoryOperand { Base: LocalVariable pBase, Index: null, Scale: 0, Addend: var addend }, LocalVariable value] }
+                    || !ReferenceEquals(pBase, field.Local)) { ok = false; break; }
+                var k = addend - field.Offset;
+                // piece k: the slot at Z + k, read by the same native pair load (directly, or a register copied from it), unwritten since
+                var part = value.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal) ? value
+                    : SourceSlot(instructions, m, value, (int)pieceWidth) is { } copied && copied.NativeAddress == whole.NativeAddress ? copied.Local : null;
+                if (k <= 0 || k + pieceWidth > size || part == null || !Slot(part, out var partStart) || partStart != slotStart + k
+                    || Enumerable.Range(whole.Index, m - whole.Index).Any(q => instructions[q].IsCall || ReferenceEquals(instructions[q].Destination, part)))
+                { ok = false; break; }
+                for (var b = k; b < k + pieceWidth; b++) { if (covered[b]) ok = false; covered[b] = true; }
+                rest.Add(piece);
+            }
+            if (!ok || rest.Count == 0 || covered.Any(c => !c)) continue;
+            head.SetOperands(field, whole.Local);
+            head.NativeWriteSize = 0;
+            foreach (var piece in rest) { piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0; }
+            changes++;
+        }
+        return changes;
+    }
+
+    // `value`, stored at index `at`: a register copied from a stack slot local just before (same block, no call, no write of the slot
+    // in between), read with exactly `width` bytes; the slot local, the read's native address and its index
+    private static (LocalVariable Local, ulong NativeAddress, int Index)? SourceSlot(List<Instruction> instructions, int at, LocalVariable value, int width)
+    {
+        for (var m = at - 1; m >= 0; m--)
+        {
+            var i = instructions[m];
+            if (i.IsCall) return null;
+            if (!ReferenceEquals(i.Destination, value)) continue;
+            if (i is not { OpCode: OpCode.Move, Operands: [_, LocalVariable src] } || i.NativeReadSize != width
+                || !src.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)) return null;
+            for (var q = m + 1; q < at; q++) if (ReferenceEquals(instructions[q].Destination, src)) return null;
+            return (src, i.NativeAddress, m);
+        }
+        return null;
+    }
+
+    // A struct method called on a static struct field in place (`LastUpdateTime.Value`: `ldr x0, [klass, #0xb8]; bl get_Value`):
+    // the receiver is the storage pointer itself, i.e. the address of the static field at offset 0 when that field has exactly the
+    // method's declaring value type (ldsflda)
+    private static int Receivers(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var changes = 0;
+        foreach (var call in graph.Instructions)
+        {
+            if (call is not { OpCode: OpCode.Call or OpCode.CallVoid } || call.Operands.Count < 2 || call.Operands[0] is not MethodAnalysisContext target
+                || target.IsStatic || target.DeclaringType is not { IsValueType: true } declaring) continue;
+            var slot = call.OpCode == OpCode.Call ? 2 : 1;
+            if (call.Operands.Count <= slot || call.Operands[slot] is not LocalVariable storage || Owner(storage) is not { } owner
+                || FieldAt(owner, storage, 0) is not { } field
+                || !(TrivialConstructorRecovery.SameType(field.Field.FieldType, declaring)
+                    || declaring is not GenericInstanceTypeAnalysisContext && field.Field.FieldType is GenericInstanceTypeAnalysisContext gi
+                        && TrivialConstructorRecovery.SameType(gi.GenericType, declaring))) continue;
+            call.SetOperand(slot, new AddressOf(field));
+            changes++;
+        }
+        return changes;
+    }
+
+    // Absolute offset of a field-reference chain within its root local (each link's offset is relative to its parent)
+    private static long ChainOffset(FieldReference reference)
+    {
+        long offset = 0;
+        for (var link = reference; link != null; link = link.Parent) offset += link.Offset;
+        return offset;
+    }
+
+    private static FieldReference Root(FieldReference reference)
+    {
+        var link = reference;
+        while (link.Parent != null) link = link.Parent;
+        return link;
+    }
+
+    // The static field of `storage`'s owner starting at `offset` (generic owners by their recomputed layout)
+    private static FieldAnalysisContext? StaticFieldStarting(LocalVariable storage, long offset)
+    {
+        if (Owner(storage) is not { } owner) return null;
+        if (owner is GenericInstanceTypeAnalysisContext generic && GenericStaticFieldLayout.Fields(generic) is { } layout)
+            return layout.Where(f => f.Offset == offset).Select(f => f.Field).FirstOrDefault();
+        return StaticFields(owner).Where(f => f.BackingData!.FieldOffset == offset).ToArray() is [var only] ? only : null;
+    }
+
+    // A local struct Z copied into a static struct field F piece by piece in one block (`ldr x9, [sp]; ldp w11, w10, [sp, #8];
+    // str x9, [x8]; stp w11, w10, [x8, #8]`: BUIButtonBase<T>.DisableColor = color): each store k of the run writes bytes k.. of F
+    // with a value read from Z at the same offset (the slot local read with the store's width, a leaf of Z of exactly that width,
+    // or the stack slot at Z + k), nothing calls or writes Z between the first read and the last store, and the stores cover F
+    // exactly: `F = Z`
+    private static int PieceCopies(Block block)
+    {
+        var changes = 0;
+        var instructions = block.Instructions;
+        for (var n = 0; n < instructions.Count; n++)
+        {
+            if (Target(instructions[n]) is not { } head || head.K != 0) continue;
+            var type = head.Field.FieldType;
+            if (!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()) continue;
+            var size = TypeSizes.UnboxedSize(type, 8);
+            if (size <= instructions[n].NativeWriteSize || size > 64) continue;
+            LocalVariable? whole = null;
+            var firstRead = int.MaxValue;
+            var covered = new bool[size];
+            var pieces = new List<int>();
+            var ok = true;
+            for (var m = n; m < instructions.Count && ok && covered.Any(c => !c); m++)
+            {
+                var store = instructions[m];
+                if (store.IsCall) { ok = false; break; }
+                if (Target(store) is not { } piece)
+                {
+                    if (whole != null && ReferenceEquals(store.Destination, whole)) ok = false;
+                    continue;
+                }
+                if (!ReferenceEquals(piece.Storage, head.Storage) || piece.FieldStart != head.FieldStart
+                    || store.Operands[1] is not LocalVariable value || Source(instructions, m, value, store.NativeWriteSize) is not { } source)
+                { ok = false; break; }
+                var (z, offset, readAt) = source;
+                if (whole == null)
+                {
+                    whole = z;
+                    if (!TrivialConstructorRecovery.SameType(z.Type, type)) { ok = false; break; }
+                }
+                if (offset == long.MinValue && ReferenceEquals(z, whole)) offset = 0;
+                // a stack slot at Z + k stands for Z's bytes at k
+                if (!ReferenceEquals(z, whole))
+                {
+                    if (!Slot(z, out var at) || !Slot(whole, out var start) || at - start != piece.K) { ok = false; break; }
+                    offset = piece.K;
+                }
+                if (offset != piece.K || piece.K + store.NativeWriteSize > size) { ok = false; break; }
+                for (var b = piece.K; b < piece.K + store.NativeWriteSize; b++) { if (covered[b]) ok = false; covered[b] = true; }
+                firstRead = System.Math.Min(firstRead, readAt);
+                pieces.Add(m);
+            }
+            if (!ok || whole == null || pieces.Count < 2 || covered.Any(c => !c)) continue;
+            var last = pieces[^1];
+            if (Enumerable.Range(firstRead, last - firstRead).Any(q => instructions[q].IsCall || ReferenceEquals(instructions[q].Destination, whole))) continue;
+            var headStore = instructions[pieces[0]];
+            headStore.SetOperands(new FieldReference(head.Field, head.Storage, (int)head.FieldStart), whole);
+            headStore.NativeWriteSize = 0;
+            foreach (var m in pieces.Skip(1)) { instructions[m].OpCode = OpCode.Nop; instructions[m].SetOperands(); instructions[m].NativeWriteSize = 0; }
+            changes++;
+        }
+        return changes;
+    }
+
+    private sealed record StoreTarget(LocalVariable Storage, FieldAnalysisContext Field, long FieldStart, long K);
+
+    // a store into a static struct field: raw [storage + c] or a resolved (leaf) reference; the field and the byte offset in it
+    private static StoreTarget? Target(Instruction store)
+    {
+        if (store is not { OpCode: OpCode.Move, NativeWriteSize: > 0 } || store.Operands.Count != 2) return null;
+        switch (store.Operands[0])
+        {
+            case MemoryOperand { Base: LocalVariable storage, Index: null, Scale: 0, Addend: var addend } when Owner(storage) != null:
+                // the static field containing [addend, addend + width)
+                for (var start = addend; start >= 0 && start > addend - 64; start--)
+                    if (StaticFieldStarting(storage, start) is { } field)
+                        return field.FieldType.IsValueType && addend + store.NativeWriteSize <= start + TypeSizes.UnboxedSize(field.FieldType, 8)
+                            ? new StoreTarget(storage, field, start, addend - start) : null;
+                return null;
+            case FieldReference reference when Root(reference) is var root && Owner(root.Local) != null:
+                return new StoreTarget(root.Local, root.Field, root.Offset, ChainOffset(reference) - root.Offset);
+            default:
+                return null;
+        }
+    }
+
+    // where a stored value came from: (Z, offset in Z, index of the read). Z read whole with `width` bytes (offset 0), a leaf of Z
+    // of exactly `width` bytes, or a stack slot local itself (offset left to the caller: long.MinValue)
+    private static (LocalVariable Z, long Offset, int Read)? Source(List<Instruction> instructions, int at, LocalVariable value, int width)
+    {
+        if (value.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)) return (value, long.MinValue, at);
+        for (var m = at - 1; m >= 0; m--)
+        {
+            var i = instructions[m];
+            if (i.IsCall) return null;
+            if (!ReferenceEquals(i.Destination, value)) continue;
+            switch (i)
+            {
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable z] } when i.NativeReadSize == width
+                    && z.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal):
+                    return (z, 0, m);
+                case { OpCode: OpCode.Move, Operands: [_, FieldReference leaf] } when Root(leaf).Local.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)
+                    && Root(leaf).Local.Type is { IsValueType: true } && leaf.Field.FieldType.IsValueType
+                    && TypeSizes.UnboxedSize(leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType ?? leaf.Field.FieldType : leaf.Field.FieldType, 8) == width:
+                    return (Root(leaf).Local, ChainOffset(leaf) - 0, m);
+                default:
+                    return null;
+            }
+        }
+        return null;
     }
 }

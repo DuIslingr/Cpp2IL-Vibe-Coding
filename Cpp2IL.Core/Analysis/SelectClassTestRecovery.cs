@@ -178,10 +178,18 @@ public static class SelectClassTestRecovery
             || !ReferenceEquals(nullArm.Successors[0], valueArm.Successors[0])) return false;
         var join = nullArm.Successors[0];
         var result = nul.result;
-        if (join.Predecessors.Count != 2 || ReferenceEquals(join, fail)) return false;
+        // (gap-eh round 7) the depth failure may itself be `R = 0` straight to the join (shared with a null test of x before the
+        // kernel: BagItemPanel.SetupCategoryButtons) - the null arm's twin
+        // (a join that is only a jump on counts as its target: clang's trampoline)
+        var joinTarget = join.Successors.Count == 1 && Real(join) is [{ OpCode: OpCode.Jump }] ? join.Successors[0] : join;
+        var zeroJump = fail.Successors.Count == 1 && (ReferenceEquals(fail.Successors[0], join) || ReferenceEquals(fail.Successors[0], joinTarget))
+            && Real(fail) is var failReal && (failReal.Length == 2 && failReal[1].OpCode == OpCode.Jump ? failReal[..1] : failReal) is
+                [{ OpCode: OpCode.Move, Operands: [LocalVariable zeroed, Immediate { Value: 0 }] }] && ReferenceEquals(zeroed, result);
+        if (!(join.Predecessors.Count == 2 || zeroJump && join.Predecessors.Count == 3 && join.Predecessors.Contains(fail))
+            || ReferenceEquals(join, fail)) return false;
         // (gap-eh round 4) or the depth failure runs a copy of what follows the join, with null in place of R
         // (NullSelectTailEquivalence): then it may as well go through the null arm and the join
-        var duplicate = NullSelectTailEquivalence.Same(cfg, fail, join, result, [ancestor, nullArm, valueArm]);
+        var duplicate = zeroJump || NullSelectTailEquivalence.Same(cfg, fail, join, result, [ancestor, nullArm, valueArm]);
         var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } filter && method.FullName.Contains(filter);
         void Trace(string why)
         {

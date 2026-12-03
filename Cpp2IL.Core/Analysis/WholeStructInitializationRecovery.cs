@@ -80,6 +80,7 @@ public static class WholeStructInitializationRecovery
                     AddTarget(p+(callee.IsStatic?0:1),callee.Parameters[p].ParameterType,true);
         }
         if(trace)foreach(var target in targets)System.Console.Error.WriteLine("Typed struct target: "+target.Storage+" "+target.Type.FullName);
+        if(trace)foreach(var target in byValue)System.Console.Error.WriteLine("By-value copy target: "+target.Storage+" "+target.Type.FullName+" at "+target.Call);
         DominatorInfo? dominance=null;
         var changed=false;
         // (BDSP 2026-12-02) RecoverGroup succeeds only from a store whose first instruction writes a stack slot inside the

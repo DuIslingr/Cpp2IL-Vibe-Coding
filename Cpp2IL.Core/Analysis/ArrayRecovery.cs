@@ -647,6 +647,14 @@ public static class ArrayRecovery
                                 is [{Offset:0} soleField] && TypeSizes.IsScalarValueType(soleField.FieldType)
                             && soleField.FieldType.FullName is not ("System.Single" or "System.Double"))
                             fullValueType=soleField.FieldType;
+                        // (gap-typetail) likewise a wrapper element whose one field is a REFERENCE (MEMBER { POKE[] member }):
+                        // the 8 bytes read are that reference (ldr x12, [x10, #0x20]; ldr w13, [x12, #0x18] - its Length)
+                        if(fullValueType==null && soleFieldOfUntyped && slot==1 && width==pointerSize && value is LocalVariable {Type:null}
+                            && element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray()
+                                is [{Offset:0} soleReference] && !soleReference.FieldType.IsValueType
+                            && soleReference.FieldType is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                            && !soleReference.FieldType.HasAnyGenericParameters())
+                            fullValueType=soleReference.FieldType;
                         if(fullValueType==null)continue;
                         if(TrivialConstructorRecovery.SameType(fullValueType,element))
                         {
@@ -699,7 +707,7 @@ public static class ArrayRecovery
                     }
                     var name = "arrayElementAddress" + nextIndex;
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
-                    var field = NestedFieldAccess.Find(element, address, component, width);
+                    var field = NestedFieldAccess.FindInMemory(element, address, component, width);
                     if (field == null) { ElementBase(); continue; }
                     // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
                     static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
@@ -1004,7 +1012,8 @@ public static class ArrayRecovery
     // (BDSP) a closed generic struct (ValueTuple<HidenWazaType,int>): its laid-out size; metadata has none for the instance
     private static long MetadataElementSize(TypeAnalysisContext elementType, int pointerSize)
         => elementType is GenericInstanceTypeAnalysisContext { IsValueType: true }
-            ? ClosedGenericValueLayout.TryGet(elementType, pointerSize)?.Size ?? 0
+            ? ClosedGenericValueLayout.TryGet(elementType, pointerSize)?.Size
+                ?? ClosedGenericValueLayout.LayoutFields(elementType, pointerSize)?.Size ?? 0  // (gap-typetail) all-float generic structs too
             : TypeSizes.UnboxedSize(elementType, pointerSize);
 
     private static IOperand? StructElementIndex(MemoryOperand memory, LocalVariable array, long elementSize, int pointerSize,

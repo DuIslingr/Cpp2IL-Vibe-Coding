@@ -15,13 +15,18 @@ public static class NestedFieldAccess
     public static FieldReference? Find(TypeAnalysisContext owner,LocalVariable root,long offset,int width,MethodAnalysisContext? nativeMethod=null)
         => Find(owner,root,offset,width,null,new HashSet<TypeAnalysisContext>(),8,nativeMethod,false);
 
+    // (gap-typetail) a field of a value in MEMORY (an array element, a ref): closed generic structs are laid out even when they
+    // are all-float (ClosedGenericValueLayout.LayoutFields) - their ABI class does not matter for an address
+    public static FieldReference? FindInMemory(TypeAnalysisContext owner,LocalVariable root,long offset,int width,MethodAnalysisContext? nativeMethod=null)
+        => Find(owner,root,offset,width,null,new HashSet<TypeAnalysisContext>(),8,nativeMethod,false,true);
+
     // Taking a managed ref to a reference slot does not dereference the object
     // stored in it. Allow the exact complete slot only for address consumers;
     // ordinary memory reads retain their existing conservative contract.
     public static FieldReference? FindAddress(TypeAnalysisContext owner,LocalVariable root,long offset,int width,MethodAnalysisContext? nativeMethod=null)
         => Find(owner,root,offset,width,null,new HashSet<TypeAnalysisContext>(),8,nativeMethod,true);
 
-    private static FieldReference? Find(TypeAnalysisContext owner,LocalVariable root,long offset,int width,FieldReference? parent,HashSet<TypeAnalysisContext> seen,int remaining,MethodAnalysisContext? nativeMethod,bool addressOnly)
+    private static FieldReference? Find(TypeAnalysisContext owner,LocalVariable root,long offset,int width,FieldReference? parent,HashSet<TypeAnalysisContext> seen,int remaining,MethodAnalysisContext? nativeMethod,bool addressOnly,bool inMemory=false)
     {
         if(width<=0 || remaining<=0 || offset<0 || offset>long.MaxValue-width
             || owner.AppContext.Binary.PointerSizeBytes!=8 || !seen.Add(owner)) return null;
@@ -48,7 +53,8 @@ public static class NestedFieldAccess
             if(type is GenericInstanceTypeAnalysisContext && type.IsValueType)
             {
                 var layout=ClosedGenericValueLayout.Fields(type,8)
-                    ??(nativeMethod==null?null:SharedGenericReturnLayout.FieldsFor(nativeMethod,type));
+                    ??(nativeMethod==null?null:SharedGenericReturnLayout.FieldsFor(nativeMethod,type))
+                    ??(inMemory?ClosedGenericValueLayout.LayoutFields(type,8)?.Fields:null);
                 if(layout==null)return null;
                 fields.AddRange(layout.Select(f=>(f.Field,f.Offset,f.Size)));
             }
@@ -57,6 +63,10 @@ public static class NestedFieldAccess
                 .Select(f=>(f,(long)f.Offset,StorageSize(f.FieldType,addressOnly))));
         }
         var matches=fields.Where(f=>f.Size>0 && offset>=f.Offset && offset+width<=f.Offset+f.Size).ToArray();
+        // (gap-classmeta) an explicit layout overlays fields on the same bytes (Color32: int rgba at 0 under bytes r,g,b,a):
+        // the one field occupying exactly the accessed range is those bytes (`ldr b0, [c, #3]` is c.a, not part of c.rgba)
+        if(matches.Length>1 && (owner.Attributes&TypeAttributes.LayoutMask)==TypeAttributes.ExplicitLayout
+            && matches.Where(f=>f.Offset==offset && f.Size==width).ToArray() is [var exact]) matches=[exact];
         if(matches.Length!=1 || matches[0].Offset>int.MaxValue) return null;
         var field=matches[0].Field;var delta=offset-matches[0].Offset;
         // Each link identifies its own storage start, not the requested leaf
@@ -68,7 +78,7 @@ public static class NestedFieldAccess
         if(!field.FieldType.IsValueType)
             return (addressOnly || parent!=null || owner.IsValueType) && delta==0 && width==8 ? access : null;
         if(delta==0 && TypeSizes.UnboxedSize(field.FieldType,8)==width) return access;
-        return Find(field.FieldType,root,delta,width,access,seen,remaining-1,nativeMethod,addressOnly);
+        return Find(field.FieldType,root,delta,width,access,seen,remaining-1,nativeMethod,addressOnly,inMemory);
     }
 
     // (BDSP fork) an address consumer may also take a pointer-typed field's own slot (ref T* : in m_buffer); value reads keep

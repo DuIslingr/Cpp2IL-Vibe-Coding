@@ -48,7 +48,7 @@ public class Arm64AtomicFieldAddressTests
     public void MetadataProvenFieldAddressBecomesAnExactManagedRef(bool copy)
     {
         var f = Fixture(copy);
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true), Is.True);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true, Arm64AtomicTestHelpers.Known, false), Is.True);
         Assert.That(f.Call.Operands[2], Is.TypeOf<AddressOf>());
         var field = (FieldReference)((AddressOf)f.Call.Operands[2]).Target;
         Assert.That(field.Field, Is.SameAs(f.Field));
@@ -85,7 +85,7 @@ public class Arm64AtomicFieldAddressTests
         }
         f.Method.ControlFlowGraph = new(f.Steps);
         var before = f.Call.Operands.ToArray();
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true), Is.False, shape);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true, Arm64AtomicTestHelpers.Known, false), Is.False, shape);
         Assert.That(f.Call.Operands.ToArray(), Is.EqualTo(before));
     }
 }

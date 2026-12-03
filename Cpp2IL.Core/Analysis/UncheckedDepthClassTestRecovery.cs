@@ -279,6 +279,10 @@ public static class UncheckedDepthClassTestRecovery
         {
             if (i.OpCode == OpCode.Nop) continue;
             if (value == null && i is { OpCode: OpCode.Move, Operands: [LocalVariable z, Immediate { Value: 0 }] }) { zeros.Add(z); continue; }
+            // (gap-eh round 7) a store through it faults the same way
+            if (i is { OpCode: OpCode.Move, Operands: [MemoryOperand or FieldReference, _] } store)
+                return (store.Operands[0] switch { MemoryOperand { Base: LocalVariable b } => b, FieldReference { Local: var b, Parent: null } => b, _ => null })
+                    is { } written && (value != null ? ReferenceEquals(written, value) : zeros.Contains(written));
             if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable, var read] }) return false;
             var through = read switch
             {

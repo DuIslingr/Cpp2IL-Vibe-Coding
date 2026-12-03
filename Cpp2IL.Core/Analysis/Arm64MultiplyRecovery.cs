@@ -74,4 +74,35 @@ public static class Arm64MultiplyRecovery
         Emit(OpCode.NumericConvert,Read(n.Op0Reg) is Register destination?destination:Temp("DISCARDED"),outputType,operationType,value);
         return result;
     }
+
+    // (gap-calls r8) SMULH/UMULH = the high 64 bits of the 128-bit product (constant divisions by 64-bit magic numbers).
+    // Exact in 64-bit arithmetic from 32-bit halves (Hacker's Delight mulhs/mulhu): every partial product fits in 64 bits,
+    // signed halves use arithmetic shifts, unsigned ones logical shifts.
+    public static List<Instruction>? LowerHigh(Arm64Instruction n,SystemTypesContext t)
+    {
+        if(n.Mnemonic is not (Arm64Mnemonic.SMULH or Arm64Mnemonic.UMULH) || Width(n.Op0Reg)!=8 || Width(n.Op1Reg)!=8
+            || Width(n.Op2Reg)!=8 || n.Op3Kind!=default)return null;
+        var signed=n.Mnemonic==Arm64Mnemonic.SMULH;
+        var type=signed?t.SystemInt64Type:t.SystemUInt64Type;
+        var result=new List<Instruction>();
+        Register Temp(string name)=>new(null,"MULHIGH_"+name);
+        void Emit(OpCode op,params IOperand[] values)=>result.Add(new(result.Count,op,[..values]){NativeArithmeticSize=8});
+        var high=signed?OpCode.ShiftRight:OpCode.ShiftRightUnsigned;
+        Register Op(OpCode op,string name,IOperand a,IOperand b){var r=Temp(name);Emit(op,r,a,b);return r;}
+        var u=Temp("U");Emit(OpCode.NumericConvert,u,type,t.SystemUInt64Type,Read(n.Op1Reg));
+        var v=Temp("V");Emit(OpCode.NumericConvert,v,type,t.SystemUInt64Type,Read(n.Op2Reg));
+        var low=new Immediate(0xFFFFFFFFL);var half=new Immediate(32);
+        var u0=Op(OpCode.And,"U0",u,low);var u1=Op(high,"U1",u,half);
+        var v0=Op(OpCode.And,"V0",v,low);var v1=Op(high,"V1",v,half);
+        var w0=Op(OpCode.Multiply,"W0",u0,v0);
+        var w0High=Op(OpCode.ShiftRightUnsigned,"W0_HIGH",w0,half);
+        var t1=Op(OpCode.Add,"T",Op(OpCode.Multiply,"U1V0",u1,v0),w0High);
+        var w1=Op(OpCode.And,"W1",t1,low);
+        var w2=Op(high,"W2",t1,half);
+        var w1b=Op(OpCode.Add,"W1B",Op(OpCode.Multiply,"U0V1",u0,v1),w1);
+        var sum=Op(OpCode.Add,"SUM",Op(OpCode.Multiply,"U1V1",u1,v1),w2);
+        var hi=Op(OpCode.Add,"HIGH",sum,Op(high,"W1B_HIGH",w1b,half));
+        Emit(OpCode.NumericConvert,Read(n.Op0Reg) is Register destination?destination:Temp("DISCARDED"),t.SystemUInt64Type,type,hi);
+        return result;
+    }
 }

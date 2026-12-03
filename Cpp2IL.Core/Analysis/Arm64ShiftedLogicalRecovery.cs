@@ -49,6 +49,51 @@ public static class Arm64ShiftedLogicalRecovery
         return result;
     }
 
+    // (gap-calls r8) ROR (RORV) by a register count: (x >>> (n & m)) | (x << (-n & m)), m = bits - 1, both counts masked
+    // explicitly (n & m == 0 gives x | x = x); the immediate form is x >>> k | x << (bits - k)
+    public static List<Instruction>? LowerRotate(Arm64Instruction native,SystemTypesContext types)
+    {
+        var width=Width(native.Op0Reg);
+        if(native.Mnemonic!=Arm64Mnemonic.ROR || width==0 || Width(native.Op1Reg)!=width
+            || native.Op2Kind is not (Arm64OperandKind.Register or Arm64OperandKind.Immediate)
+            || native.Op2Kind==Arm64OperandKind.Register && Width(native.Op2Reg)!=width
+            || native.Op3Kind!=default)return null;
+        var unsigned=width==4?types.SystemUInt32Type:types.SystemUInt64Type;
+        var mask=width*8-1;
+        var result=new List<Instruction>();
+        void Emit(OpCode opcode,params IOperand[] operands)
+            =>result.Add(new(result.Count,opcode,operands.ToList()){NativeArithmeticSize=width});
+        var input=new Register(null,"ROTATE_INPUT");
+        Emit(OpCode.NumericConvert,input,unsigned,unsigned,Read(native.Op1Reg));
+        IOperand right,left;
+        if(native.Op2Kind==Arm64OperandKind.Register)
+        {
+            var count=new Register(null,"ROTATE_COUNT");
+            Emit(OpCode.NumericConvert,count,types.SystemInt32Type,unsigned,Read(native.Op2Reg));
+            var rightCount=new Register(null,"ROTATE_RIGHT_COUNT");
+            Emit(OpCode.And,rightCount,count,new Immediate(mask));
+            var negated=new Register(null,"ROTATE_NEGATED_COUNT");
+            Emit(OpCode.Negate,negated,count);
+            var leftCount=new Register(null,"ROTATE_LEFT_COUNT");
+            Emit(OpCode.And,leftCount,negated,new Immediate(mask));
+            right=rightCount;left=leftCount;
+        }
+        else
+        {
+            if(native.Op2Imm<=0 || native.Op2Imm>mask)return null;
+            right=new Immediate(native.Op2Imm);left=new Immediate(width*8-native.Op2Imm);
+        }
+        var low=new Register(null,"ROTATE_LOW");
+        Emit(OpCode.ShiftRightUnsigned,low,input,right);
+        var high=new Register(null,"ROTATE_HIGH");
+        Emit(OpCode.ShiftLeft,high,input,left);
+        var rotated=new Register(null,"ROTATE_RESULT");
+        Emit(OpCode.Or,rotated,low,high);
+        var target=Read(native.Op0Reg) is Register register?register:new Register(null,"ROTATE_DISCARDED");
+        Emit(OpCode.NumericConvert,target,unsigned,unsigned,rotated);
+        return result;
+    }
+
     static int Width(Arm64Register register)=>register switch
     {
         >=Arm64Register.W0 and <=Arm64Register.W31=>4,

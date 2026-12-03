@@ -73,7 +73,7 @@ public static class InterfaceDispatchRecovery
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (MatchDispatch(method, instruction, definitions, homeBlock) is not { } match)
+                if (MatchDispatch(method, instruction, definitions, homeBlock, out var siblings) is not { } match)
                 {
                     if(trace) System.Console.Error.WriteLine("INTERFACE UNMATCHED: "+instruction);
                     continue;
@@ -81,8 +81,15 @@ public static class InterfaceDispatchRecovery
 
                 if(trace) System.Console.Error.WriteLine($"INTERFACE MATCHED index={instruction.Index}: "+match.Resolved.FullName);
 
-                RewriteDispatch(method, instruction, block, match, definitions);
+                if (!RewriteDispatch(method, instruction, block, match, definitions))
+                {
+                    if(trace) System.Console.Error.WriteLine($"INTERFACE REJECT index={instruction.Index} gate=aggregate-arguments");
+                    continue;
+                }
                 matchedLookups.Add((instruction,match));
+                // (gap-dispatch) the other lookups of a merged dispatch: excised like their own
+                foreach (var sibling in siblings ?? [])
+                    matchedLookups.Add((instruction,sibling));
                 changed = true;
             }
         }
@@ -158,8 +165,10 @@ public static class InterfaceDispatchRecovery
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
-    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock,
+        out List<Match>? siblings)
     {
+        siblings = null;
         Match? Reject(string gate)
         {
             if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INTERFACE_RVAS")?.Split(',')
@@ -176,8 +185,62 @@ public static class InterfaceDispatchRecovery
         };
 
         if (targetLoad is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable invokeData })
-            return Reject("invoke-data-load");
+        {
+            // (gap-dispatch) a merged dispatch: clang duplicated one interface call's lookup onto two paths (the argument differs:
+            // `view.M(cond ? 1 : 0)`) and only the call itself is shared - its target is a phi of each lookup's methodPtr load.
+            // Every input must be a complete lookup of the same interface method; each is excised on its own.
+            if (dispatch.OpCode != OpCode.IndirectCall || dispatch.Operands[0] is not LocalVariable mergedTarget
+                || Definition(definitions, mergedTarget) is not { OpCode: OpCode.Phi } targetPhi || targetPhi.Operands.Count < 3)
+                return Reject("invoke-data-load");
+            var parts = new List<Match>();
+            foreach (var input in targetPhi.Operands.Skip(1))
+            {
+                if (input is not LocalVariable loadedTarget
+                    || Definition(definitions, loadedTarget) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable partData }] }
+                    || MatchInvokeData(method, partData, definitions, homeBlock, Reject, dispatch) is not { } part)
+                    return Reject("merged-dispatch-input");
+                if (parts.Count > 0 && !SameInterfaceMethod(parts[0].Resolved, part.Resolved))
+                    return Reject("merged-dispatch-methods");
+                if (parts.Any(p => ReferenceEquals(p.InvokeDataPhi, part.InvokeDataPhi)))
+                    return Reject("merged-dispatch-shared-lookup");
+                parts.Add(part);
+            }
+            // the same object on every path: each lookup's slow helper and the shared call take one value
+            var receiver = dispatch.Operands.Count > 2 && dispatch.Operands[2] is LocalVariable callReceiver ? CopyRoot(definitions, callReceiver, 0) : null;
+            if (receiver == null || parts.Any(p => p.SlowCall.Operands.Count < 3 || p.SlowCall.Operands[2] is not LocalVariable helperObject
+                    || !ReferenceEquals(CopyRoot(definitions, helperObject, 0), receiver)))
+                return Reject("merged-dispatch-receiver");
+            siblings = parts.Skip(1).ToList();
+            return parts[0];
+        }
 
+        return MatchInvokeData(method, invokeData, definitions, homeBlock, Reject, dispatch);
+    }
+
+    // the value a local copies: through register copies and phis whose every input is the same value (else the local itself)
+    private static LocalVariable CopyRoot(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local, int depth)
+    {
+        if (depth > 16) return local;
+        switch (Definition(definitions, local))
+        {
+            case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }:
+                return CopyRoot(definitions, copied, depth + 1);
+            case { OpCode: OpCode.Phi } phi when phi.Operands.Count > 1 && phi.Operands.Skip(1).All(o => o is LocalVariable):
+                var roots = phi.Operands.Skip(1).Select(o => CopyRoot(definitions, (LocalVariable)o, depth + 1)).Distinct().ToList();
+                return roots.Count == 1 ? roots[0] : local;
+            default:
+                return local;
+        }
+    }
+
+    private static bool SameInterfaceMethod(MethodAnalysisContext a, MethodAnalysisContext b)
+        => ReferenceEquals(a, b) || a.Definition != null && ReferenceEquals(a.Definition, b.Definition)
+            && a is not ConcreteGenericMethodAnalysisContext && b is not ConcreteGenericMethodAnalysisContext;
+
+    private static Match? MatchInvokeData(MethodAnalysisContext method, LocalVariable invokeData,
+        Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock, System.Func<string, Match?> Reject,
+        Instruction dispatch)
+    {
         if (Definition(definitions, invokeData) is not { OpCode: OpCode.Phi, Operands: [_, LocalVariable first, LocalVariable second] } phi)
             return Reject("invoke-data-phi");
 
@@ -207,7 +270,8 @@ public static class InterfaceDispatchRecovery
         var slot = (int)slotImmediate.Value;
 
         // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot, RuntimeMetadataLayout.For(method).VTable) is not { } klassLocal)
+        if (MatchVTableEntryChain(definitions, vtableEntry, slot, RuntimeMetadataLayout.For(method).VTable,
+                klass => ProveEntryCorrespondence(method, definitions, homeBlock, klass, slowCall, dispatch)) is not { } klassLocal)
             return Reject("vtable-chain");
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
@@ -219,7 +283,8 @@ public static class InterfaceDispatchRecovery
         return new Match(resolved, phi, merge, slowCall, klassLocal);
     }
 
-    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot, long vtableOffset)
+    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot, long vtableOffset,
+        System.Func<LocalVariable, bool>? klassProof = null)
     {
         // Native code also groups this as (klass + (index << 4)) + vtableOffset.
         // Keep both exact associations; never drop or guess the shift/offset.
@@ -241,6 +306,10 @@ public static class InterfaceDispatchRecovery
         var (klassCandidate, sum) = Definition(definitions, addRight) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0 }] }
             ? (addRight, addLeft)
             : (addLeft, addRight);
+        // (gap-dispatch) a one-input phi (its other edge was a removed check's throw path) is the load it copies - and DCE may
+        // fold it away before the excision looks for the klass block
+        for (var hops = 0; hops < 8 && Definition(definitions, klassCandidate) is { OpCode: OpCode.Phi, Operands: [_, LocalVariable only] }; hops++)
+            klassCandidate = only;
 
         // the receiver's klass load - or (BDSP 2026-11-30) the exact class itself: after an exact-class test (a sealed isinst)
         // clang walks the constant class's interface table instead of obj->klass's; metadata resolution has made it typeof(T).
@@ -248,7 +317,7 @@ public static class InterfaceDispatchRecovery
         if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] }
             and not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
                 or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)] }
-            && !SameObjectKlass(definitions, klassCandidate))
+            && !SameObjectKlass(definitions, klassCandidate) && klassProof?.Invoke(klassCandidate) != true)
             return null;
 
         if (groupedShift == null)
@@ -312,7 +381,8 @@ public static class InterfaceDispatchRecovery
                     pending.Push(copied);
                     break;
                 case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable obj }] }
-                    when obj.Type is { IsValueType: false } && (owner == null || ReferenceEquals(owner, obj)):
+                    // (gap-dispatch) an untyped object too (before typing): the single-load path above takes any [o] as well
+                    when obj.Type is null or { IsValueType: false } && (owner == null || ReferenceEquals(owner, obj)):
                     owner = obj;
                     break;
                 default:
@@ -321,6 +391,121 @@ public static class InterfaceDispatchRecovery
         }
         // the object itself never changes between the loads: one definition at most (a parameter or SSA value)
         return owner != null && (Definition(definitions, owner) is not { OpCode: OpCode.Phi });
+    }
+
+    // (gap-dispatch) a lookup entered from several places, each loading the klass of a DIFFERENT value (two loads of one field:
+    // Timeup reloads this.nowOpenWindow after a store and jumps back into the scan): the klass phi then merges [o1], [o2]. The
+    // call is right when, on every path from a klass load to the call, the object the slow helper and the call take is the one
+    // that klass was read from, and every use of the klass phi sees that load. Proven by walking every such path with the
+    // values of the phi/copy webs involved (a phi takes its input on the edge walked), the loop states bounded.
+    private static bool ProveEntryCorrespondence(MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> definitions,
+        Dictionary<Instruction, Block> homeBlock, LocalVariable klass, Instruction slowCall, Instruction dispatch)
+    {
+        if (method.ControlFlowGraph is not { } cfg || dispatch.Operands.Count < 3 || dispatch.Operands[2] is not LocalVariable receiver
+            || slowCall.Operands.Count < 3 || slowCall.Operands[2] is not LocalVariable helperObject
+            || !homeBlock.TryGetValue(dispatch, out var target)) return false;
+        // the klass web and its loads
+        var tracked = new HashSet<LocalVariable>();
+        var loads = new Dictionary<Instruction, LocalVariable>();   // klass load -> object
+        var pending = new Stack<LocalVariable>(); pending.Push(klass);
+        while (pending.TryPop(out var local))
+        {
+            if (!tracked.Add(local)) continue;
+            if (tracked.Count > 64) return false;
+            switch (Definition(definitions, local))
+            {
+                case { OpCode: OpCode.Phi } phi:
+                    foreach (var input in phi.Operands.Skip(1)) if (input is LocalVariable l) pending.Push(l); else return false;
+                    break;
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable owner }] } load
+                    when owner.Type is null or { IsValueType: false } && homeBlock.ContainsKey(load):
+                    loads[load] = owner; break;
+                default: return false;
+            }
+        }
+        if (loads.Count is < 2 or > 8) return false;
+        // the receiver webs (phis and copies down to their leaves)
+        void Web(LocalVariable start)
+        {
+            var work = new Stack<LocalVariable>(); work.Push(start);
+            while (work.TryPop(out var local))
+            {
+                if (!tracked.Add(local) || tracked.Count > 256) continue;
+                switch (Definition(definitions, local))
+                {
+                    case { OpCode: OpCode.Phi } phi: foreach (var input in phi.Operands.Skip(1).OfType<LocalVariable>()) work.Push(input); break;
+                    case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: work.Push(copied); break;
+                }
+            }
+        }
+        Web(receiver); Web(helperObject);
+        if (tracked.Count > 256) return false;
+        // blocks the call can be reached from
+        var reach = new HashSet<Block>(); var back = new Queue<Block>(); back.Enqueue(target);
+        while (back.TryDequeue(out var b)) if (reach.Add(b)) { if (reach.Count > 512) return false; foreach (var p in b.Predecessors) back.Enqueue(p); }
+        var states = new Queue<(Block Block, int Start, Dictionary<LocalVariable, LocalVariable> Env, LocalVariable Object, LocalVariable Klass)>();
+        foreach (var (load, owner) in loads)
+        {
+            var home = homeBlock[load];
+            if (!reach.Contains(home)) continue;
+            states.Enqueue((home, home.Instructions.IndexOf(load) + 1, new(), owner, (LocalVariable)load.Destination!));
+        }
+        var seen = new HashSet<string>();
+        var budget = 4096;
+        while (states.TryDequeue(out var state))
+        {
+            if (--budget < 0) return false;
+            var (block, start, env, obj, kls) = state;
+            var key = block.ID + ":" + start + ":" + obj.GetHashCode() + ":" + kls.GetHashCode() + ":"
+                + string.Join(",", env.OrderBy(e => e.Key.GetHashCode()).Select(e => e.Key.GetHashCode() + "=" + e.Value.GetHashCode()));
+            if (!seen.Add(key)) continue;
+            LocalVariable Eval(LocalVariable l) => env.TryGetValue(l, out var v) ? v : l;
+            var stopped = false;
+            for (var i = start; i < block.Instructions.Count && !stopped; i++)
+            {
+                var instruction = block.Instructions[i];
+                if (instruction.OpCode == OpCode.Phi) continue;
+                if (ReferenceEquals(instruction, slowCall) && !ReferenceEquals(Eval(helperObject), obj)) return false;
+                if (ReferenceEquals(instruction, dispatch))
+                {
+                    if (!ReferenceEquals(Eval(receiver), obj)) return false;
+                    stopped = true; break;
+                }
+                // every read of the klass web sees the current entry's load
+                foreach (var used in UsedLocals(instruction))
+                    if (ReferenceEquals(used, klass) && !ReferenceEquals(Eval(klass), kls)) return false;
+                if (loads.TryGetValue(instruction, out var nextOwner))
+                {
+                    obj = Eval(nextOwner); kls = (LocalVariable)instruction.Destination!;
+                    env = new(env) { [kls] = kls };
+                    continue;
+                }
+                if (instruction.Destination is LocalVariable written && tracked.Contains(written))
+                {
+                    env = new(env);
+                    if (instruction is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }) env[written] = Eval(source);
+                    else env.Remove(written);
+                }
+            }
+            if (stopped) continue;
+            foreach (var successor in block.Successors.Distinct())
+            {
+                if (!reach.Contains(successor)) continue;
+                var edges = Enumerable.Range(0, successor.Predecessors.Count).Where(k => ReferenceEquals(successor.Predecessors[k], block)).ToList();
+                if (edges.Count == 0) return false;
+                var next = new Dictionary<LocalVariable, LocalVariable>(env);
+                foreach (var phi in successor.Instructions.Where(x => x.OpCode == OpCode.Phi && x.Destination is LocalVariable d && tracked.Contains(d)))
+                {
+                    if (phi.Operands.Count - 1 != successor.Predecessors.Count) return false;
+                    var values = edges.Select(k => phi.Operands[k + 1] is LocalVariable l ? Eval(l) : null).Distinct().ToList();
+                    if (values.Count != 1 || values[0] == null) return false;
+                    next[(LocalVariable)phi.Destination!] = values[0]!;
+                }
+                states.Enqueue((successor, 0, next, obj, kls));
+            }
+        }
+        return true;
     }
 
     private static Instruction? Definition(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
@@ -669,7 +854,8 @@ public static class InterfaceDispatchRecovery
                         && p.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } && p.Successors.Count == 2);
                     if (head == null) { if (trace) System.Console.Error.WriteLine("INTERFACE SPLIT NO-HEAD index=" + dispatch.Index); continue; }
 
-                    RewriteDispatch(method, dispatch, block, new Match(resolved, slowCall, block, slowCall, helperResult), definitions);
+                    if (!RewriteDispatch(method, dispatch, block, new Match(resolved, slowCall, block, slowCall, helperResult), definitions))
+                    { if (trace) System.Console.Error.WriteLine("INTERFACE SPLIT AGGREGATE index=" + dispatch.Index); continue; }
                     slowCall.OpCode = OpCode.Nop; slowCall.SetOperands();
                     var other = head.Successors.First(x => !ReferenceEquals(x, block));
                     cfg.RemoveEdge(head, other);
@@ -699,11 +885,69 @@ public static class InterfaceDispatchRecovery
         }
     }
 
-    private static void RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
+    private static int RegisterFloatLanes(MethodAnalysisContext target)
+    {
+        var floating = 0;
+        foreach (var parameter in target.Parameters)
+            if (Arm64HfaLayout.Fields(parameter.ParameterType) is { } lanes) floating = floating + lanes.Length <= 8 ? floating + lanes.Length : 8;
+            else if (BaseCallingConventionResolver.IsFloatingPoint(parameter.ParameterType) && floating < 8) floating++;
+        return floating;
+    }
+
+    // (gap-dispatch) the value the method wrote to the call's outgoing slot [sp + offset] (width bytes) last before the call: the
+    // nearest write of that slot going back from the call through single-predecessor blocks, with no call in between (a callee
+    // may reuse its argument area) - else unknown
+    private static IOperand? OutgoingStackArgument(MethodAnalysisContext method, Instruction call, long offset, int width)
+    {
+        if (StackAnalyzer.OutgoingSlotName(call, offset) is not { } slot || method.ControlFlowGraph is not { } cfg) return null;
+        var block = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
+        var index = block?.Instructions.IndexOf(call) ?? -1;
+        for (var hops = 0; block != null && hops < 16; hops++)
+        {
+            for (var i = index - 1; i >= 0; i--)
+            {
+                var instruction = block.Instructions[i];
+                if (instruction.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall or OpCode.IndirectJump) return null;
+                if (instruction.Destination is LocalVariable { Register.Name: var name } written && name == slot)
+                    return instruction.OpCode == OpCode.Move && instruction.NativeWriteSize == width ? written : null;
+                // a write through the slot's address or a wider/narrower overlapping slot: not provable
+                if (instruction.Operands.Any(o => o is AddressOf { Target: LocalVariable { Register.Name: var addressed } } && addressed == slot)) return null;
+            }
+            if (block.Predecessors.Count != 1) return null;
+            block = block.Predecessors[0];
+            index = block.Instructions.Count;
+        }
+        return null;
+    }
+
+    // false (and the dispatch left exactly as it was) when the arguments cannot be mapped: an HFA / 9..16-byte struct parameter
+    // whose lanes are not provably this call's (MetadataResolver's virtual-call rule) or that the remap could not assemble
+    private static bool RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
     {
         var resolved = match.Resolved;
         var callingConventions = resolved.AppContext.InstructionSet.CallingConventionResolver;
         var isTailCall = dispatch.OpCode == OpCode.IndirectJump;
+        var originalOpCode = dispatch.OpCode;
+        var originalOperands = dispatch.Operands.ToList();
+        var originalVirtual = dispatch.NativeVirtualDispatch;
+        var wasRaw = callingConventions?.HasRawArgumentLayout(dispatch, resolved.AppContext) == true;
+        // (gap-dispatch) float lanes of an HFA parameter (SetRotationVec(Vector3) in s0..s2): an earlier call's HFA return lane
+        // is named as that call's result; every lane must be written after the last call before this one (else refused)
+        if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null))
+        {
+            if (!wasRaw || dispatch.Operands.Count != 18) return false;
+            var snapshot = dispatch.Operands.ToList();
+            // the V lanes the parameters take in registers (AAPCS64: an HFA that does not fit goes wholly to the stack and
+            // closes V0-V7; later floats follow it there) - stack-passed ones are read from the outgoing slots below
+            var registerLanes = RegisterFloatLanes(resolved);
+            LateHfaReturnRecovery.DefineRawCallLanes(method, dispatch, registerLanes,
+                lane => !MetadataResolver.LaneWrittenSinceLastCall(method, dispatch, snapshot[2 + 8 + lane]));
+            if (!Enumerable.Range(0, registerLanes).All(lane => MetadataResolver.LaneWrittenSinceLastCall(method, dispatch, dispatch.Operands[2 + 8 + lane])))
+            {
+                dispatch.SetOperands(originalOperands);
+                return false;
+            }
+        }
 
         // an IndirectJump's return register operand is a stale use rather than a return slot, so rebuild from scratch
         if (isTailCall)
@@ -726,7 +970,16 @@ public static class InterfaceDispatchRecovery
 
         dispatch.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
         dispatch.NativeVirtualDispatch = true;
-        callingConventions?.RemapRawArguments(dispatch, resolved);
+        // the caller lets an aggregate parameter be assembled into a typed temp (without it the call stayed raw and its
+        // arguments were read one register each: SetRotationVec got the receiver and 0)
+        callingConventions?.RemapRawArguments(dispatch, resolved, method, (offset, width) => OutgoingStackArgument(method, dispatch, offset, width));
+        if (wasRaw && callingConventions!.HasRawArgumentLayout(dispatch, resolved.AppContext))
+        {
+            dispatch.OpCode = originalOpCode;
+            dispatch.SetOperands(originalOperands);
+            dispatch.NativeVirtualDispatch = originalVirtual;
+            return false;
+        }
 
         // name [phi+8] as the hidden MethodInfo param, like ResolveVirtualCalls. A tail call's target
         // register doubles as an argument slot, so a stale [phi] load can turn up as an argument too,
@@ -754,6 +1007,7 @@ public static class InterfaceDispatchRecovery
             block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
             block.CalculateBlockType();
         }
+        return true;
     }
 
     // Bailing here is fine, it just leaves the (already resolved) call with dead lookup around it
@@ -761,30 +1015,47 @@ public static class InterfaceDispatchRecovery
         System.Action<string>? trace=null)
     {
         var merge = match.Merge;
+        DbgRegion = trace;
 
         if (!homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
         { trace?.Invoke("slow-block"); return; }
 
-        if (Definition(definitions, match.KlassLocal) is not { } klassDefinition
+        // (gap-dispatch) a one-input phi (the other edge was a removed check's throw path) is the klass load it copies
+        var klassDefinition = Definition(definitions, match.KlassLocal);
+        for (var hops = 0; hops < 8 && klassDefinition is { OpCode: OpCode.Phi, Operands: [_, LocalVariable only] }; hops++)
+            klassDefinition = Definition(definitions, only);
+        if (klassDefinition == null
             || !homeBlock.TryGetValue(klassDefinition, out var head) || head == merge)
         { trace?.Invoke("head-block"); return; }
-
-        List<Block> heads;
-        if (TryFindLookupRegion(cfg, head, merge, match.SlowCall, out head, out var region)) heads = [head];
-        else if (!TryFindMultiHeadRegion(cfg, merge, match.SlowCall, definitions, out heads, out region))
-        { trace?.Invoke("closed-pure-region"); return; }
 
         // (gap-eh round 5) a register the lookup never touches still gets a merge phi when several region blocks reach the merge
         // (a loop counter in x20): on the way from each entry every input is one value from outside the region - after the cut
         // the phi takes that value per entry (a copy when there is one entry)
-        var carried = new List<(Instruction Phi, LocalVariable[] Values)>();
-        if (merge.Predecessors.All(region.Contains))
-            foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable))
-                if (HeadValues(phi, merge, heads, region, definitions, homeBlock) is { } values) carried.Add((phi, values));
-        var carriedPhis = carried.Select(c => c.Phi).ToHashSet();
-        if (!DeadPhiClosure(cfg.Blocks.Where(b=>!region.Contains(b)).SelectMany(b=>b.Instructions),
-                merge.Instructions.Where(i=>i.OpCode==OpCode.Phi && !carriedPhis.Contains(i)),out var removable,trace,StaleArgument)
-            || removable.Any(carriedPhis.Contains))
+        List<(Instruction Phi, LocalVariable[] Values)> carried = [];
+        HashSet<Instruction> carriedPhis = [];
+        List<Instruction> removable = [];
+        bool MergePhisResolve(List<Block> entries, HashSet<Block> cut, bool quiet)
+        {
+            carried = [];
+            if (merge.Predecessors.All(cut.Contains))
+                foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable))
+                    if (HeadValues(phi, merge, entries, cut, definitions, homeBlock) is { } values) carried.Add((phi, values));
+            carriedPhis = carried.Select(c => c.Phi).ToHashSet();
+            return DeadPhiClosure(cfg.Blocks.Where(b=>!cut.Contains(b)).SelectMany(b=>b.Instructions),
+                    merge.Instructions.Where(i=>i.OpCode==OpCode.Phi && !carriedPhis.Contains(i)),out removable,quiet ? null : trace,StaleArgument)
+                && !removable.Any(carriedPhis.Contains);
+        }
+
+        List<Block> heads;
+        // (gap-dispatch) the klass block's cut can take in a value computed before the count test (a class-test select:
+        // `item = button as AdventureNoteItem` in OnSelectItemScrollViewItem) whose merge phi then stays live: a smaller
+        // dominating cut leaves it outside, where the phi carries it
+        if (TryFindLookupRegion(cfg, head, merge, match.SlowCall, out head, out var region,
+                (candidate, cut) => MergePhisResolve([candidate], cut, true))) heads = [head];
+        else if (!TryFindMultiHeadRegion(cfg, merge, match.SlowCall, definitions, out heads, out region))
+        { trace?.Invoke("closed-pure-region"); return; }
+
+        if (!MergePhisResolve(heads, region, false))
         { trace?.Invoke("live-merge-phis"); return; }
 
         var removedLoads = removable.Where(i => i is { OpCode: OpCode.Move, Destination: LocalVariable, Operands: [_, MemoryOperand] })
@@ -867,14 +1138,16 @@ public static class InterfaceDispatchRecovery
     // every instruction in its entry block and every original escape/effect
     // check. Never consume the intervening business branch or its callbacks.
     internal static bool TryFindLookupRegion(ISILControlFlowGraph cfg, Block klassHead, Block merge,
-        Instruction slowCall, out Block head, out HashSet<Block> region)
+        Instruction slowCall, out Block head, out HashSet<Block> region,
+        System.Func<Block, HashSet<Block>, bool>? accept = null)
     {
         head=klassHead;region=[];
         var slowBlock=cfg.Blocks.SingleOrDefault(b=>b.Instructions.Contains(slowCall));
         if(slowBlock==null)return false;
         bool Proved(Block candidate,out HashSet<Block> found) =>
             TryCollectRegion(cfg,candidate,merge,out found) && found.Contains(slowBlock)
-            && RegionIsSideEffectFree(found,slowCall) && !AnyValueEscapes(cfg,found,merge);
+            && RegionIsSideEffectFree(found,slowCall) && !AnyValueEscapes(cfg,found,merge)
+            && (accept == null || accept(candidate, found));
         if(Proved(klassHead,out region))return true;
         if(cfg.Blocks.Count>256)return false;
         var dominance=new DominatorInfo(cfg);
@@ -953,6 +1226,7 @@ public static class InterfaceDispatchRecovery
             var reach = new HashSet<Block>(); var walk = new Queue<Block>(head.Successors.Where(region.Contains));
             while (walk.TryDequeue(out var r)) if (reach.Add(r)) foreach (var n in r.Successors.Where(region.Contains)) walk.Enqueue(n);
             LocalVariable? origin = null;
+            var constants = new List<IOperand>();
             var seen = new HashSet<(LocalVariable, Block?)>();
             var pending = new Stack<LocalVariable>();
             for (var k = 1; k < phi.Operands.Count; k++)
@@ -969,7 +1243,15 @@ public static class InterfaceDispatchRecovery
                 var definition = Definition(definitions, current);
                 if (definition == null || !homeBlock.TryGetValue(definition, out var home) || !region.Contains(home))
                 {
-                    if (origin != null && !ReferenceEquals(origin, current)) return null;
+                    // (gap-dispatch) copies of one SSA value are that value: the slow path reloads a spilled receiver from its
+                    // stack slot after the helper call (x12 = stack_B8 before the lookup and again on the slow path)
+                    if (origin != null && !ReferenceEquals(origin, current))
+                    {
+                        var root = CopyRoot(definitions, current, 0);
+                        if (!ReferenceEquals(CopyRoot(definitions, origin, 0), root)) return null;
+                        origin = root;
+                        continue;
+                    }
                     origin = current;
                     continue;
                 }
@@ -977,6 +1259,11 @@ public static class InterfaceDispatchRecovery
                 switch (definition)
                 {
                     case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                    // (gap-dispatch) a constant the region rematerializes (fmov s7, wzr again after the slow helper call
+                    // clobbered it): equal to an outside value holding the same constant
+                    case { OpCode: OpCode.Move, Operands: [_, Immediate or FloatLiteral or DoubleLiteral] }:
+                        constants.Add(definition.Operands[1]);
+                        break;
                     case { OpCode: OpCode.Phi }:
                         if (definition.Operands.Count - 1 != home.Predecessors.Count) return null;
                         for (var k = 1; k < definition.Operands.Count; k++)
@@ -990,12 +1277,17 @@ public static class InterfaceDispatchRecovery
                 }
             }
             if (origin == null || ReferenceEquals(origin, phi.Destination)) return null;
+            if (constants.Count > 0
+                && !(Definition(definitions, CopyRoot(definitions, origin, 0)) is { OpCode: OpCode.Move, Operands: [_, var outside] }
+                     && constants.All(c => c.Equals(outside))))
+                return null;
             values[h] = origin;
         }
         return values;
     }
 
     // The region has to be closed, so nothing else may enter or leave it
+    [System.ThreadStatic] internal static System.Action<string>? DbgRegion;
     private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block head, Block merge, out HashSet<Block> region)
     {
         region = [];
@@ -1010,7 +1302,7 @@ public static class InterfaceDispatchRecovery
                 continue;
 
             if (block == merge || block == cfg.EntryBlock || block == cfg.ExitBlock || region.Count > 64)
-                return false;
+            { DbgRegion?.Invoke($"collect-hit {block.ID} merge={merge.ID} entry={block==cfg.EntryBlock} count={region.Count}"); return false; }
 
             if (!region.Add(block))
                 continue;
@@ -1026,9 +1318,9 @@ public static class InterfaceDispatchRecovery
         foreach (var block in collected)
         {
             if (block.Predecessors.Any(p => p != head && !collected.Contains(p)))
-                return false;
+            { DbgRegion?.Invoke($"foreign-pred {block.ID} <- {string.Join(",",block.Predecessors.Where(p => p != head && !collected.Contains(p)).Select(p=>p.ID))} head={head.ID}"); return false; }
             if (block.Successors.Any(s => s != merge && !collected.Contains(s)))
-                return false;
+            { DbgRegion?.Invoke($"foreign-succ {block.ID} -> {string.Join(",",block.Successors.Where(s => s != merge && !collected.Contains(s)).Select(p=>p.ID))}"); return false; }
         }
 
         // we rewrite the head's terminator, so it can't branch anywhere else

@@ -293,6 +293,26 @@ public static class IlGenerator
             foreach(var call in calls)_deferredConstructors[call]=allocation;
             _deferredConstructors[allocation]=allocation;
         }
+        // (gap-dispatch) a fused newobj loads its arguments at the allocation: right only when every argument already holds its
+        // value there. One (re)defined between the allocation and its constructor call (an HFA argument assembled right before
+        // the call: new TaskVectorControl(vecFrom, vecTo, ..) in SeqComFunc_MoveSpecialPos read unassigned Vector3 temps; or a
+        // value computed after the allocation) is not: then the call site is the allocation (as above), when nothing reads the
+        // object before its constructor
+        foreach(var allocation in context.ControlFlowGraph.Instructions.Where(i=>i.OpCode==OpCode.Newobj).ToList())
+        {
+            if(allocation.Operands is not [LocalVariable allocatedLocal,TypeAnalysisContext allocatedType]
+                || _deferredConstructors.ContainsKey(allocation)
+                || FindConstructorCall(context,allocation) is not {OpCode:OpCode.CallVoid,Operands:[MethodAnalysisContext ctor,..]} call
+                || !ReferenceEquals(call.Operands[1],allocatedLocal) || _deferredConstructors.ContainsKey(call)
+                || Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(ctor,allocatedType) is not { } bound) continue;
+            var (calls,viaAlias,usedBefore)=FindConstructorCalls(context,allocation);
+            if(calls.Count!=1 || viaAlias || usedBefore) continue;
+            var arguments=call.Operands.Skip(2).Take(bound.Parameters.Count).OfType<LocalVariable>().ToHashSet();
+            if(arguments.Count==0 || !DefinedBetween(context.ControlFlowGraph,allocation,call,arguments)) continue;
+            absorbedConstructors.Remove(call);
+            _deferredConstructors[call]=allocation;
+            _deferredConstructors[allocation]=allocation;
+        }
 
         // (BDSP 2026-11-30) native try regions: each try's blocks contiguous (span entry first), handlers after everything
         _homes = null;   // the layout may move blocks and instructions
@@ -1397,6 +1417,38 @@ public static class IlGenerator
     }
     
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
+
+    // (gap-dispatch) some instruction on a path from `from` (exclusive) to `to` (exclusive) defines one of `locals`
+    private static bool DefinedBetween(ISILControlFlowGraph graph, Instruction from, Instruction to, HashSet<LocalVariable> locals)
+    {
+        var origin = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(from));
+        if (origin == null) return true;
+        var pending = new Queue<(Block Block, int Start)>();
+        pending.Enqueue((origin, origin.Instructions.IndexOf(from) + 1));
+        var visited = new HashSet<Block>();
+        while (pending.TryDequeue(out var item))
+        {
+            var (block, start) = item;
+            if (start == 0 && !visited.Add(block)) continue;
+            if (visited.Count > 4096) return true;
+            var reached = false;
+            for (var i = start; i < block.Instructions.Count; i++)
+            {
+                var instruction = block.Instructions[i];
+                if (ReferenceEquals(instruction, to)) { reached = true; break; }
+                if (instruction.Destination is LocalVariable written && locals.Contains(written)) return true;
+                // a field / element store into an argument struct (the HFA temp's lanes: stfld on its address)
+                if (instruction.OpCode == OpCode.Move && instruction.Operands.Count > 0 && instruction.Operands[0] switch
+                    {
+                        FieldReference { Local: var owner } => locals.Contains(owner),
+                        MemoryOperand { Base: LocalVariable b } => locals.Contains(b),
+                        _ => false,
+                    }) return true;
+            }
+            if (!reached) foreach (var successor in block.Successors) pending.Enqueue((successor, 0));
+        }
+        return false;
+    }
 
     // (BDSP 2026-12-02) which blocks hold each instruction, while IL generation does not move them (FindConstructorCall's
     // origin search scanned every block per allocation, three times per allocation: quadratic on huge methods)
