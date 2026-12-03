@@ -699,6 +699,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
         NullableFieldReadRecovery.Run(this); _prof?.Mark();
+        // (gap-classmeta) dead class-metadata loads a coalesced local kept alive (a resolved virtual call's MethodInfo)
+        DeadClassMetadataReadRemoval.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
         MultiDimensionalArrayRecovery.Run(this); _prof?.Mark();
