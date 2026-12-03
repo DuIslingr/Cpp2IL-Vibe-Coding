@@ -63,7 +63,13 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
     protected override bool HiddenBufferConsumesArgumentSlot => false;
 
-    public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx)
+    public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => Resolve(ctx, false);
+
+    // (gap-e2e) the method's OWN incoming parameters: closed generic pairs too (PairSize generic). Call sites keep the old
+    // resolution - their argument assembly does not project generic pairs (27 accepted callers lost when it was global).
+    public IOperand[] ResolveForOwnParameters(MethodAnalysisContext ctx) => Resolve(ctx, true);
+
+    private IOperand[] Resolve(MethodAnalysisContext ctx, bool genericPairs)
     {
         var args = new List<IOperand>();
 
@@ -90,7 +96,7 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
             }
             // (BDSP 2026-12-01) AAPCS64: a 9..16-byte non-HFA struct takes two consecutive X registers (NGRN+2 <= 8), else
             // the stack (and NGRN = 8). One synthetic operand stands for the pair; Arm64HfaRecovery projects its halves.
-            if (par != null && PairSize(par.ParameterType) > 0)
+            if (par != null && PairSize(par.ParameterType, genericPairs) > 0)
             {
                 if (integer + 2 <= IntegerRegisters.Length)
                 {
@@ -135,11 +141,11 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
     }
 
     // A struct passed in two X registers: not an HFA, a known non-generic size of 9..16 bytes; 0 otherwise.
-    public static long PairSize(TypeAnalysisContext type)
+    public static long PairSize(TypeAnalysisContext type, bool generic = false)
     {
         // (gap-e2e) a closed generic struct of 9..16 bytes too (ValueTuple`2<int, TickCallback> in x1:x2 of a lambda: before, x2
         // was taken for the MethodInfo), when its per-instantiation layout projects onto the two halves
-        if (type is GenericInstanceTypeAnalysisContext && !type.HasAnyGenericParameters())
+        if (generic && type is GenericInstanceTypeAnalysisContext && !type.HasAnyGenericParameters())
             return Cpp2IL.Core.Analysis.Arm64HfaRecovery.GenericReturnPairFields(type) != null
                 && ClosedGenericValueLayout.TryGet(type, PtrSize) is { Size: var genericSize and >= 9 and <= 16 } ? genericSize : 0;
         if (!type.IsValueType || type.IsEnumType || IsFloatingPoint(type) || TypeSizes.IsScalarValueType(type)

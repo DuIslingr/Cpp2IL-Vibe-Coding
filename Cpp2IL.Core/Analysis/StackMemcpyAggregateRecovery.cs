@@ -75,6 +75,9 @@ public static class StackMemcpyAggregateRecovery
         }
         // copies from known regions make known regions, until nothing changes
         var regions = new Dictionary<int, (TypeAnalysisContext Type, long Size)>();
+        // where each region becomes the struct (its copy): field slots are rewritten only after it - before it the frame bytes
+        // are something else (the zero-initialisation the copy overwrites: DataStoreMetaInfoInt.ExchangePtrToStruct)
+        var made = new Dictionary<int, (Block Block, Instruction Call)>();
         for (var grew = true; grew;)
         {
             grew = false;
@@ -83,6 +86,7 @@ public static class StackMemcpyAggregateRecovery
                 var source = known.TryGetValue(c.Source!.Value, out var k) ? k : regions.TryGetValue(c.Source.Value, out var r) ? r : default;
                 if (source.Type == null || source.Size != c.Size || regions.ContainsKey(c.Destination) || known.ContainsKey(c.Destination)) continue;
                 regions[c.Destination] = source;
+                made[c.Destination] = (c.Block, c.Call);
                 grew = true;
             }
         }
@@ -139,11 +143,15 @@ public static class StackMemcpyAggregateRecovery
             c.Block.CalculateBlockType();
             count++;
         }
-        // the field slots
-        foreach (var instruction in graph.Instructions)
+        // the field slots, where the copy dominates them
+        var dominance = new DominatorInfo(graph);
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions)
             for (var slot = 0; slot < instruction.Operands.Count; slot++)
             {
                 if (instruction.Operands[slot] is not Register r || !Offset(r, out var k) || !Inside(k, out var s0)) continue;
+                var (home, copy) = made[s0];
+                if (ReferenceEquals(home, block) ? block.Instructions.IndexOf(instruction) <= block.Instructions.IndexOf(copy) : !dominance.Dominates(home, block)) continue;
                 var width = slot == 0 && instruction.Destination != null ? instruction.NativeWriteSize : instruction.NativeReadSize;
                 if (k == s0 && (width == 0 || width >= regions[s0].Size)) continue;   // the whole value
                 if (width <= 0 || k + width > s0 + regions[s0].Size) continue;
