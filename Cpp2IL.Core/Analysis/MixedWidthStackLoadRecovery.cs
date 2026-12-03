@@ -31,11 +31,11 @@ public static class MixedWidthStackLoadRecovery
         var failed = new HashSet<Instruction>();
         var changed = 0;
         // one rewrite at a time (a split copy into a stack slot is a new mixed-width store a later load may need)
-        for (var round = 0; round < 64 && RunOnce(graph, barrier, failed); round++) changed++;
+        for (var round = 0; round < 64 && RunOnce(method, graph, barrier, failed); round++) changed++;
         return changed;
     }
 
-    private static bool RunOnce(ISILControlFlowGraph graph, ulong barrier, HashSet<Instruction> failed)
+    private static bool RunOnce(MethodAnalysisContext method, ISILControlFlowGraph graph, ulong barrier, HashSet<Instruction> failed)
     {
         // every stack store with its byte range; writes the model cannot size poison the bytes around them; slot addresses that
         // escape anywhere but into the GC write barrier (which only marks) poison everything above them
@@ -52,6 +52,8 @@ public static class MixedWidthStackLoadRecovery
                             || !Harmless(block, index + 1, address.Name, barrier, [], 0)))
                         escaped.Add(taken);
                     else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mtaken)) escaped.Add(mtaken);
+                if (CopyIntoSlot(block, index) is var (copyStart, copySize) && copySize > 0)
+                    stores.Add(new Store(instruction, copyStart, copySize));
                 if (instruction.Destination is not Register destination || !Offset(destination, out var offset)) continue;
                 if (instruction.OpCode == OpCode.Move && instruction.NativeWriteSize is 1 or 2 or 4 or 8 or 16)
                     stores.Add(new Store(instruction, offset, instruction.NativeWriteSize));
@@ -65,8 +67,50 @@ public static class MixedWidthStackLoadRecovery
             {
                 var load = block.Instructions[index];
                 if (load is not { OpCode: OpCode.Move, Operands: [Register target, Register slot] } || Offset(target, out _)
-                    || !Offset(slot, out var start) || load.NativeReadSize is not (4 or 8) || failed.Contains(load)) continue;
+                    || !Offset(slot, out var start) || load.NativeReadSize is not (1 or 2 or 4 or 8) || failed.Contains(load)) continue;
                 var width = load.NativeReadSize;
+                // (gap-memory r10) a memcpy / memmove wrote these bytes through the slot's address (BtlTowerWork.Start: the
+                // class_data element copied into a stack local, then its fields written back): SSA never saw that write and would
+                // hand the load the stale zero of the local's initialization. Where the copy may be the latest writer of a byte,
+                // the load reads memory through the slot's address instead (a field of the local where that is proven later,
+                // else no body)
+                if (stores.FirstOrDefault(s => s.Instruction.IsCall && s.Offset <= start && s.Offset + s.Width >= start + width) is { Instruction: not null } copyStore
+                    && !failed.Contains(load))
+                {
+                    failed.Add(load);
+                    if (ReachingStores(graph, block, index, start, width, stores) is { } copyReach
+                        && !copyReach.Any(r => r.Any(x => x.Instruction.IsCall))) { }
+                    else
+                    {
+                        var addressName = "copy_slot_address_" + serial.ToString(CultureInfo.InvariantCulture);
+                        var address = new Register(null, addressName);
+                        block.Instructions.Insert(index, new Instruction(serial++, OpCode.Move, address,
+                            new AddressOf(new Register(null, SlotName(copyStore.Offset)))) { NativeAddress = load.NativeAddress });
+                        load.SetOperands(target, new MemoryOperand(address, null, start - copyStore.Offset, 0));
+                        return true;
+                    }
+                }
+                // (gap-memory r10, from gap-calls r13) a narrow zero-extending load of a slot a wider store wrote at the same offset
+                // (`stp x2, x3, [sp]` then `ldrb w8, [sp, #8]`): SSA hands it the whole 8-byte register - truncate it
+                if (width < 8 && !stores.Any(s => s.Offset != start && s.Offset < start + width && s.Offset + s.Width > start)
+                    && stores.Any(s => s.Offset == start && s.Width > width))
+                {
+                    failed.Add(load);
+                    if (unknown.Any(u => u > start - 16 && u < start + width) || escaped.Any(a => a < start + width)) continue;
+                    if (ReachingStores(graph, block, index, start, width, stores) is not { } narrowReach
+                        || !narrowReach.SelectMany(r => r).Any(r => r.Width > width)
+                        || !ZeroExtendingLoad(method, load)) continue;
+                    if (Constant(narrowReach, start, 0, width, out var narrowConstant))
+                    {
+                        load.SetOperands(target, new Immediate((long)narrowConstant));
+                        load.NativeReadSize = 0;
+                        return true;
+                    }
+                    var mask = (1L << (8 * width)) - 1;
+                    block.Instructions.Insert(index + 1, new Instruction(serial++, OpCode.And, target, target, new Immediate(mask))
+                        { NativeAddress = load.NativeAddress, NativeLogicalSize = width == 4 ? 4 : 8 });
+                    return true;
+                }
                 // only loads some store of another start offset reaches into
                 if (!stores.Any(s => s.Offset != start && s.Offset < start + width && s.Offset + s.Width > start)) continue;
                 failed.Add(load);
@@ -80,8 +124,82 @@ public static class MixedWidthStackLoadRecovery
                     return true;
                 }
                 if (width == 8 && SplitCopy(block, index, target, start, reaching, ref serial)) return true;
+                if (Composed(block, index, target, start, width, reaching, ref serial)) return true;
             }
         return false;
+    }
+
+    // (gap-calls r15) every byte of the load from ONE store on every path, the bytes of each store a run: the load is those stores'
+    // slots read whole, each shifted down to the run, masked to it and shifted up to its place, or'ed (UgFieldManager.CheckDigPoint
+    // b__2: tonarihoriList[0] copied out as `str x9, [sp+0x10]; str w8, [sp+0x18]` (12-byte ValueTuple<int, Vector2Int>), Item2
+    // read back as `ldur x0, [sp+0x14]` for DigPos.op_Implicit(Vector2Int) - the read of stack_14 named no store and was never
+    // assigned: (0, 0) sent). Bit for bit the native load; a struct wanted there unpacks the integer (PackedStructArgumentRecovery)
+    private static bool Composed(Block block, int index, Register target, int start, int width, HashSet<Store>[] reaching, ref int serial)
+    {
+        if (reaching.Any(r => r.Count != 1)) return false;
+        var runs = new List<(Store Store, int From, int Count)>();
+        for (var b = 0; b < width; b++)
+        {
+            var store = reaching[b].First();
+            if (runs.Count > 0 && runs[^1].Store.Equals(store) && runs[^1].From + runs[^1].Count == b) runs[^1] = (store, runs[^1].From, runs[^1].Count + 1);
+            else if (runs.Any(r => r.Store.Equals(store))) return false;
+            else runs.Add((store, b, 1));
+        }
+        // one store at the load's own start covering it: the plain read already names it
+        if (runs is [{ Store.Offset: var only }] && only == start) return false;
+        if (FromHeapCopy(block, index, target, start, width, runs, ref serial)) return true;
+        var address = block.Instructions[index].NativeAddress;
+        var next = serial;
+        Register Next(string what) => new(null, "mixed_" + what + "_" + (next++).ToString(CultureInfo.InvariantCulture));
+        var added = new List<Instruction>();
+        IOperand? accumulated = null;
+        foreach (var (store, from, count) in runs)
+        {
+            var shift = start + from - store.Offset;   // bytes below the run inside the store
+            IOperand part;
+            if (store.Instruction.Operands is [_, Immediate immediate])
+            {
+                var bits = shift >= 8 ? 0UL : immediate.UnsignedValue >> (8 * shift);
+                if (count < 8) bits &= (1UL << (8 * count)) - 1;
+                if (bits == 0) continue;
+                part = new Immediate(unchecked((long)(from >= 8 ? 0 : bits << (8 * from))));
+            }
+            else
+            {
+                IOperand value = Next("read");
+                added.Add(new Instruction(next++, OpCode.Move, value, new Register(null, SlotName(store.Offset))) { NativeReadSize = store.Width, NativeAddress = address });
+                if (shift > 0)
+                {
+                    var down = Next("down");
+                    added.Add(new Instruction(next++, OpCode.ShiftRightUnsigned, down, value, new Immediate(8 * shift)) { NativeAddress = address });
+                    value = down;
+                }
+                if (shift + count < store.Width)
+                {
+                    var masked = Next("mask");
+                    added.Add(new Instruction(next++, OpCode.And, masked, value, new Immediate(unchecked((long)((1UL << (8 * count)) - 1)))) { NativeAddress = address });
+                    value = masked;
+                }
+                if (from > 0)
+                {
+                    var up = Next("up");
+                    added.Add(new Instruction(next++, OpCode.ShiftLeft, up, value, new Immediate(8 * from)) { NativeAddress = address });
+                    value = up;
+                }
+                part = value;
+            }
+            if (accumulated == null) { accumulated = part; continue; }
+            var combined = Next("or");
+            added.Add(new Instruction(next++, OpCode.Or, combined, accumulated, part) { NativeAddress = address });
+            accumulated = combined;
+        }
+        serial = next;
+        accumulated ??= new Immediate(0);
+        var load = block.Instructions[index];
+        block.Instructions.InsertRange(index, added);
+        load.SetOperands(target, accumulated);
+        load.NativeReadSize = 0;
+        return true;
     }
 
     // the address in `name` from `from` on only reaches the GC write barrier's first argument (or copies of itself / offsets
@@ -96,9 +214,13 @@ public static class MixedWidthStackLoadRecovery
             {
                 var isBarrier = barrier != 0 && instruction.Operands.Count > 0 && instruction.Operands[0] is Immediate target
                     && target.UnsignedValue == barrier;
+                // (a memcpy / memmove: the destination is modelled as a store of unknown bytes, a source is only read)
+                var isCopy = instruction.Operands.Count > 0 && instruction.Operands[0] is Immediate copyTarget
+                    && NativeStructCopyRecovery.CopyAddresses().Contains(copyTarget.UnsignedValue);
                 var first = instruction.OpCode == OpCode.Call ? 2 : 1;
                 for (var k = 1; k < instruction.Operands.Count; k++)
-                    if (instruction.Operands[k] is Register r && r.Name == name && !(isBarrier && k == first) && k >= first) return false;
+                    if (instruction.Operands[k] is Register r && r.Name == name && !(isBarrier && k == first)
+                        && !(isCopy && (k == first && depth == 0 && name == "X0" || k == first + 1)) && k >= first) return false;
                 if (Clobbered(name)) return true;
                 continue;
             }
@@ -120,6 +242,46 @@ public static class MixedWidthStackLoadRecovery
 
     private static bool Clobbered(string name)
         => name.Length > 1 && name[0] == 'X' && int.TryParse(name.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n <= 17;
+
+    // a memcpy / memmove call whose destination X0 is set in its block to &stack_P and whose size X2 to a constant: (P, size)
+    private static (int Start, int Size) CopyIntoSlot(Block block, int index)
+    {
+        var call = block.Instructions[index];
+        if (!call.IsCall || call.Operands.Count == 0 || call.Operands[0] is not Immediate target
+            || !NativeStructCopyRecovery.CopyAddresses().Contains(target.UnsignedValue)) return (0, 0);
+        int? start = null; long size = 0; bool haveSize = false;
+        for (var k = index - 1; k >= 0 && (start == null || !haveSize); k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall) break;
+            if (i.Destination is not Register { Name: var name }) continue;
+            if (name == "X0" && start == null)
+            {
+                if (i is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: Register slot }] } && Offset(slot, out var o)) start = o;
+                else return (0, 0);
+            }
+            else if (name == "X2" && !haveSize)
+            {
+                if (i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 and <= 4096 } n] }) { size = n.Value; haveSize = true; }
+                else return (0, 0);
+            }
+        }
+        return start is { } s && haveSize ? (s, (int)size) : (0, 0);
+    }
+
+    // the load's native instruction is a zero-extending single-register load (LDRB/LDRH/LDR W, unscaled or not; not LDRS*, not LDP)
+    private static bool ZeroExtendingLoad(MethodAnalysisContext method, Instruction load)
+    {
+        var binary = method.AppContext.Binary;
+        if (load.NativeAddress == 0 || !binary.TryMapVirtualAddressToRaw(load.NativeAddress, out var raw) || raw < 0 || raw + 4 > binary.RawLength)
+            return false;
+        var bytes = binary.GetRawBinaryContent().Slice((int)raw, 4);
+        var word = (uint)(bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24);
+        // load/store register (immediate, unscaled, register offset): bits 29:27 = 111, bit 26 = 0 (general registers)
+        if ((word >> 27 & 0x7) != 0x7 || (word >> 26 & 1) != 0) return false;
+        var opc = word >> 22 & 0x3;
+        return opc == 1;   // 01 = LDR (zero-extending); 1x = LDRS*; 00 = STR
+    }
 
     // the stores reaching each byte of [start, start+width) at the load; null when a byte may be unwritten on some path
     private static HashSet<Store>[]? ReachingStores(ISILControlFlowGraph graph, Block loadBlock, int loadIndex, int start, int width,
@@ -202,6 +364,47 @@ public static class MixedWidthStackLoadRecovery
         return true;
     }
 
+    // (gap-calls r15) the stores copied memory: each stored register a full-width load [B + a] of one base B at one constant distance
+    // from the frame offsets, in the load's block, no call or store outside the frame between the first and last of those loads and
+    // B not rewritten between them. The frame load is then the memory at that distance, read where the first copy load read
+    // (CheckDigPoint b__2: ldr x9, [x8, #0x20]; ldr w8, [x8, #0x28] - tonarihoriList._items[0] - stored to sp+0x10/0x18, Item2
+    // read back at sp+0x14 = [items + 0x24], 8 bytes: items[0].Item2, a Vector2Int field the element layout names)
+    private static bool FromHeapCopy(Block block, int index, Register target, int start, int width, List<(Store Store, int From, int Count)> runs, ref int serial)
+    {
+        string? baseName = null; long? delta = null; var first = int.MaxValue; var last = -1;
+        foreach (var (store, _, _) in runs)
+        {
+            var at = block.Instructions.IndexOf(store.Instruction);
+            if (at < 0 || at > index || store.Instruction.Operands is not [_, Register { Name: var value }]) return false;
+            var definition = -1;
+            for (var k = at - 1; k >= 0; k--)
+                if (Writes(block.Instructions[k], value)) { definition = k; break; }
+            if (definition < 0 || block.Instructions[definition] is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: Register { Name: var b }, Index: null } memory] } load
+                || load.NativeReadSize != store.Width || b.StartsWith("stack_", StringComparison.Ordinal)) return false;
+            // the value not rewritten between its load and its store
+            for (var k = definition + 1; k < at; k++) if (Writes(block.Instructions[k], value)) return false;
+            var d = memory.Addend - store.Offset;
+            if (baseName != null && (baseName != b || delta != d)) return false;
+            baseName = b; delta = d;
+            first = Math.Min(first, definition); last = Math.Max(last, definition);
+        }
+        if (baseName == null || delta == null) return false;
+        for (var k = first; k <= last; k++)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall || i.Destination is MemoryOperand || i.OpCode is OpCode.Move && i.Operands[0] is MemoryOperand) return false;
+            if (k < last && Writes(i, baseName)) return false;
+        }
+        var captured = new Register(null, "mixed_heap_" + serial.ToString(CultureInfo.InvariantCulture));
+        var read = new Instruction(serial++, OpCode.Move, captured, new MemoryOperand(new Register(null, baseName), addend: start + delta.Value))
+            { NativeReadSize = width, NativeAddress = block.Instructions[first].NativeAddress };
+        var frameLoad = block.Instructions[index];
+        block.Instructions.Insert(first, read);
+        frameLoad.SetOperands(target, captured);
+        frameLoad.NativeReadSize = 0;
+        return true;
+    }
+
     private static bool SplitCopy(Block block, int index, Register target, int start,
         HashSet<Store>[] reaching, ref int serial)
     {
@@ -233,7 +436,7 @@ public static class MixedWidthStackLoadRecovery
         {
             if (Constant(reaching, start, 4 * h, 4, out var constant)) { pieces[h] = new Immediate((long)(uint)constant); continue; }
             // every byte of the half written by 4-byte stores of exactly that half only
-            if (Enumerable.Range(4 * h, 4).Any(b => reaching[b].Any(s => s.Offset != start + 4 * h || s.Width != 4))) return false;
+            if (Enumerable.Range(4 * h, 4).Any(b => reaching[b].Any(s => s.Offset != start + 4 * h || s.Width != 4 || s.Instruction.IsCall))) return false;
             var piece = new Register(null, "mixed_piece_" + serial.ToString(CultureInfo.InvariantCulture));
             loads.Add(new Instruction(serial++, OpCode.Move, piece, new Register(null, SlotName(start + 4 * h)))
                 { NativeReadSize = 4, NativeAddress = block.Instructions[index].NativeAddress });

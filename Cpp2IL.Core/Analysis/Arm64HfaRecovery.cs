@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
@@ -36,6 +37,29 @@ public static class Arm64HfaRecovery
                 entry.Add(LaneMove(new Register(null,"V"+(item.FirstLane+lane)),new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),item.Fields[lane]));
         foreach(var pair in Pairs(method,incoming,generic:true))
             entry.AddRange(PackPair(method,pair,ref serial));
+        // (gap-calls r15) a pair parameter with nested struct fields (KeyValuePair<TypeAndSize, int>: TypeAndSize's three ints and
+        // the int value): a half the body reads as a value (not only hands on whole to a call) is projected from its leaves - X[n+1]
+        // read raw was never assigned (UgPokeLottery.<GetFilteredListWithTypeAndSize>b__1: x2 >> 32 = x.Value lost, list[0] added).
+        // Only leaves the method may read (no framework type's non-public field: Mono's, not .NET's - KeyValuePair.key, so that
+        // lambda stays refused); the projections count as the entry registers for EntryCopyOf
+        foreach(var (storage,first) in UnlanedPairs(method,incoming,generic:true).ToList())
+        {
+            TypeAnalysisContext? type=null;
+            for(var p=0;p<method.Parameters.Count;p++)
+                if(incoming.Length>p+(method.IsStatic?0:1) && incoming[p+(method.IsStatic?0:1)] is Register {Name:var own} && own==storage.Name) type=method.Parameters[p].ParameterType;
+            if(type==null || NestedPairLeaves(type,method) is not { } leaves) continue;
+            for(var half=0;half<2;half++)
+            {
+                if(!EntryHalfRead(graph,"X"+(first+half))) continue;
+                var mine=leaves.Where(l=>l.Offset/8==half).ToList();
+                if(mine.Any(l=>!l.Accessible)) continue;
+                var packed=PackPair(method,new Pair(storage,type,first,leaves.Select(l=>(l.Field,l.Offset,l.Size,l.Type)).ToArray()),ref serial,onlyHalf:half).ToList();
+                foreach(var instruction in packed)
+                    if(instruction is {OpCode:OpCode.Move,Operands:[Register {Name:var projectedHalf},_]} && projectedHalf=="X"+(first+half))
+                        EntryHalves.AddOrUpdate(instruction,projectedHalf);
+                entry.AddRange(packed);
+            }
+        }
         if(entry.Count>0)
         {
             // Synthetic Entry is omitted by CIL emission. Project arguments
@@ -106,6 +130,14 @@ public static class Arm64HfaRecovery
                 // are not public - the rebuilt copy failed on CoreCLR); the lanes are unpacked only when no whole value is proven
                 bool WholePair(Register storage,int first,bool laned)
                 {
+                    // (gap-memory r10) both halves read from one stack struct that only a callee wrote (decimal.TryParse(.., out
+                    // num); ExecuteCalc(num, ..)): that struct is the argument - unpacking the halves wrote decimal's private fields
+                    // and read the upper half from a slot SSA never saw written
+                    if(AdjacentStackPairLoad(graph,block,index,first) is { } stackWhole)
+                    {
+                        prefix.Add(new Instruction(-1,OpCode.Move,storage,stackWhole){NativeReadSize=16});
+                        return true;
+                    }
                     // (a laned pair read at offset 0 of its base - a struct method's `this` or a ref - keeps the lanes: a whole read
                     // there is not typed; the old field-wise copy stays)
                     if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source && !(laned && source.Addend==0))
@@ -483,6 +515,77 @@ public static class Arm64HfaRecovery
         return null;
     }
 
+    // (gap-calls r15) entry-prologue moves that only project a pair parameter's halves into X[n], X[n+1]: the entry registers
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, string> EntryHalves = new();
+
+    // (gap-calls r15) a pair's leaves through nested non-generic structs (each a scalar, a reference or a float inside one 8-byte
+    // half), a closed generic pair by its per-instantiation top fields; null otherwise. Accessible: every field on the leaf's path
+    // public, declared in the reading method's assembly, or not a framework type's (null method: not checked)
+    internal sealed record PairLeaf(FieldAnalysisContext Field, long Offset, int Size, TypeAnalysisContext Type, bool Accessible);
+
+    internal static List<PairLeaf>? NestedPairLeaves(TypeAnalysisContext type, MethodAnalysisContext? reader = null)
+    {
+        bool Open(FieldAnalysisContext field)
+        {
+            if (reader == null) return true;
+            var declared = field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : field;
+            if ((declared.Attributes & System.Reflection.FieldAttributes.FieldAccessMask) == System.Reflection.FieldAttributes.Public
+                || ReferenceEquals(declared.DeclaringType?.DeclaringAssembly, reader.DeclaringType?.DeclaringAssembly)) return true;
+            // a framework type's non-public field is Mono 2019's, not .NET's (graft diffscan's bclfield): never read
+            var assembly = declared.DeclaringType?.DeclaringAssembly.Definition.AssemblyName.Name ?? "";
+            return !(assembly == "mscorlib" || assembly == "netstandard" || assembly.StartsWith("System", StringComparison.Ordinal));
+        }
+        var list = new List<PairLeaf>();
+        bool Add(FieldAnalysisContext field, TypeAnalysisContext declaredType, long offset, bool open, int depth)
+        {
+            var fieldType = declaredType.IsEnumType ? declaredType.EnumUnderlyingType! : declaredType;
+            if (fieldType.IsValueType && !TypeSizes.IsScalarValueType(fieldType))
+            {
+                if (depth > 4 || fieldType is GenericInstanceTypeAnalysisContext || fieldType.HasAnyGenericParameters() || Arm64HfaLayout.Fields(fieldType) != null) return false;
+                foreach (var inner in fieldType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
+                    if (!Add(inner, inner.FieldType, offset + inner.Offset, open && Open(inner), depth + 1)) return false;
+                return true;
+            }
+            var size = !fieldType.IsValueType ? 8 : (int)TypeSizes.UnboxedSize(fieldType, 8);
+            if (size is not (1 or 2 or 4 or 8) || fieldType.FullName == "System.Double" || offset / 8 != (offset + size - 1) / 8 || offset + size > 16) return false;
+            list.Add(new PairLeaf(field, offset, size, fieldType, open));
+            return true;
+        }
+        if (!type.IsValueType || type.IsEnumType || Arm64HfaLayout.Fields(type) != null) return null;
+        if (type is GenericInstanceTypeAnalysisContext)
+        {
+            if (ClosedGenericValueLayout.Fields(type, 8) is not { } fields) return null;
+            foreach (var field in fields)
+                if (!Add(field.Field, field.Field.FieldType, field.Offset, Open(field.Field), 1)) return null;
+        }
+        else
+        {
+            if (type.HasAnyGenericParameters()) return null;
+            foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
+                if (!Add(field, field.FieldType, field.Offset, Open(field), 1)) return null;
+        }
+        return list.Count > 0 ? list.OrderBy(l => l.Offset).ToList() : null;
+    }
+
+    // (gap-calls r15) the entry value of `register` read by something other than a call (a pair handed on whole to a call is
+    // WholePair's) or a plain register copy
+    private static bool EntryHalfRead(ISILControlFlowGraph graph, string register)
+    {
+        foreach (var block in graph.Blocks)
+            for (var k = 0; k < block.Instructions.Count; k++)
+            {
+                var instruction = block.Instructions[k];
+                if (instruction.IsCall || instruction.OpCode is OpCode.IndirectJump) continue;
+                if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register], NativeWriteSize: 0 }) continue;
+                foreach (var operand in instruction.Operands.Skip(instruction.Destination is Register ? 1 : 0))
+                {
+                    var name = operand switch { Register r => r.Name, MemoryOperand { Base: Register b } => b.Name, _ => null };
+                    if (name != null && name.StartsWith('X') && EntryCopyOf(block, k, name, []) == register) return true;
+                }
+            }
+        return false;
+    }
+
     // (gap-calls r15) for PairParameterStoreRecovery: the entry register a register holds at (block, index), null when not one
     internal static string? EntryCopyOfAt(Block block, int index, string name) => EntryCopyOf(block, index, name, []) is { Length: > 0 } entry ? entry : null;
 
@@ -496,6 +599,7 @@ public static class Arm64HfaRecovery
             if (i.IsCall && CallerSaved(name)) return null;
             if (i.Destination is Register { Name: var written } && written == name)
             {
+                if (EntryHalves.TryGetValue(i, out var projected) && projected == name) return name;
                 if (i is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } || !source.StartsWith('X')) return null;
                 name = source;
             }
@@ -519,6 +623,48 @@ public static class Arm64HfaRecovery
 
     // X[first] and X[first+1] last written, in this block before the call, by 8-byte loads [B + off] and [B + off + 8] of one
     // base register B (not SP/FP), with no call and no write of B between those loads and the call: [B + off]
+    // (gap-memory r10) X<first> = [sp+O] and X<first+1> = [sp+O+8] (8-byte loads in the call's block, nothing between them and the
+    // call writing those 16 bytes) of a stack struct whose address a call took and that the method itself only zeroes: the slot
+    private static Register? AdjacentStackPairLoad(Graphs.ISILControlFlowGraph graph, Block block, int callIndex, int first)
+    {
+        string low = "X" + first, high = "X" + (first + 1);
+        int? lowSlot = null, highSlot = null; var earliest = callIndex;
+        for (var k = callIndex - 1; k >= 0 && (lowSlot == null || highSlot == null); k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall) return null;
+            if (i.Destination is not Register { Name: var written }) continue;
+            if (written != low && written != high) continue;
+            if (written == low && lowSlot != null || written == high && highSlot != null) continue;
+            if (i is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, Register slot] } || !SlotOffset(slot.Name, out var o)) return null;
+            if (written == low) lowSlot = o; else highSlot = o;
+            earliest = k;
+        }
+        if (lowSlot is not { } lo || highSlot != lo + 8) return null;
+        for (var k = earliest; k < callIndex; k++)
+            if (block.Instructions[k].Destination is Register { Name: var w } && SlotOffset(w, out var wo) && wo >= lo - 8 && wo < lo + 16) return null;
+        var slotName = lo < 0 ? "stack_-" + (-lo).ToString("X") : "stack_" + lo.ToString("X");
+        var addressed = false;
+        foreach (var i in graph.Instructions)
+        {
+            if (i.Operands.Any(o => o is AddressOf { Target: Register { Name: var n } } && n == slotName)) addressed = true;
+            if (i.Destination is Register { Name: var d } && SlotOffset(d, out var od)
+                && od < lo + 16 && od + (i.NativeWriteSize > 0 ? i.NativeWriteSize : 16) > lo
+                && !(i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or DefaultStructValue] } && od >= lo)) return null;
+        }
+        return addressed ? new Register(null, slotName) : null;
+    }
+
+    private static bool SlotOffset(string name, out int offset)
+    {
+        offset = 0;
+        if (!name.StartsWith("stack_", System.StringComparison.Ordinal)) return false;
+        var text = name.Substring(6); var negative = text.StartsWith("-", System.StringComparison.Ordinal);
+        if (negative) text = text.Substring(1);
+        if (!int.TryParse(text, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out var value)) return false;
+        offset = negative ? -value : value; return true;
+    }
+
     private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first) => AdjacentPairLoad(block, callIndex, first, out _);
 
     private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first, out int insertAt)

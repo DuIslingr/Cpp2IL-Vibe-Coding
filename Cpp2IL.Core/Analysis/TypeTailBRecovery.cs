@@ -18,11 +18,15 @@ public static class TypeTailBRecovery
         count += MultiDefinitionTypeRefinement(method);
         count += CastBaseRedirect(method);
         if (count > 0)
+        {
             for (var round = 0; round < 4; round++)
             {
                 MetadataResolver.ResolveFieldOffsets(method);
                 if (LateFieldLoadTyping.Run(method) == 0) break;
             }
+            // (gap-typetail r8) a receiver typed only now (the select's result of a sealed cast): its inlined virtual calls
+            LateReceiverVirtualCallRecovery.Run(method);
+        }
         count += SelectedFieldsAcrossBlocks(method);
         return count;
     }
@@ -544,6 +548,22 @@ public static class TypeTailBRecovery
         if (block is not { Predecessors: [var test] } || test.Successors.Count != 2 || test.Successors.Distinct().Count() != 2) return null;
         if (test.Instructions.Count == 0 || test.Instructions[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [var target, LocalVariable condition] }) return null;
         var compare = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, condition));
+        // (gap-typetail r8) the same select after the class-test recovery made its compare an isinst of the sealed class:
+        // `k = l isinst T; c = k ==/!= null`, the copy entered on the non-null edge (UIManager.CastSprite: `(asset as Texture2D)`
+        // then virtual get_width/get_height on the select's result)
+        if (compare is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable tested, Immediate { Value: 0 }] }
+            && test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, tested)) is
+                { OpCode: OpCode.IsInst, Operands: [_, TypeAnalysisContext sealedType, LocalVariable cast] }
+            && ReferenceEquals(cast, l) && (definitions.GetValueOrDefault(tested)?.Count ?? 0) == 1
+            && sealedType.IsSealed && !sealedType.IsInterface && !sealedType.IsValueType && sealedType is not GenericParameterTypeAnalysisContext
+            && !sealedType.HasAnyGenericParameters() && SealedClassCastRecovery.ClosedTarget(sealedType)
+            && sealedType is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext))
+        {
+            var takenArm = target switch { Block tb => tb, Instruction ti => graph.FindBlockByInstruction(ti), _ => null };
+            if (takenArm == null || !test.Successors.Contains(takenArm)) return null;
+            var nonNull = compare.OpCode == OpCode.CheckNotEqual ? takenArm : test.Successors.First(s => !ReferenceEquals(s, takenArm));
+            return ReferenceEquals(nonNull, block) ? sealedType : null;
+        }
         if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable klass, TypeAnalysisContext type] }
             || type.IsInterface || type.IsValueType || type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) return null;
         var read = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, klass));

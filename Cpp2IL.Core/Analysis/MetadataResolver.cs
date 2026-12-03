@@ -1147,8 +1147,14 @@ public static class MetadataResolver
                 }
                 else
                 {
+                // (gap-calls r15) a float/double result comes back in V0, not X0: the V0 version the raw snapshot carried in (operand
+                // 10: pointer, result, X0..X7, V0..V7) is, after the call, the call's result (BUIHpSlider.<PlayDamage>b__20_2:
+                // _hpSlider.value converted by fcvtzs s0 read the pre-call V0, never assigned - SetHpBar(0, max))
+                var preCallV0 = BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) && instruction.Operands.Count == 18
+                    && instruction.Operands[10] is LocalVariable { Register.Name: var v0Name } v0 && v0Name == "V0" ? v0 : null;
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
+                if (preCallV0 != null) RebindFloatResult(method, instruction, preCallV0);
                 }
             }
 
@@ -1184,6 +1190,41 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    // (gap-calls r15) uses of `preCall` (V0 before an indirect call resolved to a float-returning method) that the call dominates -
+    // after it in its block, in blocks it dominates, and phi inputs on edges from those - read the call's result. Only when the
+    // lifted X0 result is unused (nothing read the call as returning an integer)
+    private static void RebindFloatResult(MethodAnalysisContext method, Instruction call, LocalVariable preCall)
+    {
+        if (method.ControlFlowGraph is not { } cfg || method.DominatorInfo is not { } dominators || call.Operands[1] is not LocalVariable result) return;
+        if (cfg.Instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => Mentions(o, result)))) return;
+        var callBlock = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
+        if (callBlock == null) return;
+        bool After(Block b) => !ReferenceEquals(b, callBlock) && dominators.Dominates(callBlock, b);
+        var uses = new List<(Instruction, int)>();
+        for (var k = callBlock.Instructions.IndexOf(call) + 1; k < callBlock.Instructions.Count; k++)
+        {
+            var i = callBlock.Instructions[k];
+            for (var n = 0; n < i.Operands.Count; n++)
+                if (ReferenceEquals(i.Operands[n], preCall) && !(n == 0 && ReferenceEquals(i.Destination, preCall))) uses.Add((i, n));
+        }
+        foreach (var block in cfg.Blocks)
+        foreach (var i in block.Instructions)
+        {
+            if (i.OpCode == OpCode.Phi)
+            {
+                for (var n = 1; n < i.Operands.Count && n - 1 < block.Predecessors.Count; n++)
+                    if (ReferenceEquals(i.Operands[n], preCall) && (After(block.Predecessors[n - 1]) || ReferenceEquals(block.Predecessors[n - 1], callBlock))) uses.Add((i, n));
+                continue;
+            }
+            if (!After(block)) continue;
+            for (var n = 0; n < i.Operands.Count; n++)
+                if (ReferenceEquals(i.Operands[n], preCall) && !(n == 0 && ReferenceEquals(i.Destination, preCall))) uses.Add((i, n));
+        }
+        if (uses.Count == 0) return;
+        foreach (var (i, n) in uses) i.SetOperand(n, result);
+        result.Type ??= ((MethodAnalysisContext)call.Operands[0]).ReturnType;
     }
 
     // Every float lane the target's parameters take (V0.. in the raw snapshot `operands` of an IndirectJump/IndirectCall:
