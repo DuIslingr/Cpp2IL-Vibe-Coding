@@ -79,7 +79,8 @@ public static class MethodInitFlagRecovery
         long StoreAddress(Instruction store) => store.Operands[0] is MemoryOperand memory ? Key(memory) : 0;
         // the stored 1 may be a register set once to 1 (mov w8, #1; strb w8, [x20])
         var ones = cfg.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
-            .Where(g => g.Count() == 1 && g.Single() is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 1 }] })
+            // (gap-e2e) every definition the constant 1 (a callee-saved w27 = 1 set on two ways in: EffectManager OpLoad MoveNext)
+            .Where(g => g.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 1 }] }))
             .Select(g => g.Key).ToHashSet();
         var stores = cfg.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [MemoryOperand, var one] }
             && (one is Immediate { Value: 1 } || one is LocalVariable oneLocal && ones.Contains(oneLocal))
