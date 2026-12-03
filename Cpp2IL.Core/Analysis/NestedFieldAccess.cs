@@ -36,7 +36,7 @@ public static class NestedFieldAccess
         {
             if(type is GenericInstanceTypeAnalysisContext && !type.IsValueType)
             {
-                var layout=GenericInstanceFieldLayout.InheritedFields(owner);
+                var layout=GenericInstanceFieldLayout.InheritedFields(owner,allowOpenReferenceFields:owner.HasAnyGenericParameters());
                 if(layout==null)
                 {
                     // (BDSP fork) The non-generic derived classes already collected carry exact

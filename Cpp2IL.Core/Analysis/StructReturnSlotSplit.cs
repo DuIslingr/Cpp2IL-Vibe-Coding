@@ -48,6 +48,15 @@ public static class StructReturnSlotSplit
             && (k - (i.OpCode == OpCode.Call ? 2 : 1) - (target.IsStatic ? 0 : 1)) is var ordinal && ordinal >= 0 && ordinal < target.Parameters.Count
             && target.Parameters[ordinal].ParameterType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
             && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(target.Parameters[ordinal].ParameterType);
+        // (gap-eh r4) the slot's address as the receiver of an instance method of a struct (MoveNext / get_Current / Dispose on
+        // an enumerator living in the slot): the callee works on the value in place and cannot keep a managed `this` past the
+        // call - a use of the current web, never an escape into another one
+        static bool ReceiverAddress(Instruction i, int k, LocalVariable local) => i.IsCall && i.Operands.Count > k
+            && i.Operands[0] is MethodAnalysisContext { IsStatic: false, Name: not ".ctor", DeclaringType: { } owner } && Struct(owner)
+            && k == (i.OpCode == OpCode.Call ? 2 : 1) && i.Operands[k] is AddressOf { Target: LocalVariable passed } && ReferenceEquals(passed, local);
+        // (gap-eh r4) the slot's address as the value a box copies (il2cpp_value_box(klass, &slot)): a read of the current value
+        static bool BoxSource(Instruction i, int k, LocalVariable local) => i.OpCode == OpCode.Box && k == i.Operands.Count - 1
+            && i.Operands[k] is AddressOf { Target: LocalVariable boxed } && ReferenceEquals(boxed, local);
         // locals written with a struct of one type and something of another (the frame slot reused across lifetimes)
         var candidates = all.Select(i => (i, Defined: i.Destination as LocalVariable
                 ?? (CtorReceiver(i) is var k and >= 0 && k < i.Operands.Count && i.Operands[k] is AddressOf { Target: LocalVariable built } ? built : null)))
@@ -58,6 +67,9 @@ public static class StructReturnSlotSplit
             .Select(g => g.Key).ToList();
         var split = 0;
         var retyped = new HashSet<LocalVariable>();
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_SLOTSPLIT") is { } tf && method.FullName.Contains(tf);
+        void T(LocalVariable l, string why) { if (trace) System.Console.Error.WriteLine($"slotsplit {method.FullName} {l.Name}: {why}"); }
+        if (trace) System.Console.Error.WriteLine($"slotsplit {method.FullName} candidates {string.Join(",", candidates.Select(c => c.Name))}");
         foreach (var local in candidates)
         {
             // (BDSP fork) except as the receiver of a value-type constructor on the whole slot: `new Vector3(..)` built in the frame
@@ -65,7 +77,11 @@ public static class StructReturnSlotSplit
             // and starts its own web; any other address (MoveNext(ref e), a field's address, a pointer kept) could reach any web, so
             // it still stops the split
             if (all.Any(i => i.Operands.Select((o, k) => (o, k)).Any(p => p.o is AddressOf a && Contains(a, local)
-                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i)) && !ByValueCopyArgument(i, p.k, local)))) continue;
+                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i)) && !ByValueCopyArgument(i, p.k, local)
+                    && !ReceiverAddress(i, p.k, local) && !BoxSource(i, p.k, local)))) { if (trace) T(local, "address: " + all.First(i => i.Operands.Select((o, k) => (o, k)).Any(p => p.o is AddressOf a && Contains(a, local)
+                    && !(ConstructsWhole(i, local) && p.k == CtorReceiver(i)) && !ByValueCopyArgument(i, p.k, local) && !ReceiverAddress(i, p.k, local) && !BoxSource(i, p.k, local)))); continue; }
+            var receiverUses = all.Where(i => i.Operands.Select((o, k) => k).Any(k => ReceiverAddress(i, k, local))).ToHashSet();
+            var byValueUses = all.Where(i => i.Operands.Select((o, k) => k).Any(k => ByValueCopyArgument(i, k, local))).ToHashSet();
             var defs = all.Where(i => (i.Destination is LocalVariable d && ReferenceEquals(d, local)) || ConstructsWhole(i, local)).ToList();
             var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
             // reaching definitions of this one local
@@ -107,11 +123,15 @@ public static class StructReturnSlotSplit
                 }
                 if (!ok) break;
             }
-            if (!ok) continue;
+            if (!ok) { T(local, "use with nothing reaching"); continue; }
             var webs = defs.Select((d, k) => (d, k)).GroupBy(p => Find(p.k)).ToList();
-            if (webs.Count < 2) continue;
+            if (webs.Count < 2) { T(local, "one web"); continue; }
             // one struct type per web
-            if (webs.Any(w => w.Select(p => CallReturn(p.d)?.FullName).Where(t => t != null).Distinct().Count() > 1)) continue;
+            if (webs.Any(w => w.Select(p => CallReturn(p.d)?.FullName).Where(t => t != null).Distinct().Count() > 1)) { T(local, "web with two types"); continue; }
+            // a receiver use belongs to a web of exactly its method's struct type
+            if (uses.Where(u => receiverUses.Contains(u.Instruction)).Any(u =>
+                    webs.First(w => w.Any(p => Find(p.k) == Find(u.Reaching.First()))).Select(p => CallReturn(p.d)?.FullName).FirstOrDefault(t => t != null)
+                        is not { } webType || ((MethodAnalysisContext)u.Instruction.Operands[0]).DeclaringType!.FullName != webType)) { T(local, "receiver of another type"); continue; }
             var replacement = new Dictionary<int, LocalVariable>();
             var n = 0;
             foreach (var web in webs)
@@ -141,7 +161,7 @@ public static class StructReturnSlotSplit
             }
             // the by-value copies handed on now name a local of the parameter's type: pass the value
             foreach (var (use, _) in uses)
-                if (use.IsCall && use.Operands.Any(o => o is AddressOf { Target: LocalVariable }))
+                if (use.IsCall && use.Operands.Any(o => o is AddressOf { Target: LocalVariable }) && (!receiverUses.Contains(use) || byValueUses.Contains(use)))
                     NativeIndirectValueArgumentRecovery.Rewrite(method, use, CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext));
             split++;
         }
