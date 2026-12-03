@@ -366,9 +366,8 @@ public static class ArrayRecovery
     }
 
     // (gap-dispatch) constant-offset array reads/writes whose base was typed only after Run (a field load typed late:
-    // enableElemRot (bool[]) +0x20/+0x21, mdIndexArray +0x18), and a local typed System.Array / Object (the parameter type of
-    // Array.Clear) whose every definition is a copy of one T[] value: the local is that T[] (an upcast at each use stays valid),
-    // so [v + 0x18] is its Length. Elements only at exactly the element's width; the destination of a read, untyped and
+    // enableElemRot (bool[]) +0x20/+0x21, mdIndexArray +0x18; Array-typed locals holding an array field are retyped by
+    // TypeTailBRecovery.RunEarly). Elements only at exactly the element's width; the destination of a read, untyped and
     // defined once, takes the element type.
     public static int RecoverLateConstantAccesses(MethodAnalysisContext method)
     {
@@ -381,11 +380,6 @@ public static class ArrayRecovery
         for (var i = 0; i < instruction.Operands.Count; i++)
         {
             if (instruction.Operands[i] is not MemoryOperand { Base: LocalVariable local, Index: null } memory) continue;
-            if (local.Type?.FullName is "System.Array" or "System.Object" && !method.ParameterLocals.Contains(local)
-                && memory.Addend == LengthOffset(pointerSize) && defs.TryGetValue(local, out var localDefs)
-                && localDefs.All(d => d is { OpCode: OpCode.Move, Operands: [_, var source] } && SourceType(source) is SzArrayTypeAnalysisContext)
-                && localDefs.Select(d => SourceType(d.Operands[1])!.FullName).Distinct().Count() == 1)
-                local.Type = SourceType(localDefs[0].Operands[1]);
             if (local.Type is not SzArrayTypeAnalysisContext arrayType || instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2)
                 continue;
             var width = i == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
@@ -398,8 +392,13 @@ public static class ArrayRecovery
                 count++;
                 continue;
             }
-            var size = ElementSize(arrayType.ElementType, pointerSize);
-            if (size == 0 || width != size || memory.Scale != 0 || ElementIndex(memory, arrayType, pointerSize) is not Immediate index) continue;
+            var elementStorage = arrayType.ElementType.IsEnumType ? arrayType.ElementType.EnumUnderlyingType ?? arrayType.ElementType : arrayType.ElementType;
+            var size = ElementSize(elementStorage, pointerSize);
+            var offset = memory.Addend - ElementsOffset(pointerSize);
+            if (size == 0 || width != size || memory.Scale != 0 || offset < 0 || offset % size != 0) continue;
+            var index = new Immediate(offset / size);
+            // reference element STORES stay for the covariant-store passes (their inlined element class check)
+            if (i == 0 && !arrayType.ElementType.IsValueType) continue;
             instruction.SetOperand(i, new ArrayAccess(local, index));
             if (i == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
             if (i == 1 && instruction.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1
@@ -408,13 +407,6 @@ public static class ArrayRecovery
             count++;
         }
         return count;
-
-        static TypeAnalysisContext? SourceType(IOperand operand) => operand switch
-        {
-            LocalVariable l => l.Type,
-            FieldReference f => f.Field.FieldType,
-            _ => null,
-        };
     }
 
     // Later CFG/typing cleanup can make array-data pointers unambiguous. Do

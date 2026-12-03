@@ -1019,8 +1019,9 @@ public static class InductionArrayAccessRecovery
                 if (size <= 0 || rel % size != 0) continue;
                 if (isMove)
                 {
+                    // (a whole small struct copied into a local of its own type may carry no native width after copy coalescing)
                     var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
-                    if (width != size) continue;
+                    if (width != size && !(smallStruct && width == 0)) continue;
                 }
                 // the element number: X itself (scale = size), or the value an only definition of X scaled by the size
                 // (X = Z << 3 in another block, a byte offset over 8-byte elements) - taken where that chain reads Z
