@@ -17,10 +17,17 @@ public static class ConstantConditionLocalFold
         if (method.ControlFlowGraph is not { } graph) return 0;
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToList());
+        // (gap-e2e) a local whose address is taken is written through it (`HashSet s = null; TryGetVector(k, out s)`: &stack_-28
+        // handed to the call - its one definition is not its only value), nor a frame slot at all
+        var addressed = new HashSet<LocalVariable>();
+        foreach (var instruction in graph.Instructions)
+            foreach (var operand in instruction.Operands)
+                if (operand is AddressOf { Target: LocalVariable taken }) addressed.Add(taken);
         long? Value(IOperand operand, int depth)
         {
             if (operand is Immediate immediate) return immediate.Value;
-            if (depth > 8 || operand is not LocalVariable local || method.ParameterLocals.Contains(local)
+            if (depth > 8 || operand is not LocalVariable local || method.ParameterLocals.Contains(local) || addressed.Contains(local)
+                || local.Register.Name?.StartsWith("stack", System.StringComparison.Ordinal) == true
                 || !definitions.TryGetValue(local, out var defs) || defs.Count != 1) return null;
             return defs[0] switch
             {

@@ -24,8 +24,12 @@ public static class MethodInitFlagRecovery
         // (adrp x21, page; ...; strb w8, [x21, #off]) - the register defined once, by that constant.
         var constants = cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
-            .Select(g => g.Single()).Where(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 }] })
-            .ToDictionary(i => (LocalVariable)i.Destination!, i => ((Immediate)i.Operands[1]).Value);
+            .Select(g => g.Single()).Where(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 }] }
+                // (gap-e2e) or page + offset left as an add of two immediates (adrp x8, page; add x8, x8, #0x654; strb w21, [x8]:
+                // SessionConnector.GetAllSessionProperty)
+                or { OpCode: OpCode.Add, Operands: [_, Immediate { Value: > 0 }, Immediate { Value: >= 0 and < 0x1000 }] })
+            .ToDictionary(i => (LocalVariable)i.Destination!, i => i.OpCode == OpCode.Add
+                ? ((Immediate)i.Operands[1]).Value + ((Immediate)i.Operands[2]).Value : ((Immediate)i.Operands[1]).Value);
         // (BDSP) ...or the flag's address loaded from a GOT slot (ldr x20, [got]; ldrb w8, [x20]; ...; strb w8, [x20]):
         // keyed as the negated slot address - every load of that slot yields the same flag.
         // (several definitions are fine when every one loads the SAME slot: clang's two copies of the guard merged)
