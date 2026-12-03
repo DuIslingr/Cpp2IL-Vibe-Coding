@@ -982,7 +982,15 @@ public static class IlGenerator
 
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
 
-                if (!targetMethod.IsStatic) // Load 'this' param
+                if (instruction.ConstrainedType != null)
+                {
+                    // (gap-rejects r9) constrained. T callvirt I::M on the T-typed receiver's address
+                    if (targetMethod.IsStatic || instruction.Operands.Count <= thisParamIndex
+                        || instruction.Operands[thisParamIndex] is not LocalVariable constrainedReceiver)
+                        throw new DecompilerException("Malformed constrained call");
+                    LoadLocalAddress(constrainedReceiver, method, locals);
+                }
+                else if (!targetMethod.IsStatic) // Load 'this' param
                 {
                     // (BDSP fork 2026-12-02) a struct method takes `ref this`: a receiver held as the struct VALUE (a large struct
                     // parameter the native code got by address - AnimatorStateInfo.shortNameHash of OnStateEnter's stateInfo) is
@@ -1046,6 +1054,12 @@ public static class IlGenerator
                 if(instruction.NativeNullCheckedCall && (targetMethod.IsStatic || targetMethod.IsVirtual
                     || targetMethod.Name.StartsWith(".",System.StringComparison.Ordinal) || targetMethod.DeclaringType?.IsValueType!=false))
                     throw new DecompilerException("Proven null-checked direct call contract changed");
+                if (instruction.ConstrainedType != null)
+                {
+                    instructions.Add(CilOpCodes.Constrained, instruction.ConstrainedType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Callvirt, importedMethod);
+                }
+                else
                 instructions.Add(instruction.NativeVirtualDispatch || instruction.NativeNullCheckedCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
 
                 // the lifter's guess at whether the callee returns anything can disagree with the

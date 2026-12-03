@@ -129,6 +129,9 @@ public class Instruction : IOperand
     // Original direct native entry, captured before metadata replaces the raw
     // call operand. Not inferred from a generic definition's boxed wrapper.
     public ulong NativeDirectCallTarget;
+    // (gap-rejects r9) `constrained. T callvirt I::M` - an interface method called on a generic-parameter-typed receiver held in
+    // that local (the receiver operand is the T-typed local itself; the emitter takes its address)
+    public TypeAnalysisContext? ConstrainedType;
     // (BDSP 2026-11-30) the native instruction this was lifted from (0: synthetic). Native exception regions are native address
     // spans; membership survives the passes that merge, split or rebuild blocks.
     public ulong NativeAddress;
