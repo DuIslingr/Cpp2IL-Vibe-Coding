@@ -263,7 +263,9 @@ public static class Arm64JumpTableRecovery
         var scheduledMoves=new List<Arm64Instruction>();
         for(var n=start+1;n<guardAt;n++)if(ScheduledLoad(body[n]))scheduledMoves.Add(body[n]);
         var copyIndex=-1;
-        for(var at=guardAt+1;at<body.Count && at<=guardAt+11;at++)
+        // (gap-e2e) up to 20: clang schedules metadata GOT loads (adrp/ldr pairs) and a field load into the dispatch (TimeLineBinder
+        // OpLoadAssets MoveNext: br at guard+13); every one is still proved below to write no register the dispatch reads
+        for(var at=guardAt+1;at<body.Count && at<=guardAt+20;at++)
         {
             var i=body[at];
             if(i.Address!=cmp.Address+(ulong)(4*(at-start)))return null;
