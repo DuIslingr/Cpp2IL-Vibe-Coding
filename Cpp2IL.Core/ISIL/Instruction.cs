@@ -99,6 +99,8 @@ public class Instruction : IOperand
     public int NativeReadSize;
     // Proven width of a lifted integer arithmetic/shift result, not an inferred pointer/type.
     public int NativeArithmeticSize;
+    // (gap-dispatch r4) the native register width (4: W, 8: X) of a lifted AND / ORR / EOR, read by IL generation only
+    public int NativeLogicalSize;
     // Original multiply input width/sign, retained without hiding affine
     // address expressions behind scalar casts before array/field recovery.
     public int NativeMultiplyInputSize;
@@ -138,6 +140,9 @@ public class Instruction : IOperand
     // (gap-calls r9) a managed call standing for ONE native non-call instruction (FMIN/FMAX as Math.Min/Max, FRINT*/FSQRT/FCVT*
     // rounding as Math.Floor/..): natively nothing is called, no argument or result register beyond its own operands is clobbered
     public bool NativeInlineOperation;
+    // (gap-calls r10) an indirect call made with X8 = the address of this stack slot (by name, recorded before SSA): the hidden
+    // return buffer, should the call resolve to a method returning a large struct
+    public string? NativeIndirectHiddenBufferSlot;
 
     public bool IsFallThrough =>
         OpCode switch

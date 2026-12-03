@@ -54,6 +54,8 @@ public static class NestedFieldAccess
             {
                 var layout=ClosedGenericValueLayout.Fields(type,8)
                     ??(nativeMethod==null?null:SharedGenericReturnLayout.FieldsFor(nativeMethod,type))
+                    // (gap-dispatch r3b) an open struct over the method's own reference-shared T (List<T>.Enumerator in shared code)
+                    ??(nativeMethod==null?null:ClosedGenericValueLayout.Fields(type,8,t=>SharedGenericContext.IsReferenceShared(nativeMethod,t)))
                     ??(inMemory?ClosedGenericValueLayout.LayoutFields(type,8)?.Fields:null);
                 if(layout==null)return null;
                 fields.AddRange(layout.Select(f=>(f.Field,f.Offset,f.Size)));

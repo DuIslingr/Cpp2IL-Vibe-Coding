@@ -1,0 +1,197 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+using Disarm;
+using Disarm.InternalDisassembly;
+
+namespace Cpp2IL.Core.Analysis;
+
+/// <summary>
+/// (BDSP gap-classmeta round 4) Link-time optimisation drops the setup of an argument its callee never reads: `Initialize() =>
+/// ChangeCategory(nowCategory)` is a lone `b ChangeCategory` with w1 untouched. The recovered call then passes the register's
+/// never-written entry value (graft diffscan "unassigned": a local nothing stores). When the argument's register is natively
+/// dead in the callee - on every path from its entry the register is written (or the callee returns) before anything reads it -
+/// the value cannot matter (the caller's own hidden MethodInfo register, x1 of a lone tail call, is such a value too), and the argument is the parameter type's default (0 / null / default(T)). Anything the walk cannot
+/// classify (a call, an indirect branch, a jump into another method, an unknown instruction form) counts as a read.
+/// </summary>
+public static class DeadArgumentDefaulting
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary is not LibCpp2IL.NintendoSwitch.NsoFile nso
+            || method.AppContext.InstructionSet is not InstructionSets.NewArmV8InstructionSet
+            || method.AppContext.InstructionSet.CallingConventionResolver is not { } resolver) return 0;
+        var written = new HashSet<LocalVariable>(graph.Instructions.Select(i => i.Destination).OfType<LocalVariable>());
+        var parameters = new HashSet<LocalVariable>(method.ParameterLocals);
+        var count = 0;
+        foreach (var call in graph.Instructions)
+        {
+            if (call is not { OpCode: OpCode.Call or OpCode.CallVoid } || call.Operands.Count == 0 || call.Operands[0] is not MethodAnalysisContext target
+                || target.UnderlyingPointer == 0 || target.GenericParameters.Count > 0 || target.DeclaringType?.GenericParameters.Count > 0) continue;
+            var first = call.OpCode == OpCode.Call ? (target.IsStatic ? 2 : 3) : (target.IsStatic ? 1 : 2);
+            if (call.Operands.Count < first + target.Parameters.Count) continue;
+            // the managed parameter -> register map of the callee (plain registers only)
+            IOperand[] abi;
+            try { abi = resolver.ResolveForManaged(target); } catch (Exception) { continue; }
+            var receiver = target.IsStatic ? 0 : 1;
+            for (var p = 0; p < target.Parameters.Count; p++)
+            {
+                var type = target.Parameters[p].ParameterType;
+                // (round 4) a class-init's type handle still in the argument register (`ldr x0, [klass]; ... bl class_init` then the
+                // call without setting x0): an Il2CppClass is never a managed argument of a managed parameter type - default when the
+                // callee never reads it, else the call is refused (EncountTools.OnPostBattle passed typeof(EncountTools) as bsp)
+                if (call.Operands[first + p] is TypeAnalysisContext or LocalVariable { Type: RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext }
+                    && type.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.Type" or "System.Object" or "System.Reflection.MemberInfo"
+                        or "System.Reflection.IReflect" or "System.Reflection.ICustomAttributeProvider" or "System.Runtime.InteropServices._MemberInfo"
+                        or "System.Runtime.InteropServices._Type" or "System.Reflection.TypeInfo")
+                    && !type.FullName.StartsWith("System.Runtime", System.StringComparison.Ordinal)
+                    // only where a class handle can never be the value: a managed class/interface/array, an enum or a number
+                    && (type is ByRefTypeAnalysisContext { ElementType.IsValueType: false } || !type.IsValueType && type is not ByRefTypeAnalysisContext
+                        || type.IsEnumType || TypeSizes.IsScalarValueType(type) && type.FullName is not ("System.Int64" or "System.UInt64"))
+                    && type is not PointerTypeAnalysisContext
+                    && abi.Length > receiver + p && abi[receiver + p] is Register { Name: var handleRegister })
+                {
+                    if (DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, handleRegister)
+                        && (type is ByRefTypeAnalysisContext || !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type)))
+                    {
+                        if (type is ByRefTypeAnalysisContext { ElementType: { } handleElement })
+                        {
+                            var handleName = "dead_ref_arg_" + method.Locals.Count;
+                            var handleLocal = new LocalVariable(handleName, new Register(null, handleName), handleElement);
+                            method.Locals.Add(handleLocal);
+                            call.SetOperand(first + p, new AddressOf(handleLocal));
+                        }
+                        else call.SetOperand(first + p, new Immediate(0));
+                    }
+                    else if (call.Operands[first + p] is TypeAnalysisContext) continue;   // a typeof() the callee reads: left as it was
+                    else
+                    {
+                        call.OpCode = OpCode.NotImplemented;
+                        call.SetOperands(new StringLiteral($"Class metadata handle passed as argument {p} ({type.Name}) of {target.Name}"));
+                        count++;
+                        break;
+                    }
+                    count++;
+                    continue;
+                }
+                if (call.Operands[first + p] is not LocalVariable stale || written.Contains(stale) || parameters.Contains(stale) && !stale.IsMethodInfo
+                    || stale.IsThis || abi.Length <= receiver + p || abi[receiver + p] is not Register { Name: var registerName }) continue;
+                if (type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) continue;
+                IOperand? value;
+                if (type is ByRefTypeAnalysisContext { ElementType: { } element })
+                {
+                    // a dead `ref` argument (Execute(result, ref desc) reached by a lone tail b): a fresh local of its element type
+                    if (element is GenericParameterTypeAnalysisContext || element.HasAnyGenericParameters()) continue;
+                    var name = "dead_ref_arg_" + method.Locals.Count;
+                    var local = new LocalVariable(name, new Register(null, name), element);
+                    value = new AddressOf(local);
+                    if (!DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName)) continue;
+                    method.Locals.Add(local);
+                    call.SetOperand(first + p, value);
+                    count++;
+                    continue;
+                }
+                value = !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) ? new Immediate(0)
+                    : null;
+                if (value == null || !DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName)) continue;
+                call.SetOperand(first + p, value);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // register "X1"/"V0": its bank and number
+    private static (bool Float, int Number)? Parse(string name)
+        => name.Length >= 2 && name[0] is 'X' or 'V' && int.TryParse(name.AsSpan(1), out var n) && n is >= 0 and <= 7 ? (name[0] == 'V', n) : null;
+
+    private static (bool Float, int Number)? Classify(Arm64Register register)
+    {
+        var name = register.ToString();
+        if (name.Length < 2 || !int.TryParse(name.AsSpan(1), out var n)) return null;
+        return name[0] switch
+        {
+            'X' or 'W' => (false, n),
+            'V' or 'Q' or 'D' or 'S' or 'H' or 'B' => (true, n),
+            _ => null,
+        };
+    }
+
+    // On every native path from `entry` the register is written before it is read (or the function returns)
+    internal static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName)
+    {
+        if (Parse(registerName) is not { } wanted) return false;
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        // IL2CPP runtime helpers and how many integer argument registers each reads (x0.. x(n-1)); no float arguments
+        var helpers = new Dictionary<ulong, int>();
+        void Helper(ulong address, int arguments) { if (address != 0) helpers[address] = arguments; }
+        Helper(keys.il2cpp_codegen_initialize_method, 1); Helper(keys.il2cpp_vm_metadatacache_initializemethodmetadata, 1);
+        Helper(keys.il2cpp_codegen_initialize_runtime_metadata, 1);
+        Helper(keys.il2cpp_runtime_class_init_actual, 1); Helper(keys.il2cpp_runtime_class_init_export, 1); Helper(keys.il2cpp_codegen_runtime_class_init, 1);
+        Helper(keys.il2cpp_codegen_object_new, 1); Helper(keys.il2cpp_vm_object_new, 1); Helper(keys.il2cpp_object_new, 1);
+        Helper(keys.il2cpp_codegen_write_barrier, 2); Helper(keys.SzArrayNew, 2); Helper(keys.il2cpp_vm_array_new_specific, 2);
+        var visited = new HashSet<ulong>();
+        var pending = new Stack<ulong>();
+        pending.Push(entry);
+        while (pending.TryPop(out var address))
+        {
+            if (!visited.Add(address)) continue;
+            if (visited.Count > 1024 || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
+            if (address != entry && app.MethodsByAddress.ContainsKey(address)) return false; // ran into another method
+            Arm64Instruction n;
+            try { n = Disassembler.Disassemble(word, address, new Disassembler.Options(true, true, false)).Single(); }
+            catch (Exception) { return false; }
+            var mnemonic = n.Mnemonic.ToString();
+            // a runtime helper (metadata/class init, object/array allocation, write barrier) reads only its own argument registers;
+            // the rest of x0..x7 / v0..v7 it clobbers (caller-saved) - the register is dead on this path from here
+            if (n.Mnemonic == Arm64Mnemonic.BL && helpers.TryGetValue(n.BranchTarget, out var helperArguments))
+            {
+                if (!wanted.Float && wanted.Number < helperArguments) return false;
+                continue;
+            }
+            if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK)
+                return false; // passes arguments on / unknown
+            if (n.Mnemonic == Arm64Mnemonic.RET) continue;
+            var registers = new List<(Arm64Register Register, bool Destination)>();
+            var destinationFirst = !(mnemonic.StartsWith("ST") || mnemonic is "CMP" or "CMN" or "TST" or "CCMP" or "CCMN" or "FCMP" or "FCMPE"
+                or "FCCMP" or "FCCMPE" or "CBZ" or "CBNZ" or "TBZ" or "TBNZ" or "B" or "NOP" or "PRFM");
+            // read-modify-write of the destination
+            var destinationRead = mnemonic is "MOVK" or "BFI" or "BFXIL" or "BFM" or "INS" or "FMLA" or "FMLS" or "SLI" or "SRI"
+                || mnemonic.StartsWith("LD") && !(mnemonic.StartsWith("LDR") || mnemonic.StartsWith("LDUR") || mnemonic.StartsWith("LDP"));
+            var pairLoad = mnemonic.StartsWith("LDP") || mnemonic.StartsWith("LDNP");
+            void Add(Arm64OperandKind kind, Arm64Register register, int position)
+            {
+                if (kind != Arm64OperandKind.Register) return;
+                var isDestination = destinationFirst && (position == 0 || pairLoad && position == 1);
+                registers.Add((register, isDestination));
+            }
+            Add(n.Op0Kind, n.Op0Reg, 0); Add(n.Op1Kind, n.Op1Reg, 1); Add(n.Op2Kind, n.Op2Reg, 2); Add(n.Op3Kind, n.Op3Reg, 3);
+            if (n.MemIsPreIndexed || n.Op0Kind == Arm64OperandKind.Memory || n.Op1Kind == Arm64OperandKind.Memory
+                || n.Op2Kind == Arm64OperandKind.Memory || n.Op3Kind == Arm64OperandKind.Memory)
+            {
+                registers.Add((n.MemBase, false));
+                if (n.MemAddendReg != Arm64Register.INVALID) registers.Add((n.MemAddendReg, false));
+            }
+            var reads = registers.Any(r => (!r.Destination || destinationRead) && Classify(r.Register) == wanted);
+            if (reads) return false;
+            var writes = registers.Any(r => r.Destination && Classify(r.Register) == wanted);
+            // a partial vector-lane write (INS) does not kill the register; covered by destinationRead above
+            if (writes) continue;
+            var target = n.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ
+                ? (ulong?)(n.Mnemonic is Arm64Mnemonic.B ? n.BranchTarget
+                    : (ulong)((long)n.Address + (n.Mnemonic is Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ ? n.Op2Imm : n.Op1Imm)))
+                : null;
+            if (target is { } t)
+            {
+                if (app.MethodsByAddress.ContainsKey(t)) return false; // tail call into another method: it may read the register
+                pending.Push(t);
+            }
+            var unconditional = n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+            if (!unconditional) pending.Push(address + 4);
+        }
+        return true;
+    }
+}

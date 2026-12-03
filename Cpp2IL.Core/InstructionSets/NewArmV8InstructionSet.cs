@@ -849,6 +849,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             if(operands.Count>0 && operands[0] is Register floatingDestination
                 && floatingDestination.Name==NormalizeRegister(instruction.Op0Reg))
                 newInstruction.NativeFloatingPointSize=ScalarFloatingPointWidth(instruction,opCode);
+            // (gap-dispatch r4) the register width of a bitwise op, for IL generation only (a W op reads the low 32 bits of each
+            // operand); kept apart from NativeArithmeticSize, whose readers model add/sub/mul
+            if (opCode is OpCode.And or OpCode.Or or OpCode.Xor
+                && instruction.Mnemonic is Arm64Mnemonic.AND or Arm64Mnemonic.ANDS or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR
+                && operands.Count > 0 && operands[0] is Register logicalDestination
+                && logicalDestination.Name == NormalizeRegister(instruction.Op0Reg))
+                newInstruction.NativeLogicalSize = instruction.Op0Reg switch
+                {
+                    >= Arm64Register.X0 and <= Arm64Register.X30 => 8,
+                    >= Arm64Register.W0 and <= Arm64Register.W30 => 4,
+                    _ => 0,
+                };
             if (opCode is OpCode.Add or OpCode.Subtract
                 && instruction.Mnemonic is Arm64Mnemonic.ADD or Arm64Mnemonic.SUB or Arm64Mnemonic.ADDS or Arm64Mnemonic.SUBS
                 && operands.Count > 0 && operands[0] is Register destination

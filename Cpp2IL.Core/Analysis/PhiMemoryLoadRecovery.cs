@@ -18,6 +18,22 @@ public static class PhiMemoryLoadRecovery
         foreach (var block in cfg.Blocks.ToArray())
         {
             var load = block.Instructions.FirstOrDefault(i => i.OpCode is not (OpCode.Phi or OpCode.Nop));
+            // (gap-classmeta) plain reads into locals ahead of it in the join (`ldp s8, s9, [x20, #0xa8]` before the element load of a
+            // shared tail): the pointer load may move above them - they neither write memory nor call
+            for (var k = load == null ? -1 : block.Instructions.IndexOf(load); load != null && k < block.Instructions.Count; k++)
+            {
+                var candidate = block.Instructions[k];
+                if (candidate is { OpCode: OpCode.Move, NativeReadSize: > 0, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable b, Index: null, Scale: 0 }] }
+                    && cfg.Instructions.Count(i => ReferenceEquals(i.Destination, b)) == 1
+                    && cfg.Instructions.First(i => ReferenceEquals(i.Destination, b)) is { OpCode: OpCode.Phi } bPhi && block.Instructions.Contains(bPhi))
+                { load = candidate; break; }
+                if (candidate is not { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable, MemoryOperand or LocalVariable or Immediate] }
+                    && candidate.OpCode is not (OpCode.Phi or OpCode.Nop)) break;
+            }
+            if (load != null && block.Instructions.Take(block.Instructions.IndexOf(load)).Any(i => i.OpCode is not (OpCode.Phi or OpCode.Nop)
+                    && (i.Operands.Count < 2 || i.Operands[0] is not LocalVariable || i.NativeWriteSize != 0 || i.OpCode != OpCode.Move
+                        || load.Operands[1] is MemoryOperand { Base: LocalVariable lb } && i.Operands.Skip(1).Any(o => Contains(o, lb))
+                        || load.Operands[1] is MemoryOperand { Base: LocalVariable lb2 } && ReferenceEquals(i.Destination, lb2)))) continue;
             if (load is not { OpCode: OpCode.Move, NativeReadSize: > 0,
                 Operands: [LocalVariable value, MemoryOperand { Base: LocalVariable pointer, Index: null, Scale: 0 } memory] }
                 || ReferenceEquals(value, pointer) || block.Predecessors.Count < 2

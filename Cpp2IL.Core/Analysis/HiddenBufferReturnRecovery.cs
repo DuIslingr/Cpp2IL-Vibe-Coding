@@ -34,14 +34,27 @@ public static class HiddenBufferReturnRecovery
             var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToArray();
             var leftover = value.Type == null || !TrivialConstructorRecovery.SameType(value.Type, returned)
                 || definitions.Length > 0 && definitions.All(d => d.IsCall && d.Operands[0] is MethodAnalysisContext callee
-                    && !TrivialConstructorRecovery.SameType(callee.ReturnType, returned));
+                    && !TrivialConstructorRecovery.SameType(callee.ReturnType, returned))
+                // (gap-dispatch r4) a value integer arithmetic made is no struct: an address left in X0 (`ldr x9, [x0, #0xfc]!`
+                // walks x0 to this._motionTimingData before copying it into the buffer: BOPokemon.GetMotionTimingData returned
+                // `this + 252`, verify "add: O + I4")
+                || definitions.Length > 0 && definitions.All(d => d.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                    or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                    or OpCode.Not or OpCode.Negate);
             if (!leftover) continue;
             // the leftover was typed by this return only: give it back its own type
             if (value.Type != null && TrivialConstructorRecovery.SameType(value.Type, returned) && definitions.Length > 0
                 && definitions[0].Operands[0] is MethodAnalysisContext producer
                 && definitions.All(d => d.Operands[0] is MethodAnalysisContext c && TrivialConstructorRecovery.SameType(c.ReturnType, producer.ReturnType)))
                 value.Type = producer.ReturnType;
+            var arithmetic = definitions.Length > 0 && definitions.All(d => d.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                or OpCode.Not or OpCode.Negate);
             ret.SetOperands(buffer);
+            // an arithmetic leftover nothing else reads: gone (it was only the stale X0; as an address it is not even valid IL)
+            if (arithmetic && !graph.Instructions.Any(i => !definitions.Contains(i) && i.Operands.Any(o => ReferenceEquals(o, value)
+                    || o is MemoryOperand { Base: var b } && ReferenceEquals(b, value))))
+                foreach (var definition in definitions) { definition.OpCode = OpCode.Nop; definition.SetOperands(); }
             buffer.IsReturn = true;
             count++;
         }
