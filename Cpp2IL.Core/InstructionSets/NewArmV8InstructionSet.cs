@@ -1618,7 +1618,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         && instruction.Op3Imm != 0)
                     {
                         var shifted = new Register(null, "ARITH_SHIFT");
-                        Add(address, OpCode.ShiftLeft, shifted, src2, Imm(instruction.Op3Imm));
+                        // (gap-eh verify r3) the shift runs at the operation's width. A W operation reads the low 32 bits; an X one
+                        // shifted by 32 or more reads only them too (`add x9, x10, x9, lsl #32` of an int Length): the input is that
+                        // many bits, the shift recorded at that width - its result is typed then (was left untyped: `object`)
+                        var wideShift = instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31;
+                        if (!wideShift || instruction.Op3Imm >= 32)
+                        {
+                            var bitsType = wideShift ? context.AppContext.SystemTypes.SystemUInt64Type : context.AppContext.SystemTypes.SystemUInt32Type;
+                            var input = new Register(null, "ARITH_SHIFT_INPUT");
+                            Add(address, OpCode.NumericConvert, input, bitsType, bitsType, src2);
+                            Add(address, OpCode.ShiftLeft, shifted, input, Imm(instruction.Op3Imm)).NativeArithmeticSize = wideShift ? 8 : 4;
+                        }
+                        else Add(address, OpCode.ShiftLeft, shifted, src2, Imm(instruction.Op3Imm));
                         src2 = shifted;
                     }
                     // a discarded result means this is only about the flags
