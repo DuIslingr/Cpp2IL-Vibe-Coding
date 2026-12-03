@@ -23,7 +23,10 @@ public static class ArrayElementAddressValueRecovery
         var changed = 0;
         foreach (var add in graph.Instructions.ToArray())
         {
-            if (add is not { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: true } wanted } } result, _, _] }
+            // (BDSP fork) or a sealed reference element (ref GRights g = ref arr[i]: ldelema cannot hit an array-covariance mismatch)
+            if (add is not { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } wanted } } result, _, _] }
+                || !wanted.IsValueType && !((wanted.IsSealed || !HasDerivedTypes(wanted)) && !wanted.IsInterface && !wanted.HasAnyGenericParameters()
+                    && wanted is not GenericInstanceTypeAnalysisContext)
                 || definitions.GetValueOrDefault(result) == null) continue;
             var terms = new List<(IOperand Term, long Factor)>();
             long constant = 0;
@@ -32,7 +35,7 @@ public static class ArrayElementAddressValueRecovery
             var arrays = terms.Where(t => t.Term is LocalVariable { Type: SzArrayTypeAnalysisContext }).ToList();
             if (arrays is not [{ Factor: 1, Term: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array }]
                 || !TrivialConstructorRecovery.SameType(arrayType.ElementType, wanted)) continue;
-            var size = wanted is GenericInstanceTypeAnalysisContext
+            var size = !wanted.IsValueType ? 8 : wanted is GenericInstanceTypeAnalysisContext
                 ? ClosedGenericValueLayout.TryGet(wanted, 8)?.Size ?? 0
                 : TypeSizes.UnboxedSize(wanted, 8);
             if (size <= 0) continue;
@@ -230,6 +233,10 @@ public static class ArrayElementAddressValueRecovery
                     && Flatten(right, factor, terms, ref constant, definitions, depth + 1);
             case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copied] }:
                 return Flatten(copied, factor, terms, ref constant, definitions, depth + 1);
+            // (BDSP fork) a 64-bit reinterpretation (UInt64 <- UInt64 around a shift) is the same bits
+            case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" },
+                    TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" }, LocalVariable same] }:
+                return Flatten(same, factor, terms, ref constant, definitions, depth + 1);
             case { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable shifted, Immediate { Value: >= 0 and < 16 } shift] }:
                 return Index(shifted, factor << (int)shift.Value, terms, definitions);
             case { OpCode: OpCode.Multiply, Operands: [_, LocalVariable multiplied, Immediate { Value: > 0 and < 65536 } multiplier] }:
@@ -243,6 +250,14 @@ public static class ArrayElementAddressValueRecovery
         for (var depth = 0; depth < 8; depth++)
         {
             if (Narrow(local.Type)) { terms.Add((local, factor)); return true; }
+            // (BDSP fork) a 64-bit integer index (a UInt64 loop counter, and x10, x1, #0xff) is the element number itself: ldelema
+            // takes native ints, its value at the sum is the register's (the bounds check before it is the native one)
+            if (local.Type?.FullName is "System.Int64" or "System.UInt64"
+                && definitions.GetValueOrDefault(local) is not { OpCode: OpCode.NumericConvert or OpCode.ShiftLeft or OpCode.Multiply or OpCode.Add })
+            { terms.Add((local, factor)); return true; }
+            if (definitions.GetValueOrDefault(local) is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" },
+                    TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" }, LocalVariable reinterpreted] })
+            { local = reinterpreted; continue; }
             // (long)i, (ulong)b: a widening of a narrower integer is the same element number
             if (definitions.GetValueOrDefault(local) is { OpCode: OpCode.NumericConvert,
                     Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" or "System.IntPtr" },
@@ -252,6 +267,21 @@ public static class ArrayElementAddressValueRecovery
             return false;
         }
         return false;
+    }
+
+    // (BDSP fork) a class nothing in the application derives from: an array of it is exactly T[] (no covariant array to trip ldelema)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, HashSet<TypeAnalysisContext>> Bases = new();
+
+    private static bool HasDerivedTypes(TypeAnalysisContext type)
+    {
+        var bases = Bases.GetValue(type.AppContext, app =>
+        {
+            var set = new HashSet<TypeAnalysisContext>();
+            foreach (var t in app.AllTypes)
+                if (t.BaseType is { } b) set.Add(b is GenericInstanceTypeAnalysisContext g ? g.GenericType : b);
+            return set;
+        });
+        return bases.Contains(type);
     }
 
     private static bool Narrow(TypeAnalysisContext? type) => type?.FullName is "System.Int32" or "System.UInt32" or "System.Int16"

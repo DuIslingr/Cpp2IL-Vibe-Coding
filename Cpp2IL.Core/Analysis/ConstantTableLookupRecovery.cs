@@ -37,11 +37,15 @@ public static class ConstantTableLookupRecovery
             var memory = (MemoryOperand)access.Operands[slot];
             if (memory is not { Base: LocalVariable tableBase, Index: LocalVariable index }) continue;
             if (memory.Scale != width && !(width == 1 && memory.Scale is 0 or 1)) continue;
+            var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE") == method.UnderlyingPointer.ToString("X");
+            if (trace) Console.Error.WriteLine($"table access {access} width={width}");
             if (Constant(tableBase, definitions, 0) is not { } baseAddress) continue;
             var table = baseAddress + memory.Addend;
             if (table <= 0) continue;
+            if (trace) Console.Error.WriteLine($"table base {table:X} guard {Guard(graph, block)}");
             if (Guard(graph, block) is not var (condition, polarity) || condition == null) continue;
             var values = IndexValues(index, condition, polarity, definitions, method);
+            if (trace) Console.Error.WriteLine($"table values {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(20)))}");
             if (values == null || values.Count == 0 || values.Min() < 0 || values.Max() >= 4096) continue;
             var n = (int)values.Max() + 1;
             if (nso.ReadOnlyMappedData((ulong)table, n * width) is not { } bytes) continue;
