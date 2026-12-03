@@ -1891,6 +1891,27 @@ public static class IlGenerator
                 end.Instruction = instructions.Add(CilOpCodes.Nop);
                 break;
             }
+            case PinnedStringAddress pinnedString:
+            {
+                // ldloc s; stloc pin; ldloc pin; conv.u; dup; brfalse done; call OffsetToStringData; add; done:
+                var stringModule = method.DeclaringModule!;
+                var pin = new CilLocalVariable(new PinnedTypeSignature(stringModule.CorLibTypeFactory.String));
+                method.CilMethodBody!.LocalVariables.Add(pin);
+                var offsetToStringData = stringModule.CorLibTypeFactory.CorLibScope
+                    .CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                    .CreateMemberReference("get_OffsetToStringData", MethodSignature.CreateStatic(stringModule.CorLibTypeFactory.Int32));
+                var stringDone = new CilInstructionLabel();
+                LoadLocal(pinnedString.Text, method, locals);
+                instructions.Add(CilOpCodes.Stloc, pin);
+                instructions.Add(CilOpCodes.Ldloc, pin);
+                instructions.Add(CilOpCodes.Conv_U);
+                instructions.Add(CilOpCodes.Dup);
+                instructions.Add(CilOpCodes.Brfalse, stringDone);
+                instructions.Add(CilOpCodes.Call, offsetToStringData);
+                instructions.Add(CilOpCodes.Add);
+                stringDone.Instruction = instructions.Add(CilOpCodes.Nop);
+                break;
+            }
             case PinnedArrayAddress pinned:
             {
                 var element = pinned.ElementType.ToTypeSignature();

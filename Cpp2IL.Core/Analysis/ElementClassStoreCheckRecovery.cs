@@ -82,6 +82,7 @@ public static class ElementClassStoreCheckRecovery
             case AddressOf address: Locals(address.Target, into); break;
             case PointerAccess pointer: into.Add(pointer.Base); Locals(pointer.Index, into); break;
             case PinnedArrayAddress pinned: into.Add(pinned.Array); break;
+            case PinnedStringAddress pinnedString: into.Add(pinnedString.Text); break;
             case ConstantTable table: Locals(table.Index, into); break;
         }
     }

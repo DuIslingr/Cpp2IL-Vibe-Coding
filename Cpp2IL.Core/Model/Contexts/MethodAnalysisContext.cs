@@ -766,7 +766,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-classmeta) dead class-metadata loads a coalesced local kept alive (a resolved virtual call's MethodInfo)
         DeadClassMetadataReadRemoval.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r11) adds xN, xArr, #0x20 (fixed + null test in one): array + 0x20 and its Z test
+        FlagSettingArrayDataAddress.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r11) fixed (char* p = s): p = s, + OffsetToStringData when not null -> pinned char*
+        FixedStringPointerRecovery.Run(this); _prof?.Mark();
         MultiDimensionalArrayRecovery.Run(this); _prof?.Mark();
         RodataTableRecovery.Run(this); _prof?.Mark();
         StructElementReceiverRecovery.Run(this); _prof?.Mark();
