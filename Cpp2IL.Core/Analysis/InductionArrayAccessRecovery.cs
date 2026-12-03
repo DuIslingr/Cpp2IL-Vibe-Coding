@@ -307,6 +307,7 @@ public static class InductionArrayAccessRecovery
             // (gap-typetail) a store of the first bytes of a same-typed struct local into the element (ldr x8, [sp, #..] of a
             // Vector3; str x8, [p, #-8] = x and y, the z stored on its own): one field copy per leaf in those bytes
             var copies = new Dictionary<Instruction, (LocalVariable Source, List<(long Offset, long Size)> Leaves)>();
+            var throughField = new HashSet<Instruction>();
             foreach (var instruction in graph.Instructions)
             {
                 if (list.Contains(instruction) || steppers.Contains(instruction)) continue;
@@ -359,6 +360,11 @@ public static class InductionArrayAccessRecovery
                                 && TrivialConstructorRecovery.SameType(pt, element))
                         { structUses.Add((instruction, slot, null, 0)); continue; }
                     }
+                    // (gap-typetail r5c) a field already resolved through the pointer (typed as the element by a struct receiver use:
+                    // PlaySealEffect's p.SealId beside p.GetPosition()): the same field of the element
+                    if (isStruct && inner0 == 0 && operand is FieldReference resolved && instruction.OpCode == OpCode.Move && slot < 2
+                        && ReferenceEquals(RootOf(resolved), pointer) && !Mentions(instruction.Operands[1 - slot], pointer))
+                    { structUses.Add((instruction, slot, null, 0)); throughField.Add(instruction); continue; }
                     if (Mentions(operand, pointer)) { ok = false; break; }
                 }
                 if (!ok) break;
@@ -439,6 +445,8 @@ public static class InductionArrayAccessRecovery
                         else home.Instructions.Insert(at + n, new Instruction(nextIndex++, OpCode.Move, target, source));
                     }
                 }
+                else if (throughField.Contains(instruction))
+                    instruction.SetOperand(slot, InlineClassCastRecovery.Replace(instruction.Operands[slot], pointer, elementRef));
                 else if (field == null) instruction.SetOperand(slot, elementRef);
                 else
                 {
@@ -907,6 +915,8 @@ public static class InductionArrayAccessRecovery
         }
         return pDefs;
     }
+
+    private static LocalVariable RootOf(FieldReference field) { while (field.Parent != null) field = field.Parent; return field.Local; }
 
     private static int ReturnWidth(MethodAnalysisContext method)
     {
