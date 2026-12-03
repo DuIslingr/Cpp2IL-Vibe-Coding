@@ -57,7 +57,8 @@ public static class InductionArrayAccessRecovery
                 LocalVariable? array = null, offset = null;
                 Instruction? addressDefinition = null;
                 if (memory0 is { Base: LocalVariable { Type: SzArrayTypeAnalysisContext } b1, Index: LocalVariable i1 }) { array = b1; offset = i1; }
-                else if (memory0 is { Base: LocalVariable p, Index: null, Scale: 0 } && defs.TryGetValue(p, out var pDefs)
+                else if (memory0 is { Base: LocalVariable p0, Index: null, Scale: 0 } && defs.TryGetValue(p0, out var p0Defs)
+                    && ConstantStep(p0Defs, defs, ref memory0) is { } pDefs
                     && pDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] } pDef])
                 {
                     addressDefinition = pDef;
@@ -108,7 +109,10 @@ public static class InductionArrayAccessRecovery
                     if (width != size || induction.Step * k != size) continue;
                 }
                 var bias = induction.Start * k + memory.Addend - 0x20 - fieldOffset;
-                if (bias < 0 || bias % size != 0) continue;
+                // (gap-e2e) a reference / scalar element BEFORE the induction's own (arr[i - 44] with i the loop counter the offset
+                // steps with: [arr + off - 0x160]): the index is still (off - I0)/S + bias/size; the original indexed array access
+                // is bounds-checked before the native read, so the element the address names is the one the source read
+                if (bias % size != 0 || bias < 0 && (structField != null || laneStore || nested != null)) continue;
                 var prefix = new List<Instruction>();
                 LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + nextIndex; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
                 if (offset.Type == null) offset.Type = system.SystemInt64Type;
@@ -794,6 +798,19 @@ public static class InductionArrayAccessRecovery
     }
 
     // the width of a value returned in X0/W0/S0/D0: a reference is a pointer; a scalar its own size; anything else 0 (unknown)
+    // (gap-e2e) P = Q + c / Q - c (one definition, c a constant) in front of the address add Q: the definitions of Q, with c moved
+    // into the access's addend (add x8, x8, x23; sub x8, x8, #0x160; ldr x20, [x8]); else the definitions of P as they are
+    private static List<Instruction> ConstantStep(List<Instruction> pDefs, Dictionary<LocalVariable, List<Instruction>> defs, ref MemoryOperand memory)
+    {
+        if (pDefs is [{ OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable q, Immediate { Value: >= -0x100000 and <= 0x100000 } c] } step]
+            && defs.TryGetValue(q, out var qDefs) && qDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable, LocalVariable] }])
+        {
+            memory = new MemoryOperand(q, null, memory.Addend + (step.OpCode == OpCode.Add ? c.Value : -c.Value), 0);
+            return qDefs;
+        }
+        return pDefs;
+    }
+
     private static int ReturnWidth(MethodAnalysisContext method)
     {
         var type = method.ReturnType;
