@@ -849,6 +849,15 @@ public static class MetadataResolver
 
             //Try to actually match on the method name so we don't just replace a call with something else.
             var representedBase = BaseMethodOf(representedMethod);
+            // (gap-dispatch r3b) shared generic code passes its own MethodInfo along in a later register (x3 behind the callee's
+            // x1): when that is no candidate, the callee's MethodInfo before it may be
+            if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase))
+                && ReferenceEquals(representedMethod, method)
+                && GetMethodInfoArgument(instruction, skip: method) is { RepresentedMethod: { } earlier })
+            {
+                representedMethod = earlier;
+                representedBase = BaseMethodOf(earlier);
+            }
             if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase)))
                 continue;
 

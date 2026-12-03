@@ -407,6 +407,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeFloatingLoadLeafExpansion.Run(this); _prof?.Mark();
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
+        // (gap-dispatch r3b) RGCTX MethodInfo calls of shared generic code as the direct calls of their shared bodies, before the
+        // ABI passes below (a struct returned through X8, HFA and pair arguments) look for direct calls
+        Cpp2IL.Core.Analysis.RgctxCallTargetRecovery.Run(this); _prof?.Mark();
         SelectedStackAddressMerge.Run(this); _prof?.Mark();
         HeapFieldStackCopy.Run(this); _prof?.Mark();
         InlineBoxedHfaRecovery.Run(this); _prof?.Mark();
@@ -486,6 +489,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState); _prof?.Mark();
         Cpp2IL.Core.Analysis.StackAnalyzer.ReleaseOutgoingStores(ControlFlowGraph!); _prof?.Mark();
         LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-dispatch r3b) a constrained interface call made through a stack box: the struct's own method on the local
+        if (Cpp2IL.Core.Analysis.StackBoxConstrainedCallRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read
         // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
