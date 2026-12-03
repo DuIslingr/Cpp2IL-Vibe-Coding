@@ -54,6 +54,12 @@ public static class GotSelectValueRecovery
                          && rootType is not (SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
                              or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext))
                     fieldAnchors.Add(definition);
+                // (gap-e2e) ... or an element field address (`items[i].Item5`: madd x8, i, #40, items; add x8, x8, #0x40): the read
+                // moves to the add the same way; the array access resolution downstream names it, or the load stays a marker
+                else if (definition is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: null } elementBase, Immediate { Value: >= 0x20 and < 0x10000 }] }
+                         && definitions.TryGetValue(elementBase, out var baseDefinitions) && baseDefinitions is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable a1, LocalVariable a2] }]
+                         && (a1.Type is SzArrayTypeAnalysisContext || a2.Type is SzArrayTypeAnalysisContext))
+                    fieldAnchors.Add(definition);
                 else if (definition is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable source] }
                          && (definition.NativeRegisterCopySize == 0 || definition.NativeRegisterCopySize == 8))
                     pending.Push(source);
