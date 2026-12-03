@@ -64,7 +64,7 @@ public class Arm64AtomicReferenceProofTests
     public void EveryGuardedPhiEdgeAndAtomicOldValueBackEdgeProvesAReferenceView()
     {
         var f = Fixture();
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Atomic, true), Is.True);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Atomic, true, Arm64AtomicTestHelpers.Known, false), Is.True);
         var views = f.Success.Instructions.Where(i => i.OpCode == OpCode.CastClass).ToArray();
         Assert.That(views.Length, Is.EqualTo(2));
         Assert.That(views.All(i => ((LocalVariable)i.Operands[0]).Type!.FullName == "System.String"), Is.True);
@@ -108,7 +108,7 @@ public class Arm64AtomicReferenceProofTests
                 f.Atomic.SetOperand(3, copy); break;
         }
         var before = f.Atomic.Operands.ToArray();
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Atomic, true), Is.False, shape);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Atomic, true, Arm64AtomicTestHelpers.Known, false), Is.False, shape);
         Assert.That(f.Atomic.Operands.ToArray(), Is.EqualTo(before));
         Assert.That(f.Success.Instructions.Any(i => i.OpCode == OpCode.CastClass), Is.False);
     }
