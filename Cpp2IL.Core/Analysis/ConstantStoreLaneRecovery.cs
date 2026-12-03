@@ -50,6 +50,33 @@ public static class ConstantStoreLaneRecovery
                 target = new MemoryOperand(narrowField.Local, null, narrowField.Offset, 0);
             if (target is not MemoryOperand { Base: LocalVariable { Type: { } baseType } root } memory || memory.Addend < 0) continue;
             var width = store.NativeWriteSize;
+            // (gap-dispatch) one store over several elements of a SCALAR array (four BallId bytes set by `str w9, [x8, #0x20]` with
+            // 0x04040404 after one length check): one element store per lane, the highest index first - its bounds check throws
+            // before anything is written when the array is too short, as the native length check does
+            if (memory.Index == null && baseType is SzArrayTypeAnalysisContext { ElementType: { IsValueType: true } scalarElement }
+                && (scalarElement.IsEnumType ? scalarElement.EnumUnderlyingType : scalarElement) is { } scalarStorage
+                && TypeSizes.IsScalarValueType(scalarStorage) && scalarStorage.FullName is not ("System.IntPtr" or "System.UIntPtr")
+                && TypeSizes.UnboxedSize(scalarStorage, 8) is var laneSize and > 0 && laneSize < width && width % laneSize == 0
+                && memory.Addend >= 0x20 && (memory.Addend - 0x20) % laneSize == 0)
+            {
+                var first = (memory.Addend - 0x20) / laneSize;
+                var lanes = new List<Instruction>();
+                for (var lane = width / laneSize - 1; lane >= 0; lane--)
+                {
+                    var value = Literal(scalarElement, scalarStorage, Bytes(unchecked((ulong)bits.Value), lane * laneSize, laneSize));
+                    if (value == null) { lanes = null; break; }
+                    lanes.Add(new Instruction(nextIndex++, OpCode.Move, new ArrayAccess(root, new Immediate(first + lane)), value));
+                }
+                if (lanes == null) continue;
+                block.Instructions.RemoveAt(index);
+                block.Instructions.InsertRange(index, lanes);
+                foreach (var branch in graph.Instructions)
+                for (var s = 0; s < branch.Operands.Count; s++)
+                    if (ReferenceEquals(branch.Operands[s], store)) branch.SetOperand(s, lanes[0]);
+                index += lanes.Count - 1;
+                count++;
+                continue;
+            }
             var prefix = new List<Instruction>();
             LocalVariable storageRoot; TypeAnalysisContext owner; long start;
             if (baseType is SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } element }
