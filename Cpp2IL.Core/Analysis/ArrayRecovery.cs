@@ -102,6 +102,12 @@ public static class ArrayRecovery
                     TypeAnalysisContext {FullName:"System.Int32" or "System.Int64"},LocalVariable converted]}
                 && definitions.TryGetValue(converted,out var convertedDefinition) && convertedDefinition is {OpCode:OpCode.Multiply or OpCode.ShiftLeft})
                 return AccumulateAddress(converted,factor,terms,ref offset,definitions,depth+1);
+            // (BDSP fork) a 64-bit to 64-bit integer conversion (the identity UInt64 -> UInt64 around a lifted shift, or a
+            // Int64 <-> UInt64 reinterpretation) keeps every bit: address arithmetic modulo 2^64 sees the same number
+            if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},
+                    TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},LocalVariable reinterpreted]}
+                && reinterpreted.Type?.FullName is null or "System.Int64" or "System.UInt64")
+                return AccumulateAddress(reinterpreted,factor,terms,ref offset,definitions,depth+1);
             if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64"},
                     TypeAnalysisContext {FullName:"System.Int32"},LocalVariable {Type.FullName:"System.Int32"} widened]}
                 && factor!=1)
@@ -459,6 +465,14 @@ public static class ArrayRecovery
                                 is [{Offset:0} soleField] && TypeSizes.IsScalarValueType(soleField.FieldType)
                             && soleField.FieldType.FullName is not ("System.Single" or "System.Double"))
                             fullValueType=soleField.FieldType;
+                        // (gap-typetail) likewise a wrapper element whose one field is a REFERENCE (MEMBER { POKE[] member }):
+                        // the 8 bytes read are that reference (ldr x12, [x10, #0x20]; ldr w13, [x12, #0x18] - its Length)
+                        if(fullValueType==null && soleFieldOfUntyped && slot==1 && width==pointerSize && value is LocalVariable {Type:null}
+                            && element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray()
+                                is [{Offset:0} soleReference] && !soleReference.FieldType.IsValueType
+                            && soleReference.FieldType is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                            && !soleReference.FieldType.HasAnyGenericParameters())
+                            fullValueType=soleReference.FieldType;
                         if(fullValueType==null)continue;
                         if(TrivialConstructorRecovery.SameType(fullValueType,element))
                         {

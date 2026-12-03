@@ -313,6 +313,12 @@ public static class CopyCoalescer
                 case AddressOf { Target: LocalVariable addressed }:
                     yield return addressed;
                     break;
+                // (gap-typetail) &array[i] (ldelema) reads the array and the index like array[i]
+                case AddressOf { Target: ArrayAccess elementAddress }:
+                    yield return elementAddress.Array;
+                    if (elementAddress.Index is LocalVariable elementIndex)
+                        yield return elementIndex;
+                    break;
                 case AddressOf { Target: FieldReference fieldAddress } when fieldAddress.RequiresReceiver:
                     yield return fieldAddress.Local;
                     break;
@@ -353,6 +359,11 @@ public static class CopyCoalescer
                             break;
                         case AddressOf { Target: LocalVariable addressed } addressOf:
                             addressOf.Target = groups.Find(addressed);
+                            break;
+                        case AddressOf { Target: ArrayAccess elementAddress }:
+                            elementAddress.Array = groups.Find(elementAddress.Array);
+                            if (elementAddress.Index is LocalVariable elementIndex)
+                                elementAddress.Index = groups.Find(elementIndex);
                             break;
                         case AddressOf { Target: FieldReference addressField } when addressField.RequiresReceiver:
                             addressField.ReplaceLocal(addressField.Local, groups.Find(addressField.Local));
