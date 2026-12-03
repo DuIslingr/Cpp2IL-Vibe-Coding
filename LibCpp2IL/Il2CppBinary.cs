@@ -28,6 +28,8 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
 
     private Il2CppMetadataRegistration _metadataRegistration = null!;
     private Il2CppCodeRegistration _codeRegistration = null!;
+    // (BDSP fork) interop data (marshal functions per type) and other raw code-registration tables
+    public Il2CppCodeRegistration CodeRegistration => _codeRegistration;
 
     private ulong[] _methodPointers = [];
 
