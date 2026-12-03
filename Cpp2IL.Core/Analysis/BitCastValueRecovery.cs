@@ -286,11 +286,15 @@ public static class BitCastValueRecovery
         return count;
     }
 
+    // (gap-dispatch r11) a miss is not cached: a method may be looked up before InjectPlayerCorlibMembers adds Int32BitsToSingle
+    // (a cached null made every later pair-float field rebuild throw "Int32BitsToSingle missing")
     private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, string name, string firstParameter)
-        => Methods.GetOrAdd((app, name, firstParameter), _ =>
-        {
-            var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
-            return type?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name && m.Parameters.Count >= 1
-                && m.Parameters[0].ParameterType.FullName == firstParameter);
-        });
+    {
+        if (Methods.TryGetValue((app, name, firstParameter), out var cached) && cached != null) return cached;
+        var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
+        var found = type?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name && m.Parameters.Count >= 1
+            && m.Parameters[0].ParameterType.FullName == firstParameter);
+        if (found != null) Methods[(app, name, firstParameter)] = found;
+        return found;
+    }
 }
