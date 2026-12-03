@@ -484,6 +484,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Interface cleanup also needs the managed receiver/vtable identities:
         // a previous virtual call's MethodInfo can survive into its merge phis.
         InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState); _prof?.Mark();
+        Cpp2IL.Core.Analysis.StackAnalyzer.ReleaseOutgoingStores(ControlFlowGraph!); _prof?.Mark();
         LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read

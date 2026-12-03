@@ -65,7 +65,10 @@ public abstract class BaseCallingConventionResolver
     // (BDSP 2026-12-01) caller: the method holding `call`. An HFA parameter (Vector3, Color: V lanes) or a 9..16-byte struct
     // (two X registers) is assembled into a typed temp inserted before the call; without a caller such calls are left raw
     // (they used to be mapped to ONE integer register each, shifting every later argument: Graphic.set_color got X1).
-    public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext? caller = null)
+    // (gap-dispatch) stackArgument: the value written to the call's outgoing stack slot [sp + offset] of a width (null: unknown),
+    // for the parameters AAPCS64 passes on the stack; without it such calls stay raw (as before)
+    public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext? caller = null,
+        System.Func<long, int, IOperand?>? stackArgument = null)
     {
         var app = resolved.AppContext;
 
@@ -89,7 +92,7 @@ public abstract class BaseCallingConventionResolver
         slots.Add((false, true)); // the MethodInfo argument
         if (aggregates.Any(a => a != AggregateKind.None))
         {
-            RemapWithAggregates(call, resolved, caller!, integerRegisters.Length, argBase);
+            RemapWithAggregates(call, resolved, caller!, integerRegisters.Length, argBase, stackArgument);
             return;
         }
 
@@ -156,8 +159,10 @@ public abstract class BaseCallingConventionResolver
     // AAPCS64 with independent counters: an HFA of k lanes takes V[f..f+k) when they fit, a 9..16-byte struct X[n], X[n+1]
     // when both fit (else it is on the stack, and so is everything after it: not remapped). Each aggregate becomes a typed
     // temp assembled before the call from those raw operands.
-    private void RemapWithAggregates(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext caller, int integerCount, int argBase)
+    private void RemapWithAggregates(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext caller, int integerCount, int argBase,
+        System.Func<long, int, IOperand?>? stackArgument = null)
     {
+        long stack = 0;   // AAPCS64 NSAA: each stack argument in 8-byte units (an HFA: its lanes packed, rounded up to 8)
         var app = resolved.AppContext;
         var system = app.SystemTypes;
         var graph = caller.ControlFlowGraph!;
@@ -186,17 +191,28 @@ public abstract class BaseCallingConventionResolver
                 case AggregateKind.Hfa:
                 {
                     var lanes = Arm64HfaLayout.Fields(type)!;
-                    if (floating + lanes.Length > 8) return;
+                    var onStack = floating + lanes.Length > 8;
+                    if (onStack && stackArgument == null) return;
+                    if (onStack) floating = 8;
                     var value = Temp("hfa_argument_", type);
                     prefix.Add(new Instruction(nextIndex++, OpCode.Move, value, new DefaultStructValue(type)));
+                    var laneEnd = 0L;
                     foreach (var lane in lanes)
                     {
                         var width = lane.FieldType == system.SystemSingleType ? 4 : 8;
                         if (Cpp2IL.Core.Analysis.NestedFieldAccess.Find(type, value, lane.Offset, width, caller) is not { } field) return;
+                        if (onStack)
+                        {
+                            if (stackArgument!(stack + lane.Offset, width) is not { } slotValue) return;
+                            prefix.Add(new Instruction(nextIndex++, OpCode.Move, field, slotValue));
+                            laneEnd = System.Math.Max(laneEnd, lane.Offset + width);
+                            continue;
+                        }
                         var laneMove = new Instruction(nextIndex++, OpCode.Move, field, Raw(true, floating));
                         laneUses.Add((laneMove, 1, floating++));
                         prefix.Add(laneMove);
                     }
+                    if (onStack) stack += (laneEnd + 7) & ~7L;
                     operands.Add(value);
                     break;
                 }
@@ -234,8 +250,18 @@ public abstract class BaseCallingConventionResolver
                     break;
                 }
                 default:
-                    if (IsFloatingPoint(type)) { if (floating >= 8) return; laneUses.Add((call, operands.Count, floating)); operands.Add(Raw(true, floating++)); }
-                    else { if (integer >= 8) return; operands.Add(Raw(false, integer++)); }
+                    if (IsFloatingPoint(type) ? floating >= 8 : integer >= 8)
+                    {
+                        // a scalar on the stack: its own 8-byte slot, the value in its low bytes
+                        var width = !type.IsValueType ? 8 : type.IsEnumType ? TypeSizes.UnboxedSize(type.EnumUnderlyingType!, 8) : TypeSizes.UnboxedSize(type, 8);
+                        if (stackArgument == null || width is not (1 or 2 or 4 or 8) || stackArgument(stack, (int)width) is not { } slotValue) return;
+                        operands.Add(slotValue);
+                        stack += 8;
+                        if (!IsFloatingPoint(type)) integer = 8;
+                        break;
+                    }
+                    if (IsFloatingPoint(type)) { laneUses.Add((call, operands.Count, floating)); operands.Add(Raw(true, floating++)); }
+                    else operands.Add(Raw(false, integer++));
                     break;
             }
         }
