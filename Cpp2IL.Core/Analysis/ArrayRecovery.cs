@@ -64,6 +64,17 @@ public static class ArrayRecovery
                     IOperand index;
                     if(indices.Length==0 && delta>=0 && delta%stride==0) index=new Immediate(delta/stride);
                     else if(indices.Length==1 && indices[0].Value==stride && delta==0) index=indices[0].Key;
+                    // (BDSP fork) arr[i + q]: the next element read through the same scaled index (CreateWorpPoint)
+                    else if(indices.Length==1 && indices[0].Value==stride && delta>0 && delta%stride==0 && delta/stride<65536
+                        && indices[0].Key.Type?.FullName is "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
+                        && !lanes.Any(l=>ReferenceEquals(l.Destination,indices[0].Key)))
+                    {
+                        var nextName="element_index_"+nextIndex;
+                        var next=new LocalVariable(nextName,new Register(null,nextName),indices[0].Key.Type);
+                        method.Locals.Add(next);
+                        lanes.Add(new Instruction(-1,OpCode.Add,next,indices[0].Key,new Immediate(delta/stride)));
+                        index=next;
+                    }
                     else continue;
                     // (BDSP fork) an index the address computed in the upper 32-bit lane (i + c): materialised before the access
                     var laned=false;
@@ -451,8 +462,10 @@ public static class ArrayRecovery
                 {
                     var terms = new Dictionary<LocalVariable, long>();
                     long offset = memory.Addend;
-                    if (!AccumulateAddress(memory.Base, 1, terms, ref offset, definitions, 0)
-                        || !AccumulateAddress(memory.Index, Math.Max(memory.Scale, 1), terms, ref offset, definitions, 0)) continue;
+                    // (BDSP fork) with upper-lane indices (asr of (i + c) << 32), materialised below when they are the index
+                    var laneIndices = new List<Instruction>();
+                    if (!AccumulateAddress(memory.Base, 1, terms, ref offset, definitions, 0, laneIndices, method)
+                        || !AccumulateAddress(memory.Index, Math.Max(memory.Scale, 1), terms, ref offset, definitions, 0, laneIndices, method)) continue;
                     var arrays = terms.Where(t => t.Value != 0 && t.Key.Type is SzArrayTypeAnalysisContext).ToArray();
                     if (arrays.Length != 1 || arrays[0].Value != 1) continue;
                     var array = arrays[0].Key;
@@ -509,8 +522,25 @@ public static class ArrayRecovery
                         index = indices[0].Key;
                         component = delta;
                     }
+                    // (BDSP fork) arr[i + q].f: [arr + i*size + 0x20 + q*size + f] (CreateWorpPoint reads the next element)
+                    else if (indices.Length == 1 && indices[0].Value == stride && delta / stride is var q and > 0 and < 65536
+                        && indices[0].Key.Type?.FullName is "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
+                        && !laneIndices.Any(l => ReferenceEquals(l.Destination, indices[0].Key)))
+                    {
+                        var nextName = "element_index_" + nextIndex;
+                        var next = new LocalVariable(nextName, new Register(null, nextName), indices[0].Key.Type);
+                        method.Locals.Add(next);
+                        prefixes.Add(new Instruction(nextIndex++, OpCode.Add, next, indices[0].Key, new Immediate(q)));
+                        index = next;
+                        component = delta % stride;
+                    }
                     else continue;
                     if (width > stride || component > stride - width) continue;
+                    foreach (var lane in laneIndices.Where(l => ReferenceEquals(l.Destination, index)))
+                    {
+                        lane.Index = nextIndex++;
+                        prefixes.Add(lane);
+                    }
                     // (gap-typetail) an access inside one element that no single field resolves (a narrow read of a wider field,
                     // a constant over several fields + padding, a zero store of a whole wrapper element): address the element
                     // (ref S e = ref arr[i]) and leave [e + component] to the struct-pointer passes (sub-field loads, constant lanes)
