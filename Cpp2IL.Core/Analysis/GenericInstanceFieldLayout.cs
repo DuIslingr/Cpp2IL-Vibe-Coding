@@ -16,7 +16,9 @@ public static class GenericInstanceFieldLayout
     public static FieldAnalysisContext? FindInheritedFieldAtOffset(TypeAnalysisContext owner, long targetOffset, int nativeWidth = 0)
     {
         if(targetOffset<0 || targetOffset>int.MaxValue || nativeWidth<0)return null;
-        var matches=InheritedFields(owner)?.Where(f=>f.Offset==targetOffset
+        // (gap-eh r4) an open receiver (`this` of a generic class's own method): fields typed by a class-constrained parameter
+        // or by any reference type are pointer storage in every instantiation - the layout is the same for all of them
+        var matches=InheritedFields(owner,allowOpenReferenceFields:owner.HasAnyGenericParameters())?.Where(f=>f.Offset==targetOffset
             && (nativeWidth==0 || nativeWidth==f.Size)).ToArray();
         return matches is {Length:1}?matches[0].Field:null;
     }

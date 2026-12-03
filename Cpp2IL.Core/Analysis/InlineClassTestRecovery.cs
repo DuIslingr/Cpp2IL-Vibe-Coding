@@ -238,13 +238,32 @@ public static class InlineClassTestRecovery
     internal static Block? CheckInsertionBlock(MethodAnalysisContext method,InlineClassCastRecovery.Match match,LocalVariable source)
     {
         if(match.Success.Predecessors.Count==1)
-            return StableSource(method,source,match.Depth) || ReloadedAfter(method,match,source)?match.Depth:null;
+            return StableSource(method,source,match.Depth) || ReloadedAfter(method,match,source) || SettledBefore(method,source,match.Depth)?match.Depth:null;
         if(match.Depth.Predecessors.Count!=1 || match.Success.Predecessors.Count!=2)return null;
         var guard=match.Depth.Predecessors[0];
         if(!match.Success.Predecessors.Contains(guard) || !match.Success.Predecessors.Contains(match.Ancestor)
             || !guard.Successors.Contains(match.Success) || !PureKernel(match)
             || !StableSource(method,source,guard))return null;
         return guard;
+    }
+
+    // (gap-eh r4, 2026-12-03) x with several definitions, none of them reachable from the test (a select merged before it:
+    // `obj = asset as ScriptableObject; ... obj as SearchIndexData` - the first test's R = x / null / isinst arms all write x):
+    // from the depth block on, x holds the one value the test reads, so isinst there and its result on the match side agree
+    internal static bool SettledBefore(MethodAnalysisContext method,LocalVariable source,Block consumer)
+    {
+        if(method.ControlFlowGraph is not { } cfg || source.Type is not {IsValueType:false}
+            || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext)return false;
+        var homes=cfg.Blocks.Where(b=>b.Instructions.Any(i=>ReferenceEquals(i.Destination,source))).ToHashSet();
+        if(homes.Count==0 || homes.Contains(consumer))return false;
+        var seen=new HashSet<Block>();var walk=new Queue<Block>(consumer.Successors);
+        while(walk.TryDequeue(out var b))
+        {
+            if(!seen.Add(b))continue;
+            if(homes.Contains(b) || ReferenceEquals(b,consumer))return false;
+            foreach(var n in b.Successors)walk.Enqueue(n);
+        }
+        return true;
     }
 
     // (gap-eh round 9) x loaded in the depth block itself (`x = this.f` right before the test) and loaded again later on the
