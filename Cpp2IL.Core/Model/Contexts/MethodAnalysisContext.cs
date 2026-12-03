@@ -747,6 +747,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UnsignedSmallLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
         SingleFieldStructOperandRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) a small struct in general registers passed where the callee reads its offset-0 field
+        LowLaneStructArgumentRecovery.Run(this); _prof?.Mark();
         PackedStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
