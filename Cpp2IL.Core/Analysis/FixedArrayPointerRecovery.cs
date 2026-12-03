@@ -121,13 +121,37 @@ public static class FixedArrayPointerRecovery
             // calcSendData_RECORD_ACTION) - ldelema of a value-type element has no covariance check, the pin is the same
             if (scalar == null || !element.IsValueType) continue;
             if (!TypeSizes.IsScalarValueType(scalar) && (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext
-                    || !TrivialConstructorRecovery.SameType(pointer.ElementType, element))) continue;
+                    || !TrivialConstructorRecovery.SameType(pointer.ElementType, element)
+                    // ... only a pointer the code hands on as a POINTER (a T* parameter): a struct element address used as a
+                    // receiver / ref stays the managed &array[0] the later passes make of it
+                    || !PassedAsPointer(graph, target))) continue;
             instruction.OpCode = OpCode.Move;
             instruction.SetOperands(target, new PinnedArrayAddress(array, element));
             instruction.NativeArithmeticSize = 0;
             count++;
         }
         return count;
+    }
+
+    // the local, or a copy of it, is an argument of a call whose parameter there is a pointer type
+    private static bool PassedAsPointer(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable local)
+    {
+        var set = new System.Collections.Generic.HashSet<LocalVariable> { local };
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var copy in graph.Instructions)
+                if (copy is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable from] } && set.Contains(from) && set.Add(to)) grew = true;
+        }
+        foreach (var call in graph.Instructions)
+        {
+            if (!call.IsCall || call.Operands.FirstOrDefault() is not MethodAnalysisContext callee) continue;
+            var first = (call.OpCode == OpCode.CallVoid ? 1 : 2) + (callee.IsStatic ? 0 : 1);
+            for (var p = 0; p < callee.Parameters.Count && first + p < call.Operands.Count; p++)
+                if (call.Operands[first + p] is LocalVariable argument && set.Contains(argument)
+                    && callee.Parameters[p].ParameterType is PointerTypeAnalysisContext) return true;
+        }
+        return false;
     }
 
     private static bool SamePointer(TypeAnalysisContext a, TypeAnalysisContext b)
