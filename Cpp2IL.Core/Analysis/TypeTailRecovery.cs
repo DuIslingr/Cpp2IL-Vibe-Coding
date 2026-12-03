@@ -294,6 +294,16 @@ public static class TypeTailRecovery
             ArrayLength a => ReferenceEquals(a.Array, local),
             _ => false,
         };
+        // (r5c) only a frame COPY of another struct local (S = data: the stack copy of a by-value parameter) is a piece source of
+        // its own here; a struct built field by field and stored whole in pieces (S.f = ..; arr[k] = S) is
+        // ArrayElementPiecewiseCopyRecovery's whole-element store, which stays its job
+        bool FrameCopyOfLocal(LocalVariable struct_)
+        {
+            var writes = graph.Instructions.Where(i => ReferenceEquals(i.Destination, struct_)
+                || i.Operands.Count > 0 && i.Operands[0] is FieldReference f && ReferenceEquals(f.Local, struct_)).ToList();
+            return writes is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } copiedType } copied] }]
+                && !ReferenceEquals(copied, struct_) && TrivialConstructorRecovery.SameType(copiedType, struct_.Type!);
+        }
         // the carrying register: defined only by `definition`, read only by `use` (as its value operand)
         bool OnlyCarrier(LocalVariable value, Instruction definition, Instruction use)
         {
@@ -314,6 +324,7 @@ public static class TypeTailRecovery
             return true;
         }
         Instruction? partner = null;
+        var relays = new List<Instruction>();   // copies between the piece's load and its store (dropped with them)
         LocalVariable? otherRoot; TypeAnalysisContext? otherOwner;
         if (slot == 1)
         {
@@ -336,12 +347,39 @@ public static class TypeTailRecovery
             {
                 if (!OtherSide(access.Operands[1], access.NativeReadSize, out otherRoot, out otherOwner)) return false;
             }
+            // (r5c) the first W bytes of a whole struct VALUE of the element's type (a frame copy recovered as `s = data`, then
+            // its first 8 bytes stored at the element's start: FieldObjWork.Set after the stack copy became a struct local)
+            else if (access.Operands[1] is LocalVariable { Type: { } valueType } wholeValue && component == 0
+                && TrivialConstructorRecovery.SameType(valueType, element) && valueType.IsValueType && !valueType.IsEnumType
+                && FrameCopyOfLocal(wholeValue))
+            {
+                otherRoot = wholeValue; otherOwner = valueType;
+            }
             else
             {
                 if (access.Operands[1] is not LocalVariable carried) return false;
                 var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, carried) || i.Operands.Count > 0 && ReferenceEquals(i.Operands[0], carried)).ToList();
-                if (defs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } definition] || !OnlyCarrier(carried, definition, access)
-                    || !OtherSide(definition.Operands[1], definition.NativeReadSize, out otherRoot, out otherOwner)) return false;
+                if (defs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } definition] || !OnlyCarrier(carried, definition, access)) return false;
+                // (r5c) through plain register / frame-slot copies of the piece (x9 = slot; slot = [x19]: the stack copy of a
+                // by-value struct parameter): each local defined once and read only by the next copy
+                for (var hop = 0; hop < 4 && definition.Operands[1] is LocalVariable { Type: null } relay && (definition.NativeReadSize == 0 || definition.NativeReadSize == width)
+                     && !method.ParameterLocals.Contains(relay); hop++)
+                {
+                    var relayDefs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, relay) || i.Operands.Count > 0 && ReferenceEquals(i.Operands[0], relay)).ToList();
+                    if (relayDefs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } relayDefinition] || !OnlyCarrier(relay, relayDefinition, definition)) break;
+                    relays.Add(definition);
+                    definition = relayDefinition;
+                }
+                // (r5c) the register holds the first W bytes of a frame struct of the element's type read narrowly (`ldr x9,
+                // [sp, #0x48]` of a stack copy the frame recovery made a whole FIELD_OBJ_SAVE_DATA local): its leaves
+                if (definition.Operands[1] is LocalVariable { Type: { } slotType } slotValue && component == 0
+                    && definition.NativeReadSize == width && TrivialConstructorRecovery.SameType(slotType, element)
+                    && slotType.IsValueType && !slotType.IsEnumType && FrameCopyOfLocal(slotValue))
+                { otherRoot = slotValue; otherOwner = slotType; }
+                // a WIDER load whose low W bytes are stored (directly, or through a relay that read W bytes of it): HeapFieldStackCopy's
+                // whole-struct slot = [x19], then ldr x9, [slot] / str x9, [elem]: the piece is [X + d, X + d + W) (little-endian)
+                else if (!OtherSide(definition.Operands[1], definition.NativeReadSize > width ? width : definition.NativeReadSize,
+                             out otherRoot, out otherOwner)) return false;
                 partner = definition;
             }
         }
@@ -388,6 +426,7 @@ public static class TypeTailRecovery
             var block = home(partner)!;
             block.Instructions.InsertRange(block.Instructions.IndexOf(partner) + 1, reads);
             Drop(partner);
+            foreach (var relay in relays) Drop(relay);
             prefixes.AddRange(writes);
         }
         Drop(access);

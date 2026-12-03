@@ -40,7 +40,9 @@ public static class InductionArrayAccessRecovery
         count += ScaledBaseAccesses(method, ref nextIndex);
         if (count > 0) defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToList());
-        if (inductions.Count == 0) return count;
+        // (r5c) the address arithmetic the pointer / scaled-base rewrites left unused goes here too (it stayed as dead `arr + off`
+        // IL - "arithmetic on O and I4" - when no scalar induction followed)
+        if (inductions.Count == 0) { if (count > 0) DeadCodeEliminator.Run(method); return count; }
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
         {
@@ -307,6 +309,7 @@ public static class InductionArrayAccessRecovery
             // (gap-typetail) a store of the first bytes of a same-typed struct local into the element (ldr x8, [sp, #..] of a
             // Vector3; str x8, [p, #-8] = x and y, the z stored on its own): one field copy per leaf in those bytes
             var copies = new Dictionary<Instruction, (LocalVariable Source, List<(long Offset, long Size)> Leaves)>();
+            var throughField = new HashSet<Instruction>();
             foreach (var instruction in graph.Instructions)
             {
                 if (list.Contains(instruction) || steppers.Contains(instruction)) continue;
@@ -359,6 +362,11 @@ public static class InductionArrayAccessRecovery
                                 && TrivialConstructorRecovery.SameType(pt, element))
                         { structUses.Add((instruction, slot, null, 0)); continue; }
                     }
+                    // (gap-typetail r5c) a field already resolved through the pointer (typed as the element by a struct receiver use:
+                    // PlaySealEffect's p.SealId beside p.GetPosition()): the same field of the element
+                    if (isStruct && inner0 == 0 && operand is FieldReference resolved && instruction.OpCode == OpCode.Move && slot < 2
+                        && ReferenceEquals(RootOf(resolved), pointer) && !Mentions(instruction.Operands[1 - slot], pointer))
+                    { structUses.Add((instruction, slot, null, 0)); throughField.Add(instruction); continue; }
                     if (Mentions(operand, pointer)) { ok = false; break; }
                 }
                 if (!ok) break;
@@ -439,6 +447,8 @@ public static class InductionArrayAccessRecovery
                         else home.Instructions.Insert(at + n, new Instruction(nextIndex++, OpCode.Move, target, source));
                     }
                 }
+                else if (throughField.Contains(instruction))
+                    instruction.SetOperand(slot, InlineClassCastRecovery.Replace(instruction.Operands[slot], pointer, elementRef));
                 else if (field == null) instruction.SetOperand(slot, elementRef);
                 else
                 {
@@ -523,6 +533,8 @@ public static class InductionArrayAccessRecovery
     // in the body, `off = t` on the back edge (and phi copies `t = 0` on the entry edge). Locals joined by copies and
     // `+ S` steps whose definitions are all one constant start I0, a copy of a member, or a member plus one step S > 0
     // only ever hold I0 + n*S (n >= 0): each member is an induction (I0, S) like a self-stepping local.
+    private static long Gcd(long a, long b) { while (b != 0) (a, b) = (b, a % b); return a; }
+
     private static void Classes(Dictionary<LocalVariable, List<Instruction>> defs, Dictionary<LocalVariable, (long Start, long Step)> inductions)
     {
         var parent = new Dictionary<LocalVariable, LocalVariable>();
@@ -552,8 +564,10 @@ public static class InductionArrayAccessRecovery
                 if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and < 1 << 20 } init] })
                 { if (start != null && start != init.Value) ok = false; start = init.Value; }
                 else if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable copy] } && members.Contains(copy)) { }
+                // (gap-typetail r5b) several steps (a nested loop over one byte offset: += 2 inner, += 12 outer from a saved copy,
+                // BoxWork.ChangeTeam): the offset is still I0 + n*g for g the steps' gcd, n >= 0
                 else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable from, Immediate { Value: > 0 and <= 4096 } by] } && members.Contains(from))
-                { if (step != null && step != by.Value) ok = false; step = by.Value; }
+                    step = step == null ? by.Value : Gcd(step.Value, by.Value);
                 else ok = false;
                 if (!ok) break;
             }
@@ -611,15 +625,18 @@ public static class InductionArrayAccessRecovery
                 else continue;
                 var (q, off) = steps.ContainsKey(y) ? (x, y) : steps.ContainsKey(x) ? (y, x) : (null, null);
                 // Q = arr + D, D a local or (r5) a constant (arr + 0x20 hoisted out of the loop: storeActionSelectSendData)
-                if (q == null || off == null || !defs.TryGetValue(q, out var qDefs)
-                    || qDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable a, var dOperand] } qDef] || dOperand is not (LocalVariable or Immediate)
-                    || a.Type is not SzArrayTypeAnalysisContext { ElementType: var element }
+                if (q == null || off == null) continue;
+                LocalVariable a; IOperand dOperand; Instruction? qDef;
+                if (defs.TryGetValue(q, out var qDefs) && qDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable qa, var qd] } qAdd]
+                    && qd is LocalVariable or Immediate) (a, dOperand, qDef) = (qa, qd, qAdd);
+                else continue;
+                if (a.Type is not SzArrayTypeAnalysisContext { ElementType: var element }
                     || !element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()) continue;
                 var size = element is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.LayoutFields(element, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(element, 8);
                 var (start, stepList) = steps[off];
                 if (size <= 0 || stepList.Any(st => st % size != 0)) continue;
-                var qBlock = graph.Blocks.First(b => b.Instructions.Contains(qDef));
-                var qAt = qBlock.Instructions.IndexOf(qDef);
+                var qBlock = graph.Blocks.First(b => b.Instructions.Contains(qDef ?? pDef));
+                var qAt = qDef == null ? -1 : qBlock.Instructions.IndexOf(qDef);
                 AffineValue affine;
                 if (dOperand is LocalVariable dLocal)
                 {
@@ -629,7 +646,7 @@ public static class InductionArrayAccessRecovery
                     affine = dAffine;
                 }
                 else affine = new(new(), ((Immediate)dOperand).Value);
-                if (ReferenceEquals(pDef, access) || !qBlock.Instructions.Contains(pDef))
+                if (qDef == null || ReferenceEquals(pDef, access) || !qBlock.Instructions.Contains(pDef))
                 {
                     // the array is taken at the access itself, or Q is in another block than P (hoisted out of the loop): the array
                     // and D must be the same values there as at Q - each defined at most once (a parameter: never)
@@ -889,6 +906,8 @@ public static class InductionArrayAccessRecovery
         }
         return pDefs;
     }
+
+    private static LocalVariable RootOf(FieldReference field) { while (field.Parent != null) field = field.Parent; return field.Local; }
 
     private static int ReturnWidth(MethodAnalysisContext method)
     {
