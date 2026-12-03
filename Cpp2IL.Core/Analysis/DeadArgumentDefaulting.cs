@@ -39,9 +39,14 @@ public static class DeadArgumentDefaulting
             var receiver = target.IsStatic ? 0 : 1;
             for (var p = 0; p < target.Parameters.Count; p++)
             {
-                if (call.Operands[first + p] is not LocalVariable stale || written.Contains(stale) || parameters.Contains(stale) && !stale.IsMethodInfo
-                    || stale.IsThis || abi.Length <= receiver + p || abi[receiver + p] is not Register { Name: var registerName }) continue;
+                if (call.Operands[first + p] is not LocalVariable stale || abi.Length <= receiver + p
+                    || abi[receiver + p] is not Register { Name: var registerName }) continue;
                 var type = target.Parameters[p].ParameterType;
+                // (gap-rejects r9) or a leftover of another kind than the parameter (check_current_waza_hinsi(handle, (int)args[0])
+                // with W1 still holding `args`; CreateClientObject(input, server, ..) with X1 holding an enum): invalid IL as it
+                // stands, and as dead as an unset one when the callee never reads the register
+                var unset = !written.Contains(stale) && !(parameters.Contains(stale) && !stale.IsMethodInfo) && !stale.IsThis;
+                if (!unset && !(Kind(stale.Type) is { } held && Kind(type) is { } wanted && held != wanted)) continue;
                 if (type is ByRefTypeAnalysisContext || type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) continue;
                 IOperand? value = !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) ? new Immediate(0)
                     : null;
@@ -51,6 +56,23 @@ public static class DeadArgumentDefaulting
             }
         }
         return count;
+    }
+
+    // 'O' reference, 'I' integer-like (enum, bool, char, native int), 'F' float, 'P' managed/unmanaged pointer; null for anything
+    // else (structs, generic parameters, unknown)
+    private static char? Kind(TypeAnalysisContext? type)
+    {
+        if (type == null || type is GenericParameterTypeAnalysisContext) return null;
+        if (type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext) return 'P';
+        if (!type.IsValueType) return 'O';
+        if (type.IsEnumType) return 'I';
+        return type.FullName switch
+        {
+            "System.Boolean" or "System.Char" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Int32"
+                or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr" => 'I',
+            "System.Single" or "System.Double" => 'F',
+            _ => null
+        };
     }
 
     // register "X1"/"V0": its bank and number

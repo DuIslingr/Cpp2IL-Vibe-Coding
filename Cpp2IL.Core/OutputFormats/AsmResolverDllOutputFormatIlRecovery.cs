@@ -129,7 +129,6 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             var _prof = Cpp2IL.Core.Analysis.AnalysisProfiler.Start(methodContext, "post");
             methodContext.Analyze(); _prof?.Mark();
             UnusedInstanceReceiverRecovery.Run(methodContext); _prof?.Mark();
-            DeadArgumentRecovery.Run(methodContext); _prof?.Mark();
 
             InlinedConstructorRecovery.Run(methodContext); _prof?.Mark();
             StructuralConstructorRecovery.Run(methodContext); _prof?.Mark();
