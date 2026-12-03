@@ -1299,6 +1299,13 @@ public static class IlGenerator
                     or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                     && DestinationType(instruction.Operands[0]) is { FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" } integralResult
                     ? integralResult : null;
+                // (gap-dispatch r4) add/sub/mul of a 64-bit value and a 32-bit constant with no native width recorded: the constant
+                // at 64 bits (verify "arithmetic on I8 and I4"; a W instruction would have recorded its width)
+                if (integralArithmeticType == null && instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                    && instruction.NativeArithmeticSize == 0 && instruction.Operands.Count == 3
+                    && MixedIntegralWidths(instruction) is var (wideValue, Immediate)
+                    && DestinationType(wideValue) is { } wideValueType)
+                    integralArithmeticType = wideValueType.IsEnumType ? wideValueType.EnumUnderlyingType : wideValueType;
                 var comparison = instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
                     or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual;
                 var comparisonType=comparison?ComparisonStackType(instruction):null;
@@ -1622,9 +1629,11 @@ public static class IlGenerator
 
     internal static TypeAnalysisContext? NativeIntegerArithmeticType(Instruction instruction,MethodAnalysisContext context)
     {
+        // (gap-dispatch r4) an enum result is its underlying integer (SYSFLAG_INDEX)(i + 124) with a 64-bit i)
+        var resultType=DestinationType(instruction.Operands[0]);if(resultType?.IsEnumType==true)resultType=resultType.EnumUnderlyingType;
         if(instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply)
             || instruction.NativeArithmeticSize is not (4 or 8) || instruction.Operands.Count!=3
-            || IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName)==0)return null;
+            || IntegralStackWidth(resultType?.FullName)==0)return null;
         foreach(var value in instruction.Operands.Skip(1))
         {
             var type=DestinationType(value);if(type?.IsEnumType==true)type=type.EnumUnderlyingType;
