@@ -558,6 +558,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             MetadataResolver.ResolveMetadataUsages(this); _prof?.Mark();
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         }
+        // (gap-e2e) what PhiMemoryLoadRecovery could not move onto the edges (an arm ending in a branch): a load through a phi of
+        // GOT slots of different string literals / classes is the phi of their values
+        if (GotSelectValueRecovery.Run(this) > 0)
+        {
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        }
         TypedStructZeroRecovery.Run(this); _prof?.Mark();
         SsaSimplifier.Run(this); _prof?.Mark();
 
