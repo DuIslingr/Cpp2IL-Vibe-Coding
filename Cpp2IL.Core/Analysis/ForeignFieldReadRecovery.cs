@@ -84,12 +84,24 @@ public static class ForeignFieldReadRecovery
             var list = field.Local;
             // every other mention of the array local: element loads later in this block, the list local untouched before them
             var loads = new List<Instruction>();
+            // (gap-classmeta r6) a struct element used in place: `ref T e = ref _items[i]` (a T& local) whose every use is a read of
+            // it or one of its fields - list[i] is a copy of the element, so the copy is the same value while nothing between the
+            // address and the last read writes memory or calls (EvEntityCommand.SetMoveData's Arg[k].data, tonarihoriList[0].Item1)
+            var addresses = new List<(Instruction Definition, LocalVariable Address, List<Instruction> Uses)>();
             var ok = true; var listRedefined = false;
             foreach (var other in graph.Instructions)
             {
                 if (ReferenceEquals(other, read)) continue;
                 if (other.Destination is LocalVariable written && ReferenceEquals(written, array)) { ok = false; break; }
                 if (!Mentions(other, array)) continue;
+                if (other is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext } address, AddressOf { Target: ArrayAccess elementAt }] }
+                    && ReferenceEquals(elementAt.Array, array) && !Mentions(elementAt.Index, array) && !ReferenceEquals(address, array)
+                    && block.Instructions.IndexOf(other) > index
+                    && ElementAddressReads(graph, block, other, address) is { } uses)
+                {
+                    addresses.Add((other, address, uses));
+                    continue;
+                }
                 // an element READ: the source of a copy, or an operand (a call's receiver / argument, a compare...) - never the
                 // destination, never the array itself or its length
                 var reads = other.Operands.Where(o => o is ArrayAccess a && ReferenceEquals(a.Array, array)).ToArray();
@@ -98,8 +110,8 @@ public static class ForeignFieldReadRecovery
                     || !block.Instructions.Contains(other) || block.Instructions.IndexOf(other) < index) { ok = false; break; }
                 loads.Add(other);
             }
-            if (!ok || loads.Count == 0) continue;
-            var last = loads.Max(l => block.Instructions.IndexOf(l));
+            if (!ok || loads.Count + addresses.Count == 0) continue;
+            var last = loads.Concat(addresses.SelectMany(a => a.Uses)).Max(l => block.Instructions.IndexOf(l));
             for (var k = index + 1; k < last; k++)
                 if (block.Instructions[k].Destination is LocalVariable redefined && ReferenceEquals(redefined, list)) listRedefined = true;
             if (listRedefined) continue;
@@ -125,9 +137,25 @@ public static class ForeignFieldReadRecovery
                     load.SetOperand(slot, element);
                 }
             }
+            foreach (var (definition, address, uses) in addresses)
+            {
+                var access = (ArrayAccess)((AddressOf)definition.Operands[1]).Target;
+                var name = "list_item_" + serial++;
+                var element = new LocalVariable(name, new Register(null, name), target.ReturnType);
+                method.Locals.Add(element);
+                definition.OpCode = OpCode.Call;
+                definition.SetOperands(target, element, list, access.Index);
+                definition.NativeReadSize = 0;
+                foreach (var use in uses)
+                    for (var slot = 0; slot < use.Operands.Count; slot++)
+                        switch (use.Operands[slot])
+                        {
+                            case FieldReference elementField: elementField.ReplaceLocal(address, element); break;
+                        }
+            }
             block.Instructions.RemoveAt(index);
             index--;
-            count += loads.Count;
+            count += loads.Count + addresses.Count;
         }
         return count;
     }
@@ -335,6 +363,51 @@ public static class ForeignFieldReadRecovery
         ArrayLength l => Mentions(l.Array, local),
         _ => false
     };
+
+    // the reads of an element address local: each use a source operand naming it as a field reference's receiver (any depth), all later in the address's own block, and no store, call or redefinition of the address from the
+    // address up to the last read; null otherwise
+    private static List<Instruction>? ElementAddressReads(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Cpp2IL.Core.Graphs.Block block, Instruction definition, LocalVariable address)
+    {
+        var start = block.Instructions.IndexOf(definition);
+        var uses = new List<Instruction>();
+        static bool Names(FieldReference f, LocalVariable l)
+        {
+            for (var current = f; current != null; current = current.Parent) if (ReferenceEquals(current.Local, l)) return true;
+            return false;
+        }
+        foreach (var other in graph.Instructions)
+        {
+            if (ReferenceEquals(other, definition)) continue;
+            if (ReferenceEquals(other.Destination, address)) return null;
+            var named = false;
+            for (var slot = 0; slot < other.Operands.Count; slot++)
+            {
+                var operand = other.Operands[slot];
+                var isDestination = slot == 0 && other.Destination != null && ReferenceEquals(operand, other.Destination);
+                var mentions = operand switch
+                {
+                    FieldReference f => Names(f, address),
+                    MemoryOperand { Base: LocalVariable b, Index: null, Addend: 0 } => ReferenceEquals(b, address),
+                    _ => Mentions(operand, address) || operand is MemoryOperand m && (ReferenceEquals(m.Base, address) || ReferenceEquals(m.Index, address))
+                };
+                if (!mentions) continue;
+                // (a whole [address] read may be a narrower native piece of the element: not taken)
+                if (isDestination || operand is not FieldReference) return null;
+                named = true;
+            }
+            if (!named) continue;
+            if (!block.Instructions.Contains(other) || block.Instructions.IndexOf(other) <= start || other.OpCode != OpCode.Move) return null;
+            uses.Add(other);
+        }
+        if (uses.Count == 0) return null;
+        var end = uses.Max(u => block.Instructions.IndexOf(u));
+        for (var k = start + 1; k < end; k++)
+        {
+            var between = block.Instructions[k];
+            if (between.IsCall || between.Destination is not (null or LocalVariable) || between.OpCode is OpCode.Throw or OpCode.Return) return null;
+        }
+        return uses;
+    }
 
     private static bool Mentions(Instruction instruction, LocalVariable local) => instruction.Operands.Any(o => Mentions(o, local));
 
