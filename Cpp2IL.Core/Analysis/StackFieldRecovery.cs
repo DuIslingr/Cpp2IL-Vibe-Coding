@@ -78,6 +78,9 @@ public static class StackFieldRecovery
         if (writers.Count == 0) return false;
         DominatorInfo? dominance = null;
         var changed = false;
+        // (gap-memory r9) the lanes of a struct handed to a `ref` parameter, kept in slots of their own, become its fields
+        foreach (var writer in writers.Where(w => w.UndefinedOnly))
+                changed |= FoldLanes(method, graph, writer, ref dominance, trace);
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions)
         for (var i=0;i<instruction.Operands.Count;i++)
@@ -150,6 +153,115 @@ public static class StackFieldRecovery
             if (trace) Console.Error.WriteLine("read " + instruction + " slot " + local + " defined=" + defined + " matches=" + matches.Count);
             if (matches.Count != 1) continue;
             instruction.SetOperand(i,matches[0]); changed = true;
+        }
+        return changed;
+    }
+
+    // (gap-memory r9) A struct handed to a `ref` parameter (SeqComFunc_CalcPokeDir(..., ref rot, ...)) whose lanes clang keeps in
+    // slots of their own inside its bytes (`str x9, [sp+0x20]` = rot.xy, `ldr s0, [sp+0x24]` = rot.y after the call, `str s8,
+    // [sp+0x24]` = rot.y -= ofs): SSA named the lane slot apart from the struct, so the read after the call saw the lane's older
+    // value (the previous loop turn's), not what the callee left. When every access of a lane slot is a plain read or a Move
+    // into it, its type is the struct's leaf at that offset and the struct's slot is one local (address-taken, not split),
+    // every access of the lane becomes an access of the struct's field: the slot IS that memory, so the struct carries the
+    // lane's value into the call and the read after it sees the callee's write. Only lanes read after the call (in its block or
+    // one it dominates) are rewritten.
+    private static bool FoldLanes(MethodAnalysisContext method, ISILControlFlowGraph graph, Writer writer, ref DominatorInfo? dominance, bool trace)
+    {
+        var storage = writer.Storage;
+        if (storage.Type is not { IsValueType: true } type || type.IsEnumType || type is GenericParameterTypeAnalysisContext
+            || Scalars.Contains(type.FullName)) return false;
+        var size = (int)TypeSizes.UnboxedSize(type, 8);
+        if (size <= 0) return false;
+        IEnumerable<LocalVariable> Mentioned(IOperand operand) => operand switch
+        {
+            LocalVariable l => [l],
+            AddressOf a => Mentioned(a.Target),
+            MemoryOperand m => (m.Base != null ? Mentioned(m.Base) : []).Concat(m.Index != null ? Mentioned(m.Index) : []),
+            FieldReference f => f.Parent != null ? Mentioned(f.Parent).Append(f.Local) : [f.Local],
+            _ => []
+        };
+        var all = graph.Instructions.SelectMany(i => i.Operands).SelectMany(Mentioned).Distinct().ToList();
+        if (all.Any(l => !ReferenceEquals(l, storage) && l.Register.Name == storage.Register.Name)) { if (trace) Console.Error.WriteLine("fold: storage split " + storage); return false; }
+        var callIndex = writer.Block.Instructions.IndexOf(writer.Call);
+        // the struct is never read whole except by address (the calls): a lane write placed later than the native store (an
+        // out-of-SSA copy at a block end) cannot be seen early through a whole read; such a copy must not follow a call handed
+        // the struct in its block (it would undo the callee's write)
+        // (a read of the first leaf through the struct's own slot - `ldr s0, [sp]` = rot.x, typed by its destination - is no
+        // whole read)
+        bool FirstLeafRead(Instruction i)
+        {
+            if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable] }) return false;
+            if (destination.Type is { } narrow)
+                return (Scalars.Contains(narrow.FullName) || narrow.IsEnumType)
+                    && NestedFieldAccess.Find(type, storage, 0, (int)TypeSizes.UnboxedSize(narrow, 8), method) is { } first
+                    && TrivialConstructorRecovery.SameType(first.Field.FieldType, narrow);
+            // untyped yet (SSA): a native load of exactly the first scalar leaf's width
+            return i.NativeReadSize is 1 or 2 or 4 or 8 && i.NativeReadSize < size
+                && NestedFieldAccess.Find(type, storage, 0, i.NativeReadSize, method) is { } leaf && ChainOffset(leaf) == 0
+                && (Scalars.Contains(leaf.Field.FieldType.FullName) || leaf.Field.FieldType.IsEnumType);
+        }
+        var whole = graph.Instructions.FirstOrDefault(i => i.Operands.Skip(i.IsAssignment ? 1 : 0).Any(o => o is LocalVariable l && ReferenceEquals(l, storage))
+            && !FirstLeafRead(i));
+        if (whole != null) { if (trace) Console.Error.WriteLine("fold: whole read " + whole); return false; }
+        bool CallsWithStorage(Block block, int after) => block.Instructions.Skip(after + 1)
+            .Any(i => (i.IsCall || i.OpCode == OpCode.IndirectCall) && i.Operands.SelectMany(Mentioned).Any(l => ReferenceEquals(l, storage)));
+        var changed = false;
+        foreach (var lane in all.Where(l => TryOffset(l, out var o) && o > writer.Offset && o < writer.Offset + size)
+                     .GroupBy(l => l.Register.Name))
+        {
+            var group = new HashSet<LocalVariable>(lane);
+            TryOffset(group.First(), out var offset);
+            // (versions only copied around may still be untyped: the typed ones decide)
+            // (in SSA no version may be typed yet: then the native access width picks the leaf)
+            var laneType = group.FirstOrDefault(l => l.Type != null)?.Type;
+            if (group.Any(l => l.Type != null && !TrivialConstructorRecovery.SameType(l.Type, laneType!)))
+            { if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} type " + laneType); continue; }
+            var widths = graph.Instructions.Where(i => i.Operands.Any(o => o is LocalVariable l && group.Contains(l)))
+                .Select(i => ReferenceEquals(i.Destination, i.Operands[0]) && i.Operands[0] is LocalVariable d && group.Contains(d) ? i.NativeWriteSize : i.NativeReadSize)
+                .Where(w => w > 0).Distinct().ToList();
+            var width = laneType != null ? (laneType.IsValueType ? (int)TypeSizes.UnboxedSize(laneType, 8) : 8) : widths.Count == 1 ? widths[0] : 0;
+            if (width <= 0 || widths.Any(w => w != width)) { if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} widths"); continue; }
+            if (laneType != null && laneType.IsValueType && !laneType.IsEnumType && !Scalars.Contains(laneType.FullName)) continue;
+            var delta = offset - writer.Offset;
+            if (NestedFieldAccess.Find(type, storage, delta, width, method) is not { } leaf || ChainOffset(leaf) != delta
+                || laneType != null && !TrivialConstructorRecovery.SameType(leaf.Field.FieldType, laneType)
+                || laneType == null && !(Scalars.Contains(leaf.Field.FieldType.FullName) || leaf.Field.FieldType.IsEnumType || !leaf.Field.FieldType.IsValueType))
+            { if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} no leaf"); continue; }
+            var phis = new List<Instruction>();
+            // every access: a plain operand read or the destination of a Move; one read after the call
+            var plain = true; var readAfter = false;
+            foreach (var block in graph.Blocks)
+                for (var k = 0; k < block.Instructions.Count && plain; k++)
+                {
+                    var instruction = block.Instructions[k];
+                    // a phi of versions of the lane only: the same memory, gone with the lane
+                    if (instruction.OpCode == OpCode.Phi && instruction.Operands.Any(o => o is LocalVariable l && group.Contains(l)))
+                    {
+                        if (instruction.Operands.All(o => o is LocalVariable l && group.Contains(l))) { phis.Add(instruction); continue; }
+                        plain = false; break;
+                    }
+                    for (var o = 0; o < instruction.Operands.Count; o++)
+                    {
+                        var operand = instruction.Operands[o];
+                        if (operand is LocalVariable direct && group.Contains(direct))
+                        {
+                            var isDestination = o == 0 && ReferenceEquals(instruction.Destination, direct);
+                            if (isDestination && (instruction.OpCode != OpCode.Move || instruction.NativeAddress == 0 && CallsWithStorage(block, k))) { plain = false; break; }
+                            if (!isDestination && (block == writer.Block ? k > callIndex
+                                    : (dominance ??= new DominatorInfo(graph)).Dominates(writer.Block, block))) readAfter = true;
+                        }
+                        else if (operand is not LocalVariable && Mentioned(operand).Any(group.Contains)) { plain = false; break; }
+                    }
+                }
+            if (trace) Console.Error.WriteLine($"fold: lane {lane.Key} plain={plain} readAfter={readAfter}");
+            if (!plain || !readAfter) continue;
+            foreach (var phi in phis) { phi.OpCode = OpCode.Nop; phi.SetOperands(); }
+            foreach (var instruction in graph.Instructions)
+                for (var o = 0; o < instruction.Operands.Count; o++)
+                    if (instruction.Operands[o] is LocalVariable direct && group.Contains(direct)
+                        && NestedFieldAccess.Find(type, storage, delta, width, method) is { } access)
+                        instruction.SetOperand(o, access);
+            changed = true;
         }
         return changed;
     }

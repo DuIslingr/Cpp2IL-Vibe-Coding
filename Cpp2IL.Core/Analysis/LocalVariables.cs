@@ -391,6 +391,31 @@ public static class LocalVariables
         }
     }
     
+    // (gap-dispatch r5) a local that ends up holding only string literals (a phi of two literal slot loads, split per path after
+    // SSA: `x = cond ? "pea" : "dia"`) stayed untyped - its null test then compared an object with an int (TitlePlayer.
+    // GetTitleMoviePath). An untyped local every definition of which is a string literal or a copy of a string is a string.
+    public static int TypeStringLiteralLocals(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var stringType = method.AppContext.SystemTypes.SystemStringType;
+        var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable { Type: null })
+            .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        var typed = 0;
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var (local, defs) in definitions)
+            {
+                if (local.Type != null || method.ParameterLocals.Contains(local)) continue;
+                if (!defs.All(d => d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, StringLiteral] }
+                        || d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable { Type.FullName: "System.String" }] })) continue;
+                local.Type = stringType;
+                typed++; grew = true;
+            }
+        }
+        return typed;
+    }
+
     //Handles typing of locals for ref/out params. Returns whether anything new was typed
     public static bool TypeAddressedLocals(MethodAnalysisContext method)
     {
