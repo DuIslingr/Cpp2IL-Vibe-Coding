@@ -570,6 +570,15 @@ public static class ArgumentAggregateAssembly
         Action<Register, int, TypeAnalysisContext, int> newRegion)
     {
         if (call.Operands[0] is not Immediate target) return !call.Operands.Any(o => stackAddress(o) != null);
+        // (gap-calls r11) runtime helpers that write no caller memory through their arguments: the GC write barrier (field
+        // address, value), class / method metadata initialisation and allocation (a class pointer) - stale argument registers
+        // that still hold frame addresses are not handed over (UgFieldManager.StartSession's MatchingParam copy across
+        // `ugNetManager = AddComponent<..>()`'s barrier)
+        var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        if (target.UnsignedValue != 0 && (target.UnsignedValue == keys.il2cpp_codegen_write_barrier || target.UnsignedValue == keys.il2cpp_codegen_initialize_method
+                || target.UnsignedValue == keys.il2cpp_codegen_runtime_class_init || target.UnsignedValue == keys.il2cpp_runtime_class_init_actual
+                || target.UnsignedValue == keys.il2cpp_codegen_object_new))
+            return true;
         if (copies.Contains(target.UnsignedValue))
         {
             // memcpy/memmove(dst, src, n) between stack addresses

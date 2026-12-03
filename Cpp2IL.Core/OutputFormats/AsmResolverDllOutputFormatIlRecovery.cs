@@ -127,6 +127,69 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 throw new DecompilerException("Native exception handlers (try/catch/finally landing pads) are not recovered");
 
             var _prof = Cpp2IL.Core.Analysis.AnalysisProfiler.Start(methodContext, "post");
+            // (gap-calls r11) a by-value copy refused at a late-resolved call: analyse again with that call's target known
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    GenerateOnce(methodContext, methodDefinition, _prof);
+                    break;
+                }
+                catch (ByValueCopyException copy) when (attempt < 4 && copy.CallSite != 0
+                    && (methodContext.ByValueCallHints == null || !methodContext.ByValueCallHints.ContainsKey(copy.CallSite)))
+                {
+                    var hints = methodContext.ByValueCallHints ?? new Dictionary<ulong, MethodAnalysisContext>();
+                    hints[copy.CallSite] = copy.Target;
+                    methodContext.ReleaseGeneratedMethodData();
+                    methodContext.ByValueCallHints = hints;
+                    methodDefinition.CilMethodBody = new();
+                }
+            }
+            _prof?.Finish();
+
+            //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
+
+            Interlocked.Increment(ref SuccessfulMethodCount);
+        }
+        catch (Exception e)
+        {
+            HandleFailure(e);
+        }
+
+        methodContext.ReleaseGeneratedMethodData();
+        methodContext.ByValueCallHints = null;
+        return;
+
+        void HandleFailure(Exception e)
+        {
+            // Known analysis limitations (DecompilerException) get a one-line warning; anything
+            // else is an unexpected bug and keeps its (collapsed) stack trace.
+            var detail = e is DecompilerException ? e.Message : e.ToCollapsedString();
+
+            if (detail.Length > 1000) // unbounded ldstrs can overflow the 24 bit #US heap offset space
+                detail = detail[..1000] + "…";
+
+            if (e is DecompilerException)
+                Logger.WarnNewline($"Skipping {methodContext.FullName}: {e.Message}");
+            else
+                Logger.ErrorNewline($"Decompiling {methodContext.FullName} failed: {detail}");
+
+            methodDefinition.CilMethodBody = new();
+            var failed = methodDefinition.CilMethodBody.Instructions;
+
+            var factory = module.CorLibTypeFactory;
+            var exceptionCtor = factory.CorLibScope
+                .CreateTypeReference("System", "Exception")
+                .CreateMemberReference(".ctor", MethodSignature.CreateInstance(factory.Void, [factory.String]));
+
+            failed.Add(CilOpCodes.Ldstr, "Cpp2IL recovery failure: " + detail);
+            failed.Add(CilOpCodes.Newobj, exceptionCtor);
+            failed.Add(CilOpCodes.Throw);
+        }
+    }
+
+    private static void GenerateOnce(MethodAnalysisContext methodContext, MethodDefinition methodDefinition, Cpp2IL.Core.Analysis.AnalysisProfiler? _prof)
+    {
             methodContext.Analyze(); _prof?.Mark();
             UnusedInstanceReceiverRecovery.Run(methodContext); _prof?.Mark();
 
@@ -149,40 +212,6 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 throw new DecompilerException("No native instructions were recovered.");
             else
                 IlGenerator.GenerateIl(methodContext, methodDefinition); _prof?.Mark();
-            _prof?.Finish();
-
-            //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
-
-            Interlocked.Increment(ref SuccessfulMethodCount);
-        }
-        catch (Exception e)
-        {
-            // Known analysis limitations (DecompilerException) get a one-line warning; anything
-            // else is an unexpected bug and keeps its (collapsed) stack trace.
-            var detail = e is DecompilerException ? e.Message : e.ToCollapsedString();
-
-            if (detail.Length > 1000) // unbounded ldstrs can overflow the 24 bit #US heap offset space
-                detail = detail[..1000] + "…";
-
-            if (e is DecompilerException)
-                Logger.WarnNewline($"Skipping {methodContext.FullName}: {e.Message}");
-            else
-                Logger.ErrorNewline($"Decompiling {methodContext.FullName} failed: {detail}");
-            
-            methodDefinition.CilMethodBody = new();
-            instructions = methodDefinition.CilMethodBody.Instructions;
-
-            var factory = module.CorLibTypeFactory;
-            var exceptionCtor = factory.CorLibScope
-                .CreateTypeReference("System", "Exception")
-                .CreateMemberReference(".ctor", MethodSignature.CreateInstance(factory.Void, [factory.String]));
-
-            instructions.Add(CilOpCodes.Ldstr, "Cpp2IL recovery failure: " + detail);
-            instructions.Add(CilOpCodes.Newobj, exceptionCtor);
-            instructions.Add(CilOpCodes.Throw);
-        }
-
-        methodContext.ReleaseGeneratedMethodData();
     }
 
     // Explicit opt-in for native-backed framework methods only. A method

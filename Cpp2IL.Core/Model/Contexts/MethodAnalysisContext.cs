@@ -84,6 +84,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     public List<LocalVariable> ParameterLocals = [];
     // (BDSP 2026-11-30) native try regions recovered from the LSDA (null: none, or the method has no landing pads)
     public List<Cpp2IL.Core.Analysis.NativeTryRegions.Region>? NativeTryRegions;
+    // (gap-calls r11) call sites (native address) whose target is known only from an earlier attempt's late resolution (a virtual
+    // call, a shared generic address): the by-value copy assembly before SSA takes them as direct calls of that method
+    public Dictionary<ulong, MethodAnalysisContext>? ByValueCallHints;
 
     /// <summary>
     /// Does this method return void?

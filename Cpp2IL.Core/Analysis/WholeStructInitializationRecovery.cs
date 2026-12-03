@@ -33,10 +33,15 @@ public static class WholeStructInitializationRecovery
         foreach(var block in graph.Blocks)
         foreach(var call in block.Instructions)
         {
-            if(!call.IsCall || call.Operands[0] is not Immediate address
+            // (gap-calls r11) a call site an earlier attempt resolved late (virtual / shared generic): its target, as a direct call
+            MethodAnalysisContext? hinted=null;
+            if(call.NativeAddress!=0 && method.ByValueCallHints is {} hints && hints.TryGetValue(call.NativeAddress,out var hint)
+                && (call.OpCode==OpCode.IndirectCall || call.IsCall))
+                hinted=hint;
+            if(hinted==null && (!call.IsCall || call.Operands[0] is not Immediate address
                 || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var callees)
-                || callees.Count!=1) continue;
-            var callee=callees[0];
+                || callees.Count!=1)) continue;
+            var callee=hinted ?? method.AppContext.MethodsByAddress[((Immediate)call.Operands[0]).UnsignedValue][0];
             var first=call.OpCode==OpCode.CallVoid?1:2;
             var resolver=method.AppContext.InstructionSet.CallingConventionResolver!;
             var raw=resolver.HasRawArgumentLayout(call,method.AppContext);
