@@ -310,8 +310,34 @@ public static class TypeTailRecovery
                 { kind.Remove(local); changed = true; }
             }
         }
-        foreach (var (local, t) in kind) local.Type = new ByRefTypeAnalysisContext(t);
-        return kind.Count > 0;
+        // only a pointer that really CHOOSES between frame structs: a web (copies / phis) reaching two or more distinct locals. One
+        // address alone (p = &a; p->f) is left to the passes that fold it back into a.f
+        var parent = kind.Keys.ToDictionary(k => k, k => k);
+        LocalVariable Find(LocalVariable x) { while (!ReferenceEquals(parent[x], x)) x = parent[x] = parent[parent[x]]; return x; }
+        var targets = new Dictionary<LocalVariable, HashSet<LocalVariable>>();
+        foreach (var local in kind.Keys)
+            foreach (var d in defs[local])
+            {
+                if (d.Operands.Count > 1 && d.Operands[1] is AddressOf { Target: LocalVariable addressed })
+                { if (!targets.TryGetValue(local, out var set)) targets[local] = set = []; set.Add(addressed); }
+                foreach (var from in d.Operands.Skip(1).OfType<LocalVariable>().Where(kind.ContainsKey))
+                    parent[Find(from)] = Find(local);
+            }
+        var perWeb = new Dictionary<LocalVariable, HashSet<LocalVariable>>();
+        foreach (var (local, set) in targets)
+        {
+            var root = Find(local);
+            if (!perWeb.TryGetValue(root, out var all)) perWeb[root] = all = [];
+            all.UnionWith(set);
+        }
+        var typed = 0;
+        foreach (var (local, t) in kind)
+        {
+            if (!perWeb.TryGetValue(Find(local), out var web) || web.Count < 2) continue;
+            local.Type = new ByRefTypeAnalysisContext(t);
+            typed++;
+        }
+        return typed > 0;
 
         static bool Mentions(IOperand operand, LocalVariable local) => operand switch
         {
