@@ -802,6 +802,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) memset over whole struct fields of an object; a register-pair struct stored into a field in pieces
+        HeapFieldAggregateRecovery.Run(this); _prof?.Mark();
         PackedFieldConstantSplit.Run(this); _prof?.Mark();
         // (gap-typetail) the constant stores it could not split: padding, partial fields, struct array elements, struct pointers
         ConstantStoreLaneRecovery.Run(this); _prof?.Mark();
