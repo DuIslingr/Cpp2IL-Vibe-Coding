@@ -69,6 +69,7 @@ public static class ForeignFieldReadRecovery
     private static int ListElementReads(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
     {
         var count = 0;
+        Cpp2IL.Core.Graphs.DominatorInfo? dominance = null;
         foreach (var block in graph.Blocks)
         for (var index = 0; index < block.Instructions.Count; index++)
         {
@@ -88,38 +89,63 @@ public static class ForeignFieldReadRecovery
             // it or one of its fields - list[i] is a copy of the element, so the copy is the same value while nothing between the
             // address and the last read writes memory or calls (EvEntityCommand.SetMoveData's Arg[k].data, tonarihoriList[0].Item1)
             var addresses = new List<(Instruction Definition, LocalVariable Address, List<Instruction> Uses)>();
+            // (gap-classmeta r6) later blocks too, when the list local is stable (never written, or written once ahead of the read
+            // that dominates it) and the read's block dominates the access: native code kept the array across the blocks, so the
+            // list's storage did not change in between (a write that could would have made it reload _items); and pure copies of
+            // the array local (UnionBaseMsgWindow.SetMessagesData)
+            var homes = new Dictionary<Instruction, Cpp2IL.Core.Graphs.Block>();
+            foreach (var b in graph.Blocks) foreach (var i in b.Instructions) homes[i] = b;
+            var listDefinitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, list)).ToList();
+            dominance ??= new Cpp2IL.Core.Graphs.DominatorInfo(graph);
+            var listStable = listDefinitions.Count == 0 && (list.IsThis || method.ParameterLocals.Contains(list))
+                || listDefinitions is [var listDefinition] && homes.TryGetValue(listDefinition, out var listHome)
+                   && (ReferenceEquals(listHome, block) ? block.Instructions.IndexOf(listDefinition) < index : dominance.Dominates(listHome, block));
+            bool Reachable(Instruction other) => homes.TryGetValue(other, out var home)
+                && (ReferenceEquals(home, block) ? home.Instructions.IndexOf(other) > index : listStable && dominance.Dominates(block, home));
+            var aliases = new HashSet<LocalVariable> { array };
+            var copies = new List<Instruction>();
+            for (var grew = true; grew;)
+            {
+                grew = false;
+                foreach (var copy in graph.Instructions)
+                    if (copy is { OpCode: OpCode.Move, Operands: [LocalVariable alias, LocalVariable source] } && aliases.Contains(source) && !aliases.Contains(alias)
+                        && alias.Type is SzArrayTypeAnalysisContext && graph.Instructions.Count(i => ReferenceEquals(i.Destination, alias)) == 1 && Reachable(copy))
+                    { aliases.Add(alias); copies.Add(copy); grew = true; }
+            }
             var ok = true; var listRedefined = false;
             foreach (var other in graph.Instructions)
             {
-                if (ReferenceEquals(other, read)) continue;
-                if (other.Destination is LocalVariable written && ReferenceEquals(written, array)) { ok = false; break; }
-                if (!Mentions(other, array)) continue;
+                if (ReferenceEquals(other, read) || copies.Contains(other)) continue;
+                if (other.Destination is LocalVariable written && aliases.Contains(written)) { ok = false; break; }
+                if (!aliases.Any(a => Mentions(other, a))) continue;
                 if (other is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext } address, AddressOf { Target: ArrayAccess elementAt }] }
-                    && ReferenceEquals(elementAt.Array, array) && !Mentions(elementAt.Index, array) && !ReferenceEquals(address, array)
-                    && block.Instructions.IndexOf(other) > index
-                    && ElementAddressReads(graph, block, other, address) is { } uses)
+                    && aliases.Contains(elementAt.Array) && !aliases.Any(a => Mentions(elementAt.Index, a)) && !aliases.Contains(address)
+                    && Reachable(other)
+                    && ElementAddressReads(graph, homes[other], other, address) is { } uses)
                 {
                     addresses.Add((other, address, uses));
                     continue;
                 }
                 // an element READ: the source of a copy, or an operand (a call's receiver / argument, a compare...) - never the
                 // destination, never the array itself or its length
-                var reads = other.Operands.Where(o => o is ArrayAccess a && ReferenceEquals(a.Array, array)).ToArray();
-                if (reads.Length == 0 || reads.Any(o => ReferenceEquals(o, other.Destination) || Mentions(((ArrayAccess)o).Index, array))
-                    || other.Operands.Count(o => Mentions(o, array)) != reads.Length
-                    || !block.Instructions.Contains(other) || block.Instructions.IndexOf(other) < index) { ok = false; break; }
+                var reads = other.Operands.Where(o => o is ArrayAccess a && aliases.Contains(a.Array)).ToArray();
+                if (reads.Length == 0 || reads.Any(o => ReferenceEquals(o, other.Destination) || aliases.Any(a => Mentions(((ArrayAccess)o).Index, a)))
+                    || other.Operands.Count(o => aliases.Any(a => Mentions(o, a))) != reads.Length
+                    || !Reachable(other)) { ok = false; break; }
                 loads.Add(other);
             }
             if (!ok || loads.Count + addresses.Count == 0) continue;
-            var last = loads.Concat(addresses.SelectMany(a => a.Uses)).Max(l => block.Instructions.IndexOf(l));
+            // in the read's own block: the list local not redefined before the last access there
+            var sameBlock = loads.Concat(addresses.SelectMany(a => a.Uses)).Where(l => ReferenceEquals(homes[l], block)).ToList();
+            var last = sameBlock.Count == 0 ? index : sameBlock.Max(l => block.Instructions.IndexOf(l));
             for (var k = index + 1; k < last; k++)
                 if (block.Instructions[k].Destination is LocalVariable redefined && ReferenceEquals(redefined, list)) listRedefined = true;
-            if (listRedefined) continue;
+            if (listRedefined || sameBlock.Count < loads.Count + addresses.Sum(a => a.Uses.Count) && !listStable) continue;
             var target = new ConcreteGenericMethodAnalysisContext(getItem, instance.GenericArguments, []);
             var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
             foreach (var load in loads)
             {
-                if (load is { OpCode: OpCode.Move, Operands: [LocalVariable, ArrayAccess whole] })
+                if (load is { OpCode: OpCode.Move, Operands: [LocalVariable, ArrayAccess whole] } && aliases.Contains(whole.Array))
                 {
                     load.OpCode = OpCode.Call;
                     load.SetOperands(target, load.Operands[0], list, whole.Index);
@@ -129,11 +155,12 @@ public static class ForeignFieldReadRecovery
                 // an element used in place: read it into a fresh local just before
                 for (var slot = 0; slot < load.Operands.Count; slot++)
                 {
-                    if (load.Operands[slot] is not ArrayAccess access || !ReferenceEquals(access.Array, array)) continue;
+                    if (load.Operands[slot] is not ArrayAccess access || !aliases.Contains(access.Array)) continue;
                     var name = "list_item_" + serial;
                     var element = new LocalVariable(name, new Register(null, name), target.ReturnType);
                     method.Locals.Add(element);
-                    block.Instructions.Insert(block.Instructions.IndexOf(load), new Instruction(serial++, OpCode.Call, target, element, list, access.Index));
+                    var loadHome = homes[load];
+                    loadHome.Instructions.Insert(loadHome.Instructions.IndexOf(load), new Instruction(serial++, OpCode.Call, target, element, list, access.Index));
                     load.SetOperand(slot, element);
                 }
             }
@@ -153,8 +180,10 @@ public static class ForeignFieldReadRecovery
                             case FieldReference elementField: elementField.ReplaceLocal(address, element); break;
                         }
             }
-            block.Instructions.RemoveAt(index);
-            index--;
+            foreach (var copy in copies) homes[copy].Instructions.Remove(copy);
+            var readIndex = block.Instructions.IndexOf(read);
+            block.Instructions.RemoveAt(readIndex);
+            index = readIndex - 1;
             count += loads.Count + addresses.Count;
         }
         return count;
