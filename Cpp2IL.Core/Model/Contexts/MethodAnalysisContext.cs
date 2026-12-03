@@ -647,6 +647,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // fixpoint. Copy propagation exposes &stack storage only later; recover
         // its independently named scalar reads before they become default IL
         // locals and before inlined constructor matching consumes those reads.
+        // (gap-typetail) a frame slot reused for structs of different types is split into its webs here too, before the late
+        // stack-field reads and the induction rewrite: a Vector2 built in a slot that held a Vector3 (ProceduralPlane) is then
+        // one Vector2 local whose constructor writes the y slot read later, and a pointer-loop store copies from it
+        StructReturnSlotSplit.Run(this); _prof?.Mark();
         StackFieldRecovery.Run(this); _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();

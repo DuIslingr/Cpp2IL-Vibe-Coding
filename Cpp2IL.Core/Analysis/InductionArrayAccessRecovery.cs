@@ -314,6 +314,11 @@ public static class InductionArrayAccessRecovery
                         var rel = sm.Addend + inner0;
                         var inner = (rel % size + size) % size;
                         if (counter0 + (rel - inner) / size < 0) { ok = false; break; }
+                        // (gap-typetail) the first bytes of a same-typed struct local first: an untyped integer register holding a
+                        // float field's bits (ldr w9, [sp, #0x10] of a Vector2; str w9, [p]) is a field copy, not an int stored as x
+                        if (slot == 0 && inner == 0 && instruction.Operands[1] is LocalVariable { Type: null }
+                            && StructPrefixCopy(graph, defs, instruction, element, width) is { } firstCopy)
+                        { structUses.Add((instruction, slot, null, rel - inner)); copies[instruction] = firstCopy; continue; }
                         var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
                         if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
