@@ -75,7 +75,81 @@ public static class IlGenerator
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         try { GenerateIlCore(context, definition); }
-        finally { _homes = null; _deferredConstructors = null; }   // never keep a (possibly huge) graph alive past its method
+        finally { _homes = null; _deferredConstructors = null; _caughtValues = null; }   // never keep a (possibly huge) graph alive past its method
+    }
+
+    // (BDSP fixpass-C 2026-12-02) locals that may hold an exception caught by a native-EH handler (TryRegionLayout's catch
+    // markers), through copies, phis and casts. IL2CPP's raise helper keeps an exception's existing stack trace, so a raise of
+    // a caught exception (a finally's IL2CPP_RETHROW_IF_UNHANDLED, `throw;`, a typed catch's mismatch) is a rethrow - an IL
+    // `throw` of it reset the trace to the catching method (AssetManager.Update's foreach finally hid SequenceFile.Cast's NRE
+    // for five rounds).
+    [System.ThreadStatic] private static HashSet<LocalVariable>? _caughtValues;
+
+    private static HashSet<LocalVariable> CaughtValues(MethodAnalysisContext context, TryRegionLayout layout)
+    {
+        var caught = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
+        foreach (var item in layout.Items)
+            if (item.CaughtCall.Operands.ElementAtOrDefault(1) is LocalVariable value) caught.Add(value);
+        if (caught.Count == 0) return caught;
+        var instructions = context.ControlFlowGraph!.Instructions;
+        for (var grown = true; grown;)
+        {
+            grown = false;
+            foreach (var instruction in instructions)
+            {
+                if (instruction.Destination is not LocalVariable destination || caught.Contains(destination)) continue;
+                var from = instruction.OpCode switch
+                {
+                    OpCode.Move => instruction.Operands.Skip(1).Take(1),
+                    OpCode.Phi => instruction.Operands.Skip(1),
+                    OpCode.IsInst or OpCode.CastClass => instruction.Operands.Skip(2).Take(1),
+                    _ => [],
+                };
+                if (from.Any(o => o is LocalVariable l && caught.Contains(l))) { caught.Add(destination); grown = true; }
+            }
+        }
+        // a caught exception kept in memory (a field, a frame slot the analysis left as memory) and a raise of a value read from
+        // memory: possibly the same exception raised again, not provably - refused rather than emitted as a trace-resetting throw
+        static bool Memory(IOperand? o) => o is FieldReference or MemoryOperand or StackOffset or PointerAccess or ArrayAccess;
+        if (instructions.Any(i => i.OpCode == OpCode.Move && Memory(i.Destination) && i.Operands.Count > 1
+                                  && i.Operands[1] is LocalVariable stored && caught.Contains(stored)))
+        {
+            var loaded = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
+            foreach (var instruction in instructions)
+                if (instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable target && instruction.Operands.Count > 1
+                    && Memory(instruction.Operands[1]))
+                    loaded.Add(target);
+            if (instructions.Any(i => i.OpCode == OpCode.Throw && i.Operands is [var thrown]
+                                      && (thrown is FieldReference || thrown is LocalVariable l && loaded.Contains(l) && !caught.Contains(l))))
+                throw new DecompilerException("Native exception handlers: a caught exception kept in memory and a raise of a value read from memory (a rethrow not provable)");
+        }
+        return caught;
+    }
+
+    // a raise of a possibly caught exception (CaughtValues): non-null exceptions go through ExceptionDispatchInfo.Capture(e).Throw(),
+    // which keeps the trace they were first thrown with (the handlers are `stloc; leave`, so the raise is never inside an IL
+    // catch where `rethrow` would do); anything else (null, a non-Exception) keeps the plain `throw`, as before
+    private static void EmitPreservingRethrow(LocalVariable thrown, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+        var exceptionType = factory.CorLibScope.CreateTypeReference("System", "Exception");
+        var dispatchType = factory.CorLibScope.CreateTypeReference("System.Runtime.ExceptionServices", "ExceptionDispatchInfo");
+        var capture = dispatchType.CreateMemberReference("Capture",
+            MethodSignature.CreateStatic(dispatchType.ToTypeSignature(false), [exceptionType.ToTypeSignature(false)]));
+        var dispatch = dispatchType.CreateMemberReference("Throw", MethodSignature.CreateInstance(factory.Void));
+        var plain = new CilInstructionLabel();
+        LoadOperand(thrown, method, locals, writeLine);
+        instructions.Add(CilOpCodes.Isinst, exceptionType);
+        instructions.Add(CilOpCodes.Brfalse, plain);
+        LoadOperand(thrown, method, locals, writeLine);
+        instructions.Add(CilOpCodes.Castclass, exceptionType);
+        instructions.Add(CilOpCodes.Call, capture);
+        instructions.Add(CilOpCodes.Callvirt, dispatch);
+        var before = instructions.Count;
+        LoadOperand(thrown, method, locals, writeLine);
+        plain.Instruction = instructions[before];
     }
 
     // (gap-calls r7) constructor calls that are their allocation's newobj (and that allocation itself, mapped to itself)
@@ -223,6 +297,7 @@ public static class IlGenerator
         // (BDSP 2026-11-30) native try regions: each try's blocks contiguous (span entry first), handlers after everything
         _homes = null;   // the layout may move blocks and instructions
         var tryLayout = TryRegionLayout.Prepare(context);
+        _caughtValues = CaughtValues(context, tryLayout);
         // (2026-12-02) nested regions: TryRegionLayout.Order gives the blocks with try open/close and handler-start steps
         var order = tryLayout.Order(context.ControlFlowGraph!);
         _homes = (context.ControlFlowGraph!, Homes(context.ControlFlowGraph!));
@@ -830,9 +905,18 @@ public static class IlGenerator
                 break;
 
             case OpCode.Throw:
+                // (fixpass-C) a raise of a local nothing assigns throws null (a NullReferenceException): its value was lost on the
+                // way (IlcaNetSidePort.Update: the typed catch's rethrow of the caught exception, a phi whose copies out of SSA
+                // dropped). Refused
+                if (instruction.Operands is [LocalVariable { IsThis: false, ParameterIndex: < 0 } raised]
+                    && !context.ControlFlowGraph!.Instructions.Any(i => ReferenceEquals(i.Destination, raised)
+                                                                         || i.Operands.Any(o => o is AddressOf { Target: var t } && ReferenceEquals(t, raised))))
+                    throw new DecompilerException("Raise of a value nothing assigns (would throw null)");
                 if (instruction.Operands is [TypeAnalysisContext exceptionType]
                     && exceptionType.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0) is { } exceptionCtor)
                     instructions.Add(CilOpCodes.Newobj, exceptionCtor.ToMethodDescriptor());
+                else if (instruction.Operands is [LocalVariable rethrown] && _caughtValues?.Contains(rethrown) == true)
+                    EmitPreservingRethrow(rethrown, method, locals, writeLine); // a caught exception raised again: keep its trace
                 else if (instruction.Operands is [LocalVariable or FieldReference])
                     LoadOperand(instruction.Operands[0], method, locals, writeLine); // an already-constructed exception
                 else

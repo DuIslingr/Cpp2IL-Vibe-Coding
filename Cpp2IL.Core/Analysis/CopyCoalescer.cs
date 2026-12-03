@@ -44,6 +44,13 @@ public static class CopyCoalescer
             candidates.UnionWith(group);
 
         var interference = BuildInterference(cfg, candidates);
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var instruction in cfg.Instructions)
+            if (Defined(instruction) is { } defined)
+            {
+                if (!definitions.TryGetValue(defined, out var list)) definitions[defined] = list = [];
+                list.Add(instruction);
+            }
         var groups = new DisjointSet(candidates);
 
         foreach (var group in escapedSlots)
@@ -54,6 +61,8 @@ public static class CopyCoalescer
                 var b = groups.Find(group[i]);
 
                 if (a == b || (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type)))
+                    continue;
+                if (!HandleSafe(a, b, groups, definitions) || !HandleSafe(b, a, groups, definitions))
                     continue;
 
                 groups.Union(a, b);
@@ -72,10 +81,38 @@ public static class CopyCoalescer
             if (a == b || Interferes(interference, groups, a, b))
                 continue;
 
+            // (BDSP 2026-12-02) a runtime handle (static fields / class / method / field info) is pointer PROVENANCE: an untyped
+            // group takes it only when every value it holds is that handle (each definition a copy from the handle's group). A
+            // phi of (String.static_fields, &obj._name) joined through an untyped copy otherwise became String.static_fields on
+            // both edges, and the load through it String.Empty on every path (SceneDatabase.GetAssetBundleName)
+            if (!HandleSafe(a, b, groups, definitions) || !HandleSafe(b, a, groups, definitions))
+                continue;
+
             groups.Union(a, b);
         }
 
         Rewrite(cfg, groups);
+    }
+
+    private static bool IsHandle(TypeAnalysisContext? type) => type is RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+        or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext;
+
+    // Joining the untyped group <paramref name="untyped"/> to the handle-typed group <paramref name="handle"/> is safe only when every
+    // member of the untyped group is defined solely by copies from members of the handle group (or from locals of that same handle type).
+    private static bool HandleSafe(LocalVariable handle, LocalVariable untyped, DisjointSet groups, Dictionary<LocalVariable, List<Instruction>> definitions)
+    {
+        if (!IsHandle(handle.Type) || untyped.Type != null) return true;
+        foreach (var member in groups.Members(untyped))
+        {
+            if (!definitions.TryGetValue(member, out var defs)) continue;
+            foreach (var def in defs)
+            {
+                if (def is not { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }) return false;
+                if (groups.Find(source) == handle || groups.Find(source) == untyped) continue;
+                if (source.Type == null || !ReferenceEquals(source.Type, handle.Type)) return false;
+            }
+        }
+        return true;
     }
 
     private static List<(LocalVariable Destination, LocalVariable Source, Instruction Instruction)> FindSameSlotCopies(ISILControlFlowGraph cfg)

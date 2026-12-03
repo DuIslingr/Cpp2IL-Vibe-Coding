@@ -746,6 +746,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ObjectFieldAddressRecovery.Run(this);
         ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
         HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
+        // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
+        UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
