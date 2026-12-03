@@ -135,6 +135,9 @@ public class Instruction : IOperand
     // Exact pre-SSA result-storage extent, proved by unanimous native ABI or
     // the call's own reaching MethodInfo and registered native entry.
     public int NativeReturnStorageSize;
+    // (gap-calls r9) a managed call standing for ONE native non-call instruction (FMIN/FMAX as Math.Min/Max, FRINT*/FSQRT/FCVT*
+    // rounding as Math.Floor/..): natively nothing is called, no argument or result register beyond its own operands is clobbered
+    public bool NativeInlineOperation;
 
     public bool IsFallThrough =>
         OpCode switch

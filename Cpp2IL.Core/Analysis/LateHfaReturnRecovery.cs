@@ -229,7 +229,7 @@ public static class LateHfaReturnRecovery
             && NativeFloatWritesBetween(method.AppContext, call.NativeAddress, at.NativeAddress) is { } written && !written.Contains(lane));
     }
 
-    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall or OpCode.IndirectJump;
+    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall or OpCode.IndirectJump && !i.NativeInlineOperation;   // (gap-calls r9) a lowered intrinsic is no call
 
     // the last call on every IR path into `at` (null: a path reaches the entry without one, unless allowEntry)
     private static List<Instruction>? LastCalls(Graphs.ISILControlFlowGraph graph, Instruction at, bool allowEntry = false)

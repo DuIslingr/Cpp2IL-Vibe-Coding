@@ -771,7 +771,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         FrameworkInternalStaticRecovery.Run(this); _prof?.Mark();
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
-        StructReturnSlotSplit.Run(this); _prof?.Mark();
+        // (gap-calls r9) slots the split gave their own struct type: their narrower first-field reads again
+        if (StructReturnSlotSplit.Run(this) > 0) PartialStructSlotRecovery.Run(this); _prof?.Mark();
         ObjectFieldAddressRecovery.Run(this);
         ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
         // (BDSP fork) arr[k] = s written in pieces (raw first bytes, s.f, the barriered reference field): one element store
