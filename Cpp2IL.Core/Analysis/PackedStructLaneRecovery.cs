@@ -31,14 +31,14 @@ public static class PackedStructLaneRecovery
         // a register copy of the struct (mov x20, x2 - typed as the integer it is natively) is still the struct
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
-        LocalVariable? StructOf(IOperand operand)
+        LocalVariable? StructOf(IOperand operand, bool views = false)
         {
             for (var depth = 0; depth < 8 && operand is LocalVariable local; depth++)
             {
                 if (local.Type is { IsValueType: true, IsEnumType: false } t && !TypeSizes.IsScalarValueType(t)) return local;
                 if (!definitions.TryGetValue(local, out var d)) return null;
                 // (gap-dispatch r5) or a 64-bit identity conversion of it (tst x20, #0xff00000000: the flag test's (ulong) view)
-                if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" },
+                if (views && d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" },
                         TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, LocalVariable viewed] })
                 { operand = viewed; continue; }
                 if (d is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, NativeBitCast: 0, Operands: [_, LocalVariable copied] }
@@ -118,12 +118,16 @@ public static class PackedStructLaneRecovery
             }
             // (gap-dispatch r5) a constant mask on the struct whose set bits all lie in one field: that field, zero-extended and moved
             // to its offset (the other bits the mask clears)
-            if (instruction is { OpCode: OpCode.And, Operands.Count: 3 })
+            // never an and whose result is the struct again (and x0, x8, #0xffff zero-extending a returned 2-byte struct)
+            if (instruction is { OpCode: OpCode.And, Operands.Count: 3 }
+                && !(instruction.Destination is LocalVariable { Type: { IsValueType: true, IsEnumType: false } andType } && !TypeSizes.IsScalarValueType(andType)))
             {
                 for (var slot = 1; slot <= 2; slot++)
                 {
-                    if (StructOf(instruction.Operands[slot]) is not { } masked || Constant(instruction.Operands[3 - slot]) is not { } mask
-                        || MaskLane(masked.Type, mask.Value) is not { } maskLane) continue;
+                    if (StructOf(instruction.Operands[slot], views: true) is not { } masked || Constant(instruction.Operands[3 - slot]) is not { } mask
+                        || MaskLane(masked.Type, mask.Value) is not { } maskLane || !Accessible(maskLane.Field, method)
+                        // a mask over the whole struct is the struct itself, not one field of it
+                        || (ulong)mask.Value >= (Size(masked.Type!) >= 8 ? ulong.MaxValue : (1UL << (int)(8 * Size(masked.Type!))) - 1)) continue;
                     var unsignedStorage = Unsigned(maskLane.Storage);
                     if (unsignedStorage == null) continue;
                     var u64 = method.AppContext.SystemTypes.SystemUInt64Type;
@@ -150,7 +154,8 @@ public static class PackedStructLaneRecovery
             if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable, TypeAnalysisContext { FullName: "System.Byte" or "System.SByte"
                     or "System.UInt16" or "System.Int16" or "System.UInt32" or "System.Int32" } narrowTo, _, LocalVariable narrowed] }
                 && StructOf(narrowed) is { } narrowedStruct
-                && MaskLane(narrowedStruct.Type, TypeSizes.UnboxedSize(narrowTo, 8) == 4 ? 0xFFFFFFFFL : (1L << (8 * (int)TypeSizes.UnboxedSize(narrowTo, 8))) - 1) is { Offset: 0 } low)
+                && MaskLane(narrowedStruct.Type, TypeSizes.UnboxedSize(narrowTo, 8) == 4 ? 0xFFFFFFFFL : (1L << (8 * (int)TypeSizes.UnboxedSize(narrowTo, 8))) - 1) is { Offset: 0 } low
+                && Accessible(low.Field, method) && TypeSizes.UnboxedSize(narrowTo, 8) < Size(narrowedStruct.Type!))
             {
                 instruction.SetOperand(2, low.Storage);
                 instruction.SetOperand(3, Read(low.Field, narrowedStruct, low.Storage));
@@ -241,6 +246,16 @@ public static class PackedStructLaneRecovery
         return count;
     }
 
+    // a field the generated assembly may read: public, or of the method's own assembly; or one NullableFieldReadRecovery turns
+    // into its public getter (Nullable<T>.has_value / value, KeyValuePair<K, V>.key / value)
+    private static bool Accessible(FieldAnalysisContext field, MethodAnalysisContext method)
+    {
+        var declared = field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : field;
+        if (declared.DeclaringType?.FullName is "System.Nullable`1" or "System.Collections.Generic.KeyValuePair`2") return true;
+        if ((declared.Attributes & System.Reflection.FieldAttributes.FieldAccessMask) == System.Reflection.FieldAttributes.Public) return true;
+        return ReferenceEquals(declared.DeclaringType?.DeclaringAssembly, method.DeclaringType?.DeclaringAssembly);
+    }
+
     private static long Size(TypeAnalysisContext type) => type is GenericInstanceTypeAnalysisContext
         ? ClosedGenericValueLayout.TryGet(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
 
@@ -250,6 +265,11 @@ public static class PackedStructLaneRecovery
     {
         if (type is not GenericInstanceTypeAnalysisContext) return PackedStructArgumentRecovery.Lanes(type, size);
         if (ClosedGenericValueLayout.Fields(type, 8) is not { } fields || fields.Count == 0) return null;
+        // (only types whose fields the generated code may name: public fields, or the BCL pairs mapped to their getters)
+        var generic = ((GenericInstanceTypeAnalysisContext)type).GenericType.FullName;
+        if (generic is not ("System.Nullable`1" or "System.Collections.Generic.KeyValuePair`2")
+            && fields.Any(f => ((f.Field is ConcreteGenericFieldAnalysisContext c ? c.BaseFieldContext : f.Field).Attributes
+                & System.Reflection.FieldAttributes.FieldAccessMask) != System.Reflection.FieldAttributes.Public)) return null;
         var lanes = new List<(FieldAnalysisContext, long, TypeAnalysisContext)>();
         foreach (var f in fields)
         {

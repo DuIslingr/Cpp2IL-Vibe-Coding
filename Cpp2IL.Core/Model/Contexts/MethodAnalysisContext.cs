@@ -824,6 +824,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         _prof?.Mark();
         // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default
         WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
+        SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
