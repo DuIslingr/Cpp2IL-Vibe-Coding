@@ -1120,9 +1120,11 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             borrow.NativeComparisonSize=flagDifference.NativeArithmeticSize;
             Add(address, OpCode.CheckLess, flagN, temp1, Imm(0)).NativeComparisonSize=flagDifference.NativeArithmeticSize;
             Add(address, OpCode.CheckEqual, flagZ, temp1, Imm(0)).NativeComparisonSize=flagDifference.NativeArithmeticSize;
-            Add(address, OpCode.Xor, temp2, op0, op1);
-            Add(address, OpCode.Xor, temp3, op0, temp1);
-            Add(address, OpCode.And, temp4, temp2, temp3);
+            // (gap-eh r4) the overflow flag's bitwise terms at the compare's width (a W compare of an int and a 64-bit counter
+            // xors their low 32 bits: verify "arithmetic on I4 and I8" in Net.Client.IsNotifiedServerParam)
+            Add(address, OpCode.Xor, temp2, op0, op1).NativeLogicalSize = flagDifference.NativeArithmeticSize;
+            Add(address, OpCode.Xor, temp3, op0, temp1).NativeLogicalSize = flagDifference.NativeArithmeticSize;
+            Add(address, OpCode.And, temp4, temp2, temp3).NativeLogicalSize = flagDifference.NativeArithmeticSize;
             Add(address, OpCode.CheckLess, flagV, temp4, Imm(0)).NativeComparisonSize=flagDifference.NativeArithmeticSize;
         }
 
