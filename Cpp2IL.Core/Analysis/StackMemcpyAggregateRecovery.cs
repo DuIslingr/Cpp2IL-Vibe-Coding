@@ -123,7 +123,15 @@ public static class StackMemcpyAggregateRecovery
                 if (instruction.Operands[slot] is not Register r || !Offset(r, out var k) || !Inside(k, out var s0)) continue;
                 var width = slot == 0 && instruction.Destination != null ? instruction.NativeWriteSize : instruction.NativeReadSize;
                 if (k == s0 && (width == 0 || width >= regions[s0].Size)) continue;
-                if (!SlotLeaf.Exact(regions[s0].Type, k - s0, width)) regions.Remove(s0);
+                // (accesses of no native width - address bookkeeping, copies - are left as they are by the rewrite too)
+                if (width <= 0 || k + width > s0 + regions[s0].Size) continue;
+                // (a constant stored over several whole leaves and padding is split by the lane passes later: strh wzr over two bools)
+                if (!SlotLeaf.Exact(regions[s0].Type, k - s0, width)
+                    && !(slot == 0 && instruction.Operands.Count == 2 && instruction.Operands[1] is Immediate && SlotLeaf.WholeLeaves(regions[s0].Type, k - s0, width)))
+                {
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"memcpy region {s0} refused by {instruction} (k {k - s0} w {width})");
+                    regions.Remove(s0);
+                }
             }
         }
         if (regions.Count == 0) return 0;
