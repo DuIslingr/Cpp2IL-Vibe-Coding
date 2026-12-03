@@ -1308,6 +1308,22 @@ public static class IlGenerator
                     o is FloatLiteral or DoubleLiteral || DestinationType(o)?.FullName is "System.Single" or "System.Double");
                 var nativeArithmeticType=NativeIntegerArithmeticType(instruction,context);
 
+                // (gap-rejects r9) `x == 0` on a local no pass typed: its CIL local is an object, so the zero is null (ldc.i4 0 beside
+                // it compared O with I4: Viewer.OnUpdate's unbox null check of DebugMenuCell.Item.reference)
+                if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands.Count: 3 } && nativeArithmeticType == null
+                    && (IsZeroConstant(instruction.Operands[1]) && instruction.Operands[2] is LocalVariable { Type: null } untypedRight
+                            && locals.TryGetValue(untypedRight, out var rightLocal) && rightLocal.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object
+                        || IsZeroConstant(instruction.Operands[2]) && instruction.Operands[1] is LocalVariable { Type: null } untypedLeft
+                            && locals.TryGetValue(untypedLeft, out var leftLocal) && leftLocal.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object))
+                {
+                    foreach (var compared in instruction.Operands.Skip(1))
+                        if (IsZeroConstant(compared)) instructions.Add(CilOpCodes.Ldnull);
+                        else LoadOperandCore(compared, method, locals, writeLine, null, coerceIntegral: false);
+                    instructions.Add(CilOpCodes.Ceq);
+                    if (instruction.OpCode == OpCode.CheckNotEqual) { instructions.Add(CilOpCodes.Ldc_I4_0); instructions.Add(CilOpCodes.Ceq); }
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
                 if(nativeArithmeticType!=null)
                     LoadNativeArithmeticOperand(instruction,instruction.Operands[1],context,method,locals,writeLine);
                 else LoadOperandCore(instruction.Operands[1], method, locals, writeLine,
