@@ -1856,8 +1856,11 @@ public static class IlGenerator
                 instructions.Add(PointerLoad(pointerLoad.Element));
                 break;
             case MemoryOperand memory:
+                // (gap-eh verify) an untyped or integer base is a raw address: `[p]` reads memory there, it is not p itself
+                // (GetPpColor's lane loads through arr + 0x40 came out as the address stored into Color.r)
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2 && !NativePointer(local2))
+                    && memory.Base is LocalVariable local2 && !NativePointer(local2)
+                    && local2.Type is not (null or { IsValueType: true, IsEnumType: false } and not GenericParameterTypeAnalysisContext))
                 {
                     LoadLocal(local2, method, locals);
 

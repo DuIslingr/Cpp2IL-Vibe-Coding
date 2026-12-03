@@ -116,7 +116,21 @@ public static class ArrayElementAddressValueRecovery
             if (adds.Any(a => !TrivialConstructorRecovery.SameType(a.Value.Type, type))) continue;
             var storage = type.IsEnumType ? type.EnumUnderlyingType! : type;
             var width = type.IsValueType ? TypeSizes.UnboxedSize(storage, 8) : 8;
-            if (!graph.Instructions.All(i => UseAllowed(i, setMembers, width))) continue;
+            if (!graph.Instructions.All(i => UseAllowed(i, setMembers, width)))
+            {
+                // (gap-eh verify) a struct element's start read at its first field's width is that field's address
+                // (`add x8, x11, #0x40` beside the .g/.b/.a lane addresses of Color[2], then `ldr s0, [x8]`: &colors[2].r)
+                if (adds.Any(a => a.Value.Field != null) || !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type)
+                    || type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == 0).ToList() is not [var first])
+                    continue;
+                var firstStorage = first.FieldType.IsEnumType ? first.FieldType.EnumUnderlyingType : first.FieldType;
+                if (firstStorage == null || firstStorage.IsValueType && !TypeSizes.IsScalarValueType(firstStorage)) continue;
+                var firstWidth = firstStorage.IsValueType ? TypeSizes.UnboxedSize(firstStorage, 8) : 8;
+                if (firstWidth >= width || !graph.Instructions.All(i => UseAllowed(i, setMembers, firstWidth))) continue;
+                for (var n = 0; n < adds.Count; n++)
+                    adds[n] = new(adds[n].Key, (adds[n].Value.Target, first, first.FieldType, adds[n].Value.Array, adds[n].Value.K));
+                type = first.FieldType;
+            }
             // ldelema checks the bounds where the native add does not: only where that element is accessed anyway before
             // anything observable happens - earlier in the block (the unrolled loop reads a[k] before it selects &a[k]), or on
             // every path from the add a dereference through the set / an access of a[k] comes before any other memory access,
