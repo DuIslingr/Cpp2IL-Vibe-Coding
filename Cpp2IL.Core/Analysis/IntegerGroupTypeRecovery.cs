@@ -323,6 +323,30 @@ public static class IntegerGroupTypeRecovery
             }
         }
         count += WidenWideCounters(method, defs);
+        count += TypeUntypedArithmetic(method, defs);
+        return count;
+    }
+
+    // (gap-dispatch r11) a local no pass typed whose every definition is integer add / subtract of immediates and integral locals
+    // (`mov w22, #4; sub x23, x22, #4` folded to 4 - 4 on one path, x22 - 4 on another: EvDataManager.EyeTrainerSetUp) is an
+    // integer - of the register's native width: 64-bit when any definition is X arithmetic or reads a 64-bit value, 32-bit when
+    // every one is W arithmetic. Unknown widths stay untyped.
+    private static int TypeUntypedArithmetic(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs)
+    {
+        static bool Integral(IOperand o) => o is Immediate || o is LocalVariable { Type: { } t }
+            && (t.IsEnumType ? t.EnumUnderlyingType : t)?.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
+        static bool Wide(IOperand o) => o is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" };
+        var count = 0;
+        foreach (var (local, list) in defs)
+        {
+            if (local.Type != null || method.ParameterLocals.Contains(local) || local.IsThis) continue;
+            if (!list.All(d => d is { OpCode: OpCode.Add or OpCode.Subtract, NativeFloatingPointSize: 0, Operands: [_, var a, var b] }
+                    && d.NativeArithmeticSize is 4 or 8 && Integral(a) && Integral(b))) continue;
+            var wide = list.Any(d => d.NativeArithmeticSize == 8 || d.Operands.Skip(1).Any(Wide));
+            if (!wide && !list.All(d => d.NativeArithmeticSize == 4)) continue;
+            local.Type = wide ? method.AppContext.SystemTypes.SystemInt64Type : method.AppContext.SystemTypes.SystemInt32Type;
+            count++;
+        }
         return count;
     }
 
