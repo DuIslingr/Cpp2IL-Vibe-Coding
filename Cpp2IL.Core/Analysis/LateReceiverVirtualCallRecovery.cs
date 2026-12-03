@@ -30,6 +30,8 @@ public static class LateReceiverVirtualCallRecovery
         var writes = instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToArray());
         var calls = new Dictionary<Instruction, (LocalVariable Klass, TypeAnalysisContext Receiver)>();
+        var receivers = new Dictionary<Instruction, LocalVariable>();
+        Graphs.DominatorInfo? dominance = null;
         foreach (var call in instructions)
         {
             if (call is not { OpCode: OpCode.IndirectCall, Operands: [LocalVariable pointer, LocalVariable, LocalVariable receiver, ..] }
@@ -47,29 +49,43 @@ public static class LateReceiverVirtualCallRecovery
             if (block.Instructions.IndexOf(pointerLoad) is var p && (p < from || p > to)
                 || block.Instructions.Skip(from + 1).Take(to - from - 1).Any(i => ReferenceEquals(i.Destination, receiver)
                     || ReferenceEquals(i.Destination, klass) || !ReferenceEquals(i, pointerLoad) && ReferenceEquals(i.Destination, pointer))) continue;
-            if (StaticType(method, receiver, writes, 0) is not { } receiverType
-                || receiverType.IsValueType || receiverType.IsInterface || receiverType is GenericParameterTypeAnalysisContext
+            var receiverType = StaticType(method, receiver, writes, 0);
+            LocalVariable? narrowed = null;
+            if (receiverType == null || receiverType.IsValueType || receiverType.IsInterface || receiverType is GenericParameterTypeAnalysisContext
                     or SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
-                || receiverType.HasAnyGenericParameters()) continue;
-            if (klass.Type is RuntimeClassTypeAnalysisContext known && !IsSelfOrBase(known.RepresentedType, receiverType)
-                || klass.Type != null && klass.Type is not RuntimeClassTypeAnalysisContext) continue;
+                || receiverType.HasAnyGenericParameters()
+                || klass.Type is RuntimeClassTypeAnalysisContext known && !IsSelfOrBase(known.RepresentedType, receiverType)
+                || klass.Type != null && klass.Type is not RuntimeClassTypeAnalysisContext)
+            {
+                // (round 3) no usable static class, but the call sits on the taken arm of an exact class test of the receiver
+                // (`if (pViewSystem is BattleViewSystem v) v.GetSetupStatusFlag(..)` with a sealed class: `[x20] == klass`, an
+                // IsInst the class-test recovery made): the receiver is exactly that class there - and the IsInst's result is it
+                if (ExactClassArm(graph, block, receiver, writes, ref dominance) is not { } proof
+                    || klass.Type is not (null or RuntimeClassTypeAnalysisContext)) continue;
+                (receiverType, narrowed) = proof;
+            }
             var target = MetadataResolver.ResolveVTableSlot(method.AppContext, receiverType, (int)(offset / 16));
             if (target == null || target.IsStatic || target.GenericParameters.Count != 0 || !SimpleAbi(target)) continue;
             if (target.IsVoid && call.Operands[1] is LocalVariable stale
                 && instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => Mentions(o, stale)))) continue;
             calls[call] = (klass, receiverType);
+            if (narrowed != null) receivers[call] = narrowed;
         }
         if (calls.Count == 0) return 0;
         var previous = calls.ToDictionary(c => c.Key, c => c.Value.Klass.Type);
         foreach (var (_, (klass, receiverType)) in calls)
             klass.Type = new RuntimeClassTypeAnalysisContext(receiverType, receiverType.DeclaringAssembly);
+        var originalReceivers = receivers.ToDictionary(r => r.Key, r => call2(r.Key));
+        foreach (var (call, narrowedReceiver) in receivers) call.SetOperand(2, narrowedReceiver);
         MetadataResolver.ResolveVirtualCalls(method, layout, calls.Keys.ToHashSet());
+        static IOperand call2(Instruction i) => i.Operands[2];
         var count = 0;
         foreach (var (call, (klass, _)) in calls)
         {
             if (call.Operands[0] is not MethodAnalysisContext resolved)
             {
                 klass.Type = previous[call];
+                if (originalReceivers.TryGetValue(call, out var original)) call.SetOperand(2, original);
                 continue;
             }
             if (resolved.IsVoid && call.OpCode == OpCode.Call)
@@ -100,6 +116,35 @@ public static class LateReceiverVirtualCallRecovery
             return v;
         }
         return ReferenceEquals(a, b) || ReferenceEquals(Root(a, writes), Root(b, writes));
+    }
+
+    // The IsInst `r = receiver as C` (C sealed: the native exact compare) whose block ends `if (r != null) goto T`, T entered only
+    // from there and dominating the call's block: the receiver is exactly C at the call, and r is that same object, typed C
+    private static (TypeAnalysisContext Type, LocalVariable Result)? ExactClassArm(Graphs.ISILControlFlowGraph graph, Graphs.Block callBlock,
+        LocalVariable receiver, Dictionary<LocalVariable, Instruction[]> writes, ref Graphs.DominatorInfo? dominance)
+    {
+        (TypeAnalysisContext, LocalVariable)? found = null;
+        foreach (var block in graph.Blocks)
+        {
+            if (block.Instructions.Count < 2 || block.Successors.Count != 2) continue;
+            var jump = block.Instructions[^1];
+            var test = block.Instructions.LastOrDefault(i => i.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual);
+            if (jump is not { OpCode: OpCode.ConditionalJump, Operands: [_, LocalVariable flag] } || test is not { Operands: [LocalVariable tested, LocalVariable result, Immediate { Value: 0 }] }
+                || !ReferenceEquals(tested, flag) || jump.Operands[0] is not Graphs.Block taken
+                || block.Instructions.FirstOrDefault(i => i.OpCode == OpCode.IsInst && ReferenceEquals(i.Destination, result)) is not
+                    { Operands: [_, TypeAnalysisContext type, LocalVariable source] }
+                || !type.IsSealed || type.IsInterface || type.IsValueType || type.HasAnyGenericParameters()
+                || !SameValue(source, receiver, writes)
+                || writes.TryGetValue(result, out var resultWrites) && resultWrites.Length != 1) continue;
+            // the non-null arm: the jump target for `r != null`, the fall-through for `r == null`
+            var arm = test.OpCode == OpCode.CheckNotEqual ? taken : block.Successors.FirstOrDefault(b => !ReferenceEquals(b, taken));
+            if (arm == null || arm.Predecessors.Count != 1) continue;
+            dominance ??= new Graphs.DominatorInfo(graph);
+            if (!dominance.Dominates(arm, callBlock)) continue;
+            if (found != null && !TrivialConstructorRecovery.SameType(found.Value.Item1, type)) return null;
+            found = (type, result);
+        }
+        return found;
     }
 
     private static bool IsSelfOrBase(TypeAnalysisContext candidate, TypeAnalysisContext type)
