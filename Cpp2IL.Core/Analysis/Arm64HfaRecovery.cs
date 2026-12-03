@@ -29,6 +29,8 @@ public static class Arm64HfaRecovery
         // (gap-e2e) this method's own parameters: closed generic pairs included
         var incoming=resolver is Arm64CallingConventionResolver arm64Own?arm64Own.ResolveForOwnParameters(method):resolver.ResolveForManaged(method);
         changed |= RecoverIncomingStackHfas(method, incoming);
+        // (gap-calls r15) a pair parameter stored or spilled as its two register halves: one whole store, before the halves are projected
+        changed |= PairParameterStoreRecovery.Run(method, incoming);
         foreach(var item in Parameters(method,incoming))
             for(var lane=0;lane<item.Fields.Length;lane++)
                 entry.Add(LaneMove(new Register(null,"V"+(item.FirstLane+lane)),new MemoryOperand(item.Storage,addend:item.Fields[lane].Offset),item.Fields[lane]));
@@ -480,6 +482,9 @@ public static class Arm64HfaRecovery
             if (l == "X" + register && h == "X" + (register + 1)) return storage;
         return null;
     }
+
+    // (gap-calls r15) for PairParameterStoreRecovery: the entry register a register holds at (block, index), null when not one
+    internal static string? EntryCopyOfAt(Block block, int index, string name) => EntryCopyOf(block, index, name, []) is { Length: > 0 } entry ? entry : null;
 
     // the entry register whose value `name` holds at (block, index), following register-to-register moves back through every
     // predecessor; "" for a path that only loops back; null when any path writes it otherwise, or a call clobbers it (X0-X18)
