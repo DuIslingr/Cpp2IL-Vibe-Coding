@@ -652,6 +652,18 @@ public class Il2CppMetadata : ClassReadingBinaryReader
             item.OwningContext = context;
     }
 
+    // (BDSP fork) Il2CppFieldMarshaledSize rows {fieldIndex (global), typeIndex (the field's type without attributes), size}: the
+    // native size IL2CPP marshals the field with (ByValTStr: SizeConst; bool: 1 = U1 / 4 = Bool; arrays: 0). Three int32 per row.
+    public (int Field, int Type, int Size)[] ReadFieldMarshaledSizes()
+    {
+        var section = metadataHeader.fieldMarshaledSizes;
+        if (section == null || section.Size <= 0) return [];
+        var raw = ReadClassArrayAtRawAddr<int>(section.Offset, section.Size / 4);
+        var rows = new (int, int, int)[raw.Length / 3];
+        for (var i = 0; i < rows.Length; i++) rows[i] = (raw[3 * i], raw[3 * i + 1], raw[3 * i + 2]);
+        return rows;
+    }
+
     private T[] ReadMetadataClassArray<T>(Il2CppGlobalMetadataSectionHeader section) where T : ReadableClass, new()
     {
         //First things first, we're going to be moving the position around a lot, so we need to lock. 

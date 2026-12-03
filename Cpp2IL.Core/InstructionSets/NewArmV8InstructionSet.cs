@@ -849,6 +849,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             if(operands.Count>0 && operands[0] is Register floatingDestination
                 && floatingDestination.Name==NormalizeRegister(instruction.Op0Reg))
                 newInstruction.NativeFloatingPointSize=ScalarFloatingPointWidth(instruction,opCode);
+            // (gap-dispatch r4) the register width of a bitwise op, for IL generation only (a W op reads the low 32 bits of each
+            // operand); kept apart from NativeArithmeticSize, whose readers model add/sub/mul
+            if (opCode is OpCode.And or OpCode.Or or OpCode.Xor
+                && instruction.Mnemonic is Arm64Mnemonic.AND or Arm64Mnemonic.ANDS or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR
+                && operands.Count > 0 && operands[0] is Register logicalDestination
+                && logicalDestination.Name == NormalizeRegister(instruction.Op0Reg))
+                newInstruction.NativeLogicalSize = instruction.Op0Reg switch
+                {
+                    >= Arm64Register.X0 and <= Arm64Register.X30 => 8,
+                    >= Arm64Register.W0 and <= Arm64Register.W30 => 4,
+                    _ => 0,
+                };
             if (opCode is OpCode.Add or OpCode.Subtract
                 && instruction.Mnemonic is Arm64Mnemonic.ADD or Arm64Mnemonic.SUB or Arm64Mnemonic.ADDS or Arm64Mnemonic.SUBS
                 && operands.Count > 0 && operands[0] is Register destination
@@ -1261,6 +1273,11 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         copied.NativeBitCast = 4;
                     else if (instruction.Op0Reg is >= Arm64Register.D0 and <= Arm64Register.D31 && instruction.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X31)
                         copied.NativeBitCast = 8;
+                    // (gap-rejects r9) the other way: fmov w, s / fmov x, d put a float's BITS in an integer register
+                    else if (instruction.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W31 && instruction.Op1Reg is >= Arm64Register.S0 and <= Arm64Register.S31)
+                        copied.NativeBitCast = -4;
+                    else if (instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31 && instruction.Op1Reg is >= Arm64Register.D0 and <= Arm64Register.D31)
+                        copied.NativeBitCast = -8;
                 }
                 if (instruction.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ
                     && copied.Operands[1] is Immediate { Value: 0 }
@@ -1601,7 +1618,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         && instruction.Op3Imm != 0)
                     {
                         var shifted = new Register(null, "ARITH_SHIFT");
-                        Add(address, OpCode.ShiftLeft, shifted, src2, Imm(instruction.Op3Imm));
+                        // (gap-eh verify r3) the shift runs at the operation's width. A W operation reads the low 32 bits; an X one
+                        // shifted by 32 or more reads only them too (`add x9, x10, x9, lsl #32` of an int Length): the input is that
+                        // many bits, the shift recorded at that width - its result is typed then (was left untyped: `object`)
+                        var wideShift = instruction.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X31;
+                        if (!wideShift || instruction.Op3Imm >= 32)
+                        {
+                            var bitsType = wideShift ? context.AppContext.SystemTypes.SystemUInt64Type : context.AppContext.SystemTypes.SystemUInt32Type;
+                            var input = new Register(null, "ARITH_SHIFT_INPUT");
+                            Add(address, OpCode.NumericConvert, input, bitsType, bitsType, src2);
+                            Add(address, OpCode.ShiftLeft, shifted, input, Imm(instruction.Op3Imm)).NativeArithmeticSize = wideShift ? 8 : 4;
+                        }
+                        else Add(address, OpCode.ShiftLeft, shifted, src2, Imm(instruction.Op3Imm));
                         src2 = shifted;
                     }
                     // a discarded result means this is only about the flags

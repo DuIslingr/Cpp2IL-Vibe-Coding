@@ -129,8 +129,11 @@ public static class Arm64AggregateReturnLowWordRecovery
                 }
                 return null;
             }
+            // (gap-rejects r9) the instructions READING it: a local's own definition names it as its destination operand, which is
+            // no use (the chained Or/Move/NumericConvert rules saw it as a second, unmatched use and gave up)
             List<Instruction> UsesOf(LocalVariable local) => graph.Instructions
-                .Where(i => !ReferenceEquals(i, not) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, local))).ToList();
+                .Where(i => !ReferenceEquals(i, not) && i.Operands.Where((o, k) => !(k == (i.OpCode is OpCode.Call ? 1 : 0) && ReferenceEquals(o, i.Destination)))
+                    .Any(o => o is LocalVariable l && ReferenceEquals(l, local))).ToList();
             int WidthOf(Instruction use, LocalVariable value, int depth)
             {
                 if (use is { OpCode: OpCode.And, Operands: [_, var a, var b] })

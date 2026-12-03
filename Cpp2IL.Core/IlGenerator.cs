@@ -669,7 +669,8 @@ public static class IlGenerator
                 if (instruction.Operands[1] is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } }, Index: null, Scale: 0, Addend: 0 }
                     && instruction.NativeReadSize > 0
                     && instruction.NativeReadSize != (referent.IsValueType ? TypeSizes.UnboxedSize(referent, context.AppContext.Binary.PointerSizeBytes) : context.AppContext.Binary.PointerSizeBytes))
-                    throw new DecompilerException("Unresolved partial managed-byref load");
+                    throw new DecompilerException("Unresolved partial managed-byref load"
+                        + (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_BYREF_LOAD") == "1" ? $" ({instruction.NativeReadSize} of {referent.FullName})" : ""));
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     // (BDSP fork 2026-12-02) an integer constant stored whole into a struct field whose instance fields are all
@@ -982,7 +983,15 @@ public static class IlGenerator
 
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
 
-                if (!targetMethod.IsStatic) // Load 'this' param
+                if (instruction.ConstrainedType != null)
+                {
+                    // (gap-rejects r9) constrained. T callvirt I::M on the T-typed receiver's address
+                    if (targetMethod.IsStatic || instruction.Operands.Count <= thisParamIndex
+                        || instruction.Operands[thisParamIndex] is not LocalVariable constrainedReceiver)
+                        throw new DecompilerException("Malformed constrained call");
+                    LoadLocalAddress(constrainedReceiver, method, locals);
+                }
+                else if (!targetMethod.IsStatic) // Load 'this' param
                 {
                     // (BDSP fork 2026-12-02) a struct method takes `ref this`: a receiver held as the struct VALUE (a large struct
                     // parameter the native code got by address - AnimatorStateInfo.shortNameHash of OnStateEnter's stateInfo) is
@@ -1050,6 +1059,12 @@ public static class IlGenerator
                 if(instruction.NativeNullCheckedCall && (targetMethod.IsStatic || targetMethod.IsVirtual
                     || targetMethod.Name.StartsWith(".",System.StringComparison.Ordinal) || targetMethod.DeclaringType?.IsValueType!=false))
                     throw new DecompilerException("Proven null-checked direct call contract changed");
+                if (instruction.ConstrainedType != null)
+                {
+                    instructions.Add(CilOpCodes.Constrained, instruction.ConstrainedType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Callvirt, importedMethod);
+                }
+                else
                 instructions.Add(instruction.NativeVirtualDispatch || instruction.NativeNullCheckedCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
 
                 // the lifter's guess at whether the callee returns anything can disagree with the
@@ -1284,10 +1299,45 @@ public static class IlGenerator
                         or "System.Int64" or "System.UInt64" } resultType
                     ? resultType : null;
                 var wideBitwise = bitwiseType?.FullName is "System.Int64" or "System.UInt64";
+                // (gap-dispatch r4) a bitwise op on a 64-bit and a 32-bit stack value (verify: "arithmetic on I8 and I4"): a W
+                // instruction reads the low 32 bits of each - both at UInt32; an X instruction with a 32-bit constant - that
+                // constant at 64 bits (the immediate is the 64-bit mask). Other mixes stay as they are (refused by verify)
+                if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3
+                    && MixedIntegralWidths(instruction) is var (wideSide, narrowSide))
+                {
+                    var logicalWidth = instruction.NativeLogicalSize != 0 ? instruction.NativeLogicalSize : instruction.NativeArithmeticSize;
+                    // AND with a non-negative 31-bit mask: the same result at either width (the upper bits come out zero)
+                    if (logicalWidth == 0 && instruction.OpCode == OpCode.And && narrowSide is Immediate { Value: >= 0 and <= int.MaxValue })
+                        logicalWidth = 8;
+                    // an X instruction on a 32-bit value: that value's register is zero-extended (a W write clears the upper half)
+                    if (logicalWidth == 8 && narrowSide is LocalVariable && IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) is 4 or 8)
+                    {
+                        foreach (var side in instruction.Operands.Skip(1))
+                        {
+                            LoadOperandCore(side, method, locals, writeLine, DestinationType(side), coerceIntegral: false);
+                            if (ReferenceEquals(side, narrowSide)) instructions.Add(CilOpCodes.Conv_U8);
+                        }
+                        instructions.Add(instruction.OpCode switch { OpCode.And => CilOpCodes.And, OpCode.Or => CilOpCodes.Or, _ => CilOpCodes.Xor });
+                        if (IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) == 4) instructions.Add(CilOpCodes.Conv_U4);
+                        StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                        break;
+                    }
+                    if (logicalWidth == 4) { bitwiseType = context.AppContext.SystemTypes.SystemUInt32Type; wideBitwise = true; }
+                    else if (logicalWidth == 8 && narrowSide is Immediate)
+                    { bitwiseType = DestinationType(wideSide) is { FullName: "System.Int64" } ? context.AppContext.SystemTypes.SystemInt64Type
+                          : context.AppContext.SystemTypes.SystemUInt64Type; wideBitwise = true; }
+                }
                 var integralArithmeticType = instruction.OpCode is OpCode.Add or OpCode.Subtract
                     or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                     && DestinationType(instruction.Operands[0]) is { FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" } integralResult
                     ? integralResult : null;
+                // (gap-dispatch r4) add/sub/mul of a 64-bit value and a 32-bit constant with no native width recorded: the constant
+                // at 64 bits (verify "arithmetic on I8 and I4"; a W instruction would have recorded its width)
+                if (integralArithmeticType == null && instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                    && instruction.NativeArithmeticSize == 0 && instruction.Operands.Count == 3
+                    && MixedIntegralWidths(instruction) is var (wideValue, Immediate)
+                    && DestinationType(wideValue) is { } wideValueType)
+                    integralArithmeticType = wideValueType.IsEnumType ? wideValueType.EnumUnderlyingType : wideValueType;
                 var comparison = instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
                     or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual;
                 var comparisonType=comparison?ComparisonStackType(instruction):null;
@@ -1295,6 +1345,22 @@ public static class IlGenerator
                     o is FloatLiteral or DoubleLiteral || DestinationType(o)?.FullName is "System.Single" or "System.Double");
                 var nativeArithmeticType=NativeIntegerArithmeticType(instruction,context);
 
+                // (gap-rejects r9) `x == 0` on a local no pass typed: its CIL local is an object, so the zero is null (ldc.i4 0 beside
+                // it compared O with I4: Viewer.OnUpdate's unbox null check of DebugMenuCell.Item.reference)
+                if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands.Count: 3 } && nativeArithmeticType == null
+                    && (IsZeroConstant(instruction.Operands[1]) && instruction.Operands[2] is LocalVariable { Type: null } untypedRight
+                            && locals.TryGetValue(untypedRight, out var rightLocal) && rightLocal.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object
+                        || IsZeroConstant(instruction.Operands[2]) && instruction.Operands[1] is LocalVariable { Type: null } untypedLeft
+                            && locals.TryGetValue(untypedLeft, out var leftLocal) && leftLocal.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object))
+                {
+                    foreach (var compared in instruction.Operands.Skip(1))
+                        if (IsZeroConstant(compared)) instructions.Add(CilOpCodes.Ldnull);
+                        else LoadOperandCore(compared, method, locals, writeLine, null, coerceIntegral: false);
+                    instructions.Add(CilOpCodes.Ceq);
+                    if (instruction.OpCode == OpCode.CheckNotEqual) { instructions.Add(CilOpCodes.Ldc_I4_0); instructions.Add(CilOpCodes.Ceq); }
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
                 if(nativeArithmeticType!=null)
                     LoadNativeArithmeticOperand(instruction,instruction.Operands[1],context,method,locals,writeLine);
                 else LoadOperandCore(instruction.Operands[1], method, locals, writeLine,
@@ -1596,11 +1662,26 @@ public static class IlGenerator
         else LoadOperand(value,method,locals,writeLine,NativeIntegerArithmeticType(instruction,context));
     }
 
+    // the 64-bit and the 32-bit operand of a binary op whose two stack widths differ (an immediate counts as 32-bit)
+    private static (IOperand Wide, IOperand Narrow)? MixedIntegralWidths(Instruction instruction)
+    {
+        int Width(IOperand o)
+        {
+            if (o is Immediate) return 4;
+            var t = DestinationType(o); if (t?.IsEnumType == true) t = t.EnumUnderlyingType;
+            return IntegralStackWidth(t?.FullName);
+        }
+        var (a, b) = (instruction.Operands[1], instruction.Operands[2]);
+        return (Width(a), Width(b)) switch { (8, 4) => (a, b), (4, 8) => (b, a), _ => null };
+    }
+
     internal static TypeAnalysisContext? NativeIntegerArithmeticType(Instruction instruction,MethodAnalysisContext context)
     {
+        // (gap-dispatch r4) an enum result is its underlying integer (SYSFLAG_INDEX)(i + 124) with a 64-bit i)
+        var resultType=DestinationType(instruction.Operands[0]);if(resultType?.IsEnumType==true)resultType=resultType.EnumUnderlyingType;
         if(instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply)
             || instruction.NativeArithmeticSize is not (4 or 8) || instruction.Operands.Count!=3
-            || IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName)==0)return null;
+            || IntegralStackWidth(resultType?.FullName)==0)return null;
         foreach(var value in instruction.Operands.Skip(1))
         {
             var type=DestinationType(value);if(type?.IsEnumType==true)type=type.EnumUnderlyingType;
@@ -1869,7 +1950,9 @@ public static class IlGenerator
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
                         // An unconstrained generic parameter may be a value
                         // type at runtime. ldind.ref would misread its storage.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        // (gap-eh verify) an unmanaged pointer referent (SEND_DATA_BUFFER*&) is a native int: ldind.i, not ldind.ref
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Ldind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
@@ -2257,7 +2340,8 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Ldloc, value);
                         // stobj !0 is valid for both generic instantiation
                         // kinds; stind.ref is valid only for known references.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        instructions.Add(referent is PointerTypeAnalysisContext ? new CilInstruction(CilOpCodes.Stind_I)
+                            : referent.IsValueType || referent is GenericParameterTypeAnalysisContext
                             ? new CilInstruction(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Stind_Ref));
                     }

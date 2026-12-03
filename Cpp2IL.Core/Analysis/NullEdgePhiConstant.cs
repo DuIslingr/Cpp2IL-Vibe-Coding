@@ -45,6 +45,13 @@ public static class NullEdgePhiConstant
             }
             return Narrow(copied, depth + 1);
         }
+        // (gap-eh verify r3) the merged value is what a method returning a bool / integer / enum returns: an integer, never
+        // the pointer (IsSwapWaitPokemon: `cbz x0, ret` with x0 = GetSelectedPokeParam() returns false)
+        var scalarReturn = method.ReturnType is { } returnType && (returnType.IsEnumType || returnType.FullName is "System.Boolean"
+            or "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32"
+            or "System.Int64" or "System.UInt64");
+        bool ReturnedAsScalar(Instruction phi) => scalarReturn && phi.Destination is LocalVariable merged
+            && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
         var count = 0;
         foreach (var guard in graph.Blocks)
         {
@@ -81,7 +88,7 @@ public static class NullEdgePhiConstant
                 // only where the register was reused for an INTEGER: another input is provably narrow (a 32-bit register
                 // copy, a load of at most 4 bytes, 32-bit arithmetic, a non-zero constant). A phi of the same object on
                 // every edge (null bypass + cast success) is a cast kernel's shape and stays as it is.
-                if (!phi.Operands.Skip(1).Where((_, n) => n + 1 != slot).Any(o => Narrow(o, 0))) continue;
+                if (!phi.Operands.Skip(1).Where((_, n) => n + 1 != slot).Any(o => Narrow(o, 0)) && !ReturnedAsScalar(phi)) continue;
                 phi.SetOperand(slot, new Immediate(0));
                 count++;
             }
