@@ -867,22 +867,34 @@ public static class InterfaceDispatchRecovery
             || !homeBlock.TryGetValue(klassDefinition, out var head) || head == merge)
         { trace?.Invoke("head-block"); return; }
 
-        List<Block> heads;
-        if (TryFindLookupRegion(cfg, head, merge, match.SlowCall, out head, out var region)) heads = [head];
-        else if (!TryFindMultiHeadRegion(cfg, merge, match.SlowCall, definitions, out heads, out region))
-        { trace?.Invoke("closed-pure-region"); return; }
-
         // (gap-eh round 5) a register the lookup never touches still gets a merge phi when several region blocks reach the merge
         // (a loop counter in x20): on the way from each entry every input is one value from outside the region - after the cut
         // the phi takes that value per entry (a copy when there is one entry)
-        var carried = new List<(Instruction Phi, LocalVariable[] Values)>();
-        if (merge.Predecessors.All(region.Contains))
-            foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable))
-                if (HeadValues(phi, merge, heads, region, definitions, homeBlock) is { } values) carried.Add((phi, values));
-        var carriedPhis = carried.Select(c => c.Phi).ToHashSet();
-        if (!DeadPhiClosure(cfg.Blocks.Where(b=>!region.Contains(b)).SelectMany(b=>b.Instructions),
-                merge.Instructions.Where(i=>i.OpCode==OpCode.Phi && !carriedPhis.Contains(i)),out var removable,trace,StaleArgument)
-            || removable.Any(carriedPhis.Contains))
+        List<(Instruction Phi, LocalVariable[] Values)> carried = [];
+        HashSet<Instruction> carriedPhis = [];
+        List<Instruction> removable = [];
+        bool MergePhisResolve(List<Block> entries, HashSet<Block> cut, bool quiet)
+        {
+            carried = [];
+            if (merge.Predecessors.All(cut.Contains))
+                foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable))
+                    if (HeadValues(phi, merge, entries, cut, definitions, homeBlock) is { } values) carried.Add((phi, values));
+            carriedPhis = carried.Select(c => c.Phi).ToHashSet();
+            return DeadPhiClosure(cfg.Blocks.Where(b=>!cut.Contains(b)).SelectMany(b=>b.Instructions),
+                    merge.Instructions.Where(i=>i.OpCode==OpCode.Phi && !carriedPhis.Contains(i)),out removable,quiet ? null : trace,StaleArgument)
+                && !removable.Any(carriedPhis.Contains);
+        }
+
+        List<Block> heads;
+        // (gap-dispatch) the klass block's cut can take in a value computed before the count test (a class-test select:
+        // `item = button as AdventureNoteItem` in OnSelectItemScrollViewItem) whose merge phi then stays live: a smaller
+        // dominating cut leaves it outside, where the phi carries it
+        if (TryFindLookupRegion(cfg, head, merge, match.SlowCall, out head, out var region,
+                (candidate, cut) => MergePhisResolve([candidate], cut, true))) heads = [head];
+        else if (!TryFindMultiHeadRegion(cfg, merge, match.SlowCall, definitions, out heads, out region))
+        { trace?.Invoke("closed-pure-region"); return; }
+
+        if (!MergePhisResolve(heads, region, false))
         { trace?.Invoke("live-merge-phis"); return; }
 
         var removedLoads = removable.Where(i => i is { OpCode: OpCode.Move, Destination: LocalVariable, Operands: [_, MemoryOperand] })
@@ -965,14 +977,16 @@ public static class InterfaceDispatchRecovery
     // every instruction in its entry block and every original escape/effect
     // check. Never consume the intervening business branch or its callbacks.
     internal static bool TryFindLookupRegion(ISILControlFlowGraph cfg, Block klassHead, Block merge,
-        Instruction slowCall, out Block head, out HashSet<Block> region)
+        Instruction slowCall, out Block head, out HashSet<Block> region,
+        System.Func<Block, HashSet<Block>, bool>? accept = null)
     {
         head=klassHead;region=[];
         var slowBlock=cfg.Blocks.SingleOrDefault(b=>b.Instructions.Contains(slowCall));
         if(slowBlock==null)return false;
         bool Proved(Block candidate,out HashSet<Block> found) =>
             TryCollectRegion(cfg,candidate,merge,out found) && found.Contains(slowBlock)
-            && RegionIsSideEffectFree(found,slowCall) && !AnyValueEscapes(cfg,found,merge);
+            && RegionIsSideEffectFree(found,slowCall) && !AnyValueEscapes(cfg,found,merge)
+            && (accept == null || accept(candidate, found));
         if(Proved(klassHead,out region))return true;
         if(cfg.Blocks.Count>256)return false;
         var dominance=new DominatorInfo(cfg);
@@ -1067,7 +1081,15 @@ public static class InterfaceDispatchRecovery
                 var definition = Definition(definitions, current);
                 if (definition == null || !homeBlock.TryGetValue(definition, out var home) || !region.Contains(home))
                 {
-                    if (origin != null && !ReferenceEquals(origin, current)) return null;
+                    // (gap-dispatch) copies of one SSA value are that value: the slow path reloads a spilled receiver from its
+                    // stack slot after the helper call (x12 = stack_B8 before the lookup and again on the slow path)
+                    if (origin != null && !ReferenceEquals(origin, current))
+                    {
+                        var root = CopyRoot(definitions, current, 0);
+                        if (!ReferenceEquals(CopyRoot(definitions, origin, 0), root)) return null;
+                        origin = root;
+                        continue;
+                    }
                     origin = current;
                     continue;
                 }
