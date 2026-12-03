@@ -576,6 +576,14 @@ public static class ArrayRecovery
                                 is [{Offset:0} soleField] && TypeSizes.IsScalarValueType(soleField.FieldType)
                             && soleField.FieldType.FullName is not ("System.Single" or "System.Double"))
                             fullValueType=soleField.FieldType;
+                        // (gap-typetail) likewise a wrapper element whose one field is a REFERENCE (MEMBER { POKE[] member }):
+                        // the 8 bytes read are that reference (ldr x12, [x10, #0x20]; ldr w13, [x12, #0x18] - its Length)
+                        if(fullValueType==null && soleFieldOfUntyped && slot==1 && width==pointerSize && value is LocalVariable {Type:null}
+                            && element.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).ToArray()
+                                is [{Offset:0} soleReference] && !soleReference.FieldType.IsValueType
+                            && soleReference.FieldType is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                            && !soleReference.FieldType.HasAnyGenericParameters())
+                            fullValueType=soleReference.FieldType;
                         if(fullValueType==null)continue;
                         if(TrivialConstructorRecovery.SameType(fullValueType,element))
                         {

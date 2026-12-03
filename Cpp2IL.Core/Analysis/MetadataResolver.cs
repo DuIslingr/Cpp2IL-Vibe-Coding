@@ -1102,10 +1102,10 @@ public static class MetadataResolver
 
     // Every float lane the target's parameters take (V0.. in the raw snapshot `operands` of an IndirectJump/IndirectCall:
     // pointer, result, X0..X7, V0..V7) holds a value written after the last call before the branch or call
-    private static int HfaLaneCount(MethodAnalysisContext target) => target.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
+    internal static int HfaLaneCount(MethodAnalysisContext target) => target.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
         ?? (p.ParameterType.FullName is "System.Single" or "System.Double" ? 1 : 0));
 
-    private static bool HfaLanesFresh(MethodAnalysisContext method, Instruction call, MethodAnalysisContext target, List<IOperand> operands)
+    internal static bool HfaLanesFresh(MethodAnalysisContext method, Instruction call, MethodAnalysisContext target, List<IOperand> operands)
     {
         var lanes = HfaLaneCount(target);
         return lanes <= 8 && operands.Count == 2 + 16

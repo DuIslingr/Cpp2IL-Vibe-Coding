@@ -28,7 +28,7 @@ public static class InductionArrayAccessRecovery
             {
                 if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and < 1 << 20 } init] })
                 { if (start != null && start != init.Value) { ok = false; break; } start = init.Value; }
-                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 64 } by] } && ReferenceEquals(self, local))
+                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, local))
                 { if (step != null && step != by.Value) { ok = false; break; } step = by.Value; }
                 else { ok = false; break; }
             }
@@ -70,6 +70,9 @@ public static class InductionArrayAccessRecovery
                 // (BDSP fork) a field inside a struct element: [arr + off + A] with (I0*k + A - 0x20) = e*size + fieldOffset
                 // -> ref T elem = ref arr[i + e]; elem.field (exactly one instance field there, of exactly this width)
                 FieldAnalysisContext? structField = null; long fieldOffset = 0;
+                // (gap-typetail) a constant store no single field takes (padding, two fields at once: str xzr over two ints)
+                // goes through the element's address, [ref elem + k] - ConstantStoreLaneRecovery splits it into its fields later
+                var laneStore = false;
                 long size;
                 if (scalar != null && element.IsValueType && !element.IsEnumType && !TypeSizes.IsScalarValueType(scalar)
                     && !element.HasAnyGenericParameters() && element is not GenericInstanceTypeAnalysisContext)
@@ -80,12 +83,13 @@ public static class InductionArrayAccessRecovery
                     fieldOffset = rel % size;
                     var candidates = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
                         && f.Offset == fieldOffset).ToList();
-                    if (candidates is not [var only]) continue;
-                    var ft = only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType : only.FieldType;
-                    if (ft == null || !(TypeSizes.IsScalarValueType(ft) || !only.FieldType.IsValueType)) continue;
-                    if ((only.FieldType.IsValueType ? TypeSizes.UnboxedSize(ft, 8) : 8) != width) continue;
-                    if (returned != 0 && only.FieldType.IsValueType != method.ReturnType.IsValueType) continue;
-                    structField = only;
+                    var ft = candidates is [var only0] ? only0.FieldType.IsEnumType ? only0.FieldType.EnumUnderlyingType : only0.FieldType : null;
+                    if (candidates is [var only] && ft != null && (TypeSizes.IsScalarValueType(ft) || !only.FieldType.IsValueType)
+                        && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(ft, 8) : 8) == width
+                        && (returned == 0 || only.FieldType.IsValueType == method.ReturnType.IsValueType))
+                        structField = only;
+                    else if (returned == 0 && slot == 0 && access.Operands[1] is Immediate && fieldOffset + width <= size) laneStore = true;
+                    else continue;
                 }
                 else
                 {
@@ -131,11 +135,12 @@ public static class InductionArrayAccessRecovery
                 }
                 IOperand replacement = new ArrayAccess(array, final);
                 var atAccess = new List<Instruction>();
-                if (structField != null)
+                if (structField != null || laneStore)
                 {
                     var elementRef = Temp(new ByRefTypeAnalysisContext(element));
                     atAccess.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, final))));
-                    replacement = new FieldReference(structField, elementRef, (int)fieldOffset);
+                    replacement = laneStore ? new MemoryOperand(elementRef, null, fieldOffset, 0)
+                        : new FieldReference(structField!, elementRef, (int)fieldOffset);
                 }
                 if (addressDefinition != null)
                 {
@@ -149,7 +154,8 @@ public static class InductionArrayAccessRecovery
                 else prefix.AddRange(atAccess);
                 if (prefix.Count > 0) block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
                 access.SetOperand(operandSlot, replacement);
-                if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
+                if (laneStore) { }
+                else if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
                 // (BDSP fork) this runs after the type fixpoint: a loaded value's only definition takes the element/field type
                 if (returned == 0 && slot == 1 && access.Operands[0] is LocalVariable { Type: null } loaded
                     && defs.GetValueOrDefault(loaded)?.Count == 1 && !method.ParameterLocals.Contains(loaded))
@@ -249,11 +255,11 @@ public static class InductionArrayAccessRecovery
             {
                 if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } a, Immediate { Value: >= 0x20 and < 1 << 24 } init] })
                 { if (array != null && !ReferenceEquals(array, a) || start >= 0 && start != init.Value) { ok = false; break; } array = a; start = init.Value; }
-                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 64 } by] } && ReferenceEquals(self, pointer))
+                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, pointer))
                 { if (step != 0 && step != by.Value) { ok = false; break; } step = by.Value; }
                 // out of SSA: t = P + S; P = t (t used only by that copy)
                 else if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable temp] } && defs.TryGetValue(temp, out var tempDefs)
-                    && tempDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable from, Immediate { Value: > 0 and <= 64 } by2] }]
+                    && tempDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable from, Immediate { Value: > 0 and <= 4096 } by2] }]
                     && ReferenceEquals(from, pointer)
                     && graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, temp))) == 2)
                 { if (step != 0 && step != by2.Value) { ok = false; break; } step = by2.Value; steppers.Add(tempDefs[0]); }
@@ -274,6 +280,9 @@ public static class InductionArrayAccessRecovery
             // [P + A] are at byte A + inner0 of the element P's counter names
             var inner0 = isStruct && start >= 0x20 ? (start - 0x20) % size : 0;
             if (size <= 0 || step != size || (start - 0x20) % size != inner0) continue;
+            // (BDSP fork) the counter's first value: [P + A] with a NEGATIVE A (clang points P past the bytes it stores, `str
+            // s0, [x11, #-0xc]`) is still an element of the array while counter0 + A/size stays >= 0 (P only moves forward)
+            var counter0 = (start - 0x20 - inner0) / size;
             // every other use: a full-width access through it
             var accesses = new List<(Instruction Instruction, int Slot, long Addend)>();
             var structUses = new List<(Instruction Instruction, int Slot, FieldAnalysisContext? Field, long Addend)>();
@@ -285,13 +294,17 @@ public static class InductionArrayAccessRecovery
                     var operand = instruction.Operands[slot];
                     if (!isStruct && operand is MemoryOperand { Base: LocalVariable b, Index: null } m && ReferenceEquals(b, pointer)
                         && instruction.OpCode == OpCode.Move && slot < 2
-                        && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0 && m.Addend >= 0)
+                        && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0
+                        && counter0 + m.Addend / size >= 0)
                     { accesses.Add((instruction, slot, m.Addend)); continue; }
-                    if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null, Addend: >= 0 } sm && ReferenceEquals(sb, pointer)
+                    if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null } sm && ReferenceEquals(sb, pointer)
                         && instruction.OpCode == OpCode.Move && slot < 2
                         && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) is var width and > 0)
                     {
-                        var inner = (sm.Addend + inner0) % size;
+                        // floor division: a negative A names an earlier element (never before element 0)
+                        var rel = sm.Addend + inner0;
+                        var inner = (rel % size + size) % size;
+                        if (counter0 + (rel - inner) / size < 0) { ok = false; break; }
                         var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
                         if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))

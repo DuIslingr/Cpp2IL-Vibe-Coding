@@ -87,18 +87,21 @@ public static class SsaFieldAddressRecovery
     // Returns a synthetic Add (never inserted) or the definition itself.
     internal static Instruction Flatten(Instruction address, System.Collections.Generic.IReadOnlyDictionary<LocalVariable, Instruction> definitions)
     {
-        if (address is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [var destination, LocalVariable { Type: null } inner, Immediate { Value: >= 0 } outer] })
+        // (gap-typetail) a step may be negative (`p = this + 0x18; q = p - 8`: this.m_writePtr at 0x10) when the chain's total
+        // is not: the sum of exact 64-bit adds is the same address
+        if (address is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [var destination, LocalVariable { Type: null } inner, Immediate { Value: > -0x10000 and < int.MaxValue } outer] })
             return address;
         long total = outer.Value;
         var current = inner;
         for (var depth = 0; depth < 4; depth++)
         {
             if (!definitions.TryGetValue(current, out var definition)
-                || definition is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [_, LocalVariable next, Immediate { Value: >= 0 } step] }
+                || definition is not { OpCode: OpCode.Add, NativeArithmeticSize: 8, Operands: [_, LocalVariable next, Immediate { Value: > -0x10000 and < int.MaxValue } step] }
                 || total > int.MaxValue - step.Value) return address;
             total += step.Value;
             if (next.Type != null)
-                return new Instruction(address.Index, OpCode.Add, destination, next, new Immediate(total)) { NativeArithmeticSize = 8 };
+                return total < 0 ? address
+                    : new Instruction(address.Index, OpCode.Add, destination, next, new Immediate(total)) { NativeArithmeticSize = 8 };
             current = next;
         }
         return address;
