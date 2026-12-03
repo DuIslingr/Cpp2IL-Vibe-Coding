@@ -602,11 +602,11 @@ public static class ArgumentAggregateAssembly
         {
             if (callee.DeclaringType is not { IsValueType: true, IsEnumType: false } receiverType || receiverType.HasAnyGenericParameters()
                 || TypeSizes.UnboxedSize(receiverType, 8) is not (var receiverSize and > 0 and <= 4096)) return false;
-            if (callee.Name == ".ctor")
-                newRegion(new Register(null, SlotName(receiverAddress)), receiverAddress, receiverType, (int)receiverSize);
-            // (gap-calls r9) any other method of the struct (Vector2Int.get_y on a local) may change its receiver - those bytes
-            // only: `ref this` reaches nothing else of the frame
-            else write(receiverAddress, Enumerable.Repeat(Byte.Unknown, (int)receiverSize).ToArray());
+            // (gap-calls r9) any other method of the struct (Vector2Int.get_y, Matrix4x4.MultiplyPoint on a local) may change its
+            // receiver - and nothing else of the frame (`ref this`): afterwards the receiver is, like a ref argument's referent,
+            // a value of its own type, whatever the method did (MirrorPlane: `worldToCameraMatrix * reflection` after
+            // reflection.MultiplyPoint copies the local whole)
+            newRegion(new Register(null, SlotName(receiverAddress)), receiverAddress, receiverType, (int)receiverSize);
             explained.Add(receiver);
         }
         // a struct returned into a stack slot
