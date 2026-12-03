@@ -228,6 +228,155 @@ public static class TypeTailRecovery
         load.NativeReadSize = 0;
     }
 
+    // (gap-typetail r5) A struct copied between an array element and another struct of the same type in raw W-byte pieces that
+    // cross field boundaries (FieldObjWork.Get: `return arr[i]` of a 68-byte struct as ldr/ldp x from [elem + 0x20 ...] and
+    // str/stp x into the hidden return buffer; Set: arr[i] = data from [x19 ...] pieces): one piece is a load into a register
+    // whose only use is one store of the same width at the same offset inside the other struct - or one memory-to-memory move.
+    // When every leaf field the piece touches lies wholly inside it (padding bytes are not values), the piece is that many leaf
+    // copies: the reads stay where the load is (the fields' values then), the writes where the store is. `access` is the
+    // element-side instruction (slot 1: it reads the element, slot 0: it writes it); the other side is a base local typed S, S&
+    // or S* (the return buffer, a struct parameter, `this` of a struct) at the same offset. Anything else: false, untouched.
+    public static bool ElementPieceCopy(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction access,
+        int slot, LocalVariable array, IOperand index, TypeAnalysisContext element, long component, int width,
+        Func<Instruction, Cpp2IL.Core.Graphs.Block?> home, ref int nextIndex, List<Instruction> prefixes)
+    {
+        if (access.OpCode != OpCode.Move || access.Operands.Count != 2 || width is < 1 or > 16) return false;
+        if (ConstantStoreLaneRecovery.LeafRanges(element) is not { } ranges) return false;
+        var inside = new List<(long Offset, long Size)>();
+        foreach (var (o, sz) in ranges.OrderBy(r => r.Offset))
+        {
+            if (o + sz <= component || o >= component + width) continue;
+            if (o < component || o + sz > component + width) return false;
+            inside.Add((o, sz));
+        }
+        if (inside.Count == 0) return false;
+        // the other side: [X + component] of exactly `width` bytes, X a struct of the element's type (by value, ref or pointer)
+        bool OtherSide(IOperand operand, int nativeWidth, out LocalVariable? root, out TypeAnalysisContext? owner)
+        {
+            root = null; owner = null;
+            if (operand is not MemoryOperand { Index: null, Base: LocalVariable x } memory || memory.Addend != component || nativeWidth != width) return false;
+            owner = x.Type switch
+            {
+                ByRefTypeAnalysisContext r => r.ElementType,
+                PointerTypeAnalysisContext p => p.ElementType,
+                { IsValueType: true, IsEnumType: false } v => v,
+                _ => null,
+            };
+            if (owner == null || !TrivialConstructorRecovery.SameType(owner, element)) return false;
+            root = x;
+            return true;
+        }
+        static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+        {
+            LocalVariable l => ReferenceEquals(l, local),
+            MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+            FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+            AddressOf a => Mentions(a.Target, local),
+            ArrayAccess a => ReferenceEquals(a.Array, local) || Mentions(a.Index, local),
+            ArrayLength a => ReferenceEquals(a.Array, local),
+            _ => false,
+        };
+        // the carrying register: defined only by `definition`, read only by `use` (as its value operand)
+        bool OnlyCarrier(LocalVariable value, Instruction definition, Instruction use)
+        {
+            foreach (var i in graph.Instructions)
+            {
+                if (ReferenceEquals(i, definition))
+                {
+                    if (i.Operands.Skip(1).Any(o => Mentions(o, value))) return false;
+                    continue;
+                }
+                if (ReferenceEquals(i, use))
+                {
+                    if (!ReferenceEquals(i.Operands[1], value) || Mentions(i.Operands[0], value)) return false;
+                    continue;
+                }
+                if (i.Operands.Any(o => Mentions(o, value))) return false;
+            }
+            return true;
+        }
+        Instruction? partner = null;
+        LocalVariable? otherRoot; TypeAnalysisContext? otherOwner;
+        if (slot == 1)
+        {
+            if (access.Operands[0] is MemoryOperand)
+            {
+                if (!OtherSide(access.Operands[0], access.NativeWriteSize, out otherRoot, out otherOwner)) return false;
+            }
+            else
+            {
+                if (access.Operands[0] is not LocalVariable carried) return false;
+                var uses = graph.Instructions.Where(i => !ReferenceEquals(i, access) && i.Operands.Any(o => Mentions(o, carried))).ToList();
+                if (uses is not [{ OpCode: OpCode.Move, Operands.Count: 2 } use] || !OnlyCarrier(carried, access, use)
+                    || !OtherSide(use.Operands[0], use.NativeWriteSize, out otherRoot, out otherOwner)) return false;
+                partner = use;
+            }
+        }
+        else
+        {
+            if (access.Operands[1] is MemoryOperand)
+            {
+                if (!OtherSide(access.Operands[1], access.NativeReadSize, out otherRoot, out otherOwner)) return false;
+            }
+            else
+            {
+                if (access.Operands[1] is not LocalVariable carried) return false;
+                var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, carried) || i.Operands.Count > 0 && ReferenceEquals(i.Operands[0], carried)).ToList();
+                if (defs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } definition] || !OnlyCarrier(carried, definition, access)
+                    || !OtherSide(definition.Operands[1], definition.NativeReadSize, out otherRoot, out otherOwner)) return false;
+                partner = definition;
+            }
+        }
+        if (partner != null && home(partner) is null) return false;
+        var counter = nextIndex;
+        var elementName = "arrayElementAddress" + counter;
+        var elementAddress = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
+        var leaves = new List<(FieldReference Element, FieldReference Other)>();
+        foreach (var (o, sz) in inside)
+        {
+            if (NestedFieldAccess.FindInMemory(element, elementAddress, o, (int)sz, method) is not { } elementLeaf
+                || NestedFieldAccess.FindInMemory(otherOwner!, otherRoot!, o, (int)sz, method) is not { } otherLeaf
+                || !TrivialConstructorRecovery.SameType(elementLeaf.Field.FieldType, otherLeaf.Field.FieldType)) return false;
+            leaves.Add((elementLeaf, otherLeaf));
+        }
+        method.Locals.Add(elementAddress);
+        var reads = new List<Instruction>(); var writes = new List<Instruction>();
+        foreach (var (elementLeaf, otherLeaf) in leaves)
+        {
+            var name = "pieceCopy" + counter;
+            var t = new LocalVariable(name, new Register(null, name), elementLeaf.Field.FieldType);
+            method.Locals.Add(t);
+            var (from, to) = slot == 1 ? (elementLeaf, otherLeaf) : (otherLeaf, elementLeaf);
+            reads.Add(new Instruction(counter++, OpCode.Move, t, from));
+            writes.Add(new Instruction(counter++, OpCode.Move, to, t));
+        }
+        var addressOf = new Instruction(counter++, OpCode.Move, elementAddress, new AddressOf(new ArrayAccess(array, index)));
+        static void Drop(Instruction i) { i.OpCode = OpCode.Nop; i.SetOperands(); i.NativeReadSize = i.NativeWriteSize = 0; }
+        prefixes.Add(addressOf);
+        if (partner == null)
+        {
+            prefixes.AddRange(reads);
+            prefixes.AddRange(writes);
+        }
+        else if (slot == 1)
+        {
+            prefixes.AddRange(reads);
+            var block = home(partner)!;
+            block.Instructions.InsertRange(block.Instructions.IndexOf(partner), writes);
+            Drop(partner);
+        }
+        else
+        {
+            var block = home(partner)!;
+            block.Instructions.InsertRange(block.Instructions.IndexOf(partner) + 1, reads);
+            Drop(partner);
+            prefixes.AddRange(writes);
+        }
+        Drop(access);
+        nextIndex = counter;
+        return true;
+    }
+
     // LDR (unsigned immediate / register / unscaled) integer with opc = 01: a zero-extending load
     public static bool UnsignedLoad(ApplicationAnalysisContext app, ulong address)
     {

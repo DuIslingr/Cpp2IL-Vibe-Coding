@@ -723,7 +723,17 @@ public static class ArrayRecovery
                     var name = "arrayElementAddress" + nextIndex;
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
                     var field = NestedFieldAccess.FindInMemory(element, address, component, width);
-                    if (field == null) { ElementBase(); continue; }
+                    if (field == null)
+                    {
+                        // (gap-typetail r5) a raw piece of a whole-struct copy between this element and a struct of its type
+                        if (!ElementBase() && !(index is LocalVariable { Type: null }
+                                || terms.Where(t => t.Value != 0).Any(t => !(LaneTerm(t.Key) || StableFullWidthTerm(t.Key, instruction)))
+                                || !FullWidthAddressStable(memory.Base, instruction) || !FullWidthAddressStable(memory.Index, instruction))
+                            && TypeTailRecovery.ElementPieceCopy(method, cfg, instruction, slot, array, index, element, component, width,
+                                i => homes.GetValueOrDefault(i), ref nextIndex, prefixes))
+                            changed = true;
+                        continue;
+                    }
                     // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
                     static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
                     // (BDSP fork) a reference field read into a local / field of a base type (FieldPokemonEntity Pokemon into a
