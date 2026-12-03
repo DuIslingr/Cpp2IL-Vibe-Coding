@@ -66,6 +66,17 @@ public static class ArrayElementPiecewiseCopyRecovery
                         group.Bytes.Add((offset, offset + width));
                         continue;
                     }
+                    // (BDSP fork) bytes read through a `ref T` at the same offset (new Vector3[] { goalPos }: ldr x8, [x19];
+                    // str x8, [x0, #0x20] - the source is *ref)
+                    if (instruction.Operands[1] is LocalVariable refRead
+                        && definitions.GetValueOrDefault(refRead) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } rt } } viaRef, Index: null } rm] } refDefinition
+                        && TrivialConstructorRecovery.SameType(rt, element) && rm.Addend == offset && refDefinition.NativeReadSize == width)
+                    {
+                        Bind(group, viaRef);
+                        group.Bytes.Add((offset, offset + width));
+                        group.Reads.Add(refDefinition);
+                        continue;
+                    }
                     switch (instruction.Operands[1])
                     {
                         // the first bytes of the whole value
@@ -152,7 +163,13 @@ public static class ArrayElementPiecewiseCopyRecovery
                 if (group.Packed && all.Any(i => i.Destination is { } pd && Names(pd, source)
                         || i.Operands.Any(o => o is AddressOf ao && Names(ao, source)))) continue;
                 var copy = group.Pieces[^1];
-                copy.SetOperands(new ArrayAccess(array, indexLocal != null ? indexLocal : new Immediate(index)), source);
+                // (a `ref T` source: no other store between, it could be the referent)
+                if (source.Type is ByRefTypeAnalysisContext
+                    && block.Instructions.Skip(first).Take(last - first + 1).Any(i => !group.Pieces.Contains(i) && !group.Reads.Contains(i)
+                        && (i.Destination is not (null or LocalVariable) || i.Operands.Count > 0 && i.Operands[0] is MemoryOperand or FieldReference or ArrayAccess && i.OpCode == OpCode.Move
+                            && i.Destination is not LocalVariable))) continue;
+                copy.SetOperands(new ArrayAccess(array, indexLocal != null ? indexLocal : new Immediate(index)),
+                    source.Type is ByRefTypeAnalysisContext ? new MemoryOperand(source, null, 0, 0) : source);
                 copy.NativeWriteSize = 0;
                 foreach (var piece in group.Pieces.Take(group.Pieces.Count - 1)) { piece.OpCode = OpCode.Nop; piece.SetOperands(); }
                 count++;
