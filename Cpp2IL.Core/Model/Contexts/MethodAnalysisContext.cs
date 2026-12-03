@@ -756,6 +756,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LowLaneStructArgumentRecovery.Run(this); _prof?.Mark();
         // (gap-rejects r9) one instantiation's direct call on a T-typed receiver: constrained. T callvirt on the interface method
         GenericReceiverConstrainedCallRecovery.Run(this); _prof?.Mark();
+        // (gap-rejects r9) a struct local that holds a scalar on some paths and is only read as its offset-0 field
+        ScalarStructLocalSplit.Run(this); _prof?.Mark();
         PackedStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
