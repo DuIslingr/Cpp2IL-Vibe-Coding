@@ -287,12 +287,21 @@ public static class InductionArrayAccessRecovery
                         && instruction.OpCode == OpCode.Move && slot < 2
                         && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) == size && m.Addend % size == 0 && m.Addend >= 0)
                     { accesses.Add((instruction, slot, m.Addend)); continue; }
-                    if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null, Addend: >= 0 } sm && ReferenceEquals(sb, pointer)
+                    // (BDSP fork) a negative addend too (p = &arr[0] + 8; ldp x8, x9, [p, #-0x8]): the element is counter + the floor
+                    if (isStruct && operand is MemoryOperand { Base: LocalVariable sb, Index: null } sm && ReferenceEquals(sb, pointer)
+                        && sm.Addend + inner0 + start - 0x20 >= 0
                         && instruction.OpCode == OpCode.Move && slot < 2
                         && (slot == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize) is var width and > 0)
                     {
-                        var inner = (sm.Addend + inner0) % size;
+                        var inner = ((sm.Addend + inner0) % size + size) % size;
+                        // (BDSP fork) the whole element copied to / from a local of the element type: arr[i] itself
+                        if (inner == 0 && width == size && instruction.Operands[1 - slot] is LocalVariable { Type: { } wholeType }
+                            && TrivialConstructorRecovery.SameType(wholeType, element))
+                        { accesses.Add((instruction, slot, sm.Addend + inner0)); continue; }
                         var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
+                        // never a field into (or out of) a local of a struct type of its own: that is a copy of more than the field
+                        if (instruction.Operands[1 - slot] is LocalVariable { Type: { IsValueType: true } otherType } && !otherType.IsEnumType
+                            && !TypeSizes.IsScalarValueType(otherType)) { ok = false; break; }
                         if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
                         { structUses.Add((instruction, slot, only, sm.Addend + inner0 - inner)); continue; }
