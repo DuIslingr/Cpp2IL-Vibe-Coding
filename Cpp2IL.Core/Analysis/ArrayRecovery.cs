@@ -666,7 +666,9 @@ public static class ArrayRecovery
                         // (gap-typetail r7) arr[i + q] of scalars through a base arr + 0x20 + q*size (sortChangePos: add x8, x0, #0x21;
                         // ldrb w0, [x8, w18, uxtw]), the index a loop counter read at the access itself or a stable term
                         else if (scalarIndices.Length == 1 && scalarIndices[0].Value == scalarSize && scalarDelta >= 0 && scalarDelta % scalarSize == 0
-                            && scalarIndices[0].Key is { Type.FullName: "System.Int32" or "System.Int64" or "System.Byte" or "System.UInt16" or "System.UInt32" or "System.Int16" or "System.SByte" } counter
+                            // (32-bit and narrower counters only: an I8 counter plus an I4 constant is no valid index arithmetic, and those
+                            // loops are the pinned-pointer pass's - FieldStatus.RemoveDependPoke)
+                            && scalarIndices[0].Key is { Type.FullName: "System.Int32" or "System.Byte" or "System.UInt16" or "System.Int16" or "System.SByte" } counter
                             && (StableFullWidthTerm(counter, instruction) || BlockChainStable(memory, instruction)?.Contains(counter) == true)
                             && FullWidthAddressStable(memory.Base, instruction))
                         {
