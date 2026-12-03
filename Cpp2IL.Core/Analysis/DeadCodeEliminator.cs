@@ -39,6 +39,9 @@ public static class DeadCodeEliminator
                         continue;
                     if (HasManagedReadOrArithmeticEffect(instruction))
                         continue;
+                    // (gap-dispatch) an indirect call's outgoing stack argument, held until interface recovery has read it
+                    if (StackAnalyzer.IsHeldOutgoingStore(instruction))
+                        continue;
 
                     // Only definitions of a register local are candidates. Stores have a memory or
                     // field destination (Destination is not a local) and are never dead.
@@ -122,7 +125,7 @@ public static class DeadCodeEliminator
 
     private static bool IsCyclePure(Instruction instruction)
     {
-        if (instruction.Destination is not LocalVariable || !IsRemovable(instruction.OpCode)
+        if (instruction.Destination is not LocalVariable || !IsRemovable(instruction.OpCode) || StackAnalyzer.IsHeldOutgoingStore(instruction)
             || instruction.OpCode is OpCode.Divide or OpCode.Modulo) return false;
         foreach (var operand in instruction.Operands)
             if (operand is not (LocalVariable or Immediate or FloatLiteral or DoubleLiteral or StringLiteral)) return false;

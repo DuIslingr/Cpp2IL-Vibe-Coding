@@ -885,6 +885,41 @@ public static class InterfaceDispatchRecovery
         }
     }
 
+    private static int RegisterFloatLanes(MethodAnalysisContext target)
+    {
+        var floating = 0;
+        foreach (var parameter in target.Parameters)
+            if (Arm64HfaLayout.Fields(parameter.ParameterType) is { } lanes) floating = floating + lanes.Length <= 8 ? floating + lanes.Length : 8;
+            else if (BaseCallingConventionResolver.IsFloatingPoint(parameter.ParameterType) && floating < 8) floating++;
+        return floating;
+    }
+
+    // (gap-dispatch) the value the method wrote to the call's outgoing slot [sp + offset] (width bytes) last before the call: the
+    // nearest write of that slot going back from the call through single-predecessor blocks, with no call in between (a callee
+    // may reuse its argument area) - else unknown
+    private static IOperand? OutgoingStackArgument(MethodAnalysisContext method, Instruction call, long offset, int width)
+    {
+        if (StackAnalyzer.OutgoingSlotName(call, offset) is not { } slot || method.ControlFlowGraph is not { } cfg) return null;
+        var block = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
+        var index = block?.Instructions.IndexOf(call) ?? -1;
+        for (var hops = 0; block != null && hops < 16; hops++)
+        {
+            for (var i = index - 1; i >= 0; i--)
+            {
+                var instruction = block.Instructions[i];
+                if (instruction.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall or OpCode.IndirectJump) return null;
+                if (instruction.Destination is LocalVariable { Register.Name: var name } written && name == slot)
+                    return instruction.OpCode == OpCode.Move && instruction.NativeWriteSize == width ? written : null;
+                // a write through the slot's address or a wider/narrower overlapping slot: not provable
+                if (instruction.Operands.Any(o => o is AddressOf { Target: LocalVariable { Register.Name: var addressed } } && addressed == slot)) return null;
+            }
+            if (block.Predecessors.Count != 1) return null;
+            block = block.Predecessors[0];
+            index = block.Instructions.Count;
+        }
+        return null;
+    }
+
     // false (and the dispatch left exactly as it was) when the arguments cannot be mapped: an HFA / 9..16-byte struct parameter
     // whose lanes are not provably this call's (MetadataResolver's virtual-call rule) or that the remap could not assemble
     private static bool RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
@@ -902,9 +937,12 @@ public static class InterfaceDispatchRecovery
         {
             if (!wasRaw || dispatch.Operands.Count != 18) return false;
             var snapshot = dispatch.Operands.ToList();
-            LateHfaReturnRecovery.DefineRawCallLanes(method, dispatch, MetadataResolver.HfaLaneCount(resolved),
+            // the V lanes the parameters take in registers (AAPCS64: an HFA that does not fit goes wholly to the stack and
+            // closes V0-V7; later floats follow it there) - stack-passed ones are read from the outgoing slots below
+            var registerLanes = RegisterFloatLanes(resolved);
+            LateHfaReturnRecovery.DefineRawCallLanes(method, dispatch, registerLanes,
                 lane => !MetadataResolver.LaneWrittenSinceLastCall(method, dispatch, snapshot[2 + 8 + lane]));
-            if (!MetadataResolver.HfaLanesFresh(method, dispatch, resolved, dispatch.Operands.ToList()))
+            if (!Enumerable.Range(0, registerLanes).All(lane => MetadataResolver.LaneWrittenSinceLastCall(method, dispatch, dispatch.Operands[2 + 8 + lane])))
             {
                 dispatch.SetOperands(originalOperands);
                 return false;
@@ -934,7 +972,7 @@ public static class InterfaceDispatchRecovery
         dispatch.NativeVirtualDispatch = true;
         // the caller lets an aggregate parameter be assembled into a typed temp (without it the call stayed raw and its
         // arguments were read one register each: SetRotationVec got the receiver and 0)
-        callingConventions?.RemapRawArguments(dispatch, resolved, method);
+        callingConventions?.RemapRawArguments(dispatch, resolved, method, (offset, width) => OutgoingStackArgument(method, dispatch, offset, width));
         if (wasRaw && callingConventions!.HasRawArgumentLayout(dispatch, resolved.AppContext))
         {
             dispatch.OpCode = originalOpCode;
@@ -1188,6 +1226,7 @@ public static class InterfaceDispatchRecovery
             var reach = new HashSet<Block>(); var walk = new Queue<Block>(head.Successors.Where(region.Contains));
             while (walk.TryDequeue(out var r)) if (reach.Add(r)) foreach (var n in r.Successors.Where(region.Contains)) walk.Enqueue(n);
             LocalVariable? origin = null;
+            var constants = new List<IOperand>();
             var seen = new HashSet<(LocalVariable, Block?)>();
             var pending = new Stack<LocalVariable>();
             for (var k = 1; k < phi.Operands.Count; k++)
@@ -1220,6 +1259,11 @@ public static class InterfaceDispatchRecovery
                 switch (definition)
                 {
                     case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                    // (gap-dispatch) a constant the region rematerializes (fmov s7, wzr again after the slow helper call
+                    // clobbered it): equal to an outside value holding the same constant
+                    case { OpCode: OpCode.Move, Operands: [_, Immediate or FloatLiteral or DoubleLiteral] }:
+                        constants.Add(definition.Operands[1]);
+                        break;
                     case { OpCode: OpCode.Phi }:
                         if (definition.Operands.Count - 1 != home.Predecessors.Count) return null;
                         for (var k = 1; k < definition.Operands.Count; k++)
@@ -1233,6 +1277,10 @@ public static class InterfaceDispatchRecovery
                 }
             }
             if (origin == null || ReferenceEquals(origin, phi.Destination)) return null;
+            if (constants.Count > 0
+                && !(Definition(definitions, CopyRoot(definitions, origin, 0)) is { OpCode: OpCode.Move, Operands: [_, var outside] }
+                     && constants.All(c => c.Equals(outside))))
+                return null;
             values[h] = origin;
         }
         return values;
