@@ -58,13 +58,13 @@ public static class InlineClassTestRecovery
             var nullFaultsFirst=false;
             if(!thisSource && !InlineClassCastRecovery.HasNullBypass(match,defs)
                 && !DominatingReferenceGuardProof.NonNullAt(method,source,depth)
-                && !(nullFaultsFirst=NullArmFaultsFirst(match,source))){Trace(method,depth,$"no null bypass: failure b{match.Failure.ID} [{string.Join("; ",match.Failure.Instructions.Take(3))}] success b{match.Success.ID} [{string.Join("; ",match.Success.Instructions.Take(3))}] -> b{string.Join(",",match.Success.Successors.Select(b=>b.ID))} [{string.Join("; ",match.Success.Successors.FirstOrDefault()?.Instructions.Take(2) ?? [])}]");continue;}
+                && !(nullFaultsFirst=NullArmFaultsFirst(match,source) || FailureFaultsOnSource(match,source))){Trace(method,depth,$"no null bypass: failure b{match.Failure.ID} [{string.Join("; ",match.Failure.Instructions.Take(3))}] success b{match.Success.ID} [{string.Join("; ",match.Success.Instructions.Take(3))}] -> b{string.Join(",",match.Success.Successors.Select(b=>b.ID))} [{string.Join("; ",match.Success.Successors.FirstOrDefault()?.Instructions.Take(2) ?? [])}]");continue;}
             var insertion=CheckInsertionBlock(method,match,source);
             if(insertion==null){Trace(method,depth,"insertion");continue;}
             var kernel=new HashSet<Block>{depth,match.Ancestor};
             // (BDSP fork) clang may schedule unrelated work into the depth block (`x._entity = this` before the test): the
             // kernel is the backward slice of the two conditional jumps; the rest stays in place, independent of it
-            var slice=Slice(depth,match.Ancestor,out var extras);
+            var slice=Slice(depth,match.Ancestor,out var extras,source);
             if(slice==null){Trace(method,depth,"extras depend on the kernel");continue;}
             if(nullFaultsFirst && extras.Any(i=>!UncheckedDepthClassTestRecovery.Pure(i))){Trace(method,depth,"effects before the null fault");continue;}
             var instructions=slice.Concat(match.Ancestor.Instructions).ToArray();
@@ -126,7 +126,7 @@ public static class InlineClassTestRecovery
             foreach(var block in cfg.Blocks.Where(b=>!bypass.Contains(b)))
                 foreach(var instruction in block.Instructions)
                     for(var n=0;n<instruction.Operands.Count;n++)
-                        if(!ReferenceEquals(instruction.Operands[n],instruction.Destination))
+                        if(!(instruction.Operands[n] is LocalVariable && ReferenceEquals(instruction.Operands[n],instruction.Destination)))
                             instruction.SetOperand(n,InlineClassCastRecovery.Replace(instruction.Operands[n],source,result));
             depth.CalculateBlockType();count++;
         }
@@ -188,6 +188,33 @@ public static class InlineClassTestRecovery
         }
     }
 
+    // (gap-eh round 9) or the failure path's first operation (through plain jumps) dereferences x itself: isinst's null goes
+    // there and faults there, as the native kernel's [x] does (Timeup: `if (w is UIWindow u) u.onClosed = null; w.CloseWindow()`)
+    private static bool FailureFaultsOnSource(InlineClassCastRecovery.Match match,LocalVariable source)
+    {
+        var block=match.Failure;var seen=new HashSet<Block>();
+        while(seen.Add(block) && seen.Count<8)
+        {
+            foreach(var i in block.Instructions)
+            {
+                if(i.OpCode==OpCode.Nop)continue;
+                if(i.OpCode==OpCode.Jump && block.Successors.Count==1)break;
+                if(i.OpCode is OpCode.Call or OpCode.CallVoid)
+                {
+                    var receiver=i.OpCode==OpCode.Call?2:1;
+                    return i.NativeVirtualDispatch && i.Operands.Count>receiver && i.Operands[0] is MethodAnalysisContext {IsStatic:false}
+                        && ReferenceEquals(i.Operands[receiver],source);
+                }
+                if(i.OpCode!=OpCode.Move)return false;
+                return i.Operands.Any(o=>o is MemoryOperand {Base:LocalVariable b} && ReferenceEquals(b,source)
+                    || o is FieldReference {Parent:null,Field.IsStatic:false} f && ReferenceEquals(f.Local,source));
+            }
+            if(block.Successors.Count!=1)return false;
+            block=block.Successors[0];
+        }
+        return false;
+    }
+
     // the failure is `R = 0` straight to a join the success arm (`R = x`) also goes to, and the join dereferences R first
     private static bool NullArmFaultsFirst(InlineClassCastRecovery.Match match,LocalVariable source)
     {
@@ -211,13 +238,45 @@ public static class InlineClassTestRecovery
     internal static Block? CheckInsertionBlock(MethodAnalysisContext method,InlineClassCastRecovery.Match match,LocalVariable source)
     {
         if(match.Success.Predecessors.Count==1)
-            return StableSource(method,source,match.Depth)?match.Depth:null;
+            return StableSource(method,source,match.Depth) || ReloadedAfter(method,match,source)?match.Depth:null;
         if(match.Depth.Predecessors.Count!=1 || match.Success.Predecessors.Count!=2)return null;
         var guard=match.Depth.Predecessors[0];
         if(!match.Success.Predecessors.Contains(guard) || !match.Success.Predecessors.Contains(match.Ancestor)
             || !guard.Successors.Contains(match.Success) || !PureKernel(match)
             || !StableSource(method,source,guard))return null;
         return guard;
+    }
+
+    // (gap-eh round 9) x loaded in the depth block itself (`x = this.f` right before the test) and loaded again later on the
+    // match side (Timeup reloads nowOpenWindow after `u.onClosed = null`): the test reads the depth block's value, and no read the
+    // rewrite redirects to the isinst result can see a later load - after each other load, nothing only the match reaches reads x
+    private static bool ReloadedAfter(MethodAnalysisContext method,InlineClassCastRecovery.Match match,LocalVariable source)
+    {
+        if(method.ControlFlowGraph is not { } cfg || method.ParameterLocals.Contains(source) || source.Type is not {IsValueType:false})return false;
+        static bool Reads(Instruction i,LocalVariable l)=>i.Operands.Where((o,n)=>!(n==0 && ReferenceEquals(o,i.Destination))).Any(o=>Contains(o,l));
+        var depth=match.Depth.Instructions;
+        var local=depth.FindIndex(i=>ReferenceEquals(i.Destination,source));
+        if(local<0 || depth.Skip(local+1).Any(i=>ReferenceEquals(i.Destination,source))
+           || depth.FindIndex(i=>Reads(i,source)) is var firstRead && (firstRead>=0 && firstRead<local))return false;
+        var bypass=new HashSet<Block>();var pending=new Queue<Block>();pending.Enqueue(cfg.EntryBlock);
+        while(pending.TryDequeue(out var b)){ if(ReferenceEquals(b,match.Success) || !bypass.Add(b))continue; foreach(var n in b.Successors)pending.Enqueue(n); }
+        foreach(var block in cfg.Blocks)
+        {
+            if(ReferenceEquals(block,match.Depth))continue;
+            var at=block.Instructions.FindIndex(i=>ReferenceEquals(i.Destination,source));
+            if(at<0)continue;
+            // every other load sits where only the match goes, and what follows it there never reads x
+            if(bypass.Contains(block) || block.Instructions.Skip(at+1).Any(i=>Reads(i,source)))return false;
+            var seen=new HashSet<Block>();var walk=new Queue<Block>(block.Successors);
+            while(walk.TryDequeue(out var b))
+            {
+                if(bypass.Contains(b) || !seen.Add(b))continue;
+                if(b.Instructions.Any(i=>Reads(i,source)))return false;
+                foreach(var n in b.Successors)walk.Enqueue(n);
+            }
+        }
+        // the depth block's load dominates the test, so on the match side before any reload x is that value
+        return true;
     }
 
     internal static bool StableSource(MethodAnalysisContext method,LocalVariable source,Block consumer,GraphSnapshot? snapshot=null)
@@ -252,7 +311,8 @@ public static class InlineClassTestRecovery
 
     // The depth block's instructions the two jumps depend on (plus its jump); the others come back in extras. Null when
     // an extra reads a slice value or the slice reads an extra's (they could not stay put independently).
-    private static List<Instruction>? Slice(Block depth,Block ancestor,out List<Instruction> extras)
+    // (gap-eh round 9) keep: the tested object's own load in the depth block stays in place (before the isinst), not kernel
+    private static List<Instruction>? Slice(Block depth,Block ancestor,out List<Instruction> extras,LocalVariable? keep=null)
     {
         extras=[];
         var needed=new HashSet<LocalVariable>();
@@ -270,6 +330,7 @@ public static class InlineClassTestRecovery
         for(var n=depth.Instructions.Count-1;n>=0;n--)
         {
             var i=depth.Instructions[n];
+            if(keep!=null && ReferenceEquals(i.Destination,keep) && n!=depth.Instructions.Count-1){extras.Insert(0,i);continue;}
             if(n==depth.Instructions.Count-1 || i.Destination is LocalVariable d && needed.Contains(d)){slice.Insert(0,i);Reads(i);}
             else extras.Insert(0,i);
         }
@@ -277,7 +338,7 @@ public static class InlineClassTestRecovery
         var extraDefined=extras.Select(i=>i.Destination).OfType<LocalVariable>().ToHashSet();
         if(extras.Any(i=>i.OpCode==OpCode.Phi || i.Operands.Any(o=>!(o is LocalVariable && ReferenceEquals(o,i.Destination))
                 && sliceDefined.Any(l=>Contains(o,l))))
-            || extraDefined.Overlaps(needed))return null;
+            || extraDefined.Where(l=>!ReferenceEquals(l,keep)).Any(needed.Contains))return null;
         return slice;
     }
 
