@@ -38,7 +38,7 @@ public static class ArgumentAggregateAssembly
     // no parameter holder), as it is in epoch Epoch; Generation = that register's write count when loaded (call block only),
     // FirstLoad = the index of the first such load in the call's block (for a scalar: of its store there, else -1)
     private sealed record Region(Register Slot, int Base, TypeAnalysisContext Type, int Size, int Parameter = -1, int Epoch = 0, bool Scalar = false,
-        bool Heap = false, int Generation = 0, int FirstLoad = -1);
+        bool Heap = false, int Generation = 0, int FirstLoad = -1, Block? StoreBlock = null);
     private static int captureCount;
 
     public static bool Run(MethodAnalysisContext method, Block block, Instruction call, Register storage, TypeAnalysisContext type)
@@ -144,13 +144,13 @@ public static class ArgumentAggregateAssembly
         void Write(int at, IReadOnlyList<Byte> bytes) { for (var k = 0; k < bytes.Count; k++) memory[at + k] = bytes[k]; }
         Byte[] Read(int at, int width) => Enumerable.Range(0, width).Select(k => memory.TryGetValue(at + k, out var b) ? b : Byte.Unknown).ToArray();
         // the bytes a store writes: an untracked register's value becomes a scalar region of its own (it lives in `registers`)
-        Byte[] StoredBytes(IOperand value, int width, int storeAt)
+        Byte[] StoredBytes(IOperand value, int width, int storeAt, Block storeBlock)
         {
             if (value is Register { Name: var stored } && !stored.StartsWith("stack_", StringComparison.Ordinal) && !registers.ContainsKey(stored)
                 && !addresses.ContainsKey(stored) && !holders.ContainsKey(stored) && width is 1 or 2 or 4 or 8)
             {
                 var scalar = regions.Count;
-                regions.Add(new Region(new Register(null, stored), int.MinValue / 2, type, width, Scalar: true, FirstLoad: storeAt));
+                regions.Add(new Region(new Register(null, stored), int.MinValue / 2, type, width, Scalar: true, FirstLoad: storeAt, StoreBlock: storeBlock));
                 registers[stored] = Enumerable.Range(0, 8).Select(k => k < width ? new Byte(scalar, k) : Byte.Unknown).ToArray();
             }
             return Bytes(value, registers, width);
@@ -290,7 +290,7 @@ public static class ArgumentAggregateAssembly
                         else memory.Clear();
                         continue;
                     }
-                    Write(at, StoredBytes(value, instruction.NativeWriteSize, inCallBlock && ReferenceEquals(current, block) ? index : -1));
+                    Write(at, StoredBytes(value, instruction.NativeWriteSize, index, current));
                     continue;
                 }
                 if (written is MemoryOperand { Index: null } target)
@@ -298,7 +298,7 @@ public static class ArgumentAggregateAssembly
                     // a store through an address: into the stack when the base is a stack slot or holds a stack address
                     int? baseAddress = target.Base is Register b && Offset(b, out var direct) ? direct : target.Base != null ? StackAddress(target.Base) : null;
                     if (baseAddress is { } address && instruction.NativeWriteSize > 0)
-                        Write(address + (int)target.Addend, StoredBytes(instruction.Operands[1], instruction.NativeWriteSize, inCallBlock && ReferenceEquals(current, block) ? index : -1));
+                        Write(address + (int)target.Addend, StoredBytes(instruction.Operands[1], instruction.NativeWriteSize, index, current));
                     else if (baseAddress != null) memory.Clear();
                     else epoch = ++epochs;   // outside the stack: it may be the parameter's copy
                     continue;
@@ -519,7 +519,14 @@ public static class ArgumentAggregateAssembly
             && lastTarget.Name == storage.Name && baseRegion >= 0 && lastSource.Name == regions[baseRegion].Slot.Name) { proven = true; return Refuse("already whole"); }
         // the snapshots, right after their stores (from the last store back, so earlier positions hold)
         // and the heap bases captured before their first loads; from the last position back, so earlier positions hold
-        var inserts = snapshots.Select(p => (At: regions[p.Key].FirstLoad + 1, Instruction: new Instruction(-1, OpCode.Move, p.Value, new Register(null, regions[p.Key].Slot.Name))))
+        // (gap-calls r10) a snapshot of a store made in an earlier block (it dominates the call: its bytes survived every join)
+        // goes into that block right after the store
+        foreach (var group in snapshots.Where(p => regions[p.Key].StoreBlock is { } other && !ReferenceEquals(other, block))
+                     .GroupBy(p => regions[p.Key].StoreBlock!))
+            foreach (var (region, snapshot) in group.OrderByDescending(p => regions[p.Key].FirstLoad))
+                group.Key.Instructions.Insert(regions[region].FirstLoad + 1, new Instruction(-1, OpCode.Move, snapshot, new Register(null, regions[region].Slot.Name)));
+        var inserts = snapshots.Where(p => regions[p.Key].StoreBlock is not { } other || ReferenceEquals(other, block))
+            .Select(p => (At: regions[p.Key].FirstLoad + 1, Instruction: new Instruction(-1, OpCode.Move, p.Value, new Register(null, regions[p.Key].Slot.Name))))
             .Concat(heapBases.Where(p => p.Value.Name != regions[p.Key].Slot.Name)
                 .Select(p => (At: regions[p.Key].FirstLoad, Instruction: new Instruction(-1, OpCode.Move, p.Value, new Register(null, regions[p.Key].Slot.Name)))))
             .OrderByDescending(p => p.At).ToList();
