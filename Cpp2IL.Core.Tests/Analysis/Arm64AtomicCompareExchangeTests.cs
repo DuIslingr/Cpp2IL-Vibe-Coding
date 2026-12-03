@@ -36,7 +36,7 @@ public class Arm64AtomicCompareExchangeTests
     {
         var f = Fixture(typeName);
         var inputs = f.Call.Operands.Skip(2).Take(3).ToArray();
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true), Is.True);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true, Arm64AtomicTestHelpers.Known, false), Is.True);
         Assert.That(f.Call.OpCode, Is.EqualTo(OpCode.Call));
         Assert.That(f.Call.Operands.Count, Is.EqualTo(5));
         var target = (MethodAnalysisContext)f.Call.Operands[0];
@@ -45,7 +45,7 @@ public class Arm64AtomicCompareExchangeTests
         Assert.That(f.Call.Operands[1], Is.SameAs(f.Result));
         Assert.That(f.Result.Type, Is.SameAs(f.Element));
         Assert.That(f.Call.Operands.Skip(2).ToArray(), Is.EqualTo(inputs));
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true), Is.False);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true, Arm64AtomicTestHelpers.Known, false), Is.False);
     }
 
     [Test]
@@ -53,7 +53,7 @@ public class Arm64AtomicCompareExchangeTests
     {
         var f = Fixture("System.String");
         f.Call.SetOperand(3, new Immediate(0)); f.Call.SetOperand(4, new Immediate(0));
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true), Is.True);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, true, Arm64AtomicTestHelpers.Known, false), Is.True);
     }
 
     [TestCase("unproven-helper")]
@@ -82,7 +82,7 @@ public class Arm64AtomicCompareExchangeTests
             case "externally-reordered-slots": (f.Raw[3], f.Raw[4]) = (f.Raw[4], f.Raw[3]); break;
         }
         var original = f.Call.Operands.ToArray();
-        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, shape != "unproven-helper"), Is.False, shape);
+        Assert.That(Arm64AtomicCompareExchangeRecovery.TryRewrite(f.Method, f.Call, shape != "unproven-helper", Arm64AtomicTestHelpers.Known, false), Is.False, shape);
         Assert.That(f.Call.Operands.ToArray(), Is.EqualTo(original));
         Assert.That(f.Call.Operands[0], Is.TypeOf<Immediate>());
     }
