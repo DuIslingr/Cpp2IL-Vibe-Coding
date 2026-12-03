@@ -783,6 +783,20 @@ public static class ArgumentAggregateAssembly
                     {
                         assignments.Add((k, width, OperandOf(bytes[0].Region)!)); k += width; matched = true; break;
                     }
+                    // (gap-calls r13) a field whose bytes are, at the same width, one field of another value: a `ref T` parameter's
+                    // referent (SetTownMapPos: save.TownMapLocation.posX = pos.x) or a frame value of its own, unchanged since
+                    // (`copy.f = value.g`, read through a temporary at the call)
+                    if (bytes[0].Region >= 0 && regions[bytes[0].Region] is { Scalar: false, Heap: false } sub && (bytes[0].Offset > 0 || sub.Size != width)
+                        && bytes.Select((b, j) => b.Region == bytes[0].Region && b.Offset == bytes[0].Offset + j).All(x => x)
+                        && bytes[0].Offset + width <= sub.Size && Intact(bytes[0].Region)
+                        && FieldsAt(sub.Type, new LocalVariable("layout-proof", sub.Slot, sub.Type), bytes[0].Offset, method)
+                            .Any(f => f.Width == width && TrivialConstructorRecovery.SameType(f.Type, fieldType))
+                        && (sub.Parameter < 0 ? new MemoryOperand(sub.Slot, addend: bytes[0].Offset)
+                            : OperandOf(bytes[0].Region) is MemoryOperand { Base: Register referentHolder, Addend: 0 } ? new MemoryOperand(referentHolder, addend: bytes[0].Offset) : (MemoryOperand?)null)
+                            is { } subField)
+                    {
+                        assignments.Add((k, width, subField)); k += width; matched = true; break;
+                    }
                     if (bytes.All(b => b.Region == -1) && TypeSizes.IsScalarValueType(fieldType) && width <= 8
                         && Decode(bytes.Select((b, j) => (ulong)b.Offset << (8 * j)).Aggregate(0UL, (x, y) => x | y), fieldType) is { } constant)
                     {
