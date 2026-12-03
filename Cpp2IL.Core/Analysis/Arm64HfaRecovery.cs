@@ -169,7 +169,7 @@ public static class Arm64HfaRecovery
                     // (gap-classmeta r7) both halves loaded by one adjacent pair of 8-byte loads in an earlier block and carried to the
                     // call in callee-saved registers across other calls (op_Addition(this._currentNum, num): ldp x20, x21, [x19, #0x70];
                     // class init; mov x0, x20; mov x1, x21): the whole field read where the halves were loaded
-                    if(SavedPairLoad(block,index,first) is { } saved)
+                    if(SavedPairLoad(block,index,first) is { } saved && !(laned && saved.Source.Addend==0))   // (offset 0: as AdjacentPairLoad)
                     {
                         saved.Block.Instructions.Insert(saved.At,new Instruction(-1,OpCode.Move,storage,saved.Source){NativeReadSize=16});
                         if(ReferenceEquals(saved.Block,block) && saved.At<=index) index++;

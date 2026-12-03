@@ -119,7 +119,7 @@ public static class FrameSlotAggregateArgument
             if (!WholeReads.TryGetValue(i, out var type) || i.OpCode != OpCode.Move) continue;
             if (i.Operands is [_, LocalVariable { Type: { } local }] && TrivialConstructorRecovery.SameType(local, type)) continue;
             i.OpCode = OpCode.NotImplemented;
-            i.SetOperands(new StringLiteral($"Frame slot aggregate argument not proven a {type.Name}"));
+            i.SetOperands(new StringLiteral($"Frame slot aggregate argument not proven a {type.Name}: {(i.Operands.Count > 1 ? i.Operands[1] : null)}"));
             count++;
         }
         return count;
