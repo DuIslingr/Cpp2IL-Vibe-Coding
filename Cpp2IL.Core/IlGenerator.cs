@@ -1283,6 +1283,18 @@ public static class IlGenerator
                         or "System.Int64" or "System.UInt64" } resultType
                     ? resultType : null;
                 var wideBitwise = bitwiseType?.FullName is "System.Int64" or "System.UInt64";
+                // (gap-dispatch r4) a bitwise op on a 64-bit and a 32-bit stack value (verify: "arithmetic on I8 and I4"): a W
+                // instruction reads the low 32 bits of each - both at UInt32; an X instruction with a 32-bit constant - that
+                // constant at 64 bits (the immediate is the 64-bit mask). Other mixes stay as they are (refused by verify)
+                if (bitwiseType == null && instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3
+                    && MixedIntegralWidths(instruction) is var (wideSide, narrowSide))
+                {
+                    var logicalWidth = instruction.NativeLogicalSize != 0 ? instruction.NativeLogicalSize : instruction.NativeArithmeticSize;
+                    if (logicalWidth == 4) { bitwiseType = context.AppContext.SystemTypes.SystemUInt32Type; wideBitwise = true; }
+                    else if (logicalWidth == 8 && narrowSide is Immediate)
+                    { bitwiseType = DestinationType(wideSide) is { FullName: "System.Int64" } ? context.AppContext.SystemTypes.SystemInt64Type
+                          : context.AppContext.SystemTypes.SystemUInt64Type; wideBitwise = true; }
+                }
                 var integralArithmeticType = instruction.OpCode is OpCode.Add or OpCode.Subtract
                     or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                     && DestinationType(instruction.Operands[0]) is { FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" } integralResult
@@ -1593,6 +1605,19 @@ public static class IlGenerator
             method.CilMethodBody.Instructions.Add(instruction.NativeMultiplySigned?CilOpCodes.Conv_I8:CilOpCodes.Conv_U8);
         }
         else LoadOperand(value,method,locals,writeLine,NativeIntegerArithmeticType(instruction,context));
+    }
+
+    // the 64-bit and the 32-bit operand of a binary op whose two stack widths differ (an immediate counts as 32-bit)
+    private static (IOperand Wide, IOperand Narrow)? MixedIntegralWidths(Instruction instruction)
+    {
+        int Width(IOperand o)
+        {
+            if (o is Immediate) return 4;
+            var t = DestinationType(o); if (t?.IsEnumType == true) t = t.EnumUnderlyingType;
+            return IntegralStackWidth(t?.FullName);
+        }
+        var (a, b) = (instruction.Operands[1], instruction.Operands[2]);
+        return (Width(a), Width(b)) switch { (8, 4) => (a, b), (4, 8) => (b, a), _ => null };
     }
 
     internal static TypeAnalysisContext? NativeIntegerArithmeticType(Instruction instruction,MethodAnalysisContext context)

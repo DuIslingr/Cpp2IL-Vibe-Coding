@@ -99,6 +99,8 @@ public class Instruction : IOperand
     public int NativeReadSize;
     // Proven width of a lifted integer arithmetic/shift result, not an inferred pointer/type.
     public int NativeArithmeticSize;
+    // (gap-dispatch r4) the native register width (4: W, 8: X) of a lifted AND / ORR / EOR, read by IL generation only
+    public int NativeLogicalSize;
     // Original multiply input width/sign, retained without hiding affine
     // address expressions behind scalar casts before array/field recovery.
     public int NativeMultiplyInputSize;
