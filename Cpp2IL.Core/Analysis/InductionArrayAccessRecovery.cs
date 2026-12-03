@@ -1066,7 +1066,11 @@ public static class InductionArrayAccessRecovery
                          && factor == size)
                 { root = scaledRoot; at = (defBlock, readAt); }
                 else continue;
-                if (root is not LocalVariable rootLocal || rootLocal.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
+                if (root is not LocalVariable rootLocal) continue;
+                // (gap-dispatch r11) a scaled index register not typed yet (the induction x28 of IsNoEntrySea's Vector2Int loop, typed
+                // Int64 only by the late scalar typing): a 64-bit X register used as an index is a 64-bit integer
+                var untypedIndex = rootLocal.Type == null && ReferenceEquals(rootLocal, x) && rootLocal.Register.Name is ['X', ..];
+                if (!untypedIndex && rootLocal.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
                 // (gap-dispatch r11) a whole small-struct store of an integer: the element's one leaf of that width at offset 0
                 (LocalVariable, FieldReference)? wholeLeaf = null;
                 if (smallStruct && isMove && slot == 0 && access.Operands[1] is LocalVariable)
@@ -1082,7 +1086,7 @@ public static class InductionArrayAccessRecovery
                 var temps = 0;
                 LocalVariable Temp(TypeAnalysisContext type) { var n = stem + temps++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
                 LocalVariable index;
-                if (rootLocal.Type!.FullName == "System.Int32")
+                if (!untypedIndex && rootLocal.Type!.FullName == "System.Int32")
                 {
                     index = Temp(system.SystemInt32Type);
                     prefix.Add(new Instruction(nextIndex++, OpCode.Add, index, rootLocal, new Immediate(rel / size)));
