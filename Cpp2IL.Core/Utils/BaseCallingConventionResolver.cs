@@ -200,6 +200,17 @@ public abstract class BaseCallingConventionResolver
                     if (onStack && stackArgument == null) return;
                     if (onStack) floating = 8;
                     var value = Temp("hfa_argument_", type);
+                    // (gap-classmeta r7) every lane read from one frame region right before the call: the whole slot value
+                    if (!onStack && Cpp2IL.Core.Analysis.FrameSlotAggregateArgument.WholeHfa(graph, block, call,
+                            lanes.Select((lane, k) => (Raw(true, floating + k), (long)lane.Offset)).ToList(), TypeSizes.UnboxedSize(type, 8)) is { } wholeSlot)
+                    {
+                        var whole = new Instruction(nextIndex++, OpCode.Move, value, wholeSlot);
+                        Cpp2IL.Core.Analysis.FrameSlotAggregateArgument.Register(whole, type);
+                        prefix.Add(whole);
+                        floating += lanes.Length;
+                        operands.Add(value);
+                        break;
+                    }
                     prefix.Add(new Instruction(nextIndex++, OpCode.Move, value, new DefaultStructValue(type)));
                     var laneEnd = 0L;
                     foreach (var lane in lanes)
