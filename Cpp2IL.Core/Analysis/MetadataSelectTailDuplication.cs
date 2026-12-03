@@ -39,7 +39,15 @@ public static class MetadataSelectTailDuplication
         var total = head.Instructions.Count;
         for (var current = head; ;)
         {
-            if (current.Instructions.LastOrDefault()?.OpCode is OpCode.ConditionalJump or OpCode.IndirectJump) return false;
+            if (current.Instructions.LastOrDefault()?.OpCode is OpCode.IndirectJump) return false;
+            // (gap-calls r8) a tail block ending in a branch ends the tail: every copy branches to the same two blocks (TitlePlayer:
+            // the shared allocation is followed by the next class-init test)
+            if (current.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } branch)
+            {
+                if (branch.Operands.Count == 0 || branch.Operands[0] is not Block taken || current.Successors.Count != 2
+                    || current.Successors.Count(b => b != taken) != 1 || chain.Contains(taken) || current.Successors.Any(b => b == graph.ExitBlock || b == head)) return false;
+                break;
+            }
             if (current.Instructions.LastOrDefault()?.OpCode == OpCode.Return && current.Successors is [var exit] && exit == graph.ExitBlock) break;
             if (current.Successors is not [var next] || next == graph.ExitBlock || chain.Contains(next) || next == head) return false;
             if (next.Predecessors is not [var only] || only != current) break;   // a merge: the copies jump there
@@ -61,16 +69,23 @@ public static class MetadataSelectTailDuplication
         }
         // one of them selected per edge: a MethodInfo GOT slot load, different slots
         var objectNew = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_object_new;
+        var tracing = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_ANALYSIS_RVAS")?.Contains(method.UnderlyingPointer.ToString("X")) == true;
+        if (tracing) System.Console.Error.WriteLine($"TailDup head {head.ID} chain {string.Join(",", chain.Select(b => b.ID))} total {total} reads {string.Join(",", readFirst)}");
         var selector = readFirst.FirstOrDefault(name =>
         {
             var origins = new HashSet<string>();
             foreach (var predecessor in head.Predecessors)
             {
+                if (tracing) System.Console.Error.WriteLine($"  {name} from {predecessor.ID}: {Origin(graph, predecessor, predecessor.Instructions.Count, name, method, objectNew)}");
                 if (Origin(graph, predecessor, predecessor.Instructions.Count, name, method, objectNew) is not { } origin) return false;
                 origins.Add(origin);
             }
             // allocations only when the tail's first call takes that very register (the merged object's constructor)
             if (origins.Any(o => o.StartsWith("new:")) && !FirstCallTakes(chain, name)) return false;
+            // (gap-calls r8) classes only as the class argument (X0) of the tail's first call, the allocation itself
+            if (origins.Any(o => o.StartsWith("klass:")) && (!origins.All(o => o.StartsWith("klass:")) || name != "X0"
+                    || objectNew == 0 || FirstCall(chain) is not { Operands: [Immediate { UnsignedValue: var allocator }, ..] } || allocator != objectNew
+                    || !FirstCallTakes(chain, name))) return false;
             return origins.Count >= 2;
         });
         if (selector == null) return false;
@@ -98,7 +113,20 @@ public static class MetadataSelectTailDuplication
             var end = chain[^1];
             copies[^1].Successors = end.Successors.ToList();
             foreach (var successor in end.Successors) successor.Predecessors.Add(copies[^1]);
-            if (end.Instructions.LastOrDefault()?.OpCode is not (OpCode.Return or OpCode.Jump))
+            if (end.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump, Operands: [Block taken, ..] })
+            {
+                // the branch's fall-through edge becomes an explicit jump in a block of its own right after the copy
+                var fallThrough = end.Successors.First(b => b != taken);
+                var trampoline = new Block { ID = nextId++, Instructions = [new Instruction(nextIndex++, OpCode.Jump, fallThrough)
+                    { NativeAddress = end.Instructions[^1].NativeAddress }], Predecessors = [copies[^1]], Successors = [fallThrough] };
+                for (var s = 0; s < copies[^1].Successors.Count; s++)
+                    if (copies[^1].Successors[s] == fallThrough) copies[^1].Successors[s] = trampoline;
+                for (var p = 0; p < fallThrough.Predecessors.Count; p++)
+                    if (fallThrough.Predecessors[p] == copies[^1]) fallThrough.Predecessors[p] = trampoline;
+                copies.Add(trampoline);
+                trampoline.CalculateBlockType();
+            }
+            else if (end.Instructions.LastOrDefault()?.OpCode is not (OpCode.Return or OpCode.Jump))
                 AddJump(copies[^1], end.Successors[0], ref nextId, ref nextIndex, copies);
             copies[0].Predecessors = [predecessor];
             // the edge predecessor -> head now enters the copy
@@ -148,6 +176,8 @@ public static class MetadataSelectTailDuplication
         trampoline.CalculateBlockType();
         return trampoline;
     }
+
+    private static Instruction? FirstCall(List<Block> chain) => chain.SelectMany(b => b.Instructions).FirstOrDefault(i => i.IsCall);
 
     private static bool FirstCallTakes(List<Block> chain, string name)
     {
@@ -209,6 +239,12 @@ public static class MetadataSelectTailDuplication
                     }
                     if (instruction is { OpCode: OpCode.Call, Operands: [Immediate target, ..] } && objectNew != 0 && target.UnsignedValue == objectNew)
                         return "new:" + instruction.Index;
+                    // (gap-calls r8) a class read through its metadata variable's GOT slot (`ldr x8, [slot]; ldr x0, [x8]`): the tail
+                    // allocates one of several iterator classes, each case only loading its class (TitlePlayer.OnUpdate:
+                    // Sequencer.Start(EndOpening()) / Start(EndTitle()) share `new <..>d__N(0) { <>4__this = this }`)
+                    if (instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: Register through, Index: null, Scale: 0, Addend: 0 }] }
+                        && SameLastWrite(graph, block, through.Name, k, new HashSet<Block>()) is { } classSlot && IsTypeUsageSlot(method, classSlot))
+                        return "klass:" + classSlot;
                     return null;
                 }
                 if (instruction.IsCall && name is not ("X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28"))
@@ -223,11 +259,11 @@ public static class MetadataSelectTailDuplication
 
     // the GOT slot address of the last write of `name` reaching the end of `block` (back through single-predecessor blocks), when
     // that write is `Move name, [slot]`
-    private static ulong? LastWrite(ISILControlFlowGraph graph, Block block, string name)
+    private static ulong? LastWrite(ISILControlFlowGraph graph, Block block, string name, int before = -1)
     {
         for (var depth = 0; depth < 1024 && block != graph.EntryBlock; depth++)   // (a jump-table compare chain is one block per case)
         {
-            for (var k = block.Instructions.Count - 1; k >= 0; k--)
+            for (var k = (before >= 0 ? before : block.Instructions.Count) - 1; k >= 0; k--)
             {
                 var instruction = block.Instructions[k];
                 if (instruction.IsCall && name is not ("X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28"))
@@ -238,8 +274,62 @@ public static class MetadataSelectTailDuplication
             }
             if (block.Predecessors is not [var single]) return null;
             block = single;
+            before = -1;
         }
         return null;
+    }
+
+    // (gap-calls r8) the GOT slot of the last write of `name` before `before` in `block`, the same on every path reaching it
+    // (back through joins; a path to the entry, a call that may clobber a caller-saved register, any other write, or two
+    // different slots: null). A path back into a block still being searched adds nothing (the loop writes nothing else)
+    private static ulong? SameLastWrite(ISILControlFlowGraph graph, Block block, string name, int before, HashSet<Block> visited)
+    {
+        var memo = new Dictionary<Block, ulong?>();
+        var active = new HashSet<Block>();
+        void Why(string why) { if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_TAILDUP") == "1") System.Console.Error.WriteLine("  SameLastWrite " + name + ": " + why); }
+        var budget = 512;
+        var unknown = false;
+        ulong? Search(Block current, int end)
+        {
+            for (var k = (end >= 0 ? end : current.Instructions.Count) - 1; k >= 0; k--)
+            {
+                var instruction = current.Instructions[k];
+                if (instruction.IsCall && name is not ("X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28"))
+                { unknown = true; Why("call in " + current.ID); return null; }
+                if (instruction.Destination is not Register destination || destination.Name != name) continue;
+                if (instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: null, Index: null, Scale: 0 } slot] })
+                    return unchecked((ulong)slot.Addend);
+                unknown = true; Why("write " + instruction + " in " + current.ID); return null;
+            }
+            return Join(current);
+        }
+        ulong? Join(Block current)
+        {
+            if (current == graph.EntryBlock || current.Predecessors.Count == 0 || --budget < 0) { unknown = true; Why("entry/budget at " + current.ID); return null; }
+            if (memo.TryGetValue(current, out var known)) return known;
+            if (!active.Add(current)) return null;   // a cycle: neutral
+            ulong? found = null;
+            foreach (var predecessor in current.Predecessors)
+            {
+                var slot = Search(predecessor, -1);
+                if (unknown) return null;
+                if (slot == null) continue;
+                if (found != null && found != slot) { unknown = true; Why($"two slots {found:X} {slot:X} at {current.ID}"); return null; }
+                found = slot;
+            }
+            active.Remove(current);
+            return memo[current] = found;
+        }
+        var result = Search(block, before);
+        return unknown ? null : result;
+    }
+
+    private static bool IsTypeUsageSlot(MethodAnalysisContext method, ulong slot)
+    {
+        var binary = method.AppContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(slot, out _)) return false;
+        var pointer = binary.ReadPointerAtVirtualAddress(slot);
+        return pointer != 0 && method.AppContext.LibCpp2IlContext.GetRawTypeGlobalByAddress(pointer)?.Type is MetadataUsageType.TypeInfo or MetadataUsageType.Type;
     }
 
     private static bool IsMethodUsageSlot(MethodAnalysisContext method, ulong slot)
