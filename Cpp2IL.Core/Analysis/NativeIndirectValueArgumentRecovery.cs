@@ -60,6 +60,12 @@ public static class NativeIndirectValueArgumentRecovery
 
     internal static bool IsIndirectAggregate(TypeAnalysisContext type)
     {
+        // (gap-calls r11) a closed generic struct (ValueTuple`5<SearchType, string, ...>): its proven per-instantiation layout,
+        // more than 16 bytes, with a non-floating leaf (so no HFA)
+        if (type is GenericInstanceTypeAnalysisContext && type.IsValueType && !type.IsEnumType && !type.HasAnyGenericParameters())
+            return ClosedGenericValueLayout.LayoutFields(type, 8) is { Size: > 16 and <= 4096 } closed
+                && closed.Fields.Any(f => !f.Field.FieldType.IsValueType || TypeSizes.IsScalarValueType(f.Field.FieldType)
+                    && !BaseCallingConventionResolver.IsFloatingPoint(f.Field.FieldType));
         if (!type.IsValueType || TypeSizes.IsScalarValueType(type)
             || type.HasAnyGenericParameters() || Arm64HfaLayout.Fields(type) != null
             || TypeSizes.UnboxedSize(type, 8) is <= 16 or > 4096) return false;

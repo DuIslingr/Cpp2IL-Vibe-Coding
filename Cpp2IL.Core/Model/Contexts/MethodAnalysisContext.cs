@@ -84,6 +84,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     public List<LocalVariable> ParameterLocals = [];
     // (BDSP 2026-11-30) native try regions recovered from the LSDA (null: none, or the method has no landing pads)
     public List<Cpp2IL.Core.Analysis.NativeTryRegions.Region>? NativeTryRegions;
+    // (gap-calls r11) call sites (native address) whose target is known only from an earlier attempt's late resolution (a virtual
+    // call, a shared generic address): the by-value copy assembly before SSA takes them as direct calls of that method
+    public Dictionary<ulong, MethodAnalysisContext>? ByValueCallHints;
 
     /// <summary>
     /// Does this method return void?
@@ -496,6 +499,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
         // (foreach over a struct enumerator: Current read as null, the loop body folded away)
         if (StackFieldRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-calls r11) a stack-passed struct parameter read lane by lane from its incoming slots
+        if (StackParameterLaneRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
@@ -652,6 +657,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // fixpoint. Copy propagation exposes &stack storage only later; recover
         // its independently named scalar reads before they become default IL
         // locals and before inlined constructor matching consumes those reads.
+        // (gap-typetail) a frame slot reused for structs of different types is split into its webs here too, before the late
+        // stack-field reads and the induction rewrite: a Vector2 built in a slot that held a Vector3 (ProceduralPlane) is then
+        // one Vector2 local whose constructor writes the y slot read later, and a pointer-loop store copies from it
+        StructReturnSlotSplit.Run(this); _prof?.Mark();
         StackFieldRecovery.Run(this); _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();

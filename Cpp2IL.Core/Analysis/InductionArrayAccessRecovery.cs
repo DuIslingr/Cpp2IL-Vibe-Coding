@@ -37,6 +37,9 @@ public static class InductionArrayAccessRecovery
         Classes(defs, inductions);
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         var count = Pointers(method, defs, ref nextIndex);
+        count += ScaledBaseAccesses(method, ref nextIndex);
+        if (count > 0) defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
         if (inductions.Count == 0) return count;
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
@@ -321,6 +324,11 @@ public static class InductionArrayAccessRecovery
                         var rel = sm.Addend + inner0;
                         var inner = (rel % size + size) % size;
                         if (counter0 + (rel - inner) / size < 0) { ok = false; break; }
+                        // (gap-typetail) the first bytes of a same-typed struct local first: an untyped integer register holding a
+                        // float field's bits (ldr w9, [sp, #0x10] of a Vector2; str w9, [p]) is a field copy, not an int stored as x
+                        if (slot == 0 && inner == 0 && instruction.Operands[1] is LocalVariable { Type: null }
+                            && StructPrefixCopy(graph, defs, instruction, element, width) is { } firstCopy)
+                        { structUses.Add((instruction, slot, null, rel - inner)); copies[instruction] = firstCopy; continue; }
                         // (BDSP fork) the whole element copied to / from a local of the element type: arr[i] itself
                         if (inner == 0 && width == size && instruction.Operands[1 - slot] is LocalVariable { Type: { } wholeType }
                             && TrivialConstructorRecovery.SameType(wholeType, element))
@@ -539,6 +547,235 @@ public static class InductionArrayAccessRecovery
             if (!ok || start == null || step == null) continue;
             foreach (var member in members) inductions.TryAdd(member, (start.Value, step.Value));
         }
+    }
+
+    // (gap-typetail) A struct-array access through P = Q + off where Q = arr + D (D a multiple of the element size, proven from its
+    // definition: 12 * i, (i + 2i) << 2 through sign-extensions of one int) and off a byte offset stepping by multiples of the size
+    // in EITHER direction (`for (i = n - 1; i > 0; i--) a[i] = a[i - 1]`: off -= 12): [P + A] is a leaf of
+    // arr[D / size + (off - I0) / size + (I0 + A - 0x20 - fo) / size], the index computed where P is (off steps after it). An
+    // access no single leaf takes, a W-byte load whose value goes only into one W-byte store at the same offset of another such
+    // element (x and y of a Vector3 moved as 8 bytes), becomes one field copy per leaf in those bytes.
+    private static int ScaledBaseAccesses(MethodAnalysisContext method, ref int nextIndex)
+    {
+        var graph = method.ControlFlowGraph!;
+        var system = method.AppContext.SystemTypes;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        // byte-offset inductions with signed steps: one constant start, steps off = off +/- k
+        var steps = new Dictionary<LocalVariable, (long Start, List<long> Steps)>();
+        foreach (var (local, list) in defs)
+        {
+            long? start = null; var stepList = new List<long>(); var ok = list.Count >= 2;
+            foreach (var d in list)
+            {
+                if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > -(1 << 20) and < 1 << 20 } init] } && start == null) start = init.Value;
+                else if (d is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, local))
+                    stepList.Add(d.OpCode == OpCode.Add ? by.Value : -by.Value);
+                else { ok = false; break; }
+            }
+            if (ok && start != null && stepList.Count > 0) steps[local] = (start.Value, stepList);
+        }
+        if (steps.Count == 0) return 0;
+        var count = 0;
+        var roots = new Dictionary<LocalVariable, AffineValue>();
+        var pending = new List<(Instruction Access, int Slot, Instruction AddressDef, LocalVariable Array, TypeAnalysisContext Element, long Size,
+            IOperand D, LocalVariable Off, long Start, long Bias, long Fo, int Width)>();
+        foreach (var block in graph.Blocks)
+        foreach (var access in block.Instructions)
+        {
+            if (access.OpCode != OpCode.Move || access.Operands.Count != 2) continue;
+            for (var slot = 0; slot < 2; slot++)
+            {
+                var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
+                if (width is not (1 or 2 or 4 or 8) || access.Operands[slot] is not MemoryOperand { Base: LocalVariable p, Index: null } memory
+                    || !defs.TryGetValue(p, out var pDefs) || pDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] } pDef]) continue;
+                var (q, off) = steps.ContainsKey(y) ? (x, y) : steps.ContainsKey(x) ? (y, x) : (null, null);
+                if (q == null || off == null || !defs.TryGetValue(q, out var qDefs)
+                    || qDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable a, LocalVariable dLocal] } qDef]
+                    || a.Type is not SzArrayTypeAnalysisContext { ElementType: var element }
+                    || !element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()) continue;
+                var size = element is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.LayoutFields(element, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(element, 8);
+                var (start, stepList) = steps[off];
+                if (size <= 0 || stepList.Any(st => st % size != 0)) continue;
+                // Q and P in one block, Q first, neither the array nor D redefined between them (the array is taken at P)
+                var qBlock = graph.Blocks.First(b => b.Instructions.Contains(qDef));
+                if (!qBlock.Instructions.Contains(pDef)) continue;
+                var qAt = qBlock.Instructions.IndexOf(qDef); var pAt = qBlock.Instructions.IndexOf(pDef);
+                if (qAt >= pAt || qBlock.Instructions.Skip(qAt + 1).Take(pAt - qAt - 1)
+                        .Any(i => ReferenceEquals(i.Destination, a) || ReferenceEquals(i.Destination, dLocal))) continue;
+                if (!defs.TryGetValue(dLocal, out var dDefs) || dDefs.Count != 1) continue;
+                // D's value: an integer combination of int roots, every coefficient and the constant multiples of size
+                if (Affine(graph, dLocal, defs, qBlock, qAt, 0) is not { } affine
+                    || affine.Constant % size != 0 || affine.Terms.Values.Any(c => c % size != 0)) continue;
+                var rel = start + memory.Addend - 0x20;
+                var fo = ((rel % size) + size) % size;
+                var bias = (rel - fo) / size;
+                // D is computed from its roots (each defined once, typed int/long: the same value at P), never from D itself (its
+                // register type - a 64-bit smull typed int later - is not trustworthy here)
+                if (affine.Terms.Keys.Any(r => !defs.TryGetValue(r, out var rDefs) || rDefs.Count != 1
+                        || r.Type?.FullName is not ("System.Int32" or "System.Int64"))) continue;
+                roots[dLocal] = affine;
+                pending.Add((access, slot, pDef, a, element, size, dLocal, off, start, bias, fo, width));
+            }
+        }
+        if (pending.Count == 0) return 0;
+        LocalVariable Temp(string stem, TypeAnalysisContext type, ref int serial) { var n = stem + serial++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+        // the element address, computed where P is defined
+        LocalVariable ElementRef((Instruction Access, int Slot, Instruction AddressDef, LocalVariable Array, TypeAnalysisContext Element, long Size,
+            IOperand D, LocalVariable Off, long Start, long Bias, long Fo, int Width) e, ref int serial)
+        {
+            var prefix = new List<Instruction>();
+            var i64 = system.SystemInt64Type;
+            var affine = roots[(LocalVariable)e.D];
+            IOperand dIndex = new Immediate(affine.Constant / e.Size);
+            foreach (var (root, coefficient) in affine.Terms)
+            {
+                var wide = Temp("scaled_d", i64, ref serial);
+                prefix.Add(new Instruction(serial++, OpCode.NumericConvert, wide, i64, root.Type!, root));
+                var scaled = Temp("scaled_d", i64, ref serial);
+                prefix.Add(new Instruction(serial++, OpCode.Multiply, scaled, wide, new Immediate(coefficient / e.Size)));
+                var acc = Temp("scaled_d", i64, ref serial);
+                prefix.Add(new Instruction(serial++, OpCode.Add, acc, dIndex, scaled));
+                dIndex = acc;
+            }
+            if (e.Off.Type == null) e.Off.Type = i64;
+            var moved = Temp("scaled_off", i64, ref serial);
+            prefix.Add(new Instruction(serial++, OpCode.Subtract, moved, e.Off, new Immediate(e.Start)));
+            var movedIndex = Temp("scaled_off", i64, ref serial);
+            prefix.Add(new Instruction(serial++, OpCode.Divide, movedIndex, moved, new Immediate(e.Size)));
+            var sum = Temp("scaled_index", i64, ref serial);
+            prefix.Add(new Instruction(serial++, OpCode.Add, sum, dIndex, movedIndex));
+            IOperand total = sum;
+            if (e.Bias != 0) { var b = Temp("scaled_index", i64, ref serial); prefix.Add(new Instruction(serial++, OpCode.Add, b, sum, new Immediate(e.Bias))); total = b; }
+            var index = Temp("scaled_index", system.SystemInt32Type, ref serial);
+            prefix.Add(new Instruction(serial++, OpCode.NumericConvert, index, system.SystemInt32Type, i64, total));
+            var snapshot = Temp("scaled_array", e.Array.Type!, ref serial);
+            prefix.Insert(0, new Instruction(serial++, OpCode.Move, snapshot, e.Array));
+            var elementRef = Temp("scaled_element", new ByRefTypeAnalysisContext(e.Element), ref serial);
+            prefix.Add(new Instruction(serial++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(snapshot, index))));
+            var home = graph.Blocks.First(bl => bl.Instructions.Contains(e.AddressDef));
+            home.Instructions.InsertRange(home.Instructions.IndexOf(e.AddressDef), prefix);
+            foreach (var branch in graph.Instructions)
+            for (var s2 = 0; s2 < branch.Operands.Count; s2++)
+                if (ReferenceEquals(branch.Operands[s2], e.AddressDef)) branch.SetOperand(s2, prefix[0]);
+            return elementRef;
+        }
+        var refs = new Dictionary<Instruction, LocalVariable>();   // per address definition
+        var serialNo = nextIndex;
+        // leaves first; then load/store pairs no single leaf takes
+        var leftovers = new List<(Instruction Access, int Slot, Instruction AddressDef, LocalVariable Array, TypeAnalysisContext Element, long Size,
+            IOperand D, LocalVariable Off, long Start, long Bias, long Fo, int Width)>();
+        var probe = new LocalVariable("probe", new Register(null, "probe"), null);
+        foreach (var e in pending)
+        {
+            probe.Type = new ByRefTypeAnalysisContext(e.Element);
+            if (NestedFieldAccess.FindInMemory(e.Element, probe, e.Fo, e.Width, method) is not { } leaf
+                || (leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType : leaf.Field.FieldType) is not { } storage
+                || storage.IsValueType && !TypeSizes.IsScalarValueType(storage)) { leftovers.Add(e); continue; }
+            if (!refs.TryGetValue(e.AddressDef, out var elementRef)) refs[e.AddressDef] = elementRef = ElementRef(e, ref serialNo);
+            var real = NestedFieldAccess.FindInMemory(e.Element, elementRef, e.Fo, e.Width, method)!;
+            e.Access.SetOperand(e.Slot, real);
+            if (e.Slot == 0) e.Access.NativeWriteSize = 0; else e.Access.NativeReadSize = 0;
+            if (e.Slot == 1 && e.Access.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1) loaded.Type = real.Field.FieldType;
+            count++;
+        }
+        foreach (var load in leftovers.Where(l => l.Slot == 1))
+        {
+            if (load.Access.Operands[0] is not LocalVariable value || defs.GetValueOrDefault(value)?.Count != 1) continue;
+            var uses = graph.Instructions.Where(i => !ReferenceEquals(i, load.Access) && i.Operands.Any(o => Mentions(o, value))).ToList();
+            if (uses is not [var storeInstruction]) continue;
+            var store = leftovers.FirstOrDefault(s2 => s2.Slot == 0 && ReferenceEquals(s2.Access, storeInstruction));
+            if (store.Access == null || !ReferenceEquals(storeInstruction.Operands[1], value) || store.Width != load.Width || store.Fo != load.Fo
+                || !TrivialConstructorRecovery.SameType(store.Element, load.Element)) continue;
+            var block = graph.Blocks.First(b => b.Instructions.Contains(load.Access));
+            if (!block.Instructions.Contains(storeInstruction)) continue;
+            var from = block.Instructions.IndexOf(load.Access); var to = block.Instructions.IndexOf(storeInstruction);
+            // nothing between writes memory or calls (other loads are fine)
+            if (from >= to || block.Instructions.Skip(from + 1).Take(to - from - 1).Any(i => i.IsCall
+                    || i.Destination is not null and not LocalVariable)) continue;
+            if (ConstantStoreLaneRecovery.LeafRanges(load.Element) is not { } ranges) continue;
+            var inside = new List<(long Offset, long Size)>(); var tiled = true;
+            foreach (var (o, sz) in ranges.OrderBy(r => r.Offset))
+            {
+                if (o + sz <= load.Fo || o >= load.Fo + load.Width) continue;
+                if (o < load.Fo || o + sz > load.Fo + load.Width) { tiled = false; break; }
+                inside.Add((o, sz));
+            }
+            if (!tiled || inside.Count == 0) continue;
+            if (!refs.TryGetValue(load.AddressDef, out var sourceRef)) refs[load.AddressDef] = sourceRef = ElementRef(load, ref serialNo);
+            if (!refs.TryGetValue(store.AddressDef, out var targetRef)) refs[store.AddressDef] = targetRef = ElementRef(store, ref serialNo);
+            // the reads stay at the load (the fields' values then), the writes at the store
+            var temps = new List<LocalVariable>();
+            var reads = new List<Instruction>(); var writes = new List<Instruction>();
+            foreach (var (o, sz) in inside)
+            {
+                var srcLeaf = NestedFieldAccess.FindInMemory(load.Element, sourceRef, o, (int)sz, method)!;
+                var dstLeaf = NestedFieldAccess.FindInMemory(store.Element, targetRef, o, (int)sz, method)!;
+                var t = Temp("scaled_copy", srcLeaf.Field.FieldType, ref serialNo);
+                reads.Add(new Instruction(serialNo++, OpCode.Move, t, srcLeaf));
+                writes.Add(new Instruction(serialNo++, OpCode.Move, dstLeaf, t));
+            }
+            load.Access.OpCode = OpCode.Nop; load.Access.SetOperands(); load.Access.NativeReadSize = 0;
+            block.Instructions.InsertRange(block.Instructions.IndexOf(load.Access) + 1, reads);
+            storeInstruction.OpCode = OpCode.Nop; storeInstruction.SetOperands(); storeInstruction.NativeWriteSize = 0;
+            block.Instructions.InsertRange(block.Instructions.IndexOf(storeInstruction) + 1, writes);
+            count += 2;
+        }
+        nextIndex = serialNo + 1;
+        return count;
+    }
+
+    private sealed record AffineValue(Dictionary<LocalVariable, long> Terms, long Constant);
+
+    // the value of an integer operand at (block, index) as sum(c * root) + k: adds, subtracts of constants, shifts and multiplies by
+    // constants, and value-preserving conversions of an int (sign-extension to 64 bits, int -> int, int -> ulong -> int); a local is
+    // followed through its definition in the same block before the position, else its only definition; anything else is a root
+    private static AffineValue? Affine(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, IOperand operand, Dictionary<LocalVariable, List<Instruction>> defs,
+        Cpp2IL.Core.Graphs.Block block, int position, int depth)
+    {
+        if (depth > 12) return null;
+        if (operand is Immediate imm) return new(new(), imm.Value);
+        if (operand is not LocalVariable local) return null;
+        Instruction? def = null;
+        for (var k = position - 1; k >= 0 && def == null; k--)
+            if (ReferenceEquals(block.Instructions[k].Destination, local)) def = block.Instructions[k];
+        var defBlock = block;
+        if (def == null)
+        {
+            // not defined earlier in this block: its only definition, if it has exactly one
+            if (!defs.TryGetValue(local, out var list) || list.Count != 1) return Root(local);
+            def = list[0];
+            defBlock = graph.Blocks.First(b => b.Instructions.Contains(def));
+        }
+        // a typed int made by an add or subtract is a value of its own (a root: n - 2 over a uint length is an int index, not
+        // the uint); copies, conversions and constant scalings are looked through
+        if (local.Type?.FullName is "System.Int32" or "System.Int64" && def.OpCode is OpCode.Add or OpCode.Subtract) return Root(local);
+        var defPosition = defBlock.Instructions.IndexOf(def);
+        AffineValue? Sub(IOperand o) => Affine(graph, o, defs, defBlock, defPosition, depth + 1);
+        static AffineValue Root(LocalVariable l) => new(new() { [l] = 1 }, 0);
+        AffineValue? Scale(AffineValue? v, long f) => v == null ? null : new(v.Terms.ToDictionary(t => t.Key, t => t.Value * f), v.Constant * f);
+        AffineValue? Sum(AffineValue? l, AffineValue? r, long sign)
+        {
+            if (l == null || r == null) return null;
+            var terms = new Dictionary<LocalVariable, long>(l.Terms);
+            foreach (var (k, v) in r.Terms) terms[k] = terms.GetValueOrDefault(k) + sign * v;
+            return new(terms.Where(t => t.Value != 0).ToDictionary(t => t.Key, t => t.Value), l.Constant + sign * r.Constant);
+        }
+        static bool Integral(TypeAnalysisContext? t) => t?.FullName is "System.Int32" or "System.Int64" or "System.UInt64" or "System.UInt32";
+        return def switch
+        {
+            { OpCode: OpCode.Move, Operands: [_, LocalVariable or Immediate] } => Sub(def.Operands[1]),
+            { OpCode: OpCode.Add, Operands: [_, var l, var r] } => Sum(Sub(l), Sub(r), 1),
+            { OpCode: OpCode.Subtract, Operands: [_, var l, Immediate r] } => Sum(Sub(l), new(new(), r.Value), -1),
+            { OpCode: OpCode.ShiftLeft, Operands: [_, var l, Immediate { Value: >= 0 and < 16 } sh] } => Scale(Sub(l), 1L << (int)sh.Value),
+            { OpCode: OpCode.Multiply, Operands: [_, var l, Immediate { Value: > 0 and < 1 << 16 } f] } => Scale(Sub(l), f.Value),
+            // sign-extension of an int, int -> int, and the int -> ulong -> int round trip keep the value
+            { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, LocalVariable source] }
+                when Integral(to) && Integral(from) && (from.FullName == to.FullName
+                    || to.FullName == "System.Int64" && from.FullName == "System.Int32" && source.Type?.FullName == "System.Int32"
+                    || to.FullName == "System.Int32" && source.Type?.FullName == "System.Int32") => Sub(source),
+            _ => Root(local),
+        };
     }
 
     // (gap-typetail) the leaf field of exactly [offset, offset + width) inside a struct element, through nested structs: a new
