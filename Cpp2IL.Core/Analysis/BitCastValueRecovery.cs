@@ -219,6 +219,7 @@ public static class BitCastValueRecovery
 
     // (gap-classmeta) BitConverter.SingleToInt32Bits (injected), for packing a float into an integer register image
     internal static MethodAnalysisContext? SingleBits(ApplicationAnalysisContext app) => Find(app, "SingleToInt32Bits", "System.Single");
+    internal static MethodAnalysisContext? Int32BitsSingle(ApplicationAnalysisContext app) => Find(app, "Int32BitsToSingle", "System.Int32");
 
     private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, string name, string firstParameter)
         => Methods.GetOrAdd((app, name, firstParameter), _ =>
