@@ -747,6 +747,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
         // (BDSP fork) arr[k] = s written in pieces (raw first bytes, s.f, the barriered reference field): one element store
         ArrayElementPiecewiseCopyRecovery.Run(this); _prof?.Mark();
+        // (BDSP fork) a switch lowered to a .rodata lookup table, its index range proven: a local array of the entries
+        ConstantTableLookupRecovery.Run(this); _prof?.Mark();
         HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
