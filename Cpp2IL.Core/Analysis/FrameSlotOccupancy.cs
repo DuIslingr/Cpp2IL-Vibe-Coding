@@ -410,12 +410,45 @@ public static class FrameSlotOccupancy
             int Find(int x) => parent[x] == x ? x : parent[x] = Find(parent[x]);
             var webUses = new List<(Instruction Instruction, int Def)>();
             var takeSet = addressTakes.ToHashSet();
+            // a store into the slot's bytes ([slot + k] = v) that no read sees before the slot is written whole again (the zeroing
+            // clang emits before a value constructor) belongs to no occupant: it is dropped, not taken as a read of the occupant
+            // before it
+            bool PartialWrite(Instruction i) => i.Destination is MemoryOperand { Base: LocalVariable b } && ReferenceEquals(b, local)
+                && i.Operands.Skip(1).All(o => !Contains(o, local));
+            bool Reads(Instruction i) => !takeSet.Contains(i) && !PartialWrite(i) && (reading.ContainsKey(i)
+                || i.Operands.Where(o => !ReferenceEquals(o, i.Destination) || o is not LocalVariable).Any(o => Contains(o, local)));
+            bool SeenLater(Block block, int index)
+            {
+                var pending = new Stack<(Block Block, int Start)>();
+                var visited = new HashSet<Block>();
+                pending.Push((block, index + 1));
+                while (pending.Count > 0)
+                {
+                    var (current, start) = pending.Pop();
+                    var stopped = false;
+                    for (var k = start; k < current.Instructions.Count; k++)
+                    {
+                        var i = current.Instructions[k];
+                        if (Reads(i)) return true;
+                        if (defId.ContainsKey(i)) { stopped = true; break; }
+                    }
+                    if (stopped) continue;
+                    if (visited.Count > 2048) return true;
+                    foreach (var successor in current.Successors)
+                        if (visited.Add(successor)) pending.Push((successor, 0));
+                }
+                return false;
+            }
+            var deadWrites = new HashSet<Instruction>();
+            foreach (var block in blocks)
+                for (var k = 0; k < block.Instructions.Count; k++)
+                    if (PartialWrite(block.Instructions[k]) && !SeenLater(block, k)) deadWrites.Add(block.Instructions[k]);
             foreach (var block in blocks)
             {
                 var current = new HashSet<int>(inSets[block]);
                 foreach (var i in block.Instructions)
                 {
-                    if (!takeSet.Contains(i) && (reading.ContainsKey(i)
+                    if (!takeSet.Contains(i) && !deadWrites.Contains(i) && (reading.ContainsKey(i)
                         || i.Operands.Where(o => !ReferenceEquals(o, i.Destination) || o is not LocalVariable).Any(o => Contains(o, local))))
                     {
                         if (current.Count == 0) { ok = false; break; }
@@ -442,7 +475,13 @@ public static class FrameSlotOccupancy
             if (!ok) continue;
             foreach (var (use, def) in webUses)
                 if (reading.TryGetValue(use, out var readType) && !Type(Find(def), readType)) { ok = false; break; }
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_OCCUPANCY") is { Length: > 0 } traced && method.FullName.Contains(traced))
+            {
+                foreach (var d in allDefs) System.Console.Error.WriteLine($"occupancy {local.Name} web {Find(defId[d])} def {d}");
+                foreach (var (u, d) in webUses) System.Console.Error.WriteLine($"occupancy {local.Name} web {Find(d)} use {u}");
+            }
             if (!ok || webTypes.Values.All(t => TrivialConstructorRecovery.SameType(t, webTypes.Values.First())) || webTypes.Count < 2) continue;
+            foreach (var write in deadWrites) { write.OpCode = OpCode.Nop; write.SetOperands(); }
             // one local per web (the first keeps the slot's local), typed by its occupant
             var replacement = new Dictionary<int, LocalVariable>();
             var n = 0;
@@ -464,6 +503,14 @@ public static class FrameSlotOccupancy
                     if (!(ReferenceEquals(use.Operands[k], use.Destination) && use.Operands[k] is LocalVariable) && Contains(use.Operands[k], local))
                         use.SetOperand(k, InlineClassCastRecovery.Replace(use.Operands[k], local, target));
             }
+            // a narrower read of a typed web's first bytes (`ldr s8, [sp, #m]` of a Matrix4x4 slot) is its first leaf of exactly that
+            // width, now that the web has its type (else copy propagation would carry the whole struct into the float arithmetic)
+            foreach (var (use, def) in webUses)
+                if (use is { OpCode: OpCode.Move, NativeReadSize: > 0, Operands: [LocalVariable, LocalVariable read] } && replacement[Find(def)] is { Type: { } webType } web
+                    && ReferenceEquals(read, web) && use.NativeReadSize < TypeSizes.UnboxedSize(webType, 8)
+                    && NestedFieldAccess.Find(webType, web, 0, use.NativeReadSize, method) is { } leaf && TypeSizes.UnboxedSize(leaf.Field.FieldType, 8) == use.NativeReadSize
+                    && (TypeSizes.IsScalarValueType(leaf.Field.FieldType) || leaf.Field.FieldType.IsEnumType))
+                    use.SetOperand(1, leaf);
             // each address names the local of the web its consumer sees (a constructor: the web it starts)
             foreach (var (take, consumer) in consumers)
             {
