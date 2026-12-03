@@ -197,7 +197,7 @@ public static class InterfaceDispatchRecovery
             {
                 if (input is not LocalVariable loadedTarget
                     || Definition(definitions, loadedTarget) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable partData }] }
-                    || MatchInvokeData(method, partData, definitions, homeBlock, Reject) is not { } part)
+                    || MatchInvokeData(method, partData, definitions, homeBlock, Reject, dispatch) is not { } part)
                     return Reject("merged-dispatch-input");
                 if (parts.Count > 0 && !SameInterfaceMethod(parts[0].Resolved, part.Resolved))
                     return Reject("merged-dispatch-methods");
@@ -214,7 +214,7 @@ public static class InterfaceDispatchRecovery
             return parts[0];
         }
 
-        return MatchInvokeData(method, invokeData, definitions, homeBlock, Reject);
+        return MatchInvokeData(method, invokeData, definitions, homeBlock, Reject, dispatch);
     }
 
     // the value a local copies: through register copies and phis whose every input is the same value (else the local itself)
@@ -238,7 +238,8 @@ public static class InterfaceDispatchRecovery
             && a is not ConcreteGenericMethodAnalysisContext && b is not ConcreteGenericMethodAnalysisContext;
 
     private static Match? MatchInvokeData(MethodAnalysisContext method, LocalVariable invokeData,
-        Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock, System.Func<string, Match?> Reject)
+        Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock, System.Func<string, Match?> Reject,
+        Instruction dispatch)
     {
         if (Definition(definitions, invokeData) is not { OpCode: OpCode.Phi, Operands: [_, LocalVariable first, LocalVariable second] } phi)
             return Reject("invoke-data-phi");
@@ -269,7 +270,8 @@ public static class InterfaceDispatchRecovery
         var slot = (int)slotImmediate.Value;
 
         // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot, RuntimeMetadataLayout.For(method).VTable) is not { } klassLocal)
+        if (MatchVTableEntryChain(definitions, vtableEntry, slot, RuntimeMetadataLayout.For(method).VTable,
+                klass => ProveEntryCorrespondence(method, definitions, homeBlock, klass, slowCall, dispatch)) is not { } klassLocal)
             return Reject("vtable-chain");
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
@@ -281,7 +283,8 @@ public static class InterfaceDispatchRecovery
         return new Match(resolved, phi, merge, slowCall, klassLocal);
     }
 
-    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot, long vtableOffset)
+    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot, long vtableOffset,
+        System.Func<LocalVariable, bool>? klassProof = null)
     {
         // Native code also groups this as (klass + (index << 4)) + vtableOffset.
         // Keep both exact associations; never drop or guess the shift/offset.
@@ -314,7 +317,7 @@ public static class InterfaceDispatchRecovery
         if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] }
             and not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
                 or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)] }
-            && !SameObjectKlass(definitions, klassCandidate))
+            && !SameObjectKlass(definitions, klassCandidate) && klassProof?.Invoke(klassCandidate) != true)
             return null;
 
         if (groupedShift == null)
@@ -388,6 +391,121 @@ public static class InterfaceDispatchRecovery
         }
         // the object itself never changes between the loads: one definition at most (a parameter or SSA value)
         return owner != null && (Definition(definitions, owner) is not { OpCode: OpCode.Phi });
+    }
+
+    // (gap-dispatch) a lookup entered from several places, each loading the klass of a DIFFERENT value (two loads of one field:
+    // Timeup reloads this.nowOpenWindow after a store and jumps back into the scan): the klass phi then merges [o1], [o2]. The
+    // call is right when, on every path from a klass load to the call, the object the slow helper and the call take is the one
+    // that klass was read from, and every use of the klass phi sees that load. Proven by walking every such path with the
+    // values of the phi/copy webs involved (a phi takes its input on the edge walked), the loop states bounded.
+    private static bool ProveEntryCorrespondence(MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> definitions,
+        Dictionary<Instruction, Block> homeBlock, LocalVariable klass, Instruction slowCall, Instruction dispatch)
+    {
+        if (method.ControlFlowGraph is not { } cfg || dispatch.Operands.Count < 3 || dispatch.Operands[2] is not LocalVariable receiver
+            || slowCall.Operands.Count < 3 || slowCall.Operands[2] is not LocalVariable helperObject
+            || !homeBlock.TryGetValue(dispatch, out var target)) return false;
+        // the klass web and its loads
+        var tracked = new HashSet<LocalVariable>();
+        var loads = new Dictionary<Instruction, LocalVariable>();   // klass load -> object
+        var pending = new Stack<LocalVariable>(); pending.Push(klass);
+        while (pending.TryPop(out var local))
+        {
+            if (!tracked.Add(local)) continue;
+            if (tracked.Count > 64) return false;
+            switch (Definition(definitions, local))
+            {
+                case { OpCode: OpCode.Phi } phi:
+                    foreach (var input in phi.Operands.Skip(1)) if (input is LocalVariable l) pending.Push(l); else return false;
+                    break;
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable owner }] } load
+                    when owner.Type is null or { IsValueType: false } && homeBlock.ContainsKey(load):
+                    loads[load] = owner; break;
+                default: return false;
+            }
+        }
+        if (loads.Count is < 2 or > 8) return false;
+        // the receiver webs (phis and copies down to their leaves)
+        void Web(LocalVariable start)
+        {
+            var work = new Stack<LocalVariable>(); work.Push(start);
+            while (work.TryPop(out var local))
+            {
+                if (!tracked.Add(local) || tracked.Count > 256) continue;
+                switch (Definition(definitions, local))
+                {
+                    case { OpCode: OpCode.Phi } phi: foreach (var input in phi.Operands.Skip(1).OfType<LocalVariable>()) work.Push(input); break;
+                    case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: work.Push(copied); break;
+                }
+            }
+        }
+        Web(receiver); Web(helperObject);
+        if (tracked.Count > 256) return false;
+        // blocks the call can be reached from
+        var reach = new HashSet<Block>(); var back = new Queue<Block>(); back.Enqueue(target);
+        while (back.TryDequeue(out var b)) if (reach.Add(b)) { if (reach.Count > 512) return false; foreach (var p in b.Predecessors) back.Enqueue(p); }
+        var states = new Queue<(Block Block, int Start, Dictionary<LocalVariable, LocalVariable> Env, LocalVariable Object, LocalVariable Klass)>();
+        foreach (var (load, owner) in loads)
+        {
+            var home = homeBlock[load];
+            if (!reach.Contains(home)) continue;
+            states.Enqueue((home, home.Instructions.IndexOf(load) + 1, new(), owner, (LocalVariable)load.Destination!));
+        }
+        var seen = new HashSet<string>();
+        var budget = 4096;
+        while (states.TryDequeue(out var state))
+        {
+            if (--budget < 0) return false;
+            var (block, start, env, obj, kls) = state;
+            var key = block.ID + ":" + start + ":" + obj.GetHashCode() + ":" + kls.GetHashCode() + ":"
+                + string.Join(",", env.OrderBy(e => e.Key.GetHashCode()).Select(e => e.Key.GetHashCode() + "=" + e.Value.GetHashCode()));
+            if (!seen.Add(key)) continue;
+            LocalVariable Eval(LocalVariable l) => env.TryGetValue(l, out var v) ? v : l;
+            var stopped = false;
+            for (var i = start; i < block.Instructions.Count && !stopped; i++)
+            {
+                var instruction = block.Instructions[i];
+                if (instruction.OpCode == OpCode.Phi) continue;
+                if (ReferenceEquals(instruction, slowCall) && !ReferenceEquals(Eval(helperObject), obj)) return false;
+                if (ReferenceEquals(instruction, dispatch))
+                {
+                    if (!ReferenceEquals(Eval(receiver), obj)) return false;
+                    stopped = true; break;
+                }
+                // every read of the klass web sees the current entry's load
+                foreach (var used in UsedLocals(instruction))
+                    if (ReferenceEquals(used, klass) && !ReferenceEquals(Eval(klass), kls)) return false;
+                if (loads.TryGetValue(instruction, out var nextOwner))
+                {
+                    obj = Eval(nextOwner); kls = (LocalVariable)instruction.Destination!;
+                    env = new(env) { [kls] = kls };
+                    continue;
+                }
+                if (instruction.Destination is LocalVariable written && tracked.Contains(written))
+                {
+                    env = new(env);
+                    if (instruction is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }) env[written] = Eval(source);
+                    else env.Remove(written);
+                }
+            }
+            if (stopped) continue;
+            foreach (var successor in block.Successors.Distinct())
+            {
+                if (!reach.Contains(successor)) continue;
+                var edges = Enumerable.Range(0, successor.Predecessors.Count).Where(k => ReferenceEquals(successor.Predecessors[k], block)).ToList();
+                if (edges.Count == 0) return false;
+                var next = new Dictionary<LocalVariable, LocalVariable>(env);
+                foreach (var phi in successor.Instructions.Where(x => x.OpCode == OpCode.Phi && x.Destination is LocalVariable d && tracked.Contains(d)))
+                {
+                    if (phi.Operands.Count - 1 != successor.Predecessors.Count) return false;
+                    var values = edges.Select(k => phi.Operands[k + 1] is LocalVariable l ? Eval(l) : null).Distinct().ToList();
+                    if (values.Count != 1 || values[0] == null) return false;
+                    next[(LocalVariable)phi.Destination!] = values[0]!;
+                }
+                states.Enqueue((successor, 0, next, obj, kls));
+            }
+        }
+        return true;
     }
 
     private static Instruction? Definition(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
