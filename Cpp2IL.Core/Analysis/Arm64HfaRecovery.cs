@@ -101,9 +101,11 @@ public static class Arm64HfaRecovery
                 // X0:X1 set per predecessor. (gap-calls r12) tried for every pair first, also one whose fields are all scalars: a
                 // whole value instead of field stores rebuilding it from the registers (PlayableHandle, RenderBuffer: their fields
                 // are not public - the rebuilt copy failed on CoreCLR); the lanes are unpacked only when no whole value is proven
-                bool WholePair(Register storage,int first)
+                bool WholePair(Register storage,int first,bool laned)
                 {
-                    if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source)
+                    // (a laned pair read at offset 0 of its base - a struct method's `this` or a ref - keeps the lanes: a whole read
+                    // there is not typed; the old field-wise copy stays)
+                    if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source && !(laned && source.Addend==0))
                     {
                         var read=new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16};
                         if(earlyAt<0) prefix.Add(read);
@@ -130,13 +132,13 @@ public static class Arm64HfaRecovery
                 }
                 foreach(var pair in Pairs(target,arguments).ToList())
                 {
-                    if(WholePair(pair.Storage,pair.FirstRegister)) continue;
+                    if(WholePair(pair.Storage,pair.FirstRegister,true)) continue;
                     prefix.Add(Move(pair.Storage,new DefaultStructValue(pair.Type)));
                     prefix.AddRange(UnpackPair(method,pair,ref serial));
                 }
                 // (BDSP fork) a pair whose fields are not all scalars (Playable { PlayableHandle }) has no lanes to unpack
                 foreach(var (storage,first) in UnlanedPairs(target,arguments).ToList())
-                    WholePair(storage,first);
+                    WholePair(storage,first,false);
                 if(prefix.Count>0 || renamed)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
