@@ -67,12 +67,17 @@ public abstract class BaseCallingConventionResolver
     // (they used to be mapped to ONE integer register each, shifting every later argument: Graphic.set_color got X1).
     // (gap-dispatch) stackArgument: the value written to the call's outgoing stack slot [sp + offset] of a width (null: unknown),
     // for the parameters AAPCS64 passes on the stack; without it such calls stay raw (as before)
+    // (gap-rejects r10) physicalLayout: the caller proved the operands are still the lifted X0..X7 / V0..V7 slots in order
+    // (Instruction.HasArm64IndirectArgumentSnapshot before its opcode changed) though SSA copy propagation renamed them - a
+    // virtual call resolved after the copies (UIManager.Awake: img.color = new Color(c.r, c.g, c.b, 0f) - X0 became X21, the
+    // name check failed and the call kept its raw list: set_color got the MethodInfo in X1 as its Color)
     public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext? caller = null,
-        System.Func<long, int, IOperand?>? stackArgument = null)
+        System.Func<long, int, IOperand?>? stackArgument = null, bool physicalLayout = false)
     {
         var app = resolved.AppContext;
 
-        if (!HasRawArgumentLayout(call, app))
+        if (!(physicalLayout && call.Operands.Count == ArgBase(call) + RawRegisters(app).Integer.Length + RawRegisters(app).Float.Length)
+            && !HasRawArgumentLayout(call, app))
             return;
 
         var (integerRegisters, floatRegisters) = RawRegisters(app);

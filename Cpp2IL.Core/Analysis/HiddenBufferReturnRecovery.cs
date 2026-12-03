@@ -40,7 +40,15 @@ public static class HiddenBufferReturnRecovery
                 // `this + 252`, verify "add: O + I4")
                 || definitions.Length > 0 && definitions.All(d => d.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
                     or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
-                    or OpCode.Not or OpCode.Negate);
+                    or OpCode.Not or OpCode.Negate)
+                // (gap-memory r9) nothing defines it at all (the last call before the RET was the write barrier, removed as a key
+                // function: RELARIVE_POKE_OPTION.Factory returned an unassigned local) and it is no parameter
+                || definitions.Length == 0 && value.ParameterIndex < 0 && !value.IsThis && !method.ParameterLocals.Contains(value)
+                // (gap-memory r9) only copies of values of another type (the X0 of a loop's last call, merged into the return:
+                // ShadowCastObject.Factory returned a ShadowCastingMode, verify "stores I4 into a V local")
+                || definitions.Length > 0 && value.ParameterIndex < 0 && !method.ParameterLocals.Contains(value)
+                   && definitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } source }] }
+                       && !TrivialConstructorRecovery.SameType(source, returned) && source.FullName != returned.FullName);
             if (!leftover) continue;
             // the leftover was typed by this return only: give it back its own type
             if (value.Type != null && TrivialConstructorRecovery.SameType(value.Type, returned) && definitions.Length > 0
@@ -55,6 +63,12 @@ public static class HiddenBufferReturnRecovery
             if (arithmetic && !graph.Instructions.Any(i => !definitions.Contains(i) && i.Operands.Any(o => ReferenceEquals(o, value)
                     || o is MemoryOperand { Base: var b } && ReferenceEquals(b, value))))
                 foreach (var definition in definitions) { definition.OpCode = OpCode.Nop; definition.SetOperands(); }
+            // (gap-memory r9) copies into the leftover nothing reads any more: gone (a value of another type in a local typed as
+            // the struct is invalid IL)
+            if (!graph.Instructions.Any(i => i.Operands.Skip(ReferenceEquals(i.Destination, value) ? 1 : 0)
+                    .Any(o => ReferenceEquals(o, value) || o is MemoryOperand { Base: var mb } && ReferenceEquals(mb, value)
+                        || o is AddressOf { Target: var at } && ReferenceEquals(at, value) || o is FieldReference fr && ReferenceEquals(Root(fr), value))))
+                foreach (var definition in definitions.Where(d => d.OpCode == OpCode.Move)) { definition.OpCode = OpCode.Nop; definition.SetOperands(); }
             buffer.IsReturn = true;
             count++;
         }

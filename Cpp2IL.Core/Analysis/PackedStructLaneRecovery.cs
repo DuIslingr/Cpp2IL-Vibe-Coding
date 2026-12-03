@@ -56,6 +56,32 @@ public static class PackedStructLaneRecovery
             }
             return null;
         }
+        // a constant directly or through single-definition copies
+        long? Constant(IOperand operand)
+        {
+            for (var depth = 0; depth < 6; depth++)
+            {
+                if (operand is Immediate immediate) return immediate.Value;
+                if (operand is not LocalVariable local || !definitions.TryGetValue(local, out var d)) return null;
+                if (d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var inner] }) operand = inner;
+                // (a tst's operand view: the 64-bit constant converted to 64 bits)
+                else if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" },
+                             TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, var wide] }) operand = wide;
+                else return null;
+            }
+            return null;
+        }
+        // a mask of whole bytes [k, k + w) with w 1, 2 or 4: (k, w); else (0, 0)
+        static (long, long) MaskLane(long mask)
+        {
+            var bits = unchecked((ulong)mask);
+            if (bits == 0) return (0, 0);
+            var shift = System.Numerics.BitOperations.TrailingZeroCount(bits);
+            if (shift % 8 != 0) return (0, 0);
+            var rest = bits >> shift;
+            var width = rest switch { 0xFF => 1L, 0xFFFF => 2L, 0xFFFFFFFF => 4L, _ => 0L };
+            return width == 0 ? (0, 0) : (shift / 8, width);
+        }
         var count = 0;
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
@@ -96,6 +122,39 @@ public static class PackedStructLaneRecovery
                     instruction.SetOperand(3 - slot, wideConstant);
                     count++;
                 }
+                continue;
+            }
+            // (gap-rejects r10) (ulong)s & (0xff.. << 8*k): one field's bytes in place (tst x1, #0xff00000000 of a ValidateCheckResult
+            // {ValidateResultID validateResult @0; bool bIsSuccess @4} parameter: res.bIsSuccess) - the field zero-extended, shifted
+            // to its offset (or as it is at offset 0); the mask covers exactly that field's bytes
+            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable maskedInput, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, _, LocalVariable maskedStruct] }
+                && StructOf(maskedStruct) is { Type: { } maskedType } maskedValue
+                && uses.TryGetValue(maskedInput, out var maskUses) && maskUses.Count == 1
+                && maskUses[0] is { OpCode: OpCode.And, Operands: [LocalVariable maskedResult, var maskA, var maskB] } maskAnd
+                && (maskA is LocalVariable ma && ReferenceEquals(ma, maskedInput) ? maskB : maskB is LocalVariable mb && ReferenceEquals(mb, maskedInput) ? maskA : null) is { } maskOperand
+                && Constant(maskOperand) is { } maskConstant && MaskLane(maskConstant) is var (maskOffset, maskWidth) && maskWidth > 0
+                && Lane(maskedType, maskOffset, maskWidth) is { } maskedLane)
+            {
+                var unsignedStorage = maskWidth switch
+                {
+                    1 => method.AppContext.SystemTypes.SystemByteType,
+                    2 => method.AppContext.SystemTypes.SystemUInt16Type,
+                    _ => method.AppContext.SystemTypes.SystemUInt32Type,
+                };
+                instruction.SetOperand(2, unsignedStorage);
+                instruction.SetOperand(3, Read(maskedLane.Field, maskedValue, maskedLane.Storage));
+                if (maskOffset == 0)
+                {
+                    maskAnd.OpCode = OpCode.Move;
+                    maskAnd.SetOperands(maskedResult, maskedInput);
+                }
+                else
+                {
+                    maskAnd.OpCode = OpCode.ShiftLeft;
+                    maskAnd.SetOperands(maskedResult, maskedInput, new Immediate(maskOffset * 8));
+                }
+                maskAnd.NativeArithmeticSize = 0;
+                count++;
                 continue;
             }
             // (ulong)s >> 8*offset: the field ending the struct, zero-extended
