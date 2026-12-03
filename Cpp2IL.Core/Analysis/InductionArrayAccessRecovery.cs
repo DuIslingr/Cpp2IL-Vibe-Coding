@@ -70,6 +70,9 @@ public static class InductionArrayAccessRecovery
                 // (BDSP fork) a field inside a struct element: [arr + off + A] with (I0*k + A - 0x20) = e*size + fieldOffset
                 // -> ref T elem = ref arr[i + e]; elem.field (exactly one instance field there, of exactly this width)
                 FieldAnalysisContext? structField = null; long fieldOffset = 0;
+                // (gap-typetail) a constant store no single field takes (padding, two fields at once: str xzr over two ints)
+                // goes through the element's address, [ref elem + k] - ConstantStoreLaneRecovery splits it into its fields later
+                var laneStore = false;
                 long size;
                 if (scalar != null && element.IsValueType && !element.IsEnumType && !TypeSizes.IsScalarValueType(scalar)
                     && !element.HasAnyGenericParameters() && element is not GenericInstanceTypeAnalysisContext)
@@ -80,12 +83,13 @@ public static class InductionArrayAccessRecovery
                     fieldOffset = rel % size;
                     var candidates = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
                         && f.Offset == fieldOffset).ToList();
-                    if (candidates is not [var only]) continue;
-                    var ft = only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType : only.FieldType;
-                    if (ft == null || !(TypeSizes.IsScalarValueType(ft) || !only.FieldType.IsValueType)) continue;
-                    if ((only.FieldType.IsValueType ? TypeSizes.UnboxedSize(ft, 8) : 8) != width) continue;
-                    if (returned != 0 && only.FieldType.IsValueType != method.ReturnType.IsValueType) continue;
-                    structField = only;
+                    var ft = candidates is [var only0] ? only0.FieldType.IsEnumType ? only0.FieldType.EnumUnderlyingType : only0.FieldType : null;
+                    if (candidates is [var only] && ft != null && (TypeSizes.IsScalarValueType(ft) || !only.FieldType.IsValueType)
+                        && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(ft, 8) : 8) == width
+                        && (returned == 0 || only.FieldType.IsValueType == method.ReturnType.IsValueType))
+                        structField = only;
+                    else if (returned == 0 && slot == 0 && access.Operands[1] is Immediate && fieldOffset + width <= size) laneStore = true;
+                    else continue;
                 }
                 else
                 {
@@ -131,11 +135,12 @@ public static class InductionArrayAccessRecovery
                 }
                 IOperand replacement = new ArrayAccess(array, final);
                 var atAccess = new List<Instruction>();
-                if (structField != null)
+                if (structField != null || laneStore)
                 {
                     var elementRef = Temp(new ByRefTypeAnalysisContext(element));
                     atAccess.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, final))));
-                    replacement = new FieldReference(structField, elementRef, (int)fieldOffset);
+                    replacement = laneStore ? new MemoryOperand(elementRef, null, fieldOffset, 0)
+                        : new FieldReference(structField!, elementRef, (int)fieldOffset);
                 }
                 if (addressDefinition != null)
                 {
@@ -149,7 +154,8 @@ public static class InductionArrayAccessRecovery
                 else prefix.AddRange(atAccess);
                 if (prefix.Count > 0) block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
                 access.SetOperand(operandSlot, replacement);
-                if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
+                if (laneStore) { }
+                else if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
                 // (BDSP fork) this runs after the type fixpoint: a loaded value's only definition takes the element/field type
                 if (returned == 0 && slot == 1 && access.Operands[0] is LocalVariable { Type: null } loaded
                     && defs.GetValueOrDefault(loaded)?.Count == 1 && !method.ParameterLocals.Contains(loaded))
