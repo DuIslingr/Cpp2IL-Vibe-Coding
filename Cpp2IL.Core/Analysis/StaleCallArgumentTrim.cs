@@ -28,8 +28,8 @@ public static class StaleCallArgumentTrim
             // which reads only statics, with the PeriodOfDay result still in x0). In C# the receiver is this caller's `this`.
             var thisIndex = first - 1;
             if (!target.IsStatic && !method.IsStatic && i.Operands.Count > thisIndex
-                && i.Operands[thisIndex] is LocalVariable garbage && !garbage.IsThis && NeverAnObject(cfg, garbage)
-                && target.DeclaringType is { IsValueType: false } owner && DerivesFrom(method.DeclaringType, owner))
+                && i.Operands[thisIndex] is LocalVariable garbage && !garbage.IsThis
+                && target.DeclaringType is { IsValueType: false } owner && NeverAnObject(cfg, garbage, owner) && DerivesFrom(method.DeclaringType, owner))
             {
                 thisLocal ??= method.ParameterLocals.FirstOrDefault(l => l.IsThis)
                     ?? new LocalVariable("this", new Register(null, "this"), method.DeclaringType) { IsThis = true };
@@ -45,13 +45,27 @@ public static class StaleCallArgumentTrim
         return trimmed;
     }
 
-    // a value type itself, or (coalesced into a local typed by its use as a receiver) only ever assigned value-typed values
-    private static bool NeverAnObject(Graphs.ISILControlFlowGraph cfg, LocalVariable local)
+    // a value type itself, or (coalesced into a local typed by its use as a receiver) only ever assigned value-typed values - or
+    // (gap-classmeta) a class-init's type handle (`typeof(Math)` left in x0 by il2cpp_runtime_class_init: EvDataManager.CanContact2's
+    // X0 phi of CheckRockClimbing's bool and Math's class), which as a System.Type is never an instance of a receiver type Type
+    // does not derive from
+    private static bool NeverAnObject(Graphs.ISILControlFlowGraph cfg, LocalVariable local, TypeAnalysisContext owner)
     {
         if (local.Type is { IsValueType: true }) return true;
         var defs = cfg.Instructions.Where(x => ReferenceEquals(x.Destination, local)).ToArray();
+        var typeIsOwner = owner.FullName is "System.Object" or "System.Type" or "System.Reflection.MemberInfo" or "System.Reflection.TypeInfo";
+        // (gap-classmeta) a class handle on some paths and the caller's own this on the others (SecretBaseController.OnUpdate ->
+        // IsEnableInput: X0 still GameController's class after its class-init check): on the handle paths the callee never read x0
+        // (else the native code would have set it), on the others it is this - in C# the receiver is this
+        bool ClassHandle(Instruction d) => !typeIsOwner && (d is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] }
+            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext }] });
+        bool ThisCopy(Instruction d) => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { IsThis: true }] }
+            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable copy] } && !ReferenceEquals(copy, local)
+               && cfg.Instructions.Where(x => ReferenceEquals(x.Destination, copy)).ToArray() is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { IsThis: true }] }];
+        if (defs.Length > 0 && defs.Any(ClassHandle) && defs.All(d => ClassHandle(d) || ThisCopy(d))) return true;
         return defs.Length > 0 && defs.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { IsValueType: true } } source] }
-            && source.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext));
+                && source.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+            || ClassHandle(d));
     }
 
     private static bool DerivesFrom(TypeAnalysisContext? type, TypeAnalysisContext owner)
