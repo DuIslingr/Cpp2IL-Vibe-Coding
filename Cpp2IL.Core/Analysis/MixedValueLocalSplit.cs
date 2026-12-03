@@ -46,6 +46,12 @@ public static class MixedValueLocalSplit
             case { OpCode: OpCode.Move, Operands: [_, FloatLiteral] }: return (Kind.Float, method.AppContext.SystemTypes.SystemSingleType);
             case { OpCode: OpCode.Move, Operands: [_, DoubleLiteral] }: return (Kind.Float, method.AppContext.SystemTypes.SystemDoubleType);
             case { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable source] }: return KindOf(source.Type);
+            // (gap-dispatch r11) a register stored into a frame slot of exactly its type's width (str w22 / str s0, [sp, #0x84])
+            case { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: > 0 and var written,
+                    Operands: [LocalVariable { Register.Name: { } slot }, LocalVariable { Type: { IsValueType: true } stored }] }
+                when slot.StartsWith("stack_") && (Integral(stored) || stored.FullName is "System.Single" or "System.Double")
+                    && TypeSizes.UnboxedSize(stored.IsEnumType ? stored.EnumUnderlyingType ?? stored : stored, 8) == written:
+                return KindOf(stored);
             case { OpCode: OpCode.Move, Operands: [_, FieldReference field] }: return KindOf(field.Field.FieldType);
             case { OpCode: OpCode.Move, Operands: [_, ArrayLength] }: return (Kind.Integer, method.AppContext.SystemTypes.SystemInt32Type);
             case { OpCode: OpCode.Move, Operands: [_, ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } }] }: return KindOf(element);
@@ -114,7 +120,12 @@ public static class MixedValueLocalSplit
             // mixed: two kinds of value, or a value of another kind than the local's own type
             if (!(known.Count > 1 || own.Kind != Kind.None && known.Any(k => k != Key(own)))) continue;
             if (trace) System.Console.Error.WriteLine($"web-split candidate {local}: {string.Join(", ", known)}");
-            if (all.Any(i => i.Operands.Any(o => o is AddressOf a && Contains(a, local)))) { if (trace) System.Console.Error.WriteLine(" address taken"); continue; }
+            // (gap-dispatch r11) a box of the local through its address (il2cpp_value_box(&slot): a frame slot reused for an int
+            // and later a float, each boxed for string.Format - MessageTextParseDataModel.CreateOneLineMessageDataArray) reads
+            // the value there and then, like any read (the IL boxes it by value)
+            if (all.Any(i => i.Operands.Any(o => o is AddressOf a && Contains(a, local))
+                    && !(i is { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext, AddressOf { Target: LocalVariable boxed }] } && ReferenceEquals(boxed, local)
+                        && i.Operands.Take(2).All(o => !Contains(o, local))))) { if (trace) System.Console.Error.WriteLine(" address taken"); continue; }
             // (a float register's phi typed by an integer bit move the bit-cast recovery later turned into Int32BitsToSingle: every
             // value written is that float type, every read takes it as one - the local is that float type)
             if (own.Kind == Kind.Integer && known.Count == 1 && known.Single() == nameof(Kind.Float)

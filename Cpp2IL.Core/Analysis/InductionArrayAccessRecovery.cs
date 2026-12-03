@@ -1028,7 +1028,18 @@ public static class InductionArrayAccessRecovery
                     && element is not GenericInstanceTypeAnalysisContext && !element.HasAnyGenericParameters()
                     && TypeSizes.UnboxedSize(element, 8) is > 0 and <= 8
                     && (isCall || slot == 1 && access.Operands[0] is LocalVariable { Type: { } destinationType }
-                        && TrivialConstructorRecovery.SameType(destinationType, element));
+                        && TrivialConstructorRecovery.SameType(destinationType, element)
+                        // (gap-dispatch r11) or stored whole: a zero of the element's full width (default), or an integer of that
+                        // width into the one integral field filling the element (BTL_SICKCONT.raw: clearWazaSickWork)
+                        || slot == 0 && access.NativeWriteSize == TypeSizes.UnboxedSize(element, 8)
+                        && (access.Operands[1] is Immediate { Value: 0 }
+                            // (an integer register not typed yet: an X / W register's local defined by integer arithmetic)
+                            || access.Operands[1] is LocalVariable { Type: null, Register.Name: [ 'X' or 'W', ..] } untypedStored
+                            && graph.Instructions.Where(d => ReferenceEquals(d.Destination, untypedStored)).ToList() is [{ OpCode: OpCode.And or OpCode.Or
+                                or OpCode.Xor or OpCode.Add or OpCode.Subtract or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned, NativeFloatingPointSize: 0 }]
+                            || access.Operands[1] is LocalVariable { Type: { } storedType }
+                            && (storedType.IsEnumType ? storedType.EnumUnderlyingType ?? storedType : storedType).FullName is "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32"
+                            && TypeSizes.UnboxedSize(storedType.IsEnumType ? storedType.EnumUnderlyingType ?? storedType : storedType, 8) == access.NativeWriteSize));
                 if (element.IsValueType && !TypeSizes.IsScalarValueType(scalar) && !smallStruct) continue;
                 if (isCall && element.IsValueType && !smallStruct) continue;
                 var size = smallStruct ? TypeSizes.UnboxedSize(element, 8) : element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
@@ -1055,13 +1066,27 @@ public static class InductionArrayAccessRecovery
                          && factor == size)
                 { root = scaledRoot; at = (defBlock, readAt); }
                 else continue;
-                if (root is not LocalVariable rootLocal || rootLocal.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
+                if (root is not LocalVariable rootLocal) continue;
+                // (gap-dispatch r11) a scaled index register not typed yet (the induction x28 of IsNoEntrySea's Vector2Int loop, typed
+                // Int64 only by the late scalar typing): a 64-bit X register used as an index is a 64-bit integer
+                var untypedIndex = rootLocal.Type == null && ReferenceEquals(rootLocal, x) && rootLocal.Register.Name is ['X', ..];
+                if (!untypedIndex && rootLocal.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
+                // (gap-dispatch r11) a whole small-struct store of an integer: the element's one leaf of that width at offset 0
+                (LocalVariable, FieldReference)? wholeLeaf = null;
+                if (smallStruct && isMove && slot == 0 && access.Operands[1] is LocalVariable)
+                {
+                    var wholeWidth = (int)TypeSizes.UnboxedSize(element, 8);
+                    if (NestedLeaf(method, element, 0, wholeWidth, ref nextIndex) is not var (wholeRef, wholeField)
+                        || TypeSizes.UnboxedSize(wholeField.Field.FieldType.IsEnumType ? wholeField.Field.FieldType.EnumUnderlyingType ?? wholeField.Field.FieldType : wholeField.Field.FieldType, 8) != wholeWidth)
+                        continue;
+                    wholeLeaf = (wholeRef, wholeField);
+                }
                 var prefix = new List<Instruction>();
                 var stem = "biased_" + nextIndex + "_";
                 var temps = 0;
                 LocalVariable Temp(TypeAnalysisContext type) { var n = stem + temps++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
                 LocalVariable index;
-                if (rootLocal.Type!.FullName == "System.Int32")
+                if (!untypedIndex && rootLocal.Type!.FullName == "System.Int32")
                 {
                     index = Temp(system.SystemInt32Type);
                     prefix.Add(new Instruction(nextIndex++, OpCode.Add, index, rootLocal, new Immediate(rel / size)));
@@ -1077,6 +1102,17 @@ public static class InductionArrayAccessRecovery
                 foreach (var branch in graph.Instructions)
                 for (var s = 0; s < branch.Operands.Count; s++)
                     if (ReferenceEquals(branch.Operands[s], at.Before)) branch.SetOperand(s, prefix[0]);
+                if (wholeLeaf is var (elementRef, leaf))
+                {
+                    block.Instructions.Insert(block.Instructions.IndexOf(access),
+                        new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, index))));
+                    access.SetOperand(slot, leaf);
+                    access.NativeWriteSize = 0;
+                    count++;
+                    continue;
+                }
+                if (smallStruct && isMove && slot == 0 && access.Operands[1] is Immediate { Value: 0 })
+                    access.SetOperand(1, new DefaultStructValue(element));
                 access.SetOperand(slot, new ArrayAccess(array, index));
                 if (isMove) { if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0; }
                 count++;

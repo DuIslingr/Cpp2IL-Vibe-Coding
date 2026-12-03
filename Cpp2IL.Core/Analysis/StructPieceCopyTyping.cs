@@ -70,6 +70,10 @@ public static class StructPieceCopyTyping
                     first = System.Math.Min(first, System.Math.Min(k, readAt)); last = System.Math.Max(last, k);
                     for (var b = to.Field.Offset; b < to.Field.Offset + fieldSize; b++) covered[b] = true;
                 }
+                // (gap-dispatch r11) or the rest copied natively right after the piece (`ldr x8, [sp]; str x8, [sp, #0x10]; ldr w8,
+                // [sp, #8]; str w8, [sp, #0x18]`) where the lifted rest went as a dead store into a frame slot named after its own
+                // offset (FieldFishing.StartFishing's Vector3 copy before get_normalized): decoded from the binary
+                if (!covered.All(c => c) && NativeRestCopied(method, def, store, width, size, covered)) { }
                 if (!covered.All(c => c)) { if (trace) System.Console.Error.WriteLine("piece rest not covered"); ok = false; break; }
                 // nothing in between reads D, writes S or calls anything
                 for (var k = first + 1; k < last && ok; k++)
@@ -91,6 +95,78 @@ public static class StructPieceCopyTyping
             count++;
         }
         return count;
+    }
+
+    // the piece is `ldr xN, [B, #a]` immediately followed by its store `str xN, [B, #b]` (B = sp or x29); the instructions after it,
+    // up to the first branch / call / write of B, copy [B, #a + k] to [B, #b + k] register by register (ldr/str of one register,
+    // offset form) for bytes k not yet covered; no other store touches either range, and a register is stored only from its own
+    // load of the matching source bytes. Marks the copied bytes.
+    private static bool NativeRestCopied(MethodAnalysisContext method, Instruction load, Instruction store, int width, int size, bool[] covered)
+    {
+        if (method.AppContext.Binary is not LibCpp2IL.NintendoSwitch.NsoFile nso || load.NativeAddress == 0
+            || store.NativeAddress != load.NativeAddress + 4) return false;
+        Disarm.Arm64Instruction? Decode(ulong address)
+        {
+            if (nso.ReadOnlyMappedData(address, 4) is not { Length: 4 } word) return null;
+            try { return Disarm.Disassembler.Disassemble(word, address, new Disarm.Disassembler.Options(true, true, false)).Single(); }
+            catch (System.Exception) { return null; }
+        }
+        static int RegisterWidth(Disarm.InternalDisassembly.Arm64Register r) => r.ToString() is { Length: >= 2 } n
+            ? n[0] switch { 'X' => 8, 'D' => 8, 'W' => 4, 'S' => 4, 'H' => 2, 'B' => 1, _ => 0 } : 0;
+        static bool Plain(Disarm.Arm64Instruction n) => n.MemIndexMode == Disarm.Arm64MemoryIndexMode.Offset
+            && n.MemAddendReg == Disarm.InternalDisassembly.Arm64Register.INVALID;
+        if (Decode(load.NativeAddress) is not { } ldr || Decode(store.NativeAddress) is not { } str
+            || ldr.Mnemonic is not (Disarm.Arm64Mnemonic.LDR or Disarm.Arm64Mnemonic.LDUR)
+            || str.Mnemonic is not (Disarm.Arm64Mnemonic.STR or Disarm.Arm64Mnemonic.STUR)
+            || !Plain(ldr) || !Plain(str) || ldr.MemBase != str.MemBase || ldr.Op0Reg != str.Op0Reg || RegisterWidth(ldr.Op0Reg) != width
+            || ldr.MemBase.ToString() is not ("X31" or "SP" or "X29")) return false;
+        var frameBase = ldr.MemBase;
+        long from = ldr.MemOffset, to = str.MemOffset;
+        if (System.Math.Abs(from - to) < size) return false;
+        var pending = new System.Collections.Generic.Dictionary<string, (long Offset, int Width)>();
+        // W5 / X5 are one register, S5 / D5 / Q5 / V5 another
+        static string Alias(Disarm.InternalDisassembly.Arm64Register r) => r.ToString() is { Length: >= 2 } n ? (n[0] is 'W' or 'X' ? "G" : "V") + n.Substring(1) : r.ToString();
+        var marked = (bool[])covered.Clone();
+        for (var address = store.NativeAddress + 4; address < store.NativeAddress + 4 + 4 * 16; address += 4)
+        {
+            if (Decode(address) is not { } n) return false;
+            var mnemonic = n.Mnemonic.ToString();
+            if (mnemonic is "B" or "BL" or "BLR" or "BR" or "RET" or "CBZ" or "CBNZ" or "TBZ" or "TBNZ" || mnemonic.StartsWith("B.")) break;
+            var memory = n.MemBase != Disarm.InternalDisassembly.Arm64Register.INVALID && (mnemonic.StartsWith("LD") || mnemonic.StartsWith("ST"));
+            if (memory && n.MemBase == frameBase)
+            {
+                var single = mnemonic is "LDR" or "LDUR" or "STR" or "STUR" && Plain(n);
+                var w = RegisterWidth(n.Op0Reg);
+                if (mnemonic.StartsWith("ST"))
+                {
+                    // a pair / wider store is up to 16 bytes from its offset
+                    long reach = single ? w : 16;
+                    if (n.MemOffset < from + size && n.MemOffset + reach > from) return false;
+                    if (!(n.MemOffset < to + size && n.MemOffset + reach > to)) continue;
+                    var k = n.MemOffset - to;
+                    if (!single || k < width || k + w > size || !pending.TryGetValue(Alias(n.Op0Reg), out var loaded) || loaded != (k, w)) return false;
+                    for (var b = k; b < k + w; b++) marked[b] = true;
+                    continue;
+                }
+                if (single && n.MemOffset >= from + width && n.MemOffset + w <= from + size)
+                {
+                    pending[Alias(n.Op0Reg)] = (n.MemOffset - from, w);
+                    continue;
+                }
+            }
+            else if (memory && mnemonic.StartsWith("ST")) return false;   // a store through another register might reach the frame
+            // any other register write ends what a register holds; a write of the frame base ends the scan
+            if (n.Op0Kind == Disarm.Arm64OperandKind.Register && !mnemonic.StartsWith("ST") && !mnemonic.StartsWith("CMP")
+                && !mnemonic.StartsWith("CMN") && !mnemonic.StartsWith("TST"))
+            {
+                if (n.Op0Reg == frameBase || n.Op0Reg.ToString() is "SP" or "X31" or "X29") break;
+                pending.Remove(Alias(n.Op0Reg));
+                if (mnemonic is "LDP" or "LDNP" && n.Op1Kind == Disarm.Arm64OperandKind.Register) pending.Clear();
+            }
+        }
+        if (!marked.All(c => c)) return false;
+        System.Array.Copy(marked, covered, covered.Length);
+        return true;
     }
 
     private static bool Struct(TypeAnalysisContext t) => t.IsValueType && !t.IsEnumType && !TypeSizes.IsScalarValueType(t)

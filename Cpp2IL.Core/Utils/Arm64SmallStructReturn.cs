@@ -24,6 +24,7 @@ public static class Arm64SmallStructReturn
         var size = TypeSizes.UnboxedSize(type, 8);
         if (size is <= 0 or > 16) return null;
         var leaves = new List<Leaf>();
+        var floats = new List<(long Offset, int Size)>();
         var seen = new HashSet<TypeAnalysisContext>();
         bool Visit(TypeAnalysisContext current, long offset, FieldAnalysisContext[] path)
         {
@@ -40,8 +41,15 @@ public static class Arm64SmallStructReturn
                     continue;
                 }
                 // integer leaves only: a reference or a float in an X register has no IL rebuild from bits here
-                if (!fieldType.IsValueType || BaseCallingConventionResolver.IsFloatingPoint(fieldType)) return false;
+                if (!fieldType.IsValueType) return false;
                 var leafSize = (int)TypeSizes.UnboxedSize(fieldType, 8);
+                // (gap-dispatch r11) a float sharing its bytes with an integer field of the same offset and size (an explicit-
+                // layout union, FloatBits { float fp; int bits; uint ubits } at offset 0): writing the integer writes its bytes
+                if (BaseCallingConventionResolver.IsFloatingPoint(fieldType))
+                {
+                    floats.Add((at, leafSize));
+                    continue;
+                }
                 if (leafSize is not (1 or 2 or 4 or 8) || at / 8 != (at + leafSize - 1) / 8 || at + leafSize > size) return false;
                 leaves.Add(new Leaf(next, at, leafSize, fieldType));
             }
@@ -49,11 +57,24 @@ public static class Arm64SmallStructReturn
             return true;
         }
         if (!Visit(type, 0, [])) return null;
-        // no overlap (explicit layouts)
+        // no overlap (explicit layouts), except union members covering exactly the same bytes: one of them (the first) is
+        // written; every float must share its bytes with such an integer leaf
         var ordered = leaves.OrderBy(l => l.Offset).ToList();
+        ordered = ordered.Where((l, i) => i == 0 || ordered[i - 1].Offset != l.Offset || ordered[i - 1].Size != l.Size).ToList();
         for (var i = 1; i < ordered.Count; i++)
             if (ordered[i].Offset < ordered[i - 1].Offset + ordered[i - 1].Size) return null;
+        if (floats.Any(f => !ordered.Any(l => l.Offset == f.Offset && l.Size == f.Size))) return null;
         return ordered.Count > 0 ? ordered : null;
+    }
+
+    // (gap-dispatch r11) the float / double member at offset 0 of an explicit-layout union return type exactly that wide (FloatBits.fp),
+    // when the type also qualifies for the integer rebuild (its integer members cover the same bytes)
+    public static FieldAnalysisContext? FloatUnionField(MethodAnalysisContext method, int width)
+    {
+        if (Leaves(method) == null || Size(method) != width) return null;
+        var members = method.ReturnType.Fields.Where(f => !f.IsStatic && f.Offset == 0
+            && f.FieldType.FullName == (width == 4 ? "System.Single" : "System.Double")).ToList();
+        return members is [var only] ? only : null;
     }
 
     public static long Size(MethodAnalysisContext method) => TypeSizes.UnboxedSize(method.ReturnType, 8);

@@ -69,10 +69,35 @@ public static class SingleDefinitionTypeRefinement
         if (method.ControlFlowGraph is not { } graph) return 0;
         var bases = graph.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>()
             .Select(m => m.Base).OfType<LocalVariable>().ToHashSet();
+        // (gap-dispatch r11) and the object of a field ADDRESS still left as object + offset into a `ref T` local (the inlined
+        // `this.GetComponentThis(ref _cachedTransform)` of a component typed by the call's Component parameter: BtlvSound /
+        // CameraFilePlayable), which ObjectFieldAddressRecovery resolves against the refined type afterwards
+        foreach (var i in graph.Instructions)
+            if (i is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext }, LocalVariable owner, Immediate { Value: > 0 }] })
+                bases.Add(owner);
         if (bases.Count == 0) return 0;
         var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         var count = 0;
+        // (gap-dispatch r11) a field-address owner with several definitions (phi copies of one object along two paths): every one
+        // a copy of a local of one and the same strictly more derived type
+        var allDefs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        foreach (var i in graph.Instructions)
+            if (i is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext }, LocalVariable { Type: { IsValueType: false } wide } owner, Immediate { Value: > 0 }] }
+                && !defs.ContainsKey(owner) && !method.ParameterLocals.Contains(owner) && !owner.IsThis
+                && wide is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                && allDefs.TryGetValue(owner, out var ownerDefs) && ownerDefs.Count > 1
+                && ownerDefs.All(od => od is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable { Type: { IsValueType: false } }] })
+                && ownerDefs.Select(od => ((LocalVariable)od.Operands[1]).Type!).ToList() is [var firstType, ..] sources
+                && sources.All(t => TrivialConstructorRecovery.SameType(t, firstType)) && !firstType.IsInterface && !firstType.HasAnyGenericParameters()
+                && firstType is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                && StrictlyDerives(firstType, wide)
+                && !graph.Instructions.Any(x => x.ImplicitDefinition is { } r && r.Number == owner.Register.Number && r.Name == owner.Register.Name))
+            {
+                owner.Type = firstType;
+                count++;
+            }
         foreach (var local in bases)
         {
             if (!defs.TryGetValue(local, out var d) || local.Type is not { IsValueType: false } current

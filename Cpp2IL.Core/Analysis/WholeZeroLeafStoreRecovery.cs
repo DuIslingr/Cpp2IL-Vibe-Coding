@@ -49,7 +49,62 @@ public static class WholeZeroLeafStoreRecovery
                 foreach (var store in stores.Skip(1)) { store.OpCode = OpCode.Nop; store.SetOperands(); }
                 count++;
             }
+        // (gap-memory r11) a zero store into a NON-PUBLIC leaf of a struct local that is dead: every path from it reaches a whole
+        // definition of the local (a copy into it, a call result written into it, default(T)) before anything reads, writes a
+        // non-zero value into, or takes the address of the local - clang's clear of a local the source assigns later
+        // (LayoutLogObserver.OnRebuildLayout: metrics.m_HorizontalAdvance = 0 before metrics = glyph.metrics). The field of
+        // another assembly cannot be written from here (FieldAccessException) and the store writes nothing anyone sees.
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                var store = block.Instructions[index];
+                if (!ZeroLeafStore(store, out var root, out _) || store.Operands[0] is not FieldReference field) continue;
+                var nonPublic = false;
+                for (var link = field; link != null; link = link.Parent)
+                    if ((link.Field.Attributes & System.Reflection.FieldAttributes.FieldAccessMask) != System.Reflection.FieldAttributes.Public) nonPublic = true;
+                if (!nonPublic || !DeadUntilWholeDefinition(block, index, root)) continue;
+                store.OpCode = OpCode.Nop; store.SetOperands();
+                count++;
+            }
         return count;
+    }
+
+    // forward from the store: every path meets a whole definition of the local before any other mention of it (other zero leaf
+    // stores into it are passed - they are writes, dead or not by the same walk); the method's exit ends a path
+    private static bool DeadUntilWholeDefinition(Block start, int index, LocalVariable root)
+    {
+        bool WholeDefinition(Instruction i) =>
+            i is { OpCode: OpCode.Move, Operands: [LocalVariable to, _] } && ReferenceEquals(to, root)
+            || (i.OpCode is OpCode.Call or OpCode.IndirectCall) && ReferenceEquals(i.Destination, root)
+               && !i.Operands.Skip(2).Any(o => Mentions(o, root));
+        // returns true when the path ends (whole definition), false on a mention, null when the block runs out
+        bool? Scan(Block block, int from)
+        {
+            for (var k = from; k < block.Instructions.Count; k++)
+            {
+                var instruction = block.Instructions[k];
+                if (instruction.OpCode == OpCode.Nop) continue;
+                if (WholeDefinition(instruction)) return true;
+                if (ZeroLeafStore(instruction, out var other, out _) && ReferenceEquals(other, root)) continue;
+                if (instruction.Operands.Any(o => Mentions(o, root))) return false;
+            }
+            return null;
+        }
+        var first = Scan(start, index + 1);
+        if (first == false) return false;
+        if (first == true) return true;
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>(start.Successors);
+        while (work.Count > 0)
+        {
+            var block = work.Pop();
+            if (!seen.Add(block)) continue;
+            var result = Scan(block, 0);
+            if (result == false) return false;
+            if (result == true) continue;
+            foreach (var next in block.Successors) work.Push(next);
+        }
+        return true;
     }
 
     private readonly record struct Leaf(long Offset, long Size, bool Public);

@@ -659,6 +659,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Split the complete native write before converting its low lane into
         // a floating literal. Otherwise a float-first packed store loses the
         // upper fields and no longer matches the bit-preserving splitter.
+        // (gap-dispatch r11) a stored local defined once as <immediate> +/- <immediate> is that constant at the store
+        StoredConstantSumFold.Run(this); _prof?.Mark();
         PackedScalarConstantStoreRecovery.Run(this); _prof?.Mark();
         FloatLiteralRecovery.Run(this); _prof?.Mark();
         PackedConstantFieldStoreRecovery.Run(this); _prof?.Mark();
@@ -772,7 +774,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-classmeta) dead class-metadata loads a coalesced local kept alive (a resolved virtual call's MethodInfo)
         DeadClassMetadataReadRemoval.Run(this); _prof?.Mark();
         ZeroStructFieldRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r11) adds xN, xArr, #0x20 (fixed + null test in one): array + 0x20 and its Z test
+        FlagSettingArrayDataAddress.Run(this); _prof?.Mark();
         FixedArrayPointerRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r11) fixed (char* p = s): p = s, + OffsetToStringData when not null -> pinned char*
+        FixedStringPointerRecovery.Run(this); _prof?.Mark();
         MultiDimensionalArrayRecovery.Run(this); _prof?.Mark();
         RodataTableRecovery.Run(this); _prof?.Mark();
         StructElementReceiverRecovery.Run(this); _prof?.Mark();
@@ -898,6 +904,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
         // (gap-memory r10) a struct local zeroed leaf by leaf (non-public engine/BCL fields): local = default(T)
         WholeZeroLeafStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r11) a local that is an array on one path and array + (i << log2 size) on another, read as P[k]: P[row + k]
+        MergedRowArrayIndex.Run(this); _prof?.Mark();
+        // (gap-dispatch r11) an int field's bits copied into a float with no conversion: Int32BitsToSingle
+        BitCastValueRecovery.IntegerFieldBitsToFloat(this); _prof?.Mark();
         // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
         SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();

@@ -221,11 +221,80 @@ public static class BitCastValueRecovery
     internal static MethodAnalysisContext? SingleBits(ApplicationAnalysisContext app) => Find(app, "SingleToInt32Bits", "System.Single");
     internal static MethodAnalysisContext? Int32BitsSingle(ApplicationAnalysisContext app) => Find(app, "Int32BitsToSingle", "System.Int32");
 
-    private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, string name, string firstParameter)
-        => Methods.GetOrAdd((app, name, firstParameter), _ =>
+    // (gap-dispatch r11) an int FIELD's bits moved into a float without any conversion instruction (`ldr w8, [x8, #0x2c]` of
+    // EvData.Aregment.data, then `str w8, [x19, #0x3c]` into Vector3 _moveOffset.x, or `ldr s0` of it): the lift has a numeric
+    // convert for scvtf / ucvtf, so a plain copy from a 4-byte integer field (directly, or through a local defined once by that
+    // field read) into a float local / float field is the bits - BitConverter.Int32BitsToSingle. Runs late (typed, out of SSA).
+    public static int IntegerFieldBitsToFloat(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var app = method.AppContext;
+        // Int32BitsToSingle when the corlib has it, else ToSingle(GetBytes(bits), 0) as the bit-cast recovery above
+        var toSingleBits = Find(app, "Int32BitsToSingle", "System.Int32");
+        var getBytes = toSingleBits == null ? Find(app, "GetBytes", "System.Int32") : null;
+        var toSingleBytes = toSingleBits == null ? Find(app, "ToSingle", "System.Byte[]") : null;
+        if (toSingleBits == null && (getBytes == null || toSingleBytes == null)) return 0;
+        var types = method.AppContext.SystemTypes;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        static bool IntField(IOperand o) => o is FieldReference { Field.FieldType.FullName: "System.Int32" or "System.UInt32" };
+        static bool FloatTarget(IOperand o) => o is LocalVariable { Type.FullName: "System.Single" } || o is FieldReference { Field.FieldType.FullName: "System.Single" };
+        var single = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var count = 0;
+        bool FromIntField(IOperand source) => IntField(source) || source is LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" } viaLocal
+            && single.TryGetValue(viaLocal, out var d) && d is { OpCode: OpCode.Move, NativeBitCast: 0, Operands: [_, var fieldRead] } && IntField(fieldRead);
+        static bool FloatValue(IOperand o) => o is LocalVariable { Type.FullName: "System.Single" } || o is FieldReference { Field.FieldType.FullName: "System.Single" } || o is FloatLiteral;
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions.ToArray())
         {
-            var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
-            return type?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name && m.Parameters.Count >= 1
-                && m.Parameters[0].ParameterType.FullName == firstParameter);
-        });
+            // the float reads of such bits: a plain copy into a float, or an operand of float arithmetic / a float comparison
+            // (the other side a float, or the native op a floating one)
+            var slots = new System.Collections.Generic.List<int>();
+            if (instruction is { OpCode: OpCode.Move, NativeBitCast: 0, Operands: [var copyTarget, var copySource] } && FloatTarget(copyTarget) && FromIntField(copySource))
+                slots.Add(1);
+            else if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.CheckEqual or OpCode.CheckNotEqual
+                         or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual
+                     && instruction.Operands.Count == 3)
+            {
+                var floating = instruction.NativeFloatingPointSize == 4 || instruction.Operands.Skip(1).Any(FloatValue);
+                if (floating)
+                    for (var k = 1; k <= 2; k++)
+                        if (FromIntField(instruction.Operands[k])) slots.Add(k);
+            }
+            foreach (var slot in slots)
+            {
+                var source = instruction.Operands[slot];
+                var at = block.Instructions.IndexOf(instruction);
+                var bits = new LocalVariable("fieldbits_" + nextIndex, new Register(null, "fieldbits_" + nextIndex), types.SystemInt32Type);
+                var value = new LocalVariable("fieldfloat_" + nextIndex, new Register(null, "fieldfloat_" + nextIndex), types.SystemSingleType);
+                method.Locals.Add(bits); method.Locals.Add(value);
+                block.Instructions.Insert(at, new Instruction(nextIndex++, OpCode.Move, bits, source));
+                if (toSingleBits != null)
+                    block.Instructions.Insert(at + 1, new Instruction(nextIndex++, OpCode.Call, toSingleBits, value, bits));
+                else
+                {
+                    var bytes = new LocalVariable("fieldbytes_" + nextIndex, new Register(null, "fieldbytes_" + nextIndex), getBytes!.ReturnType);
+                    method.Locals.Add(bytes);
+                    block.Instructions.Insert(at + 1, new Instruction(nextIndex++, OpCode.Call, getBytes, bytes, bits));
+                    block.Instructions.Insert(at + 2, new Instruction(nextIndex++, OpCode.Call, toSingleBytes!, value, bytes, new Immediate(0)));
+                }
+                instruction.SetOperand(slot, value);
+                if (instruction.OpCode == OpCode.Move) instruction.NativeReadSize = 0;
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // (gap-dispatch r11) a miss is not cached: a method may be looked up before InjectPlayerCorlibMembers adds Int32BitsToSingle
+    // (a cached null made every later pair-float field rebuild throw "Int32BitsToSingle missing")
+    private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, string name, string firstParameter)
+    {
+        if (Methods.TryGetValue((app, name, firstParameter), out var cached) && cached != null) return cached;
+        var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
+        var found = type?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name && m.Parameters.Count >= 1
+            && m.Parameters[0].ParameterType.FullName == firstParameter);
+        if (found != null) Methods[(app, name, firstParameter)] = found;
+        return found;
+    }
 }

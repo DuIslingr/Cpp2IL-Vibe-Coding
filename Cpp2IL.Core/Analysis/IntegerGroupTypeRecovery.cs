@@ -329,6 +329,72 @@ public static class IntegerGroupTypeRecovery
                 changed = true; count++;
             }
         }
+        count += WidenWideCounters(method, defs);
+        count += TypeUntypedArithmetic(method, defs);
+        return count;
+    }
+
+    // (gap-dispatch r11) a local no pass typed whose every definition is integer add / subtract of immediates and integral locals
+    // (`mov w22, #4; sub x23, x22, #4` folded to 4 - 4 on one path, x22 - 4 on another: EvDataManager.EyeTrainerSetUp) is an
+    // integer - of the register's native width: 64-bit when any definition is X arithmetic or reads a 64-bit value, 32-bit when
+    // every one is W arithmetic. Unknown widths stay untyped.
+    private static int TypeUntypedArithmetic(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs)
+    {
+        static bool Integral(IOperand o) => o is Immediate || o is LocalVariable { Type: { } t }
+            && (t.IsEnumType ? t.EnumUnderlyingType : t)?.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
+        static bool Wide(IOperand o) => o is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" };
+        var count = 0;
+        foreach (var (local, list) in defs)
+        {
+            if (local.Type != null || method.ParameterLocals.Contains(local) || local.IsThis) continue;
+            if (!list.All(d => d is { OpCode: OpCode.Add or OpCode.Subtract, NativeFloatingPointSize: 0, Operands: [_, var a, var b] }
+                    && d.NativeArithmeticSize is 4 or 8 && Integral(a) && Integral(b))) continue;
+            var wide = list.Any(d => d.NativeArithmeticSize == 8 || d.Operands.Skip(1).Any(Wide));
+            if (!wide && !list.All(d => d.NativeArithmeticSize == 4)) continue;
+            local.Type = wide ? method.AppContext.SystemTypes.SystemInt64Type : method.AppContext.SystemTypes.SystemInt32Type;
+            count++;
+        }
+        return count;
+    }
+
+    // (gap-dispatch r11) a counter register stepped by X arithmetic (`mov w22, #4; loop: ...; add x22, x22, #1; sub x24, x22, #4`
+    // - KinomiObject.Setup) typed Int32 by its W reads, while an X instruction reads it whole into a 64-bit result (verify
+    // "arithmetic on I4 and I8"): a group of Int32 locals joined by copies, every definition a non-negative constant, a copy of a
+    // member, or an X-width add / subtract of a member and a non-negative constant, at least one of them X arithmetic, and at
+    // least one member read by an X-width add / subtract into a 64-bit result, holds the register's 64-bit value: Int64. Its W
+    // reads become explicit narrowings (a 32-bit compare / conversion reads the low half), never a widening of a truncated value.
+    private static int WidenWideCounters(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs)
+    {
+        var graph = method.ControlFlowGraph!;
+        var candidates = defs.Keys.Where(l => l.Type?.FullName == "System.Int32" && !method.ParameterLocals.Contains(l)).ToHashSet();
+        if (candidates.Count == 0) return 0;
+        // groups by copies
+        var parent = candidates.ToDictionary(l => l, l => l);
+        LocalVariable Find(LocalVariable l) { while (!ReferenceEquals(parent[l], l)) l = parent[l] = parent[parent[l]]; return l; }
+        foreach (var (local, list) in defs)
+            if (candidates.Contains(local))
+                foreach (var d in list)
+                    if (d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable from] } && candidates.Contains(from))
+                        parent[Find(local)] = Find(from);
+        var count = 0;
+        foreach (var group in candidates.GroupBy(Find).Select(g => g.ToHashSet()))
+        {
+            var ok = true; var stepped = false;
+            foreach (var member in group)
+            foreach (var d in defs[member])
+            {
+                if (d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, Immediate { Value: >= 0 and <= int.MaxValue }] }) continue;
+                if (d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copied] } && group.Contains(copied)) continue;
+                if (d is { OpCode: OpCode.Add or OpCode.Subtract, NativeArithmeticSize: 8, Operands: [_, LocalVariable stepFrom, Immediate { Value: >= 0 and <= int.MaxValue }] }
+                    && group.Contains(stepFrom)) { stepped = true; continue; }
+                ok = false; break;
+            }
+            if (!ok || !stepped) continue;
+            if (!graph.Instructions.Any(i => i is { OpCode: OpCode.Add or OpCode.Subtract, NativeArithmeticSize: 8, Operands: [LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } result, var a, var b] }
+                    && !group.Contains(result) && (a is LocalVariable la && group.Contains(la) || b is LocalVariable lb && group.Contains(lb)))) continue;
+            foreach (var member in group) member.Type = method.AppContext.SystemTypes.SystemInt64Type;
+            count += group.Count;
+        }
         return count;
     }
 

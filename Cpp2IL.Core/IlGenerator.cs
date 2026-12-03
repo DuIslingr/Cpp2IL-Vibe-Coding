@@ -1116,8 +1116,27 @@ public static class IlGenerator
             case OpCode.Return:
                 // (BDSP 2026-12-02) a small struct returned in X0/X1 that the native code built from integers (Factory():
                 // `mov w0, #0xff`): rebuild the struct from its packed bits, leaf by leaf (Arm64SmallStructReturn)
+                // (gap-dispatch r11) a float returned as a union struct (FloatBits op_Implicit(float): `fmov w0, s0`): the union's float
+                // member of exactly the struct's size takes it as it is - never a numeric conversion of the float to the integer leaf
+                if (!context.IsVoid && instruction.Operands is [var floatReturned]
+                    && DestinationType(floatReturned)?.FullName is "System.Single" or "System.Double"
+                    && Arm64SmallStructReturn.FloatUnionField(context, DestinationType(floatReturned)!.FullName == "System.Single" ? 4 : 8) is { } floatMember)
+                {
+                    var floatStructType = context.ReturnType.ToTypeSignature();
+                    var floatBuilt = new CilLocalVariable(floatStructType);
+                    method.CilMethodBody!.LocalVariables.Add(floatBuilt);
+                    instructions.Add(CilOpCodes.Ldloca, floatBuilt);
+                    instructions.Add(CilOpCodes.Initobj, floatStructType.ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Ldloca, floatBuilt);
+                    LoadOperand(floatReturned, method, locals, writeLine, floatMember.FieldType);
+                    instructions.Add(CilOpCodes.Stfld, floatMember.ToFieldDescriptor());
+                    instructions.Add(CilOpCodes.Ldloc, floatBuilt);
+                    instructions.Add(CilOpCodes.Ret);
+                    break;
+                }
                 if (!context.IsVoid && instruction.Operands.Count is 1 or 2 && Arm64SmallStructReturn.Leaves(context) is { } leaves
-                    && instruction.Operands.All(o => o is Immediate || DestinationType(o) is { IsValueType: true } t && TypeSizes.IsScalarValueType(t) && !t.IsEnumType)
+                    && instruction.Operands.All(o => o is Immediate || DestinationType(o) is { IsValueType: true } t && TypeSizes.IsScalarValueType(t) && !t.IsEnumType
+                        && !BaseCallingConventionResolver.IsFloatingPoint(t))
                     && (Arm64SmallStructReturn.Size(context) <= 8 || instruction.Operands.Count == 2))
                 {
                     var structType = context.ReturnType.ToTypeSignature();
@@ -1889,6 +1908,27 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Br, end);
                 }
                 end.Instruction = instructions.Add(CilOpCodes.Nop);
+                break;
+            }
+            case PinnedStringAddress pinnedString:
+            {
+                // ldloc s; stloc pin; ldloc pin; conv.u; dup; brfalse done; call OffsetToStringData; add; done:
+                var stringModule = method.DeclaringModule!;
+                var pin = new CilLocalVariable(new PinnedTypeSignature(stringModule.CorLibTypeFactory.String));
+                method.CilMethodBody!.LocalVariables.Add(pin);
+                var offsetToStringData = stringModule.CorLibTypeFactory.CorLibScope
+                    .CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                    .CreateMemberReference("get_OffsetToStringData", MethodSignature.CreateStatic(stringModule.CorLibTypeFactory.Int32));
+                var stringDone = new CilInstructionLabel();
+                LoadLocal(pinnedString.Text, method, locals);
+                instructions.Add(CilOpCodes.Stloc, pin);
+                instructions.Add(CilOpCodes.Ldloc, pin);
+                instructions.Add(CilOpCodes.Conv_U);
+                instructions.Add(CilOpCodes.Dup);
+                instructions.Add(CilOpCodes.Brfalse, stringDone);
+                instructions.Add(CilOpCodes.Call, offsetToStringData);
+                instructions.Add(CilOpCodes.Add);
+                stringDone.Instruction = instructions.Add(CilOpCodes.Nop);
                 break;
             }
             case PinnedArrayAddress pinned:
