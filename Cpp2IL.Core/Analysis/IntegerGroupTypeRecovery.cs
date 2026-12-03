@@ -324,4 +324,33 @@ public static class IntegerGroupTypeRecovery
         }
         return count;
     }
+
+    // (gap-classmeta r7, coordinator) a local's integer type must hold EVERY value stored into it: an integer local of 32 bits or
+    // fewer that is assigned a constant outside the 32-bit range (`mov x8, #0x1ffffffff`) is 64-bit - one use or the other
+    // definitions (UInt32 arms of a select) never narrow it (MysteryGiftWork.CreatePokemonParam stored INIT_SPEC_RARE_FALSE /
+    // _RANDOM through a UInt32 local: both became 0xFFFFFFFF). Unsigned stays unsigned. CPP2IL_LOG_WIDEN=1 lists each widening.
+    public static int WidenWideConstants(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var system = method.AppContext.SystemTypes;
+        var count = 0;
+        var log = System.Environment.GetEnvironmentVariable("CPP2IL_LOG_WIDEN") == "1";
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable local, Immediate { Value: > uint.MaxValue or < int.MinValue } wide] }
+                || local.Type is not { } type || method.ParameterLocals.Contains(local)) continue;
+            var integer = type.IsEnumType ? type.EnumUnderlyingType : type;
+            var unsigned = integer?.FullName switch
+            {
+                "System.Byte" or "System.UInt16" or "System.Char" or "System.UInt32" => true,
+                "System.SByte" or "System.Int16" or "System.Int32" => false,
+                _ => (bool?)null
+            };
+            if (unsigned is not { } u) continue;
+            local.Type = u ? system.SystemUInt64Type : system.SystemInt64Type;
+            if (log) System.Console.Error.WriteLine($"WIDEN\t{method.DeclaringType?.FullName}::{method.Name}\t{local.Name}\t{type.FullName}\t{local.Type.FullName}\t{wide.Value:X}");
+            count++;
+        }
+        return count;
+    }
 }

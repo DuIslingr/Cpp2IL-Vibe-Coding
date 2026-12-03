@@ -627,6 +627,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
+        // (gap-classmeta r7) whole frame-slot aggregate arguments (pair halves, HFA lanes) read a local of the argument's type, else refused
+        FrameSlotAggregateArgument.Check(this); _prof?.Mark();
         SsaForm.Remove(this); _prof?.Mark();
         TraceAnalysis("ssa-removed"); _prof?.Mark();
 
@@ -845,6 +847,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
         // (gap-dispatch) X-register logic chains typed 32-bit with a 64-bit operand are 64-bit
         IntegerGroupTypeRecovery.WidenWideLogic(this); _prof?.Mark();
+        IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
         // (gap-dispatch) element addresses whose index terms are typed only by the late scalar typing (&hits[i] with a 64-bit
         // counter, the receiver of RaycastHit.get_transform)
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
@@ -896,6 +899,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
         SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
+        // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
+        IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
     }

@@ -30,6 +30,9 @@ public static class Simplifier
         private readonly MethodAnalysisContext _method = method;
         private readonly ISILControlFlowGraph _graph = method.ControlFlowGraph!;
         private readonly HashSet<LocalVariable> _mutableStructs = SsaSimplifier.MutableStructStorage(method.ControlFlowGraph!);
+        // (gap-classmeta r7) locals holding the address of another local (`x0 = &slot`, and copies of such): a use of one may write
+        // the slot (Color..ctor(x0, ..) after `slot = default`), so a constant of the slot is not carried past it
+        private readonly Dictionary<LocalVariable, LocalVariable> _addressHolders = new(ReferenceEqualityComparer.Instance);
 
         public void Process()
         {
@@ -71,9 +74,25 @@ public static class Simplifier
             _sourceCache[block][instruction] = instruction.Operands;
         }
 
+        private void FindAddressHolders()
+        {
+            _addressHolders.Clear();
+            var grew = true;
+            while (grew)
+            {
+                grew = false;
+                foreach (var instruction in _graph.Blocks.SelectMany(b => b.Instructions))
+                    if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable holder, var source] } && !_addressHolders.ContainsKey(holder)
+                        && (source is AddressOf { Target: LocalVariable addressed } ? addressed
+                            : source is LocalVariable copied && _addressHolders.TryGetValue(copied, out var through) ? through : null) is { } target)
+                    { _addressHolders[holder] = target; grew = true; }
+            }
+        }
+
         private bool InlineConstantsSinglePass()
         {
             var changed = false;
+            FindAddressHolders();
             var definitionCounts = CountDefinitions();
 
             var visited = new HashSet<Block>();
@@ -312,6 +331,11 @@ public static class Simplifier
                     if (instruction.Operands.Any(operand => operand is AddressOf { Target: LocalVariable addressed }
                         && (ReferenceEquals(addressed, local) || ReferenceEquals(addressed, replacement))))
                         return;
+                    if (_addressHolders.Count > 0)
+                        foreach (var operand in instruction.Operands)
+                            if (operand is LocalVariable held && _addressHolders.TryGetValue(held, out var heldTarget)
+                                && (ReferenceEquals(heldTarget, local) || ReferenceEquals(heldTarget, replacement)))
+                                return;
 
                     // Replace operands
                     for (var j = 0; j < instruction.Operands.Count; j++)
