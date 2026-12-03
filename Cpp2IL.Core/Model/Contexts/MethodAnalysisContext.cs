@@ -660,7 +660,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
-        if (InductionArrayAccessRecovery.Run(this) > 0) CovariantArrayStoreRecovery.Run(this); _prof?.Mark();
+        if (InductionArrayAccessRecovery.Run(this) > 0)
+        {
+            CovariantArrayStoreRecovery.Run(this);
+            // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
+            ArrayRecovery.RecoverSplitAccesses(this);
+        }
+        _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("covariant-stores");

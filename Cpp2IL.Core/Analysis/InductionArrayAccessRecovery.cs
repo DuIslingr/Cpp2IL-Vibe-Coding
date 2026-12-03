@@ -28,7 +28,7 @@ public static class InductionArrayAccessRecovery
             {
                 if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and < 1 << 20 } init] })
                 { if (start != null && start != init.Value) { ok = false; break; } start = init.Value; }
-                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 64 } by] } && ReferenceEquals(self, local))
+                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, local))
                 { if (step != null && step != by.Value) { ok = false; break; } step = by.Value; }
                 else { ok = false; break; }
             }
@@ -249,11 +249,11 @@ public static class InductionArrayAccessRecovery
             {
                 if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } a, Immediate { Value: >= 0x20 and < 1 << 24 } init] })
                 { if (array != null && !ReferenceEquals(array, a) || start >= 0 && start != init.Value) { ok = false; break; } array = a; start = init.Value; }
-                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 64 } by] } && ReferenceEquals(self, pointer))
+                else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, pointer))
                 { if (step != 0 && step != by.Value) { ok = false; break; } step = by.Value; }
                 // out of SSA: t = P + S; P = t (t used only by that copy)
                 else if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable temp] } && defs.TryGetValue(temp, out var tempDefs)
-                    && tempDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable from, Immediate { Value: > 0 and <= 64 } by2] }]
+                    && tempDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable from, Immediate { Value: > 0 and <= 4096 } by2] }]
                     && ReferenceEquals(from, pointer)
                     && graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, temp))) == 2)
                 { if (step != 0 && step != by2.Value) { ok = false; break; } step = by2.Value; steppers.Add(tempDefs[0]); }
