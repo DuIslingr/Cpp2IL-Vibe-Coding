@@ -104,7 +104,8 @@ public static class MethodInitFlagRecovery
                 if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) { whenTrue = !whenTrue; c = inner; continue; }
                 compare = d; break;
             }
-            if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable masked, Immediate { Value: 0 }] }
+            // (gap-e2e) or the byte compared with 1 (`ldrb w10, [flag]; cmp w10, #1; b.ne init`: AudioInstance.Stop)
+            if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable masked, Immediate { Value: 0 or 1 } against] }
                 || !defs.TryGetValue(masked, out var and)) continue;
             // (flag & 1) == 0 (tbz), or the whole byte == 0 (cbz w8 after ldrb: the flag is only ever 0 or 1)
             IOperand flagValue;
@@ -116,7 +117,7 @@ public static class MethodInitFlagRecovery
                 && load is { OpCode: OpCode.Move, NativeReadSize: 1, Operands: [_, MemoryOperand m] }) flag = m;
             if (flag is not { } flagMemory || Key(flagMemory) is var address && address == 0) continue;
             // the arm the jump takes when the flag is clear is the init arm
-            var notSetWhenTrue = compare.OpCode == OpCode.CheckEqual;
+            var notSetWhenTrue = (compare.OpCode == OpCode.CheckEqual) == (against.Value == 0);
             var init = notSetWhenTrue == whenTrue ? taken : guard.Successors.First(b => !ReferenceEquals(b, taken));
             var initialized = guard.Successors.First(b => !ReferenceEquals(b, init));
             found.Add((guard, jump, init, initialized, address));
