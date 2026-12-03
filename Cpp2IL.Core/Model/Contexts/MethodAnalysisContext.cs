@@ -502,10 +502,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-calls r11) a stack-passed struct parameter read lane by lane from its incoming slots
         if (StackParameterLaneRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-rejects r10) [p] with p = obj + k defined once (a pre-indexed store's write-back: str x0, [x20, #0xd8]!; ldr x21,
-        // [x20]) as [obj + k] already here, so the field it loads types the receiver of the virtual calls on it before the HFA
+        // [x20]) as [obj + k] already here - only loads of objects whose class header is read - so the field it loads types the receiver of the virtual calls on it before the HFA
         // return lanes are recorded and copy propagation renames them (UIManager.Awake: three _blurBg.get_color() feeding
         // new Color(r, g, b, 0f) - resolved only after SsaSimplifier, their returned lanes were the stale entry V0/V2)
-        if (SsaFieldAddressRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        if (SsaFieldAddressRecovery.Run(this, receiversOnly: true) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
@@ -593,7 +593,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // fingerprint and next-callvirt proof before destroying SSA identities.
         ForwardNullCheckRecovery.Run(this); _prof?.Mark();
 
-        if (LateHfaReturnRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-rejects r10) the float argument lanes of virtual calls resolved since the typed stage (their raw slots remapped
+        // late) are checked too: repaired from the last call's result, or refused when proven stale
+        if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (PairBitsRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) narrower native copies still standing for whole structs: refused, not emitted as whole copies
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
