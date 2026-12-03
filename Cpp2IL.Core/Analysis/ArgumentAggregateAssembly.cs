@@ -446,6 +446,7 @@ public static class ArgumentAggregateAssembly
         var proof = new LocalVariable("layout-proof", storage, type);
         var assignments = new List<(int Offset, int Width, IOperand Value)>();
         var snapshots = new Dictionary<int, Register>();
+        var heapBases = new Dictionary<int, Register>();
         for (var k = 0; k < size;)
         {
             if (baseRegion >= 0 && copy[k].Region == baseRegion && copy[k].Offset == k) { k++; continue; }
@@ -466,12 +467,24 @@ public static class ArgumentAggregateAssembly
                 {
                     assignments.Add((k, width, constant)); k += width; matched = true; break;
                 }
+                // (gap-calls r9) a field whose bytes are one heap region's bytes at contiguous offsets (a Vector3 read from an object
+                // into the copy by 8- and 4-byte loads), memory unchanged since: copy.f = *(F*)(base + c), through a temporary; the base
+                // register as it was at the loads (itself when not written since, else a copy taken before the first load)
+                if (bytes[0].Region >= 0 && regions[bytes[0].Region] is { Heap: true } fieldHeap && fieldHeap.Epoch == epoch
+                    && bytes.Select((b, j) => b.Region == bytes[0].Region && b.Offset == bytes[0].Offset + j).All(x => x)
+                    && (fieldType.IsValueType || width == 8))
+                {
+                    if (!heapBases.TryGetValue(bytes[0].Region, out var fieldBase))
+                        heapBases[bytes[0].Region] = fieldBase = generation.TryGetValue(fieldHeap.Slot.Name, out var nowGen) && nowGen == fieldHeap.Generation
+                            ? fieldHeap.Slot : new Register(null, "AGGBASE_" + System.Threading.Interlocked.Increment(ref captureCount));
+                    assignments.Add((k, width, new MemoryOperand(fieldBase, addend: bytes[0].Offset))); k += width; matched = true; break;
+                }
                 // (gap-calls r8) a computed value stored whole into the field in the call's block, its register written since: a
                 // snapshot of the register taken right after that store stands for it
                 if (bytes[0].Region >= 0 && bytes[0].Offset == 0 && regions[bytes[0].Region] is { Scalar: true, FirstLoad: >= 0 } stored
                     && stored.Size == width && bytes.Select((b, j) => b == new Byte(bytes[0].Region, j)).All(x => x)
                     && (TypeSizes.IsScalarValueType(fieldType) || fieldType.IsEnumType || !fieldType.IsValueType && width == 8)
-                    && stored.Slot.Name.StartsWith("V", StringComparison.Ordinal) == ((fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is "System.Single" or "System.Double")
+                    && (!stored.Slot.Name.StartsWith("V", StringComparison.Ordinal) || (fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is "System.Single" or "System.Double")
                     && !Intact(bytes[0].Region))
                 {
                     if (!snapshots.TryGetValue(bytes[0].Region, out var snapshot))
@@ -479,14 +492,14 @@ public static class ArgumentAggregateAssembly
                     assignments.Add((k, width, snapshot)); k += width; matched = true; break;
                 }
                 // (gap-calls r8) a scalar field whose bytes a register holds at the call (its low bytes): a computed value stored
-                // into the copy (a scalar region), or one loaded from the heap or the stack. The register's class must be the
-                // field's: a float field from a V register, any other scalar (integer, enum, reference) from an X register -
-                // int bits moved into a float field (or back) would not be a value conversion
+                // into the copy (a scalar region), or one loaded from the heap or the stack. A V register only into a float field;
+                // (r9) an X register also into a float field (float bits loaded with ldr w / ldp w: the register's own load types
+                // it; were it an integer, the IL would store I4 into an F field, which verify refuses - no conversion is emitted)
                 if (width <= 8 && bytes.All(b => b.Region != -2) && !bytes.All(b => b.Region == -1)
                     && (TypeSizes.IsScalarValueType(fieldType) || fieldType.IsEnumType || !fieldType.IsValueType && width == 8)
                     && (fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is var leafName
                     && registers.Where(h => h.Value.Length >= width && h.Value.Take(width).SequenceEqual(bytes)
-                            && h.Key.StartsWith("V", StringComparison.Ordinal) == (leafName is "System.Single" or "System.Double")
+                            && (!h.Key.StartsWith("V", StringComparison.Ordinal) || leafName is "System.Single" or "System.Double")
                             && (h.Key.StartsWith("V", StringComparison.Ordinal) || h.Key.StartsWith("X", StringComparison.Ordinal)))
                         .Select(h => h.Key).OrderBy(n => n, StringComparer.Ordinal).FirstOrDefault() is { } holding)
                 {
@@ -505,8 +518,12 @@ public static class ArgumentAggregateAssembly
         if (assignments.Count == 0 && lastWholeWrite is { Operands: [Register lastTarget, Register lastSource] }
             && lastTarget.Name == storage.Name && baseRegion >= 0 && lastSource.Name == regions[baseRegion].Slot.Name) { proven = true; return Refuse("already whole"); }
         // the snapshots, right after their stores (from the last store back, so earlier positions hold)
-        foreach (var (region, snapshot) in snapshots.OrderByDescending(p => regions[p.Key].FirstLoad))
-            block.Instructions.Insert(regions[region].FirstLoad + 1, new Instruction(-1, OpCode.Move, snapshot, new Register(null, regions[region].Slot.Name)));
+        // and the heap bases captured before their first loads; from the last position back, so earlier positions hold
+        var inserts = snapshots.Select(p => (At: regions[p.Key].FirstLoad + 1, Instruction: new Instruction(-1, OpCode.Move, p.Value, new Register(null, regions[p.Key].Slot.Name))))
+            .Concat(heapBases.Where(p => p.Value.Name != regions[p.Key].Slot.Name)
+                .Select(p => (At: regions[p.Key].FirstLoad, Instruction: new Instruction(-1, OpCode.Move, p.Value, new Register(null, regions[p.Key].Slot.Name)))))
+            .OrderByDescending(p => p.At).ToList();
+        foreach (var (insertAt, inserted) in inserts) block.Instructions.Insert(insertAt, inserted);
         var at2 = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
         var emitted = new List<Instruction>
         {
@@ -515,7 +532,17 @@ public static class ArgumentAggregateAssembly
             new(-1, OpCode.Move, storage, baseRegion >= 0 ? OperandOf(baseRegion)! : new DefaultStructValue(type))
                 { NativeReadSize = baseRegion >= 0 && OperandOf(baseRegion) is MemoryOperand ? size : 0 }
         };
-        emitted.AddRange(assignments.Select(a => new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), a.Value) { NativeWriteSize = a.Width }));
+        foreach (var a in assignments)
+        {
+            if (a.Value is MemoryOperand heapField)
+            {
+                // a heap field: loaded into a temporary at the call, then stored whole
+                var temporary = new Register(null, "AGGFIELD_" + System.Threading.Interlocked.Increment(ref captureCount));
+                emitted.Add(new Instruction(-1, OpCode.Move, temporary, heapField) { NativeReadSize = a.Width });
+                emitted.Add(new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), temporary) { NativeWriteSize = a.Width });
+            }
+            else emitted.Add(new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), a.Value) { NativeWriteSize = a.Width });
+        }
         RemoveDeadLanes(at2);
         block.Instructions.InsertRange(at2, emitted);
         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
