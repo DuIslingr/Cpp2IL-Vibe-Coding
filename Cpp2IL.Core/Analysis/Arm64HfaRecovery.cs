@@ -564,10 +564,10 @@ public static class Arm64HfaRecovery
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? ReturnPairFields(TypeAnalysisContext type)
     {
         var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
-        return Leaves(type, 0, list, 0, true) && list.Count > 0 ? list.ToArray() : null;
+        return Leaves(type, 0, list, 0, true, allowFloat: true) && list.Count > 0 ? list.ToArray() : null;
     }
 
-    private static bool Leaves(TypeAnalysisContext type, long baseOffset, List<(FieldAnalysisContext, long, int, TypeAnalysisContext)> list, int depth, bool nested)
+    private static bool Leaves(TypeAnalysisContext type, long baseOffset, List<(FieldAnalysisContext, long, int, TypeAnalysisContext)> list, int depth, bool nested, bool allowFloat = false)
     {
         if (depth > 4) return false;
         foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset))
@@ -580,10 +580,13 @@ public static class Arm64HfaRecovery
             else if (fieldType.FullName is "System.Char" or "System.Int16" or "System.UInt16") size = 2;
             else if (fieldType.FullName is "System.Int32" or "System.UInt32") size = 4;
             else if (fieldType.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr") size = 8;
+            // (gap-classmeta r4) a float inside a returned non-HFA pair (UnionSaveData {bool, int, float}: `fmov s8, w1` reads it
+            // from X1): its bits, packed like an integer (SingleToInt32Bits)
+            else if (allowFloat && fieldType.FullName == "System.Single") size = 4;
             else if (nested && !TypeSizes.IsScalarValueType(fieldType) && fieldType is not GenericInstanceTypeAnalysisContext
                      && !fieldType.HasAnyGenericParameters() && Arm64HfaLayout.Fields(fieldType) == null)
             {
-                if (!Leaves(fieldType, offset, list, depth + 1, true)) return false;    // a nested struct: its own leaves
+                if (!Leaves(fieldType, offset, list, depth + 1, true, allowFloat)) return false;    // a nested struct: its own leaves
                 continue;
             }
             else return false;
@@ -621,6 +624,14 @@ public static class Arm64HfaRecovery
                 var lane = new Register(null, "pair_lane_" + serial);
                 list.Add(new Instruction(serial++, OpCode.Move, lane, new MemoryOperand(pair.Storage, addend: offset)) { NativeReadSize = size });
                 var narrow = new Register(null, "pair_narrow_" + serial);
+                if (storage.FullName == "System.Single")
+                {
+                    if (BitCastValueRecovery.SingleBits(method.AppContext) is not { } toBits) return [];
+                    var bits = new Register(null, "pair_fbits_" + serial);
+                    list.Add(new Instruction(serial++, OpCode.Call, toBits, bits, lane));
+                    list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, 4), method.AppContext.SystemTypes.SystemInt32Type, bits));
+                }
+                else
                 list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, size), storage.FullName == "System.Boolean" ? Unsigned(method, 1) : storage, lane));
                 var wide = new Register(null, "pair_wide_" + serial);
                 list.Add(new Instruction(serial++, OpCode.NumericConvert, wide, u64, Unsigned(method, size), narrow));
