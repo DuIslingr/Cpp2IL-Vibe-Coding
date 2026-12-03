@@ -28,6 +28,9 @@ namespace Cpp2IL.Core.Analysis;
 // primitive / enum element, pinned as `add xT, xA, #0x20; cmp xA, #0; csel xD, xzr, xT, eq` (null for null, else &a[0]);
 // a wrapper that only marshals arrays tail-calls N (`b N`). In a caller the inlined pinning - a phi of 0 on the a == 0 edge
 // and a + 0x20 on the other - becomes the array itself.
+// (gap-calls r8) Also taken: delegate parameters, passed as il2cpp_codegen_marshal_delegate(d) (the reverse wrapper's function
+// pointer; nothing to free): AkSoundEngine.SetErrorLogger's CSharp_SetErrorLogger__SWIG_0. In a caller `p = marshal_delegate(d)`
+// becomes `p = d` when p is used by nothing else than the call of E.
 public static class PInvokeStringMarshalRecovery
 {
     public sealed record Wrapper(MethodAnalysisContext Method, int[] StringParameters);
@@ -76,7 +79,11 @@ public static class PInvokeStringMarshalRecovery
     // (gap-calls) a parameter: what Allowed takes, and floats, bools and blittable primitive / enum arrays
     private static bool ParameterAllowed(TypeAnalysisContext type, ApplicationAnalysisContext app)
         => Allowed(type, app) || type == app.SystemTypes.SystemBooleanType || BaseCallingConventionResolver.IsFloatingPoint(type)
-           || BlittableArray(type, app);
+           || BlittableArray(type, app) || IsMarshalledDelegate(type, app);
+
+    // (gap-calls r8) a delegate type marshalled as a function pointer (needs the key function)
+    private static bool IsMarshalledDelegate(TypeAnalysisContext type, ApplicationAnalysisContext app)
+        => type.IsDelegate && !type.HasAnyGenericParameters() && app.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_marshal_delegate != 0;
 
     private static bool BlittableArray(TypeAnalysisContext type, ApplicationAnalysisContext app)
         => type is SzArrayTypeAnalysisContext { ElementType: var element } && element is not ByRefTypeAnalysisContext
@@ -96,7 +103,7 @@ public static class PInvokeStringMarshalRecovery
             or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr";
     }
 
-    private enum Kind { Unknown, Argument, Marshalled, Result, ArrayData, Pinned, Bool }
+    private enum Kind { Unknown, Argument, Marshalled, Result, ArrayData, Pinned, Bool, MarshalledDelegate }
     private readonly record struct Value(Kind Kind, int Index);
 
     private static (Wrapper?, ulong) Simulate(ApplicationAnalysisContext app, MethodAnalysisContext method, BaseKeyFunctionAddresses keys)
@@ -105,7 +112,8 @@ public static class PInvokeStringMarshalRecovery
         if (method.Parameters.Any(p => !ParameterAllowed(p.ParameterType, app))) return Fail(84);
         var strings = method.Parameters.Where(p => p.ParameterType == app.SystemTypes.SystemStringType).Select(p => p.ParameterIndex).ToArray();
         var arrays = method.Parameters.Where(p => BlittableArray(p.ParameterType, app)).Select(p => p.ParameterIndex).ToArray();
-        if (strings.Length == 0 && arrays.Length == 0) return Fail(86);
+        var delegates = method.Parameters.Where(p => IsMarshalledDelegate(p.ParameterType, app)).Select(p => p.ParameterIndex).ToArray();
+        if (strings.Length == 0 && arrays.Length == 0 && delegates.Length == 0) return Fail(86);
         // the argument register of each parameter: integer class in X0.., floating point in V0..
         var slot = new (bool Vector, int Register)[method.Parameters.Count];
         {
@@ -274,7 +282,7 @@ public static class PInvokeStringMarshalRecovery
                     var moved = registers[from];
                     // a 32-bit move keeps only a value that is itself (at most) 32 bits: an integer argument of that width or the
                     // native result of a 32-bit return
-                    if (!wide && moved.Kind is Kind.Marshalled or Kind.ArrayData or Kind.Pinned) return Fail(145);
+                    if (!wide && moved.Kind is Kind.Marshalled or Kind.ArrayData or Kind.Pinned or Kind.MarshalledDelegate) return Fail(145);
                     if (!wide && moved.Kind == Kind.Argument && TypeSizes.UnboxedSize(method.Parameters[moved.Index].ParameterType, 8) is not (1 or 2 or 4)
                         && !method.Parameters[moved.Index].ParameterType.IsEnumType) return Fail(147);
                     if (!wide && moved.Kind == Kind.Result && (!returnsValue || TypeSizes.UnboxedSize(method.ReturnType, 8) is not (1 or 2 or 4))) return Fail(148);
@@ -289,6 +297,12 @@ public static class PInvokeStringMarshalRecovery
                         if (registers[0] is not { Kind: Kind.Argument, Index: var s } || !strings.Contains(s) || marshalled[s]++ > 0) return Fail(157);
                         Clobber();
                         registers[0] = new Value(Kind.Marshalled, s);
+                    }
+                    else if (target == keys.il2cpp_codegen_marshal_delegate && keys.il2cpp_codegen_marshal_delegate != 0)
+                    {
+                        if (registers[0] is not { Kind: Kind.Argument, Index: var d } || !delegates.Contains(d) || marshalled[d]++ > 0) return Fail(160);
+                        Clobber();
+                        registers[0] = new Value(Kind.MarshalledDelegate, d);
                     }
                     else if (target == keys.il2cpp_codegen_marshal_free)
                     {
@@ -349,6 +363,10 @@ public static class PInvokeStringMarshalRecovery
                 {
                     if (arrived.Kind != Kind.Pinned) return Fail(198);
                 }
+                else if (delegates.Contains(i))
+                {
+                    if (marshalled[i] != 1 || arrived.Kind != Kind.MarshalledDelegate) return Fail(200);
+                }
                 else if (!(arrived.Kind == Kind.Argument || arrived.Kind == Kind.Bool && IsBool(i))) return Fail(199);
             }
             return (new Wrapper(method, strings), native);
@@ -358,6 +376,7 @@ public static class PInvokeStringMarshalRecovery
     private static readonly HashSet<string> SingleArgumentHelpers =
     [
         nameof(BaseKeyFunctionAddresses.il2cpp_codegen_marshal_string), nameof(BaseKeyFunctionAddresses.il2cpp_codegen_marshal_free),
+        nameof(BaseKeyFunctionAddresses.il2cpp_codegen_marshal_delegate),
         nameof(BaseKeyFunctionAddresses.il2cpp_codegen_initialize_method), nameof(BaseKeyFunctionAddresses.il2cpp_codegen_initialize_runtime_metadata),
         nameof(BaseKeyFunctionAddresses.il2cpp_codegen_runtime_class_init), nameof(BaseKeyFunctionAddresses.il2cpp_runtime_class_init_actual),
     ];
@@ -376,6 +395,7 @@ public static class PInvokeStringMarshalRecovery
                 definitions[defined] = instruction;
         const string marshal = nameof(BaseKeyFunctionAddresses.il2cpp_codegen_marshal_string);
         const string free = nameof(BaseKeyFunctionAddresses.il2cpp_codegen_marshal_free);
+        const string marshalDelegate = nameof(BaseKeyFunctionAddresses.il2cpp_codegen_marshal_delegate);
         var changed = 0;
         foreach (var call in instructions.ToArray())
         {
@@ -390,6 +410,17 @@ public static class PInvokeStringMarshalRecovery
                         && PinnedArray(graph, definitions, call.Operands[first + parameter.ParameterIndex]) is { } array)
                     {
                         call.SetOperand(first + parameter.ParameterIndex, array);
+                        changed++;
+                    }
+                    continue;
+                }
+                if (IsMarshalledDelegate(parameter.ParameterType, method.AppContext))
+                {
+                    if (first + parameter.ParameterIndex < call.Operands.Count
+                        && MarshalledDelegate(instructions, definitions, call, first + parameter.ParameterIndex, marshalDelegate) is { } producerCall)
+                    {
+                        producerCall.OpCode = OpCode.Move;
+                        producerCall.SetOperands(producerCall.Operands[1], producerCall.Operands[2]);
                         changed++;
                     }
                     continue;
@@ -462,6 +493,48 @@ public static class PInvokeStringMarshalRecovery
             foreach (var block in graph.Blocks)
                 block.CalculateBlockType();
         return changed;
+    }
+
+    // (gap-calls r8) the call `p = marshal_delegate(d)` whose result reaches the P/Invoke's argument `index` (through register
+    // copies) and is used by nothing else than that argument and copies of it (runtime helpers taking X0 alone may still list it)
+    private static Instruction? MarshalledDelegate(List<Instruction> instructions, Dictionary<LocalVariable, Instruction> definitions, Instruction call,
+        int index, string marshalDelegate)
+    {
+        if (call.Operands[index] is not LocalVariable pointer) return null;
+        var current = pointer;
+        Instruction? producer = null;
+        for (var depth = 0; depth < 8 && definitions.TryGetValue(current, out var definition); depth++)
+        {
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }) { current = source; continue; }
+            if (definition is { OpCode: OpCode.Call, Operands: [StringLiteral { Value: var helper }, LocalVariable, LocalVariable, ..] } && helper == marshalDelegate)
+                producer = definition;
+            break;
+        }
+        if (producer == null || producer.Operands[1] is not LocalVariable result) return null;
+        var copies = new HashSet<LocalVariable> { result };
+        for (var grown = true; grown;)
+        {
+            grown = false;
+            foreach (var instruction in instructions)
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable from] } && copies.Contains(from) && copies.Add(to))
+                    grown = true;
+        }
+        if (!copies.Contains(pointer)) return null;
+        foreach (var instruction in instructions)
+        {
+            if (ReferenceEquals(instruction, producer)) continue;
+            var uses = instruction.Operands.Select((o, k) => (o, k)).Where(x => x.o is LocalVariable l && copies.Contains(l)
+                || x.o is MemoryOperand mem && (mem.Base is LocalVariable b && copies.Contains(b) || mem.Index is LocalVariable ix && copies.Contains(ix))).ToList();
+            if (uses.Count == 0) continue;
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable _] } && copies.Contains(to)) continue;
+            if (ReferenceEquals(instruction, call) && uses.All(u => u.k == index)) continue;
+            var single = instruction.OpCode == OpCode.Call ? 2 : 1;
+            if (instruction.IsCall && instruction.Operands[0] is StringLiteral { Value: var helper } && SingleArgumentHelpers.Contains(helper)
+                && uses.All(u => u.k > single))
+                continue;
+            return null;
+        }
+        return producer;
     }
 
     // (gap-calls) the inlined pinning of an array argument a: `t = a + 0x20; if (a != 0) p = t else p = 0` - a phi of two inputs,
