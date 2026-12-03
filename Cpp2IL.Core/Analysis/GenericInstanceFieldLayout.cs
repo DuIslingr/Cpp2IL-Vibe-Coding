@@ -141,8 +141,14 @@ public static class GenericInstanceFieldLayout
         var definition = fieldType.Definition;
         if (definition == null || fieldType.HasAnyGenericParameters()
             || (fieldType.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.SequentialLayout
-            || !definition.PackingSizeIsDefault && definition.PackingSize!=0
-            || definition.SpecifiedPackingSize != 0 || active.Count >= 16 || !active.Add(fieldType))
+            || active.Count >= 16)
+            return null;
+        // (gap-eh r4) a specified Pack only caps each field's alignment (DPData.DigPos: Pack = 4 over two shorts changes nothing);
+        // the metadata offsets below are still checked one by one, and the complete size against the native unboxed size
+        long pack = !definition.PackingSizeIsDefault && definition.PackingSize != 0 ? definition.PackingSize
+            : definition.SpecifiedPackingSize != 0 ? definition.SpecifiedPackingSize : 0;
+        if (!definition.PackingSizeIsDefault && definition.PackingSize != 0 && definition.SpecifiedPackingSize != 0
+            && definition.PackingSize != definition.SpecifiedPackingSize || !active.Add(fieldType))
             return null;
         try
         {
@@ -151,8 +157,9 @@ public static class GenericInstanceFieldLayout
             if (fields.Length == 0) return null;
             foreach (var field in fields)
             {
-                if (GetSizeAndAlignment(field.FieldType, pointerSize, active) is not { } layout)
+                if (GetSizeAndAlignment(field.FieldType, pointerSize, active) is not { } natural)
                     return null;
+                var layout = pack > 0 && natural.Alignment > pack ? (natural.Size, Alignment: pack) : natural;
                 var offset = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
                 if (field.Offset != offset || offset > int.MaxValue - layout.Size) return null;
                 end = offset + layout.Size;

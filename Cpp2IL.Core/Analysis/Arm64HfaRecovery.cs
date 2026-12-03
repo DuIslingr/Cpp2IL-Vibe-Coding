@@ -574,8 +574,11 @@ public static class Arm64HfaRecovery
     // the direct scalar fields of a 9..16-byte struct (argument pairs: a nested struct is left to UnlanedPairs' whole-struct loads)
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? PairFields(TypeAnalysisContext type)
     {
+        // (gap-classmeta r5) a float field travels as its bits in the integer half (UnionSaveData {bool, int, float} passed to
+        // set_unionSaveData in X0:X1: the caller's `and x1, x1, #0xffffffff` keeps penartyTime's bits) - packed with
+        // SingleToInt32Bits, unpacked with Int32BitsToSingle
         var list = new List<(FieldAnalysisContext, long, int, TypeAnalysisContext)>();
-        return Leaves(type, 0, list, 0, false) && list.Count > 0 ? list.ToArray() : null;
+        return Leaves(type, 0, list, 0, false, allowFloat: true) && list.Count > 0 ? list.ToArray() : null;
     }
 
     // (BDSP fork) a returned pair: nested structs flattened at their summed offsets, so X1 after the call is the result's upper
@@ -669,7 +672,7 @@ public static class Arm64HfaRecovery
                 var narrow = new Register(null, "pair_narrow_" + serial);
                 if (storage.FullName == "System.Single")
                 {
-                    if (BitCastValueRecovery.SingleBits(method.AppContext) is not { } toBits) return [];
+                    var toBits = BitCastValueRecovery.SingleBits(method.AppContext) ?? throw new System.InvalidOperationException("pair float field: BitConverter.SingleToInt32Bits missing");
                     var bits = new Register(null, "pair_fbits_" + serial);
                     list.Add(new Instruction(serial++, OpCode.Call, toBits, bits, lane));
                     list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, 4), method.AppContext.SystemTypes.SystemInt32Type, bits));
@@ -720,7 +723,16 @@ public static class Arm64HfaRecovery
             var narrow = new Register(null, "pair_part_" + serial);
             list.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, Unsigned(method, size), u64, shifted));
             IOperand value = narrow;
-            if (storage.FullName is not ("System.Boolean" or "System.Char") && storage.FullName != Unsigned(method, size).FullName)
+            if (storage.FullName == "System.Single")
+            {
+                var toSingle = BitCastValueRecovery.Int32BitsSingle(method.AppContext) ?? throw new System.InvalidOperationException("pair float field: BitConverter.Int32BitsToSingle missing");
+                var asInt = new Register(null, "pair_ibits_" + serial);
+                list.Add(new Instruction(serial++, OpCode.NumericConvert, asInt, method.AppContext.SystemTypes.SystemInt32Type, Unsigned(method, 4), narrow));
+                var single = new Register(null, "pair_float_" + serial);
+                list.Add(new Instruction(serial++, OpCode.Call, toSingle, single, asInt));
+                value = single;
+            }
+            else if (storage.FullName is not ("System.Boolean" or "System.Char") && storage.FullName != Unsigned(method, size).FullName)
             {
                 var typed = new Register(null, "pair_value_" + serial);
                 list.Add(new Instruction(serial++, OpCode.NumericConvert, typed, storage, Unsigned(method, size), narrow));

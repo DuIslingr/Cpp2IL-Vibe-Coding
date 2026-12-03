@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
@@ -11,7 +12,9 @@ namespace Cpp2IL.Core.Analysis;
 // edge's pointer provenance instead of merging static storage and array data.
 public static class PhiMemoryLoadRecovery
 {
-    public static int Run(MethodAnalysisContext method)
+    // staticOnly (gap-classmeta): a second round distributes only class-static reads (the field read through the storage phi the
+    // first round made); any other leading load stays where the first round left it
+    public static int Run(MethodAnalysisContext method, bool staticOnly = false)
     {
         if (method.ControlFlowGraph is not { } cfg) return 0;
         var count = 0;
@@ -39,14 +42,16 @@ public static class PhiMemoryLoadRecovery
                 || ReferenceEquals(value, pointer) || block.Predecessors.Count < 2
                 || block.Predecessors.Distinct().Count() != block.Predecessors.Count) continue;
             var definitions = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, pointer)).ToArray();
+            if (staticOnly && !(definitions is [Instruction { OpCode: OpCode.Phi } staticPhi] && StaticStorageRead(cfg, staticPhi, memory))) continue;
             if (definitions is not [Instruction { OpCode: OpCode.Phi } phi]
                 || !block.Instructions.Contains(phi) || phi.Operands.Count != block.Predecessors.Count + 1
                 || phi.Operands.Skip(1).Any(o => o is not LocalVariable || ReferenceEquals(o, pointer))
                 || cfg.Instructions.Count(i => ReferenceEquals(i.Destination, value)) != 1
-                || block.Predecessors.Any(p => p.Successors.Count != 1 || !ReferenceEquals(p.Successors[0], block)
+                || block.Predecessors.Any(p => (p.Successors.Count != 1 || !ReferenceEquals(p.Successors[0], block)
+                        || p.Instructions.LastOrDefault()?.OpCode is OpCode.ConditionalJump) && !StaticStorageRead(cfg, phi, memory)
                     || ReferenceEquals(p, cfg.EntryBlock) || ReferenceEquals(p, cfg.ExitBlock)
                     || ReferenceEquals(p, block)
-                    || p.Instructions.LastOrDefault()?.OpCode is OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Return or OpCode.Throw)
+                    || p.Instructions.LastOrDefault()?.OpCode is OpCode.IndirectJump or OpCode.Return or OpCode.Throw)
                 || cfg.Instructions.Where(i => !ReferenceEquals(i, phi) && !ReferenceEquals(i, load))
                     .Any(i => i.Operands.Any(o => Contains(o, pointer)))) continue;
             var dominance = new DominatorInfo(cfg);
@@ -84,12 +89,31 @@ public static class PhiMemoryLoadRecovery
                     edgeSource = new MemoryOperand(root, addend: offset.Value + memory.Addend);
                 var edgeLoad = new Instruction(load.Index, OpCode.Move, edgeValue, edgeSource) { NativeReadSize = load.NativeReadSize };
                 var insertion = predecessor.Instructions.Count;
-                if (predecessor.Instructions.LastOrDefault()?.OpCode == OpCode.Jump) insertion--;
+                if (predecessor.Instructions.LastOrDefault()?.OpCode is OpCode.Jump or OpCode.ConditionalJump) insertion--;
                 predecessor.Instructions.Insert(insertion, edgeLoad);
             }
             phi.SetOperands(inputs.ToList()); block.Instructions.Remove(load); count++;
         }
         return count;
+    }
+
+    // (gap-classmeta) a read of class static storage through a phi of class handles (`klass = c ? typeof(A) : typeof(B);
+    // klass->static_fields`, BattleStr.getTextDataModel), or of a static field through a phi of such storage: in IL these become
+    // ldsfld of each class's own field, which never faults (the type initializer runs first), so a predecessor that also branches
+    // elsewhere (its class-init check) may read it ahead of its branch
+    // Only for a phi of DIFFERENT classes: one class on every path is an exact pointer the metadata resolver already reads as is.
+    private static bool StaticStorageRead(ISILControlFlowGraph cfg, Instruction phi, MemoryOperand memory)
+    {
+        var owners = new List<string>();
+        foreach (var operand in phi.Operands.Skip(1))
+        {
+            if (operand is not LocalVariable input || cfg.Instructions.Where(i => ReferenceEquals(i.Destination, input)).ToArray() is not [var def]) return false;
+            if (memory.Addend == 0xB8 && def is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext klass] }) owners.Add(klass.FullName);
+            else if (input.Type is StaticFieldStorageTypeAnalysisContext storage && def is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Addend: 0xB8 }] })
+                owners.Add(storage.OwnerType.FullName);
+            else return false;
+        }
+        return owners.Distinct().Count() > 1;
     }
 
     private static bool Contains(IOperand operand, LocalVariable local) => operand switch
