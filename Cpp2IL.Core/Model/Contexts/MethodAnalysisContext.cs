@@ -662,6 +662,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NullBypassRuntimeCastRecovery.Run(this); _prof?.Mark();
           DominatedRuntimeCastRecovery.Run(this); _prof?.Mark();
         SealedClassCastRecovery.Run(this); _prof?.Mark();
+        // (gap-eh round 8) depth tests of one `x as T` on several ways into a shared hierarchy-slot block: one depth block
+        SharedDepthTestMerge.Run(this); _prof?.Mark();
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
         UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();

@@ -180,7 +180,9 @@ public static class SelectClassTestRecovery
         var result = nul.result;
         // (gap-eh round 7) the depth failure may itself be `R = 0` straight to the join (shared with a null test of x before the
         // kernel: BagItemPanel.SetupCategoryButtons) - the null arm's twin
-        var zeroJump = fail.Successors.Count == 1 && ReferenceEquals(fail.Successors[0], join)
+        // (a join that is only a jump on counts as its target: clang's trampoline)
+        var joinTarget = join.Successors.Count == 1 && Real(join) is [{ OpCode: OpCode.Jump }] ? join.Successors[0] : join;
+        var zeroJump = fail.Successors.Count == 1 && (ReferenceEquals(fail.Successors[0], join) || ReferenceEquals(fail.Successors[0], joinTarget))
             && Real(fail) is var failReal && (failReal.Length == 2 && failReal[1].OpCode == OpCode.Jump ? failReal[..1] : failReal) is
                 [{ OpCode: OpCode.Move, Operands: [LocalVariable zeroed, Immediate { Value: 0 }] }] && ReferenceEquals(zeroed, result);
         if (!(join.Predecessors.Count == 2 || zeroJump && join.Predecessors.Count == 3 && join.Predecessors.Contains(fail))
