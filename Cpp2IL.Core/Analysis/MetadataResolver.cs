@@ -263,6 +263,39 @@ public static class MetadataResolver
     public static bool ResolveFieldOffsets(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, List<Instruction>>? definitions = null;
+        var handles = new Dictionary<LocalVariable, bool>();
+        // (gap-classmeta r6) a local every definition of which is a class's handle (typeof(C), through copies and phis) is that
+        // class, whatever type a use gave it: EvDataManager.NeckRotateHero's X0 holds EntityManager's class after its class-init
+        // check and is also the (never read) receiver of CalcNeckRotateAngle, so it was typed EvDataManager and
+        // [x0 + static_fields] read as the instance field at 0xB8 (_isInitFirstMap) - a class handle has no object fields
+        bool ClassHandle(LocalVariable local)
+        {
+            if (handles.TryGetValue(local, out var known)) return known;
+            definitions ??= method.ControlFlowGraph!.Instructions.Where(x => x.Destination is LocalVariable)
+                .GroupBy(x => (LocalVariable)x.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+            var seen = new HashSet<LocalVariable>();
+            var pending = new Stack<LocalVariable>();
+            pending.Push(local);
+            var result = true;
+            while (pending.Count > 0 && result)
+            {
+                var current = pending.Pop();
+                if (!seen.Add(current)) continue;
+                if (seen.Count > 32 || !definitions.TryGetValue(current, out var defs)) { result = false; break; }
+                foreach (var definition in defs)
+                {
+                    if (definition is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] }
+                        || definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext }] }) continue;
+                    if (definition is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copied] }) { pending.Push(copied); continue; }
+                    if (definition.OpCode == OpCode.Phi && definition.Operands.Skip(1).All(o => o is LocalVariable))
+                    { foreach (var input in definition.Operands.Skip(1)) pending.Push((LocalVariable)input); continue; }
+                    result = false; break;
+                }
+            }
+            handles[local] = result;
+            return result;
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -291,6 +324,9 @@ public static class MetadataResolver
                 // parameters retain their existing field/type inference path.
                 if (local.Type is CheckedUnboxRecovery.UnboxedReference && TypeSizes.IsScalarValueType(owner)) continue;
                 var nativeWidth=i==0 ? instruction.NativeWriteSize : i==1 ? instruction.NativeReadSize : 0;
+                if (staticOwner == null && local.Type is { IsValueType: false } and not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                        or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) && !local.IsThis
+                    && !method.ParameterLocals.Contains(local) && ClassHandle(local)) continue;
                 // (BDSP fork) the full width at offset 0 through a ref is the whole referent (ldobj), not its first field
                 // (also a small struct of several fields read whole: `ldr w0, [x8]` of a Color32 through a select of two static
                 // field addresses, BoxItem.SetSearch)
@@ -1578,6 +1614,8 @@ public static class MetadataResolver
         var matching = siblings.Where(f => f.FieldType.IsValueType && (wantFloat.Value ? IsFloat(f.FieldType) : IsIntegral(f.FieldType))
             && Width(f.FieldType) == width).ToList();
         if (matching.Count == 0 || matching.Contains(first)) return null;
-        return matching[0];
+        // the exact type of the value when it is known (uint -> ubits), else the first of the class
+        var exact = other is LocalVariable { Type: { } valueType } ? matching.FirstOrDefault(f => TrivialConstructorRecovery.SameType(f.FieldType, valueType)) : null;
+        return exact ?? matching[0];
     }
 }
