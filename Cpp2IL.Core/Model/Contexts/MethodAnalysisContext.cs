@@ -448,6 +448,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Resolve call targets, strings and getters, then run the combined type-propagation and
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
+        // (gap-eh round 6) accesses through a pre-index written-back interior pointer ([p - 8], p = b + 0x18) onto b
+        InteriorPointerFold.Run(this); _prof?.Mark();
         MetadataResolver.ResolveAll(this); TraceAnalysis("metadata-resolved"); _prof?.Mark();
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
@@ -548,6 +550,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // A proven vector zero may become an immediate only after these copy
         // folds. Recheck the same native byte-coverage/metadata-layout proof.
         TypedStructZeroRecovery.Run(this); _prof?.Mark();
+        // (gap-eh round 6) copy propagation can move a still-raw access onto a better typed base ([v101 (UIWindow) + 0x70] -> [v64
+        // (RotomSelectWindow) + 0x70]): resolve it there (before this ran only when some later pass happened to re-type)
+        if (MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         if (SsaFieldAddressRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
