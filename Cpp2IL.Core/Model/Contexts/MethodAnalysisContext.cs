@@ -777,14 +777,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
         // (gap-calls r9) slots the split gave their own struct type: their narrower first-field reads again
-        if (StructReturnSlotSplit.Run(this) > 0) PartialStructSlotRecovery.Run(this); _prof?.Mark();
+        if (StructReturnSlotSplit.Run(this) > 0 && PartialStructSlotRecovery.Run(this) > 0) LateScalarTypeRecovery.Run(this);
+        LateScalarTypeRecovery.FloatArithmetic(this); _prof?.Mark();
         ObjectFieldAddressRecovery.Run(this);
         ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
         // (BDSP fork) arr[k] = s written in pieces (raw first bytes, s.f, the barriered reference field): one element store
         ArrayElementPiecewiseCopyRecovery.Run(this); _prof?.Mark();
+        // (BDSP fork) a switch lowered to a .rodata lookup table, its index range proven: a local array of the entries
+        ConstantTableLookupRecovery.Run(this); _prof?.Mark();
         HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
+        NullPageAccessRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();

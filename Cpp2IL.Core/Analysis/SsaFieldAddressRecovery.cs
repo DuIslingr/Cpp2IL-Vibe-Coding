@@ -46,6 +46,10 @@ public static class SsaFieldAddressRecovery
                     || offset.Value + memory.Addend < 0 || offset.Value + memory.Addend > int.MaxValue) continue;
                 var byrefOwner = type is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } element }
                     && !element.HasAnyGenericParameters() ? element : null;
+                // (gap-typetail) a struct method's own `this` is a reference to the struct, typed as the struct itself
+                // (SaveBoxData.Clear: p = this + 8 hoisted out of the loop, [p] = this.teamName)
+                if (byrefOwner == null && root.IsThis && type.IsValueType && !type.IsEnumType && !TypeSizes.IsScalarValueType(type)
+                    && !type.HasAnyGenericParameters() && method.ParameterLocals.Contains(root)) byrefOwner = type;
                 if (byrefOwner == null && (type.IsValueType || type.Type is not
                     (Il2CppTypeEnum.IL2CPP_TYPE_CLASS or Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST or Il2CppTypeEnum.IL2CPP_TYPE_STRING))) continue;
                 if (cfg.Instructions.Any(i => i.ImplicitDefinition != null

@@ -27,6 +27,7 @@ public static class NativeStructCopyRecovery
             .ToDictionary(g => g.Key, g => g.Single());
         var count = 0;
         var partial = new List<(Block Block, Instruction Call)>();
+        var retypedCopies = new HashSet<LocalVariable>();
         foreach (var block in graph.Blocks)
         foreach (var call in block.Instructions)
         {
@@ -34,8 +35,17 @@ public static class NativeStructCopyRecovery
                 || call.Operands[0] is not Immediate target || !copies.Contains(target.UnsignedValue)) continue;
             var first = call.OpCode == OpCode.Call ? 2 : 1;
             if (call.Operands.Count < first + 3 || call.Operands[first + 2] is not Immediate { Value: > 0 and <= 1 << 20 } size) continue;
-            var destination = Storage(call.Operands[first], definitions, method, size.Value);
             var source = Storage(call.Operands[first + 1], definitions, method, size.Value);
+            // (gap-calls r10) an untyped frame slot copied into whole and otherwise only handed to calls as a by-value argument of
+            // the source's type (> 16 bytes, AAPCS64 B.4 copy): the caller's copy of that argument - it takes the type
+            // (TaskPostEffectCotrol.OnUpdate: memcpy(&copy, &result, 0xB0); SetPfxParam(&copy, true))
+            if (source != null && call.Operands[first] is AddressOf { Target: LocalVariable { Type: null } untypedCopy }
+                && ByValueCopyOnly(graph, call, untypedCopy, source.Value.Type))
+            {
+                untypedCopy.Type = source.Value.Type;
+                retypedCopies.Add(untypedCopy);
+            }
+            var destination = Storage(call.Operands[first], definitions, method, size.Value);
             if (destination == null || source == null
                 || !TrivialConstructorRecovery.SameType(destination.Value.Type, source.Value.Type))
             {
@@ -63,6 +73,10 @@ public static class NativeStructCopyRecovery
             count++;
         }
         count += Partial(method, graph, definitions, partial);
+        // the by-value copies retyped above are passed as values
+        if (retypedCopies.Count > 0)
+            foreach (var use in graph.Instructions.Where(i => i.IsCall && i.Operands.Any(o => o is AddressOf { Target: LocalVariable l } && retypedCopies.Contains(l))).ToList())
+                NativeIndirectValueArgumentRecovery.Rewrite(method, use, CheckedUnboxRecovery.SupportsBinaryAgnostic(method.AppContext));
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
     }
@@ -227,6 +241,38 @@ public static class NativeStructCopyRecovery
         for (var link = access; link != null; link = link.Parent) total += link.Offset;
         return total;
     }
+
+    // (gap-calls r10) every use of `local` but the copy `call` itself: an address handed to a call as a by-value parameter of `type`
+    private static bool ByValueCopyOnly(ISILControlFlowGraph graph, Instruction call, LocalVariable local, TypeAnalysisContext type)
+    {
+        if (!NativeIndirectValueArgumentRecovery.IsIndirectAggregate(type)) return false;
+        var used = false;
+        foreach (var instruction in graph.Instructions)
+        {
+            if (ReferenceEquals(instruction, call)) continue;
+            for (var k = 0; k < instruction.Operands.Count; k++)
+            {
+                var operand = instruction.Operands[k];
+                if (!Mentions(operand, local)) continue;
+                if (!instruction.IsCall || operand is not AddressOf { Target: LocalVariable passed } || !ReferenceEquals(passed, local)
+                    || instruction.Operands[0] is not MethodAnalysisContext target) return false;
+                var ordinal = k - (instruction.OpCode == OpCode.Call ? 2 : 1) - (target.IsStatic ? 0 : 1);
+                if (ordinal < 0 || ordinal >= target.Parameters.Count
+                    || !TrivialConstructorRecovery.SameType(target.Parameters[ordinal].ParameterType, type)) return false;
+                used = true;
+            }
+        }
+        return used;
+    }
+
+    private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        AddressOf a => Mentions(a.Target, local),
+        MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+        FieldReference f => ReferenceEquals(f.Local, local),
+        _ => false,
+    };
 
     private static (IOperand Operand, TypeAnalysisContext Type)? Storage(IOperand operand,
         Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method, long size)

@@ -138,6 +138,9 @@ public class Instruction : IOperand
     // (gap-calls r9) a managed call standing for ONE native non-call instruction (FMIN/FMAX as Math.Min/Max, FRINT*/FSQRT/FCVT*
     // rounding as Math.Floor/..): natively nothing is called, no argument or result register beyond its own operands is clobbered
     public bool NativeInlineOperation;
+    // (gap-calls r10) an indirect call made with X8 = the address of this stack slot (by name, recorded before SSA): the hidden
+    // return buffer, should the call resolve to a method returning a large struct
+    public string? NativeIndirectHiddenBufferSlot;
 
     public bool IsFallThrough =>
         OpCode switch
