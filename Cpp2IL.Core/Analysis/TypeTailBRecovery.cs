@@ -14,7 +14,8 @@ public static class TypeTailBRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph == null) return 0;
-        var count = MultiDefinitionTypeRefinement(method);
+        var count = SealedSelectCast(method);
+        count += MultiDefinitionTypeRefinement(method);
         count += CastBaseRedirect(method);
         if (count > 0)
             for (var round = 0; round < 4; round++)
@@ -375,6 +376,114 @@ public static class TypeTailBRecovery
             else if (!TrivialConstructorRecovery.SameType(common, type)) return (false, null);
         }
         return (true, common);
+    }
+
+    // `(l as T).f` for a sealed T compiled as a select on the exact class pointer, no null test:
+    //     ldr x9, [l]; cmp x9, T; csel x8, l, xzr, eq; ldr x20, [x8, #f]
+    // Out of SSA: test block P { k = [l]; c = k ==/!= T; if c goto } with one arm x = l, the other x = 0, both straight into J,
+    // and J dereferences x before anything with an effect. For a sealed (closed) T the exact class test is `isinst T`; a null l
+    // faults on the class read natively and on J's dereference here - nothing observable happens in between. P becomes
+    // k = l isinst T; c = k ==/!= null, and the arm copies k.
+    private static int SealedSelectCast(MethodAnalysisContext method)
+    {
+        var graph = method.ControlFlowGraph!;
+        var all = graph.Instructions.ToList();
+        var defCount = all.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.Count());
+        var count = 0;
+        foreach (var test in graph.Blocks.ToList())
+        {
+            if (test.Successors.Count != 2 || test.Successors.Distinct().Count() != 2 || test.Instructions.Count < 3
+                || test.Instructions[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [var target, LocalVariable condition] }) continue;
+            var compare = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, condition));
+            if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable klass, TypeAnalysisContext type] }
+                || !type.IsSealed || type.IsValueType || type.IsInterface || !SealedClassCastRecovery.ClosedTarget(type)
+                || type is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+                || defCount.GetValueOrDefault(klass) != 1 || defCount.GetValueOrDefault(condition) != 1) continue;
+            var read = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, klass));
+            if (read is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: LocalVariable l, Index: null, Addend: 0 }] }
+                || l.Type is not { IsValueType: false } || l.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+                || test.Instructions.IndexOf(read) > test.Instructions.IndexOf(compare)) continue;
+            // the class pointer: read only by the compare
+            if (all.Count(i => !ReferenceEquals(i, read) && i.Operands.Any(o => Reads(o, klass))) != 1) continue;
+            var taken = target switch { Block tb => tb, Instruction ti => graph.FindBlockByInstruction(ti), _ => null };
+            if (taken == null || !test.Successors.Contains(taken)) continue;
+            var equal = compare.OpCode == OpCode.CheckEqual ? taken : test.Successors.First(b => !ReferenceEquals(b, taken));
+            var other = test.Successors.First(b => !ReferenceEquals(b, equal));
+            if (equal.Predecessors.Count != 1 || other.Predecessors.Count != 1) continue;
+            // the other form: the null arm only dereferences null (`x = 0; [x + off]`, or that already folded into `throw new
+            // NullReferenceException()` by a later pass), and the equal arm reads [l + off] itself. A null l faults on the class read natively; here isinst gives null and the throwing arm
+            // raises the same exception. Accesses [l + off] dominated by the equal arm read through k (== l there, a T).
+            if (FaultsFirst(other))
+            {
+                if (method.ParameterLocals.Contains(l) || l.IsThis ? defCount.GetValueOrDefault(l) != 0 : defCount.GetValueOrDefault(l) != 1) continue;
+                var dominators = new DominatorInfo(graph);
+                var redirected = 0;
+                foreach (var block in graph.Blocks)
+                {
+                    if (!dominators.Dominates(equal, block)) continue;
+                    foreach (var i in block.Instructions)
+                        for (var k = 0; k < i.Operands.Count; k++)
+                            if (i.Operands[k] is MemoryOperand { Base: LocalVariable b, Index: null, Addend: >= 0x10 } m && ReferenceEquals(b, l))
+                            {
+                                i.SetOperand(k, new MemoryOperand(klass, null, m.Addend, m.Scale));
+                                redirected++;
+                            }
+                }
+                if (redirected == 0) continue;
+                read.OpCode = OpCode.IsInst;
+                read.SetOperands(klass, type, l);
+                read.NativeReadSize = 0;
+                klass.Type = type;
+                compare.OpCode = compare.OpCode == OpCode.CheckEqual ? OpCode.CheckNotEqual : OpCode.CheckEqual;
+                compare.SetOperands(condition, klass, new Immediate(0));
+                count++;
+                continue;
+            }
+            if (equal.Successors.Count != 1 || other.Successors.Count != 1 || !ReferenceEquals(equal.Successors[0], other.Successors[0])) continue;
+            var join = equal.Successors[0];
+            var copies = equal.Instructions.Where(i => i.OpCode is not (OpCode.Nop or OpCode.Jump)).ToList();
+            var zeros = other.Instructions.Where(i => i.OpCode is not (OpCode.Nop or OpCode.Jump)).ToList();
+            if (copies is not [{ OpCode: OpCode.Move, NativeReadSize: 0, Operands: [LocalVariable x, LocalVariable copied] } copy] || !ReferenceEquals(copied, l)
+                || zeros is not [{ OpCode: OpCode.Move, Operands: [LocalVariable x0, Immediate { Value: 0 }] }] || !ReferenceEquals(x, x0)
+                || defCount.GetValueOrDefault(x) != 2 || method.ParameterLocals.Contains(x)) continue;
+            // J dereferences x before anything with an effect
+            var dereferenced = false;
+            foreach (var i in join.Instructions)
+            {
+                if (i.OpCode is OpCode.Nop) continue;
+                if (i is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable b, Addend: >= 0x10 }] } && ReferenceEquals(b, x)
+                    || i is { OpCode: OpCode.Move, Operands: [LocalVariable, FieldReference { Local: var fl }] } && ReferenceEquals(fl, x))
+                { dereferenced = true; break; }
+                if (i.Destination is not LocalVariable d || ReferenceEquals(d, x) || i.NativeReadSize > 0 || i.ImplicitDefinition != null
+                    || !(i.OpCode == OpCode.Move && i.Operands[1] is LocalVariable or Immediate)) break;
+            }
+            if (!dereferenced) continue;
+            read.OpCode = OpCode.IsInst;
+            read.SetOperands(klass, type, l);
+            read.NativeReadSize = 0;
+            klass.Type = type;
+            compare.OpCode = compare.OpCode == OpCode.CheckEqual ? OpCode.CheckNotEqual : OpCode.CheckEqual;
+            compare.SetOperands(condition, klass, new Immediate(0));
+            copy.SetOperand(1, klass);
+            count++;
+        }
+        return count;
+    }
+
+    // the block's first effect is a NullReferenceException: `throw new NullReferenceException()`, or a read / write through a
+    // local it set to 0 (only copies of constants before it)
+    private static bool FaultsFirst(Block block)
+    {
+        var zeros = new HashSet<LocalVariable>();
+        foreach (var i in block.Instructions)
+        {
+            if (i.OpCode == OpCode.Nop) continue;
+            if (i is { OpCode: OpCode.Throw, Operands: [TypeAnalysisContext { FullName: "System.NullReferenceException" }] }) return true;
+            if (i.Operands.Any(o => o is MemoryOperand { Base: LocalVariable b } && zeros.Contains(b))) return true;
+            if (i is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [LocalVariable z, Immediate { Value: 0 }] }) { zeros.Add(z); continue; }
+            return false;
+        }
+        return false;
     }
 
     // `x = l` placed before `if (l == null) goto N` (the copy the native code makes for both edges): on the null edge x is null,
