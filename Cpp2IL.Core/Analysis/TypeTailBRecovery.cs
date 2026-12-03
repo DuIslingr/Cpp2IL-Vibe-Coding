@@ -167,18 +167,27 @@ public static class TypeTailBRecovery
         foreach (var local in bases)
         {
             if (local.Type is not { IsValueType: false } current || method.ParameterLocals.Contains(local) || local.IsThis
-                || addressed.Contains(local) || !definitions.TryGetValue(local, out var defs) || defs.Count < 2
+                || addressed.Contains(local) || !definitions.TryGetValue(local, out var defs) || defs.Count < 1
                 || current is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
                     or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
                     or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or GenericParameterTypeAnalysisContext
                 || all.Any(i => i.ImplicitDefinition is { } r && r.Number == local.Register.Number && r.Name == local.Register.Name)) continue;
-            var (valid, common) = CommonDefinitionType(local, defs, definitions, method, addressed, [local], 0);
+            var rewrites = new List<(Instruction Definition, TypeAnalysisContext? CastTo)>();
+            var (valid, common) = CommonDefinitionType(local, defs, definitions, method, addressed, [local], 0, rewrites);
             if (!valid || common == null || common.IsValueType || common.IsInterface || common.HasAnyGenericParameters()
                 || common is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
                     or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
                     or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or GenericParameterTypeAnalysisContext
                 || TrivialConstructorRecovery.SameType(common, current) || !Assignable(common, current)) continue;
             local.Type = common;
+            // the copies proven to hold null / an exact T on the only paths where they are read: ldnull / isinst T (never fails)
+            foreach (var (definition, castTo) in rewrites)
+            {
+                var source = (LocalVariable)definition.Operands[1];
+                if (castTo == null) { definition.SetOperand(1, new Immediate(0)); continue; }
+                definition.OpCode = OpCode.IsInst;
+                definition.SetOperands(definition.Operands[0], castTo, source);
+            }
             count++;
         }
         return count;
@@ -252,7 +261,7 @@ public static class TypeTailBRecovery
     // followed to its own definitions under the same rule (WaterInteraction: x = player; y = x; [y + off]).
     private static (bool Valid, TypeAnalysisContext? Type) CommonDefinitionType(LocalVariable local, List<Instruction> defs,
         Dictionary<LocalVariable, List<Instruction>> definitions, MethodAnalysisContext method, HashSet<LocalVariable> addressed,
-        HashSet<LocalVariable> visiting, int depth)
+        HashSet<LocalVariable> visiting, int depth, List<(Instruction Definition, TypeAnalysisContext? CastTo)> rewrites)
     {
         if (depth > 8) return (false, null);
         TypeAnalysisContext? common = null;
@@ -269,13 +278,28 @@ public static class TypeTailBRecovery
                 continue;
             }
             if (d is not { OpCode: OpCode.Move, Operands: [_, var source] }) return (false, null);
-            // a register copy or a resolved field / element read (whatever its native load width)
+            // a register copy or a resolved field / element read (whatever its native load width), or the reference read whole
+            // through a `ref T` of a class T (x = *p; p = &this._plate)
+            if (source is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: false } referenced } }, Index: null, Addend: 0 }
+                && d.NativeReadSize == 8 && referenced is not GenericParameterTypeAnalysisContext)
+            {
+                if (common == null) common = referenced;
+                else if (!TrivialConstructorRecovery.SameType(common, referenced)) return (false, null);
+                continue;
+            }
             if (d.NativeReadSize != 0 && source is not (FieldReference or ArrayAccess)) return (false, null);
             TypeAnalysisContext? type;
             switch (source)
             {
                 case Immediate { Value: 0 }:
                     continue;
+                case LocalVariable { Type: { } t } l when !ReferenceEquals(l, local) && depth == 0 && NullOnLiveEdge(method, d, local, l):
+                    rewrites.Add((d, null));
+                    continue;
+                case LocalVariable { Type: { } t } l when !ReferenceEquals(l, local) && depth == 0 && ExactClassEdge(method, d, l, definitions) is { } exact:
+                    rewrites.Add((d, exact));
+                    type = exact;
+                    break;
                 case LocalVariable { Type: { } t } l when !ReferenceEquals(l, local):
                     if (local.Type is { } mine && (TrivialConstructorRecovery.SameType(t, mine) || Assignable(mine, t))
                         && !method.ParameterLocals.Contains(l) && !l.IsThis && !addressed.Contains(l) && visiting.Add(l)
@@ -283,7 +307,7 @@ public static class TypeTailBRecovery
                         && !method.ControlFlowGraph!.Instructions.Any(i => i.ImplicitDefinition is { } r && r.Number == l.Register.Number && r.Name == l.Register.Name))
                     {
                         // no more precise than this local: its own definitions decide
-                        var (ok, innerType) = CommonDefinitionType(l, inner, definitions, method, addressed, visiting, depth + 1);
+                        var (ok, innerType) = CommonDefinitionType(l, inner, definitions, method, addressed, visiting, depth + 1, rewrites);
                         if (!ok) return (false, null);
                         if (innerType == null) continue;
                         type = innerType;
@@ -304,6 +328,86 @@ public static class TypeTailBRecovery
         }
         return (true, common);
     }
+
+    // `x = l` placed before `if (l == null) goto N` (the copy the native code makes for both edges): on the null edge x is null,
+    // and on the other edge x is dead (every path redefines it before reading it) - the copy is a null for every read of x
+    private static bool NullOnLiveEdge(MethodAnalysisContext method, Instruction copy, LocalVariable x, LocalVariable l)
+    {
+        var graph = method.ControlFlowGraph!;
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(copy));
+        if (block == null || block.Successors.Count != 2 || block.Successors.Distinct().Count() != 2) return false;
+        var last = block.Instructions[^1];
+        if (last is not { OpCode: OpCode.ConditionalJump, Operands: [var target, LocalVariable condition] }) return false;
+        var at = block.Instructions.IndexOf(copy);
+        // after the copy: neither l nor x written, x not read, the condition computed from l
+        Instruction? test = null;
+        foreach (var i in block.Instructions.Skip(at + 1).Take(block.Instructions.Count - at - 2))
+        {
+            if (ReferenceEquals(i.Destination, l) || ReferenceEquals(i.Destination, x) || i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => Reads(o, x))) return false;
+            if (ReferenceEquals(i.Destination, condition)) test = i;
+        }
+        test ??= block.Instructions.Take(at).LastOrDefault(i => ReferenceEquals(i.Destination, condition));
+        if (test is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var b] }
+            || !(ReferenceEquals(a, l) && b is Immediate { Value: 0 } || ReferenceEquals(b, l) && a is Immediate { Value: 0 })) return false;
+        var taken = target switch { Block tb => tb, Instruction ti => graph.FindBlockByInstruction(ti), _ => null };
+        if (taken == null || !block.Successors.Contains(taken)) return false;
+        var nonNull = test.OpCode == OpCode.CheckEqual ? block.Successors.First(s => !ReferenceEquals(s, taken)) : taken;
+        // x not live into the non-null successor
+        var seen = new HashSet<Block>();
+        var pending = new Stack<Block>();
+        pending.Push(nonNull);
+        while (pending.Count > 0)
+        {
+            var next = pending.Pop();
+            if (!seen.Add(next)) continue;
+            if (seen.Count > 256) return false;
+            var defined = false;
+            foreach (var i in next.Instructions)
+            {
+                if (i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => Reads(o, x)) || i.Destination is MemoryOperand m && Reads(m, x)) return false;
+                if (ReferenceEquals(i.Destination, x)) { defined = true; break; }
+            }
+            if (defined) continue;
+            if (next.Successors.Count == 0) continue;
+            foreach (var successor in next.Successors) pending.Push(successor);
+        }
+        return true;
+    }
+
+    // `x = l` on the edge where l's class pointer equals typeof(T) (`ldr x9, [l]; cmp x9, T; csel x8, l, xzr, eq`): x holds an
+    // object of exactly class T there. The copy's block has only the test block as predecessor and is entered on equality; the
+    // class read is [l] (8 bytes, offset 0) in the test block; l is a parameter never assigned or has one definition.
+    private static TypeAnalysisContext? ExactClassEdge(MethodAnalysisContext method, Instruction copy, LocalVariable l,
+        Dictionary<LocalVariable, List<Instruction>> definitions)
+    {
+        var graph = method.ControlFlowGraph!;
+        var lDefs = definitions.GetValueOrDefault(l)?.Count ?? 0;
+        if (method.ParameterLocals.Contains(l) || l.IsThis ? lDefs != 0 : lDefs != 1) return null;
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(copy));
+        if (block is not { Predecessors: [var test] } || test.Successors.Count != 2 || test.Successors.Distinct().Count() != 2) return null;
+        if (test.Instructions.Count == 0 || test.Instructions[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [var target, LocalVariable condition] }) return null;
+        var compare = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, condition));
+        if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable klass, TypeAnalysisContext type] }
+            || type.IsInterface || type.IsValueType || type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) return null;
+        var read = test.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, klass));
+        if (read is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: LocalVariable r, Index: null, Addend: 0 }] }
+            || !ReferenceEquals(r, l) || (definitions.GetValueOrDefault(klass)?.Count ?? 0) != 1) return null;
+        var taken = target switch { Block tb => tb, Instruction ti => graph.FindBlockByInstruction(ti), _ => null };
+        if (taken == null || !test.Successors.Contains(taken)) return null;
+        var equal = compare.OpCode == OpCode.CheckEqual ? taken : test.Successors.First(s => !ReferenceEquals(s, taken));
+        return ReferenceEquals(equal, block) ? type : null;
+    }
+
+    private static bool Reads(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => ReferenceEquals(m.Base, local) || ReferenceEquals(m.Index, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Reads(f.Parent, local),
+        AddressOf a => Reads(a.Target, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || Reads(a.Index, local),
+        ArrayLength a => ReferenceEquals(a.Array, local),
+        _ => false,
+    };
 
     private static void AddressTaken(IOperand operand, HashSet<LocalVariable> into)
     {

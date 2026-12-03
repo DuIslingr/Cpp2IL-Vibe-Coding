@@ -22,9 +22,11 @@ public static class ConstantTableLookupRecovery
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary is not LibCpp2IL.NintendoSwitch.NsoFile nso) return 0;
         var system = method.AppContext.SystemTypes;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        // (gap-typetail-b) table loads whose base is a different constant table per predecessor: one load per predecessor first
+        SplitPhiTableBases(method, graph, ref nextIndex);
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.Count() == 1 ? g.Single() : null);
-        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         var count = 0;
         foreach (var block in graph.Blocks.ToList())
         foreach (var access in block.Instructions.ToArray())
@@ -98,6 +100,72 @@ public static class ConstantTableLookupRecovery
         }
         if (count > 0) DeadCodeEliminator.Run(graph);
         return count;
+    }
+
+    // (gap-typetail-b) two switches sharing their table read (clang tail-merges `ldr w19, [x9, w8, sxtw #2]` after
+    // `x9 = T1` in one arm and `x9 = T2` in the other: XMenuTop.PlaySeDecide, MainModule.GetDetailRule): the base is a constant
+    // per predecessor of the read's block J. When the read is J's first instruction (only copies before it that touch neither
+    // base nor index), every predecessor P has J as its only successor and defines the base in P itself as a constant (its last
+    // definition there), the read moves into each P as t = [T_P + i*s] (a fresh single-definition base local), and J reads t.
+    // Each per-P read is then an ordinary table access with its own guard chain (or stays an unmanaged read in P, as before).
+    private static void SplitPhiTableBases(MethodAnalysisContext method, ISILControlFlowGraph graph, ref int nextIndex)
+    {
+        var all = graph.Instructions.ToList();
+        var defCounts = all.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.Count());
+        foreach (var join in graph.Blocks.ToList())
+        {
+            if (join.Predecessors.Count < 2 || join.Predecessors.Distinct().Count() != join.Predecessors.Count) continue;
+            for (var at = 0; at < join.Instructions.Count; at++)
+            {
+                var access = join.Instructions[at];
+                int slot, width;
+                if (access is { OpCode: OpCode.Move, Operands: [LocalVariable or FieldReference, MemoryOperand] }) { slot = 1; width = access.NativeReadSize; }
+                else if (access is { OpCode: OpCode.Return, Operands: [MemoryOperand] }) { slot = 0; width = ReturnWidth(method); }
+                else break;
+                if (width is not (1 or 2 or 4) || access.Operands[slot] is not MemoryOperand { Base: LocalVariable tableBase, Index: LocalVariable index } memory
+                    || defCounts.GetValueOrDefault(tableBase) < 2 || ReferenceEquals(tableBase, index)) break;
+                // before the read: copies only, touching neither base nor index
+                if (join.Instructions.Take(at).Any(i => !(i is { OpCode: OpCode.Move or OpCode.Nop } && i.NativeReadSize == 0
+                        && !ReferenceEquals(i.Destination, tableBase) && !ReferenceEquals(i.Destination, index) && i.Destination is LocalVariable or null))) break;
+                var bases = new List<(Block Arm, long Address)>();
+                foreach (var arm in join.Predecessors)
+                {
+                    if (ReferenceEquals(arm, join) || arm.Successors.Count != 1) break;
+                    var last = arm.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, tableBase));
+                    if (last == null) break;
+                    var position = arm.Instructions.IndexOf(last);
+                    if (arm.Instructions.Skip(position + 1).Any(i => ReferenceEquals(i.Destination, index) || i.OpCode is OpCode.Call or OpCode.CallVoid)) break;
+                    long? constant = last switch
+                    {
+                        { OpCode: OpCode.Move, Operands: [_, Immediate k] } => k.Value,
+                        { OpCode: OpCode.Add, Operands: [_, Immediate a, Immediate b] } => a.Value + b.Value,
+                        _ => null,
+                    };
+                    if (constant is not { } address || address + memory.Addend <= 0) break;
+                    bases.Add((arm, address));
+                }
+                if (bases.Count != join.Predecessors.Count) break;
+                var name = "table_value_" + nextIndex;
+                var valueType = slot == 1
+                    ? access.Operands[0] switch { LocalVariable l => l.Type, FieldReference f => f.Field.FieldType, _ => null }
+                    : method.ReturnType;
+                var value = new LocalVariable(name, new Register(null, name), valueType);
+                method.Locals.Add(value);
+                foreach (var (arm, address) in bases)
+                {
+                    var baseName = "table_base_" + nextIndex;
+                    var armBase = new LocalVariable(baseName, new Register(null, baseName), tableBase.Type);
+                    method.Locals.Add(armBase);
+                    var insert = arm.Instructions.Count > 0 && arm.Instructions[^1].OpCode == OpCode.Jump ? arm.Instructions.Count - 1 : arm.Instructions.Count;
+                    var read = new Instruction(nextIndex++, OpCode.Move, value, new MemoryOperand(armBase, index, memory.Addend, memory.Scale)) { NativeReadSize = width, NativeAddress = access.NativeAddress };
+                    arm.Instructions.Insert(insert, read);
+                    arm.Instructions.Insert(insert, new Instruction(nextIndex++, OpCode.Move, armBase, new Immediate(address)));
+                }
+                access.SetOperand(slot, value);
+                access.NativeReadSize = 0;
+                break;
+            }
+        }
     }
 
     // (gap-typetail-b) `switch (x) { case A: s = "a"; ... }` with string results compiles to a table of POINTERS in relocated data:
