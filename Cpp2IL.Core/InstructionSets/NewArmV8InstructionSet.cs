@@ -539,7 +539,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
 
     public override List<IOperand> GetParameterOperandsFromMethod(MethodAnalysisContext context)
     {
-        return CallingConventions.ResolveForManaged(context).ToList();
+        return CallingConventions.ResolveForOwnParameters(context).ToList();
     }
 
     public override (IReadOnlyList<ulong> DataReferences, IReadOnlyList<ulong> CallTargets) InspectPotentialThrowHelper(ApplicationAnalysisContext context, ulong address)

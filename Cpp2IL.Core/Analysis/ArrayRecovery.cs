@@ -365,6 +365,50 @@ public static class ArrayRecovery
         }
     }
 
+    // (gap-dispatch) constant-offset array reads/writes whose base was typed only after Run (a field load typed late:
+    // enableElemRot (bool[]) +0x20/+0x21, mdIndexArray +0x18; Array-typed locals holding an array field are retyped by
+    // TypeTailBRecovery.RunEarly). Elements only at exactly the element's width; the destination of a read, untyped and
+    // defined once, takes the element type.
+    public static int RecoverLateConstantAccesses(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var pointerSize = 8;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var count = 0;
+        foreach (var instruction in graph.Instructions)
+        for (var i = 0; i < instruction.Operands.Count; i++)
+        {
+            if (instruction.Operands[i] is not MemoryOperand { Base: LocalVariable local, Index: null } memory) continue;
+            if (local.Type is not SzArrayTypeAnalysisContext arrayType || instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2)
+                continue;
+            var width = i == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
+            if (memory.Addend == LengthOffset(pointerSize) && memory.Scale == 0 && i == 1 && width is 4 or 8)
+            {
+                instruction.SetOperand(i, new ArrayLength(local));
+                instruction.NativeReadSize = 0;
+                if (instruction.Operands[0] is LocalVariable { Type: null } lengthDestination && defs.GetValueOrDefault(lengthDestination)?.Count == 1)
+                    lengthDestination.Type = method.AppContext.SystemTypes.SystemInt32Type;
+                count++;
+                continue;
+            }
+            var elementStorage = arrayType.ElementType.IsEnumType ? arrayType.ElementType.EnumUnderlyingType ?? arrayType.ElementType : arrayType.ElementType;
+            var size = ElementSize(elementStorage, pointerSize);
+            var offset = memory.Addend - ElementsOffset(pointerSize);
+            if (size == 0 || width != size || memory.Scale != 0 || offset < 0 || offset % size != 0) continue;
+            var index = new Immediate(offset / size);
+            // reference element STORES stay for the covariant-store passes (their inlined element class check)
+            if (i == 0 && !arrayType.ElementType.IsValueType) continue;
+            instruction.SetOperand(i, new ArrayAccess(local, index));
+            if (i == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+            if (i == 1 && instruction.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1
+                && !method.ParameterLocals.Contains(loaded))
+                loaded.Type = arrayType.ElementType;
+            count++;
+        }
+        return count;
+    }
+
     // Later CFG/typing cleanup can make array-data pointers unambiguous. Do
     // not repeat unrestricted affine substitution over coalesced locals: only
     // a stable array + exact header, with the CURRENT direct index, is allowed.
