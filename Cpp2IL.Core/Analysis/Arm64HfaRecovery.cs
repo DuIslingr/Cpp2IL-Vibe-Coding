@@ -166,14 +166,6 @@ public static class Arm64HfaRecovery
                         else {block.Instructions.Insert(earlyAt,read);index++;}
                         return true;
                     }
-                    // (gap-classmeta r7) both halves read from two adjacent frame slots holding one struct of the argument's type
-                    // (Decimal.TryParse(.., out d); ExecuteCalc(d, ..): ldp x1, x2, [sp]): the whole slot value
-                    if(laned && PairType(target,arguments,storage) is { } framePairType && AdjacentFramePair(graph,block,index,first) is { } slot)
-                    {
-                        var whole=new Instruction(-1,OpCode.Move,storage,new Register(null,slot)){NativeReadSize=16};
-                        FrameSlotAggregateArgument.Register(whole,framePairType);
-                        prefix.Add(whole); return true;
-                    }
                     // (gap-classmeta r7) both halves loaded by one adjacent pair of 8-byte loads in an earlier block and carried to the
                     // call in callee-saved registers across other calls (op_Addition(this._currentNum, num): ldp x20, x21, [x19, #0x70];
                     // class init; mov x0, x20; mov x1, x21): the whole field read where the halves were loaded
@@ -325,29 +317,6 @@ public static class Arm64HfaRecovery
             if(memory.Index!=null)
                 foreach(var nested in StorageRegisters(memory.Index)) yield return nested;
         }
-    }
-
-    // (gap-classmeta r7) X[first], X[first+1] last set in this block, with no call after, by reads of the frame slots S and S+8, and
-    // [S, S+16) one value (FrameSlotAggregateArgument.WholeRegion): the argument is the whole slot, its type proven after typing
-    private static string? AdjacentFramePair(ISILControlFlowGraph graph, Block block, int callIndex, int first)
-    {
-        string low = "X" + first, high = "X" + (first + 1); string? lowSlot = null, highSlot = null; var readAt = callIndex;
-        for (var k = callIndex - 1; k >= 0 && (lowSlot == null || highSlot == null); k--)
-        {
-            var i = block.Instructions[k];
-            if (i.IsCall) return null;
-            if (i.Destination is not Register { Name: var d } || d != low && d != high) continue;
-            if ((d == low ? lowSlot : highSlot) != null) continue;
-            if (i is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } || !source.StartsWith("stack_", System.StringComparison.Ordinal))
-                return null;
-            if (d == low) lowSlot = source; else highSlot = source;
-            readAt = k;
-        }
-        if (lowSlot == null || highSlot == null || !TrySlot(lowSlot, out var lowOffset) || !TrySlot(highSlot, out var highOffset)
-            || highOffset != lowOffset + 8) return null;
-        for (var k = readAt; k < callIndex; k++)
-            if (block.Instructions[k].Destination is Register { Name: var w } && (w == lowSlot || w == highSlot)) return null;
-        return FrameSlotAggregateArgument.WholeRegion(graph, lowOffset, 16) ? lowSlot : null;
     }
 
     // (gap-classmeta r7) pre-SSA: V[firstLane + k] last written in this block before the call (no call between) by a plain read of
