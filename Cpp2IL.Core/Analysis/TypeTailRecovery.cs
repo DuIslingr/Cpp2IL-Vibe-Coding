@@ -336,12 +336,25 @@ public static class TypeTailRecovery
             {
                 if (!OtherSide(access.Operands[1], access.NativeReadSize, out otherRoot, out otherOwner)) return false;
             }
+            // (r5c) the first W bytes of a whole struct VALUE of the element's type (a frame copy recovered as `s = data`, then
+            // its first 8 bytes stored at the element's start: FieldObjWork.Set after the stack copy became a struct local)
+            else if (access.Operands[1] is LocalVariable { Type: { } valueType } wholeValue && component == 0
+                && TrivialConstructorRecovery.SameType(valueType, element) && valueType.IsValueType && !valueType.IsEnumType)
+            {
+                otherRoot = wholeValue; otherOwner = valueType;
+            }
             else
             {
                 if (access.Operands[1] is not LocalVariable carried) return false;
                 var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, carried) || i.Operands.Count > 0 && ReferenceEquals(i.Operands[0], carried)).ToList();
-                if (defs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } definition] || !OnlyCarrier(carried, definition, access)
-                    || !OtherSide(definition.Operands[1], definition.NativeReadSize, out otherRoot, out otherOwner)) return false;
+                if (defs is not [{ OpCode: OpCode.Move, Operands.Count: 2 } definition] || !OnlyCarrier(carried, definition, access)) return false;
+                // (r5c) the register holds the first W bytes of a frame struct of the element's type read narrowly (`ldr x9,
+                // [sp, #0x48]` of a stack copy the frame recovery made a whole FIELD_OBJ_SAVE_DATA local): its leaves
+                if (definition.Operands[1] is LocalVariable { Type: { } slotType } slotValue && component == 0
+                    && definition.NativeReadSize == width && TrivialConstructorRecovery.SameType(slotType, element)
+                    && slotType.IsValueType && !slotType.IsEnumType)
+                { otherRoot = slotValue; otherOwner = slotType; }
+                else if (!OtherSide(definition.Operands[1], definition.NativeReadSize, out otherRoot, out otherOwner)) return false;
                 partner = definition;
             }
         }

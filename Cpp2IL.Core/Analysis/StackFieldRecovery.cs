@@ -97,8 +97,10 @@ public static class StackFieldRecovery
                 LocalVariable? slot = null;
                 foreach (var operand in use.Operands.Skip(use.IsAssignment ? 1 : 0).Concat(use.Destination is MemoryOperand ? [use.Operands[0]] : []))
                 {
+                    // (a pointer add only: 64-bit integer arithmetic whose result is untyped or an integer/pointer and whose other
+                    // operand is an integer - never float arithmetic reading a float leaf of the slot, which the loop below resolves)
                     var candidate = operand is MemoryOperand { Base: LocalVariable b } ? b
-                        : use.OpCode is OpCode.Add or OpCode.Subtract && operand is LocalVariable l ? l : null;
+                        : use.OpCode is OpCode.Add or OpCode.Subtract && operand is LocalVariable l && PointerAdd(use, l) ? l : null;
                     if (candidate is { Type: null } && !definitions.Contains(candidate) && TryOffset(candidate, out _)) { slot = candidate; break; }
                 }
                 if (slot == null) continue;
@@ -361,6 +363,16 @@ public static class StackFieldRecovery
         for (var current = type; current != null && seen.Add(current) && seen.Count <= 64; current = current.BaseType)
             if (TrivialConstructorRecovery.SameType(current,target) || current.FullName == target.FullName) return true;
         return false;
+    }
+
+    private static bool PointerAdd(Instruction add, LocalVariable slot)
+    {
+        static bool Integer(TypeAnalysisContext? t) => t?.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr"
+            or "System.Int32" or "System.UInt32";
+        if (add.Operands is not [LocalVariable destination, var left, var right]) return false;
+        if (destination.Type != null && !Integer(destination.Type) && destination.Type is not PointerTypeAnalysisContext) return false;
+        var other = ReferenceEquals(left, slot) ? right : left;
+        return other is Immediate || other is LocalVariable { Type: var t } && Integer(t);
     }
 
     private static bool TryOffset(LocalVariable local,out int offset)
