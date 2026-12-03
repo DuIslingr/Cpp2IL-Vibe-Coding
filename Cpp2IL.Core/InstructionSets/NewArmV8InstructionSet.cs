@@ -1308,7 +1308,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         input = widened;
                     }
                     var result = new Register(null, "ROUND_OUT");
-                    Add(address, OpCode.Call, rounded.Math, result, input);
+                    Add(address, OpCode.Call, rounded.Math, result, input).NativeInlineOperation = true;
                     Add(address, OpCode.NumericConvert, ConvertOperand(instruction, 0), rounded.Target,
                         context.AppContext.SystemTypes.SystemDoubleType, result);
                     break;
@@ -1335,11 +1335,11 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     if (single)
                     {
                         var result = new Register(null, "ROUND_OUT");
-                        Add(address, OpCode.Call, math, result, input);
+                        Add(address, OpCode.Call, math, result, input).NativeInlineOperation = true;
                         Add(address, OpCode.NumericConvert, ConvertOperand(instruction, 0), types.SystemSingleType, types.SystemDoubleType, result);
                     }
                     else
-                        Add(address, OpCode.Call, math, ConvertOperand(instruction, 0), input);
+                        Add(address, OpCode.Call, math, ConvertOperand(instruction, 0), input).NativeInlineOperation = true;
                     break;
                 }
             // (gap-calls r8) scalar FMIN/FMAX = System.Math.Min/Max(T, T): both propagate NaN and order -0 below +0 (IEEE
@@ -1352,7 +1352,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                      && ReferenceEquals(ScalarFloat(instruction.Op1Reg), minMaxType)
                      && ReferenceEquals(ScalarFloat(instruction.Op2Reg), minMaxType)
                      && MathBinary(instruction.Mnemonic == Arm64Mnemonic.FMIN ? "Min" : "Max", minMaxType) is { } minMax:
-                Add(address, OpCode.Call, minMax, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
+                Add(address, OpCode.Call, minMax, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2)).NativeInlineOperation = true;
                 break;
             // A numeric conversion is not a copy and must survive propagation.
             case Arm64Mnemonic.FCVT:
@@ -1817,7 +1817,14 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         op1 = negated;
                     }
 
-                    EmitCompareFlags(ConvertOperand(instruction, 0), op1);
+                    // (gap-calls r9) FCCMP compares as floats: N = less, Z = equal, C = not less, V = unordered (FCMP's flags) - the
+                    // integer subtract/xor flags made `b.le` after `fccmp` an xor of two floats (StatuePlacementFilterWindow.CalcScroll)
+                    if (instruction.Mnemonic is Arm64Mnemonic.FCCMP or Arm64Mnemonic.FCCMPE)
+                        foreach (var comparison in FloatingCompareFlags(ConvertOperand(instruction, 0), op1,
+                                     instruction.Op0Reg is >= Arm64Register.D0 and <= Arm64Register.D31))
+                            Add(address, comparison.OpCode, comparison.Operands.ToList());
+                    else
+                        EmitCompareFlags(ConvertOperand(instruction, 0), op1);
                     Add(address, OpCode.Jump, Imm(address + 2));
 
                     var nzcv = instruction.Op2Imm;

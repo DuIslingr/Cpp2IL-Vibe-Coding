@@ -849,6 +849,15 @@ public static class MetadataResolver
 
             //Try to actually match on the method name so we don't just replace a call with something else.
             var representedBase = BaseMethodOf(representedMethod);
+            // (gap-dispatch r3b) shared generic code passes its own MethodInfo along in a later register (x3 behind the callee's
+            // x1): when that is no candidate, the callee's MethodInfo before it may be
+            if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase))
+                && ReferenceEquals(representedMethod, method)
+                && GetMethodInfoArgument(instruction, skip: method) is { RepresentedMethod: { } earlier })
+            {
+                representedMethod = earlier;
+                representedBase = BaseMethodOf(earlier);
+            }
             if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase)))
                 continue;
 
@@ -986,6 +995,15 @@ public static class MetadataResolver
                 continue;
 
             var slot = (int)(offset / invokeDataSize);
+            // (gap-dispatch r3) the class of a value of a generic parameter T (shared code: obj->klass of a T): its vtable starts
+            // with its class constraint's (every T derives from it), so a slot inside that class's vtable is that class's method
+            // - called virtually, it runs T's override
+            if (receiverType is GenericParameterTypeAnalysisContext genericReceiver)
+            {
+                if (genericReceiver.ConstraintTypes.Where(c => !c.IsInterface && c is not GenericParameterTypeAnalysisContext && !c.IsValueType)
+                        .ToList() is not [var constraintClass]) continue;
+                receiverType = constraintClass;
+            }
             var implementation = receiverType is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext
                 ? pointerSize == 8 && layout.IsVerified64
                     ? ResolveArrayObjectSlot(method.AppContext, receiverType, slot) : null
@@ -1062,8 +1080,25 @@ public static class MetadataResolver
                 // .<Play>b__36_0, NoteIcon.Create, ... set (0,0,0,a))
                 if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null)
                     && !HfaLanesFresh(method, instruction, resolved, instruction.Operands.ToList())) continue;
+                // (gap-calls r10) a target returning a large struct through X8: the result is the stack slot X8 held (recorded
+                // before SSA), not X0 - TaskPostEffectCotrol.OnUpdate(frame, raito, ref p) returns its PfxParam into sp+0xb0. The
+                // slot's address is taken, so it is one local; X0's lifted result must be unused. Otherwise left unresolved
+                if (resolver != null && resolver.ReturnsViaHiddenBuffer(resolved))
+                {
+                    if (HiddenBufferLocal(method, instruction) is not { } bufferLocal
+                        || instruction.Operands[1] is LocalVariable unusedResult
+                            && method.ControlFlowGraph!.Instructions.Any(i => !ReferenceEquals(i, instruction) && i.Operands.Any(o => Mentions(o, unusedResult))))
+                        continue;
+                    instruction.OpCode = OpCode.Call;
+                    instruction.SetOperand(0, resolved);
+                    instruction.SetOperand(1, bufferLocal);
+                    instruction.NativeReturnStorageSize = (int)((Arm64CallingConventionResolver)resolver).ReturnStorageSize(resolved);
+                }
+                else
+                {
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
+                }
             }
 
             resolver?.RemapRawArguments(instruction, resolved, method);
@@ -1116,6 +1151,24 @@ public static class MetadataResolver
     // phis: each incoming value at the end of its edge); an operand with no writer is the method's incoming value, so no call
     // may precede the branch
     // (gap-eh round 5) callResults: a float a call returned (its result local, Single/Double) counts as written by that call
+    // (gap-calls r10) the local of the stack slot an indirect call's X8 pointed at: the one local whose address a plain move takes
+    private static LocalVariable? HiddenBufferLocal(MethodAnalysisContext method, Instruction call)
+    {
+        if (call.NativeIndirectHiddenBufferSlot is not { } slot || method.ControlFlowGraph is not { } cfg) return null;
+        var locals = cfg.Instructions.SelectMany(i => i.Operands).OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>()
+            .Where(l => l.Register.Name == slot).Distinct().ToList();
+        return locals.Count == 1 && locals[0].Type is null or { IsValueType: true } ? locals[0] : null;
+    }
+
+    private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+        AddressOf a => Mentions(a.Target, local),
+        FieldReference f => ReferenceEquals(f.Local, local),
+        _ => false,
+    };
+
     internal static bool LaneWrittenSinceLastCall(MethodAnalysisContext method, Instruction branch, IOperand operand, bool callResults = false)
     {
         if (method.ControlFlowGraph is not { } cfg || operand is not LocalVariable lane) return false;
@@ -1127,7 +1180,7 @@ public static class MetadataResolver
         => writer is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] } && ReferenceEquals(result, lane)
            && BaseCallingConventionResolver.IsFloatingPoint(target.ReturnType);
 
-    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall;
+    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall && !i.NativeInlineOperation;   // (gap-calls r9) a lowered intrinsic is no call
 
     private static bool Fresh(ISILControlFlowGraph cfg, LocalVariable lane, Block end, int endIndex, int depth, bool callResults = false)
     {

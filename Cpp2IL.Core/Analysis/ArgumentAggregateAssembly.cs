@@ -38,7 +38,7 @@ public static class ArgumentAggregateAssembly
     // no parameter holder), as it is in epoch Epoch; Generation = that register's write count when loaded (call block only),
     // FirstLoad = the index of the first such load in the call's block (for a scalar: of its store there, else -1)
     private sealed record Region(Register Slot, int Base, TypeAnalysisContext Type, int Size, int Parameter = -1, int Epoch = 0, bool Scalar = false,
-        bool Heap = false, int Generation = 0, int FirstLoad = -1);
+        bool Heap = false, int Generation = 0, int FirstLoad = -1, Block? StoreBlock = null);
     private static int captureCount;
 
     public static bool Run(MethodAnalysisContext method, Block block, Instruction call, Register storage, TypeAnalysisContext type)
@@ -144,13 +144,13 @@ public static class ArgumentAggregateAssembly
         void Write(int at, IReadOnlyList<Byte> bytes) { for (var k = 0; k < bytes.Count; k++) memory[at + k] = bytes[k]; }
         Byte[] Read(int at, int width) => Enumerable.Range(0, width).Select(k => memory.TryGetValue(at + k, out var b) ? b : Byte.Unknown).ToArray();
         // the bytes a store writes: an untracked register's value becomes a scalar region of its own (it lives in `registers`)
-        Byte[] StoredBytes(IOperand value, int width, int storeAt)
+        Byte[] StoredBytes(IOperand value, int width, int storeAt, Block storeBlock)
         {
             if (value is Register { Name: var stored } && !stored.StartsWith("stack_", StringComparison.Ordinal) && !registers.ContainsKey(stored)
                 && !addresses.ContainsKey(stored) && !holders.ContainsKey(stored) && width is 1 or 2 or 4 or 8)
             {
                 var scalar = regions.Count;
-                regions.Add(new Region(new Register(null, stored), int.MinValue / 2, type, width, Scalar: true, FirstLoad: storeAt));
+                regions.Add(new Region(new Register(null, stored), int.MinValue / 2, type, width, Scalar: true, FirstLoad: storeAt, StoreBlock: storeBlock));
                 registers[stored] = Enumerable.Range(0, 8).Select(k => k < width ? new Byte(scalar, k) : Byte.Unknown).ToArray();
             }
             return Bytes(value, registers, width);
@@ -290,7 +290,7 @@ public static class ArgumentAggregateAssembly
                         else memory.Clear();
                         continue;
                     }
-                    Write(at, StoredBytes(value, instruction.NativeWriteSize, inCallBlock && ReferenceEquals(current, block) ? index : -1));
+                    Write(at, StoredBytes(value, instruction.NativeWriteSize, index, current));
                     continue;
                 }
                 if (written is MemoryOperand { Index: null } target)
@@ -298,7 +298,7 @@ public static class ArgumentAggregateAssembly
                     // a store through an address: into the stack when the base is a stack slot or holds a stack address
                     int? baseAddress = target.Base is Register b && Offset(b, out var direct) ? direct : target.Base != null ? StackAddress(target.Base) : null;
                     if (baseAddress is { } address && instruction.NativeWriteSize > 0)
-                        Write(address + (int)target.Addend, StoredBytes(instruction.Operands[1], instruction.NativeWriteSize, inCallBlock && ReferenceEquals(current, block) ? index : -1));
+                        Write(address + (int)target.Addend, StoredBytes(instruction.Operands[1], instruction.NativeWriteSize, index, current));
                     else if (baseAddress != null) memory.Clear();
                     else epoch = ++epochs;   // outside the stack: it may be the parameter's copy
                     continue;
@@ -446,6 +446,7 @@ public static class ArgumentAggregateAssembly
         var proof = new LocalVariable("layout-proof", storage, type);
         var assignments = new List<(int Offset, int Width, IOperand Value)>();
         var snapshots = new Dictionary<int, Register>();
+        var heapBases = new Dictionary<int, Register>();
         for (var k = 0; k < size;)
         {
             if (baseRegion >= 0 && copy[k].Region == baseRegion && copy[k].Offset == k) { k++; continue; }
@@ -466,12 +467,24 @@ public static class ArgumentAggregateAssembly
                 {
                     assignments.Add((k, width, constant)); k += width; matched = true; break;
                 }
+                // (gap-calls r9) a field whose bytes are one heap region's bytes at contiguous offsets (a Vector3 read from an object
+                // into the copy by 8- and 4-byte loads), memory unchanged since: copy.f = *(F*)(base + c), through a temporary; the base
+                // register as it was at the loads (itself when not written since, else a copy taken before the first load)
+                if (bytes[0].Region >= 0 && regions[bytes[0].Region] is { Heap: true } fieldHeap && fieldHeap.Epoch == epoch
+                    && bytes.Select((b, j) => b.Region == bytes[0].Region && b.Offset == bytes[0].Offset + j).All(x => x)
+                    && (fieldType.IsValueType || width == 8))
+                {
+                    if (!heapBases.TryGetValue(bytes[0].Region, out var fieldBase))
+                        heapBases[bytes[0].Region] = fieldBase = generation.TryGetValue(fieldHeap.Slot.Name, out var nowGen) && nowGen == fieldHeap.Generation
+                            ? fieldHeap.Slot : new Register(null, "AGGBASE_" + System.Threading.Interlocked.Increment(ref captureCount));
+                    assignments.Add((k, width, new MemoryOperand(fieldBase, addend: bytes[0].Offset))); k += width; matched = true; break;
+                }
                 // (gap-calls r8) a computed value stored whole into the field in the call's block, its register written since: a
                 // snapshot of the register taken right after that store stands for it
                 if (bytes[0].Region >= 0 && bytes[0].Offset == 0 && regions[bytes[0].Region] is { Scalar: true, FirstLoad: >= 0 } stored
                     && stored.Size == width && bytes.Select((b, j) => b == new Byte(bytes[0].Region, j)).All(x => x)
                     && (TypeSizes.IsScalarValueType(fieldType) || fieldType.IsEnumType || !fieldType.IsValueType && width == 8)
-                    && stored.Slot.Name.StartsWith("V", StringComparison.Ordinal) == ((fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is "System.Single" or "System.Double")
+                    && (!stored.Slot.Name.StartsWith("V", StringComparison.Ordinal) || (fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is "System.Single" or "System.Double")
                     && !Intact(bytes[0].Region))
                 {
                     if (!snapshots.TryGetValue(bytes[0].Region, out var snapshot))
@@ -479,14 +492,14 @@ public static class ArgumentAggregateAssembly
                     assignments.Add((k, width, snapshot)); k += width; matched = true; break;
                 }
                 // (gap-calls r8) a scalar field whose bytes a register holds at the call (its low bytes): a computed value stored
-                // into the copy (a scalar region), or one loaded from the heap or the stack. The register's class must be the
-                // field's: a float field from a V register, any other scalar (integer, enum, reference) from an X register -
-                // int bits moved into a float field (or back) would not be a value conversion
+                // into the copy (a scalar region), or one loaded from the heap or the stack. A V register only into a float field;
+                // (r9) an X register also into a float field (float bits loaded with ldr w / ldp w: the register's own load types
+                // it; were it an integer, the IL would store I4 into an F field, which verify refuses - no conversion is emitted)
                 if (width <= 8 && bytes.All(b => b.Region != -2) && !bytes.All(b => b.Region == -1)
                     && (TypeSizes.IsScalarValueType(fieldType) || fieldType.IsEnumType || !fieldType.IsValueType && width == 8)
                     && (fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType)?.FullName is var leafName
                     && registers.Where(h => h.Value.Length >= width && h.Value.Take(width).SequenceEqual(bytes)
-                            && h.Key.StartsWith("V", StringComparison.Ordinal) == (leafName is "System.Single" or "System.Double")
+                            && (!h.Key.StartsWith("V", StringComparison.Ordinal) || leafName is "System.Single" or "System.Double")
                             && (h.Key.StartsWith("V", StringComparison.Ordinal) || h.Key.StartsWith("X", StringComparison.Ordinal)))
                         .Select(h => h.Key).OrderBy(n => n, StringComparer.Ordinal).FirstOrDefault() is { } holding)
                 {
@@ -505,8 +518,19 @@ public static class ArgumentAggregateAssembly
         if (assignments.Count == 0 && lastWholeWrite is { Operands: [Register lastTarget, Register lastSource] }
             && lastTarget.Name == storage.Name && baseRegion >= 0 && lastSource.Name == regions[baseRegion].Slot.Name) { proven = true; return Refuse("already whole"); }
         // the snapshots, right after their stores (from the last store back, so earlier positions hold)
-        foreach (var (region, snapshot) in snapshots.OrderByDescending(p => regions[p.Key].FirstLoad))
-            block.Instructions.Insert(regions[region].FirstLoad + 1, new Instruction(-1, OpCode.Move, snapshot, new Register(null, regions[region].Slot.Name)));
+        // and the heap bases captured before their first loads; from the last position back, so earlier positions hold
+        // (gap-calls r10) a snapshot of a store made in an earlier block (it dominates the call: its bytes survived every join)
+        // goes into that block right after the store
+        foreach (var group in snapshots.Where(p => regions[p.Key].StoreBlock is { } other && !ReferenceEquals(other, block))
+                     .GroupBy(p => regions[p.Key].StoreBlock!))
+            foreach (var (region, snapshot) in group.OrderByDescending(p => regions[p.Key].FirstLoad))
+                group.Key.Instructions.Insert(regions[region].FirstLoad + 1, new Instruction(-1, OpCode.Move, snapshot, new Register(null, regions[region].Slot.Name)));
+        var inserts = snapshots.Where(p => regions[p.Key].StoreBlock is not { } other || ReferenceEquals(other, block))
+            .Select(p => (At: regions[p.Key].FirstLoad + 1, Instruction: new Instruction(-1, OpCode.Move, p.Value, new Register(null, regions[p.Key].Slot.Name))))
+            .Concat(heapBases.Where(p => p.Value.Name != regions[p.Key].Slot.Name)
+                .Select(p => (At: regions[p.Key].FirstLoad, Instruction: new Instruction(-1, OpCode.Move, p.Value, new Register(null, regions[p.Key].Slot.Name)))))
+            .OrderByDescending(p => p.At).ToList();
+        foreach (var (insertAt, inserted) in inserts) block.Instructions.Insert(insertAt, inserted);
         var at2 = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
         var emitted = new List<Instruction>
         {
@@ -515,7 +539,17 @@ public static class ArgumentAggregateAssembly
             new(-1, OpCode.Move, storage, baseRegion >= 0 ? OperandOf(baseRegion)! : new DefaultStructValue(type))
                 { NativeReadSize = baseRegion >= 0 && OperandOf(baseRegion) is MemoryOperand ? size : 0 }
         };
-        emitted.AddRange(assignments.Select(a => new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), a.Value) { NativeWriteSize = a.Width }));
+        foreach (var a in assignments)
+        {
+            if (a.Value is MemoryOperand heapField)
+            {
+                // a heap field: loaded into a temporary at the call, then stored whole
+                var temporary = new Register(null, "AGGFIELD_" + System.Threading.Interlocked.Increment(ref captureCount));
+                emitted.Add(new Instruction(-1, OpCode.Move, temporary, heapField) { NativeReadSize = a.Width });
+                emitted.Add(new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), temporary) { NativeWriteSize = a.Width });
+            }
+            else emitted.Add(new Instruction(-1, OpCode.Move, new MemoryOperand(storage, addend: a.Offset), a.Value) { NativeWriteSize = a.Width });
+        }
         RemoveDeadLanes(at2);
         block.Instructions.InsertRange(at2, emitted);
         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCT_INIT_RVAS")?.Split(',').Any(r => string.Equals(r.Trim(),
@@ -573,8 +607,12 @@ public static class ArgumentAggregateAssembly
         // referent, a value of its own (`new RenderTargetIdentifier(tex)` into a stack slot); any other method stops the run
         if (!callee.IsStatic && managed.Length > 0 && managed[0] is Register { Name: var receiver } && stackAddress(new Register(null, receiver)) is { } receiverAddress)
         {
-            if (callee.Name != ".ctor" || callee.DeclaringType is not { IsValueType: true, IsEnumType: false } receiverType || receiverType.HasAnyGenericParameters()
+            if (callee.DeclaringType is not { IsValueType: true, IsEnumType: false } receiverType || receiverType.HasAnyGenericParameters()
                 || TypeSizes.UnboxedSize(receiverType, 8) is not (var receiverSize and > 0 and <= 4096)) return false;
+            // (gap-calls r9) any other method of the struct (Vector2Int.get_y, Matrix4x4.MultiplyPoint on a local) may change its
+            // receiver - and nothing else of the frame (`ref this`): afterwards the receiver is, like a ref argument's referent,
+            // a value of its own type, whatever the method did (MirrorPlane: `worldToCameraMatrix * reflection` after
+            // reflection.MultiplyPoint copies the local whole)
             newRegion(new Register(null, SlotName(receiverAddress)), receiverAddress, receiverType, (int)receiverSize);
             explained.Add(receiver);
         }

@@ -407,6 +407,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeFloatingLoadLeafExpansion.Run(this); _prof?.Mark();
         NativeIntegerLoadLeafExpansion.Run(this); _prof?.Mark();
         StackAnalyzer.Analyze(this); _prof?.Mark();
+        // (gap-dispatch r3b) RGCTX MethodInfo calls of shared generic code as the direct calls of their shared bodies, before the
+        // ABI passes below (a struct returned through X8, HFA and pair arguments) look for direct calls
+        Cpp2IL.Core.Analysis.RgctxCallTargetRecovery.Run(this); _prof?.Mark();
         SelectedStackAddressMerge.Run(this); _prof?.Mark();
         HeapFieldStackCopy.Run(this); _prof?.Mark();
         InlineBoxedHfaRecovery.Run(this); _prof?.Mark();
@@ -486,6 +489,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InterfaceDispatchRecovery.RunWithState(this,interfaceDispatchState); _prof?.Mark();
         Cpp2IL.Core.Analysis.StackAnalyzer.ReleaseOutgoingStores(ControlFlowGraph!); _prof?.Mark();
         LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-dispatch r3b) a constrained interface call made through a stack box: the struct's own method on the local
+        if (Cpp2IL.Core.Analysis.StackBoxConstrainedCallRecovery.Run(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         if (SingleDefinitionTypeRefinement.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (BDSP fork) a struct written through its address (enumerator.MoveNext(&e)) redefines the stack slots inside it; read
         // them as its fields NOW, in SSA, before constant folding replaces a slot read with the zero stored before the call
@@ -774,15 +779,23 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SignedConstantDivisionRecovery.Run(this); _prof?.Mark();
         FrameworkInternalStaticRecovery.Run(this); _prof?.Mark();
         StaleCallArgumentTrim.Run(this); _prof?.Mark();
+        // (gap-classmeta r4) an argument the callee never reads, left unset by the native call site: its default
+        if (DeadArgumentDefaulting.Run(this) > 0) DeadCodeEliminator.Run(this); _prof?.Mark();
         // (BDSP fork) a frame slot that is the hidden return buffer of calls returning different structs: one local per web
-        StructReturnSlotSplit.Run(this); _prof?.Mark();
+        // (gap-calls r9) slots the split gave their own struct type: their narrower first-field reads again
+        if (StructReturnSlotSplit.Run(this) > 0 && PartialStructSlotRecovery.Run(this) > 0) LateScalarTypeRecovery.Run(this);
+        LateScalarTypeRecovery.FloatArithmetic(this); _prof?.Mark();
         ObjectFieldAddressRecovery.Run(this);
         ConstantAddressLocalPropagation.Run(this); _prof?.Mark();
         // (BDSP fork) arr[k] = s written in pieces (raw first bytes, s.f, the barriered reference field): one element store
         ArrayElementPiecewiseCopyRecovery.Run(this); _prof?.Mark();
+        // (BDSP fork) a switch lowered to a .rodata lookup table, its index range proven: a local array of the entries
+        ConstantTableLookupRecovery.Run(this); _prof?.Mark();
         HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
+        // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
+        NullPageAccessRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();

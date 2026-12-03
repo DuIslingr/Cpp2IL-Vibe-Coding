@@ -288,6 +288,8 @@ public static class LocalVariables
             changed |= StackFieldRecovery.Run(method); AnalysisProfiler.Here();
             changed |= StackFieldZeroRecovery.Run(method); AnalysisProfiler.Here();
             changed |= RgctxResolver.Run(method); AnalysisProfiler.Here();
+            // (gap-dispatch r3) an isinst helper whose class came from the RGCTX: typed only now (KeyFunctionRecovery ran before)
+            changed |= KeyFunctionRecovery.RewriteLateIsInsts(method); AnalysisProfiler.Here();
             changed |= PropagateStaticFieldStorage(method); AnalysisProfiler.Here();
             changed |= TypeAddressedLocals(method); AnalysisProfiler.Here();
             changed |= PropagateTypesOnce(method); AnalysisProfiler.Here();

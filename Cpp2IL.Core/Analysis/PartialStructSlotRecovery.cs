@@ -39,6 +39,12 @@ public static class PartialStructSlotRecovery
             if (instruction.NativeReadSize > 0 && left is LocalVariable { Type: { } scalar } && right is LocalVariable slot
                 && Leaf(slot, instruction.NativeReadSize, method) is { } read && SameScalar(read.Field.FieldType, scalar))
             { instruction.SetOperand(1, read); count++; continue; }
+            // (gap-calls r9) the same into a still untyped register (`ldr s8, [sp, #m]` of a Matrix4x4 slot the split only now
+            // gave its own type): the first field of exactly that width, and the register takes its type
+            if (instruction.NativeReadSize > 0 && left is LocalVariable { Type: null } untypedScalar && !Offset(untypedScalar).HasValue
+                && right is LocalVariable untypedSlot && Leaf(untypedSlot, instruction.NativeReadSize, method) is { } untypedRead
+                && TypeSizes.IsScalarValueType(untypedRead.Field.FieldType))
+            { instruction.SetOperand(1, untypedRead); untypedScalar.Type = untypedRead.Field.FieldType; count++; continue; }
             // (BDSP fork) read: a load as wide as the first field plus the padding after it (ldr x9 of an 8-byte half whose
             // first 2 bytes are GET_FUNC_TABLE_ELEM.itemno): the value is that field, whatever the register was typed as
             if (instruction.NativeReadSize > 0 && left is LocalVariable paddedTarget && right is LocalVariable paddedSlot
