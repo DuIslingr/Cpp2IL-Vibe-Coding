@@ -1016,6 +1016,20 @@ public static class IlGenerator
                         LoadLocalAddress(outerStruct, method, locals);
                         instructions.Add(CilOpCodes.Ldflda, firstField.ToFieldDescriptor());
                     }
+                    // (gap-calls r15) the address of a struct local as the receiver of a method of its offset-0 field's type (a
+                    // scalar included): that field's address (UIPofinCase.LoadPoffin3DModel: data.MstID.ToString("00") through &data,
+                    // the PoffinData spilled whole)
+                    else if ((instruction.Operands.Count - 1) >= thisParamIndex
+                        && targetMethod.DeclaringType is { IsValueType: true } fieldReceiver && !fieldReceiver.HasAnyGenericParameters()
+                        && instruction.Operands[thisParamIndex] is AddressOf { Target: LocalVariable { Type: { IsValueType: true, IsEnumType: false } spilledType } spilled }
+                        && !TypeSizes.IsScalarValueType(spilledType) && spilledType is not GenericInstanceTypeAnalysisContext && !spilledType.HasAnyGenericParameters()
+                        && !TrivialConstructorRecovery.SameType(spilledType, fieldReceiver)
+                        && spilledType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).FirstOrDefault() is { Offset: 0 } receiverField
+                        && TrivialConstructorRecovery.SameType(receiverField.FieldType, fieldReceiver))
+                    {
+                        LoadLocalAddress(spilled, method, locals);
+                        instructions.Add(CilOpCodes.Ldflda, receiverField.ToFieldDescriptor());
+                    }
                     else if ((instruction.Operands.Count - 1) >= thisParamIndex)
                     {
                         // (a T receiver of a class-constraint method is boxed there: box !T)
@@ -1049,6 +1063,21 @@ public static class IlGenerator
                         && (!copiedType.IsValueType || parameterType.IsValueType && !TrivialConstructorRecovery.SameType(copiedType, parameterType)))
                         throw new ByValueCopyException($"By-value argument {i} of {targetMethod.Name} is the address of a {copiedType.Name} copy, not a {parameterType.Name} (call at 0x{instruction.NativeAddress:X})",
                             instruction.NativeAddress, targetMethod);
+
+                    // (gap-calls r15) a `ref F` argument that is the address of a struct local whose first field (offset 0) is an F:
+                    // the same address is that field's (UgNetworkManager.SetPlayerNameData: CheckNGTrainerName(ref name.nickName, ..)
+                    // handed &name, the NetPlayerName spilled whole) - ldloca + ldflda, not a NetPlayerName& where a String& is wanted
+                    if (i < availableArgs && parameterType is ByRefTypeAnalysisContext { ElementType: { } referentType }
+                        && instruction.Operands[callParamIndex + i] is AddressOf { Target: LocalVariable { Type: { IsValueType: true, IsEnumType: false } holderType } holder }
+                        && !TypeSizes.IsScalarValueType(holderType) && !holderType.HasAnyGenericParameters() && holderType is not GenericInstanceTypeAnalysisContext
+                        && !TrivialConstructorRecovery.SameType(holderType, referentType)
+                        && holderType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).FirstOrDefault() is { Offset: 0 } headField
+                        && TrivialConstructorRecovery.SameType(headField.FieldType, referentType))
+                    {
+                        LoadLocalAddress(holder, method, locals);
+                        instructions.Add(CilOpCodes.Ldflda, headField.ToFieldDescriptor());
+                        continue;
+                    }
 
                     if (i < availableArgs)
                         LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
