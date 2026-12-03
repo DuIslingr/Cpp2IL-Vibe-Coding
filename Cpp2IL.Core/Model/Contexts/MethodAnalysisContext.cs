@@ -512,6 +512,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // new Color(r, g, b, 0f) - resolved only after SsaSimplifier, their returned lanes were the stale entry V0/V2)
         if (SsaFieldAddressRecovery.Run(this, receiversOnly: true) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("typed"); _prof?.Mark();
+        // (gap-dispatch r5) flag conditions whose arithmetic IL cannot hold (mixed widths, references), folded now types are known
+        FlagConditionRecovery.RunTyped(this); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
         // and (before copy propagation renames them) the native reads of such lanes (mov v11.16b, v0.16b after blr get_color)
         // (gap-classmeta) ... also the lanes of direct calls the lifter shaped by signature (no raw remap recorded them)
@@ -648,6 +650,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
 
         LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
+        LocalVariables.TypeStringLiteralLocals(this); _prof?.Mark();
 
         NativeWord32LoopRecovery.Run(this); _prof?.Mark();
 
@@ -849,6 +852,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StructAddressLocalRecovery.Run(this); _prof?.Mark();
         // (gap-rejects r9) one zero store of a whole struct field the passes above left as an integer 0: the field set to default
         WholeZeroStructStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
+        SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         TraceAnalysis("final");
         _prof?.Finish();
