@@ -199,6 +199,15 @@ public static class SelectClassTestRecovery
             && !depth.Instructions.Concat(ancestor.Instructions).Any(i => i.Operands.Skip(1).Any(o => Uses(o, result)))
             && DominatingReferenceGuardProof.NonNullEdge(cfg, source, guard, depth, Defs(cfg)))
         { guardCopy = copy; writes--; }
+        // (gap-eh round 5) a result local several selects share (one callee-saved register for each `as`, DanceSection
+        // .UpdatePlayer): this select's arms and the reads only they reach get their own local
+        System.Action? undoSplit = null;
+        if (writes != 2 && guardCopy == null
+            && SplitSharedResult(method, cfg, depth, fail, duplicate, nullArm, valueArm, join, result) is { } split)
+        {
+            (result, undoSplit) = split;
+            writes = 2;
+        }
         if (writes != 2)
         {
             Trace($"writes {writes}: " + string.Join("; ", cfg.Blocks.SelectMany(b => b.Instructions.Where(i => ReferenceEquals(i.Destination, result))
@@ -217,10 +226,101 @@ public static class SelectClassTestRecovery
         if (!ok)
         {
             Retarget(depth, nullArm, fail);
+            undoSplit?.Invoke();
             Trace(match == null ? "no kernel L" + InlineClassCastRecovery.MissLine : $"match failure b{match.Failure.ID} ancestor b{match.Ancestor.ID} success b{match.Success.ID} object {match.Object}");
         }
         else Trace("ok");
         return ok;
+    }
+
+    // The blocks where R holds what the select's arms wrote: from the join on, until a block writes R; every way into them
+    // (with the depth failure already sent to the null arm when it is a duplicate tail) comes from the arms or from such a
+    // block that does not write R. Their reads of R (up to a block's own write) and the arms' writes move to a new local.
+    private static (LocalVariable, System.Action)? SplitSharedResult(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block depth,
+        Block fail, bool duplicate, Block nullArm, Block valueArm, Block join, LocalVariable result)
+    {
+        if (result.Type is not { IsValueType: false } || method.ParameterLocals.Contains(result) || result.IsThis) return null;
+        IEnumerable<Block> Next(Block b) => duplicate && ReferenceEquals(b, depth)
+            ? b.Successors.Select(x => ReferenceEquals(x, fail) ? nullArm : x) : b.Successors;
+        var live = new HashSet<Block>(); var walk = new Queue<Block>(); walk.Enqueue(cfg.EntryBlock);
+        while (walk.TryDequeue(out var b)) if (live.Add(b)) foreach (var n in Next(b)) walk.Enqueue(n);
+        bool Writes(Block b) => b.Instructions.Any(i => ReferenceEquals(i.Destination, result));
+        bool ReadsFirst(Block b)
+        {
+            foreach (var i in b.Instructions)
+            {
+                if (i.Operands.Where((o, n) => !(n == 0 && ReferenceEquals(o, i.Destination))).Any(o => Uses(o, result))) return true;
+                if (ReferenceEquals(i.Destination, result)) return false;
+            }
+            return false;
+        }
+        // where R's value on entry is still read (liveness over the live graph)
+        var liveIn = live.Where(ReadsFirst).ToHashSet();
+        for (var grown = true; grown;)
+        {
+            grown = false;
+            foreach (var b in live)
+                if (!liveIn.Contains(b) && !Writes(b) && Next(b).Any(liveIn.Contains)) { liveIn.Add(b); grown = true; }
+        }
+        var region = new HashSet<Block>(); walk.Enqueue(join);
+        while (walk.TryDequeue(out var b))
+        {
+            if (!region.Add(b)) continue;
+            if (region.Count > 256) return null;
+            if (!Writes(b)) foreach (var n in Next(b).Where(liveIn.Contains)) walk.Enqueue(n);
+        }
+        void T(string why) { if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLASSTEST") is { } f && method.FullName.Contains(f)) System.Console.Error.WriteLine($"splitshared b{depth.ID}: {why}"); }
+        if (region.Contains(nullArm) || region.Contains(valueArm) || region.Contains(depth)) { T("region holds the kernel"); return null; }
+        {
+            var into = join.Predecessors.Where(live.Contains).ToList();
+            if (into.Count != 2 || !into.Contains(nullArm) || !into.Contains(valueArm)) { T("join preds"); return null; }
+        }
+        // a block also entered from elsewhere (another select's tail: `if (p is A) .. else if (p is B) ..` joining) holds R from
+        // either: it stays outside, and the region's way into it copies the new local back to R
+        for (var shrunk = true; shrunk;)
+        {
+            shrunk = false;
+            foreach (var b in region.ToList())
+                if (!ReferenceEquals(b, join) && b.Predecessors.Where(live.Contains).Any(p => !region.Contains(p) || Writes(p)))
+                { region.Remove(b); shrunk = true; }
+        }
+        var exits = region.Where(b => !Writes(b)).SelectMany(b => Next(b).Where(n => !region.Contains(n) && liveIn.Contains(n)).Select(n => (b, n)))
+            .Select(e => e.b).Distinct().ToList();
+        var arms = new[] { nullArm, valueArm }.SelectMany(b => b.Instructions).Where(i => ReferenceEquals(i.Destination, result)).ToList();
+        if (arms.Count != 2) return null;
+        var own = new LocalVariable("select_" + depth.ID, new(null, "select_" + depth.ID), result.Type);
+        method.Locals.Add(own);
+        var undo = new List<(Instruction, int, IOperand)>();
+        foreach (var write in arms) { undo.Add((write, 0, write.Operands[0])); write.SetOperand(0, own); }
+        foreach (var b in region)
+            foreach (var instruction in b.Instructions)
+            {
+                for (var n = 0; n < instruction.Operands.Count; n++)
+                {
+                    if (n == 0 && ReferenceEquals(instruction.Operands[n], instruction.Destination)) continue;
+                    var before = instruction.Operands[n];
+                    var after = InlineClassCastRecovery.Replace(before, result, own);
+                    if (ReferenceEquals(before, after) || after.Equals(before)) continue;
+                    undo.Add((instruction, n, before));
+                    instruction.SetOperand(n, after);
+                }
+                if (ReferenceEquals(instruction.Destination, result)) break;
+            }
+        var copies = new List<(Block, Instruction)>();
+        foreach (var b in exits)
+        {
+            var copy = new Instruction(b.Instructions.LastOrDefault()?.Index ?? -1, OpCode.Move, result, own);
+            var at = b.Instructions.Count > 0 && b.Instructions[^1].OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Return
+                ? b.Instructions.Count - 1 : b.Instructions.Count;
+            b.Instructions.Insert(at, copy);
+            copies.Add((b, copy));
+        }
+        return (own, () =>
+        {
+            foreach (var (instruction, n, before) in undo) instruction.SetOperand(n, before);
+            foreach (var (b, copy) in copies) b.Instructions.Remove(copy);
+            method.Locals.Remove(own);
+        });
     }
 
     // R, and the locals that only ever hold R or null (the join's copy of it, which the duplicated tail sets to 0), are T's

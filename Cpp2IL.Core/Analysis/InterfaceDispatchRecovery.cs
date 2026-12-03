@@ -247,7 +247,8 @@ public static class InterfaceDispatchRecovery
         // The slow path still takes the object, so the call stays an interface call on it.
         if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] }
             and not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
-                or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)] })
+                or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)] }
+            && !SameObjectKlass(definitions, klassCandidate))
             return null;
 
         if (groupedShift == null)
@@ -288,6 +289,38 @@ public static class InterfaceDispatchRecovery
             return null;
 
         return klassCandidate;
+    }
+
+    // (gap-eh round 5) a rotated loop loads obj->klass once before the loop and once at its bottom: the lookup reads their phi.
+    // Every terminal of the phi/copy closure is `[o]` of the same (single-definition) object local o: the same class pointer.
+    private static bool SameObjectKlass(Dictionary<LocalVariable, Instruction> definitions, LocalVariable klass)
+    {
+        LocalVariable? owner = null;
+        var seen = new HashSet<LocalVariable>();
+        var pending = new Stack<LocalVariable>();
+        pending.Push(klass);
+        while (pending.TryPop(out var local))
+        {
+            if (!seen.Add(local) || seen.Count > 32) { if (seen.Count > 32) return false; continue; }
+            switch (Definition(definitions, local))
+            {
+                case { OpCode: OpCode.Phi } phi:
+                    foreach (var input in phi.Operands.Skip(1))
+                        if (input is LocalVariable next) pending.Push(next); else return false;
+                    break;
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }:
+                    pending.Push(copied);
+                    break;
+                case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable obj }] }
+                    when obj.Type is { IsValueType: false } && (owner == null || ReferenceEquals(owner, obj)):
+                    owner = obj;
+                    break;
+                default:
+                    return false;
+            }
+        }
+        // the object itself never changes between the loads: one definition at most (a parameter or SSA value)
+        return owner != null && (Definition(definitions, owner) is not { OpCode: OpCode.Phi });
     }
 
     private static Instruction? Definition(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
@@ -736,10 +769,22 @@ public static class InterfaceDispatchRecovery
             || !homeBlock.TryGetValue(klassDefinition, out var head) || head == merge)
         { trace?.Invoke("head-block"); return; }
 
-        if (!TryFindLookupRegion(cfg, head, merge, match.SlowCall, out head, out var region))
+        List<Block> heads;
+        if (TryFindLookupRegion(cfg, head, merge, match.SlowCall, out head, out var region)) heads = [head];
+        else if (!TryFindMultiHeadRegion(cfg, merge, match.SlowCall, definitions, out heads, out region))
         { trace?.Invoke("closed-pure-region"); return; }
 
-        if (!MergePhisAreDead(cfg, merge, region, out var removable, trace))
+        // (gap-eh round 5) a register the lookup never touches still gets a merge phi when several region blocks reach the merge
+        // (a loop counter in x20): on the way from each entry every input is one value from outside the region - after the cut
+        // the phi takes that value per entry (a copy when there is one entry)
+        var carried = new List<(Instruction Phi, LocalVariable[] Values)>();
+        if (merge.Predecessors.All(region.Contains))
+            foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable))
+                if (HeadValues(phi, merge, heads, region, definitions, homeBlock) is { } values) carried.Add((phi, values));
+        var carriedPhis = carried.Select(c => c.Phi).ToHashSet();
+        if (!DeadPhiClosure(cfg.Blocks.Where(b=>!region.Contains(b)).SelectMany(b=>b.Instructions),
+                merge.Instructions.Where(i=>i.OpCode==OpCode.Phi && !carriedPhis.Contains(i)),out var removable,trace,StaleArgument)
+            || removable.Any(carriedPhis.Contains))
         { trace?.Invoke("live-merge-phis"); return; }
 
         var removedLoads = removable.Where(i => i is { OpCode: OpCode.Move, Destination: LocalVariable, Operands: [_, MemoryOperand] })
@@ -769,24 +814,39 @@ public static class InterfaceDispatchRecovery
             instruction.SetOperands();
         }
 
-        foreach (var successor in head.Successors)
-            successor.Predecessors.Remove(head);
-        head.Successors.Clear();
-        head.Successors.Add(merge);
-
-        var terminator = head.Instructions[^1];
-        if (terminator.OpCode is OpCode.Jump or OpCode.ConditionalJump)
+        foreach (var (phi, values) in carried)
         {
-            terminator.OpCode = OpCode.Jump;
-            terminator.SetOperands(merge);
+            if (values.Length == 1) phi.SetOperands(phi.Destination!, values[0]);
+            else phi.SetOperands(new List<IOperand> { phi.Destination! }.Concat(values).ToList());
+            if (values.Length == 1) phi.OpCode = OpCode.Move;
         }
-        else
-            head.AddInstruction(new Instruction(-1, OpCode.Jump, merge));
-
-        head.CalculateBlockType();
-
+        if (carried.Any(c => c.Values.Length == 1))
+        {
+            var copies = merge.Instructions.Where(i => carried.Any(c => ReferenceEquals(c.Phi, i)) && i.OpCode == OpCode.Move).ToList();
+            foreach (var copy in copies) merge.Instructions.Remove(copy);
+            var firstNonPhi = merge.Instructions.FindIndex(i => i.OpCode != OpCode.Phi);
+            merge.Instructions.InsertRange(firstNonPhi < 0 ? merge.Instructions.Count : firstNonPhi, copies);
+        }
         merge.Predecessors.RemoveAll(region.Contains);
-        merge.Predecessors.Add(head);
+        foreach (var entry in heads)
+        {
+            foreach (var successor in entry.Successors)
+                successor.Predecessors.Remove(entry);
+            entry.Successors.Clear();
+            entry.Successors.Add(merge);
+
+            var terminator = entry.Instructions[^1];
+            if (terminator.OpCode is OpCode.Jump or OpCode.ConditionalJump)
+            {
+                terminator.OpCode = OpCode.Jump;
+                terminator.SetOperands(merge);
+            }
+            else
+                entry.AddInstruction(new Instruction(-1, OpCode.Jump, merge));
+
+            entry.CalculateBlockType();
+            merge.Predecessors.Add(entry);
+        }
 
         foreach (var block in region)
         {
@@ -830,6 +890,109 @@ public static class InterfaceDispatchRecovery
             if(Proved(current,out var found)){head=current;region=found;return true;}
         }
         region=[];return false;
+    }
+
+    // (gap-eh round 5) a rotated loop enters one lookup from two places (before the loop and at its bottom), each with its own
+    // `count = klass->interface_offsets_count; if (count == 0) slow else scan`: the region is everything from those tests to
+    // the merge. Each entry is a block ending in such a test of a count it loads itself; the region is closed (entered only from
+    // them, left only to the merge), holds the slow call, and has no effect or escaping value.
+    private static bool TryFindMultiHeadRegion(ISILControlFlowGraph cfg, Block merge, Instruction slowCall,
+        Dictionary<LocalVariable, Instruction> definitions, out List<Block> heads, out HashSet<Block> region)
+    {
+        heads = []; region = [];
+        var slowBlock = cfg.Blocks.SingleOrDefault(b => b.Instructions.Contains(slowCall));
+        if (slowBlock == null) return false;
+        bool CountTest(Block block)
+        {
+            if (block.Successors.Count != 2 || block.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block, LocalVariable flag] }) return false;
+            var condition = flag;
+            for (var n = 0; n < 6; n++)
+            {
+                if (Definition(definitions, condition) is not { } d || !block.Instructions.Contains(d)) return false;
+                if (d is { OpCode: OpCode.Not or OpCode.Move, Operands: [_, LocalVariable inner] }) { condition = inner; continue; }
+                if (d is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var b] }) return false;
+                var count = (a is Immediate { Value: 0 } ? b : b is Immediate { Value: 0 } ? a : null) as LocalVariable;
+                return count != null && Definition(definitions, count) is { OpCode: OpCode.Move, NativeReadSize: 2,
+                        Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0x126 }] } load
+                    && block.Instructions.Contains(load);
+            }
+            return false;
+        }
+        var found = new HashSet<Block>(); var entries = new HashSet<Block>();
+        var queue = new Queue<Block>(merge.Predecessors);
+        while (queue.TryDequeue(out var block))
+        {
+            if (block == merge || block == cfg.EntryBlock || block == cfg.ExitBlock || found.Count > 64) return false;
+            if (found.Contains(block) || entries.Contains(block)) continue;
+            if (CountTest(block)) { entries.Add(block); continue; }
+            found.Add(block);
+            foreach (var predecessor in block.Predecessors) queue.Enqueue(predecessor);
+        }
+        if (entries.Count < 2 || !found.Contains(slowBlock)) return false;
+        foreach (var block in found)
+            if (block.Predecessors.Any(p => !found.Contains(p) && !entries.Contains(p))
+                || block.Successors.Any(s => s != merge && !found.Contains(s))) return false;
+        // an entry leaves only into the region (never straight to the merge: it would end up its predecessor twice)
+        if (entries.Any(e => e.Successors.Any(s => !found.Contains(s)))) return false;
+        if (!RegionIsSideEffectFree(found, slowCall) || AnyValueEscapes(cfg, found, merge)) return false;
+        heads = entries.ToList(); region = found;
+        return true;
+    }
+
+    // the value a merge phi has on the way from each entry: through the region's copies and phis, following only the edges
+    // that way can take, one value from outside the region per entry (else null)
+    private static LocalVariable[]? HeadValues(Instruction phi, Block merge, List<Block> heads, HashSet<Block> region,
+        Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    {
+        var values = new LocalVariable[heads.Count];
+        for (var h = 0; h < heads.Count; h++)
+        {
+            var head = heads[h];
+            // the region blocks this entry reaches
+            var reach = new HashSet<Block>(); var walk = new Queue<Block>(head.Successors.Where(region.Contains));
+            while (walk.TryDequeue(out var r)) if (reach.Add(r)) foreach (var n in r.Successors.Where(region.Contains)) walk.Enqueue(n);
+            LocalVariable? origin = null;
+            var seen = new HashSet<(LocalVariable, Block?)>();
+            var pending = new Stack<LocalVariable>();
+            for (var k = 1; k < phi.Operands.Count; k++)
+                if (reach.Contains(merge.Predecessors[k - 1]))
+                {
+                    if (phi.Operands[k] is not LocalVariable input) return null;
+                    pending.Push(input);
+                }
+            if (phi.Operands.Count - 1 != merge.Predecessors.Count) return null;
+            while (pending.TryPop(out var current))
+            {
+                if (!seen.Add((current, null)) ) continue;
+                if (seen.Count > 64) return null;
+                var definition = Definition(definitions, current);
+                if (definition == null || !homeBlock.TryGetValue(definition, out var home) || !region.Contains(home))
+                {
+                    if (origin != null && !ReferenceEquals(origin, current)) return null;
+                    origin = current;
+                    continue;
+                }
+                if (!reach.Contains(home)) continue;
+                switch (definition)
+                {
+                    case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                    case { OpCode: OpCode.Phi }:
+                        if (definition.Operands.Count - 1 != home.Predecessors.Count) return null;
+                        for (var k = 1; k < definition.Operands.Count; k++)
+                        {
+                            var from = home.Predecessors[k - 1];
+                            if (!ReferenceEquals(from, head) && !reach.Contains(from)) continue;
+                            if (definition.Operands[k] is LocalVariable l) pending.Push(l); else return null;
+                        }
+                        break;
+                    default: return null;
+                }
+            }
+            if (origin == null || ReferenceEquals(origin, phi.Destination)) return null;
+            values[h] = origin;
+        }
+        return values;
     }
 
     // The region has to be closed, so nothing else may enter or leave it
