@@ -523,6 +523,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if ((LateHfaReturnRecovery.RepairArgumentLanes(this) | LateHfaReturnRecovery.Run(this)) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-calls r3) cmp wS / lsr xS, #32 on a small struct passed in one X register: reads of its fields
         PackedStructLaneRecovery.Run(this); _prof?.Mark();
+        // (gap-calls r14) and/orr updating one field of such a struct in its register: tmp = s; tmp.f = v
+        if (PackedStructFieldUpdateRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         if (Arm64AtomicCompareExchangeRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
@@ -637,6 +639,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ClassInitGuardFolder.Run(this); _prof?.Mark();
         TraceAnalysis("post-ssa-simplified"); _prof?.Mark();
         MethodInitFlagRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) a flag test kept as a value that only the constant reaches now: its branch folded
+        if (ConstantConditionLocalFold.Run(this) > 0) DeadCodeEliminator.Run(this); _prof?.Mark();
         LateMetadataAllocationRecovery.Run(this); _prof?.Mark();
 
         // Fix float literals
@@ -803,6 +807,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-rejects r9) a struct local that holds a scalar on some paths and is only read as its offset-0 field
         ScalarStructLocalSplit.Run(this); _prof?.Mark();
         PackedStructArgumentRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) a one-field struct argument lifted as its field's value: a temp of the struct with the field set
+        SingleFieldStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
