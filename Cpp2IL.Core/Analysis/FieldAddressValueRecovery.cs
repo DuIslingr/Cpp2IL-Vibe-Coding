@@ -103,7 +103,9 @@ public static class FieldAddressValueRecovery
         var parent = members.ToDictionary(m => m, m => m);
         LocalVariable Find(LocalVariable x) { while (!ReferenceEquals(parent[x], x)) x = parent[x] = parent[parent[x]]; return x; }
         foreach (var local in members)
-            foreach (var d in defs[local].Where(IsCopy)) parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
+            // (a candidate can itself be a copy - the static storage pointer moved into a ref local: its source is no member)
+            foreach (var d in defs[local].Where(d => IsCopy(d) && parent.ContainsKey((LocalVariable)d.Operands[1])))
+                parent[Find(local)] = Find((LocalVariable)d.Operands[1]);
         var count = 0;
         var staticRoots = false;
         foreach (var set in members.GroupBy(Find))
