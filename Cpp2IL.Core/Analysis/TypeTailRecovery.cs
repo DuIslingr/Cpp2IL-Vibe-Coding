@@ -294,6 +294,16 @@ public static class TypeTailRecovery
             ArrayLength a => ReferenceEquals(a.Array, local),
             _ => false,
         };
+        // (r5c) only a frame COPY of another struct local (S = data: the stack copy of a by-value parameter) is a piece source of
+        // its own here; a struct built field by field and stored whole in pieces (S.f = ..; arr[k] = S) is
+        // ArrayElementPiecewiseCopyRecovery's whole-element store, which stays its job
+        bool FrameCopyOfLocal(LocalVariable struct_)
+        {
+            var writes = graph.Instructions.Where(i => ReferenceEquals(i.Destination, struct_)
+                || i.Operands.Count > 0 && i.Operands[0] is FieldReference f && ReferenceEquals(f.Local, struct_)).ToList();
+            return writes is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } copiedType } copied] }]
+                && !ReferenceEquals(copied, struct_) && TrivialConstructorRecovery.SameType(copiedType, struct_.Type!);
+        }
         // the carrying register: defined only by `definition`, read only by `use` (as its value operand)
         bool OnlyCarrier(LocalVariable value, Instruction definition, Instruction use)
         {
@@ -340,7 +350,8 @@ public static class TypeTailRecovery
             // (r5c) the first W bytes of a whole struct VALUE of the element's type (a frame copy recovered as `s = data`, then
             // its first 8 bytes stored at the element's start: FieldObjWork.Set after the stack copy became a struct local)
             else if (access.Operands[1] is LocalVariable { Type: { } valueType } wholeValue && component == 0
-                && TrivialConstructorRecovery.SameType(valueType, element) && valueType.IsValueType && !valueType.IsEnumType)
+                && TrivialConstructorRecovery.SameType(valueType, element) && valueType.IsValueType && !valueType.IsEnumType
+                && FrameCopyOfLocal(wholeValue))
             {
                 otherRoot = wholeValue; otherOwner = valueType;
             }
@@ -363,7 +374,7 @@ public static class TypeTailRecovery
                 // [sp, #0x48]` of a stack copy the frame recovery made a whole FIELD_OBJ_SAVE_DATA local): its leaves
                 if (definition.Operands[1] is LocalVariable { Type: { } slotType } slotValue && component == 0
                     && definition.NativeReadSize == width && TrivialConstructorRecovery.SameType(slotType, element)
-                    && slotType.IsValueType && !slotType.IsEnumType)
+                    && slotType.IsValueType && !slotType.IsEnumType && FrameCopyOfLocal(slotValue))
                 { otherRoot = slotValue; otherOwner = slotType; }
                 // a WIDER load whose low W bytes are stored (directly, or through a relay that read W bytes of it): HeapFieldStackCopy's
                 // whole-struct slot = [x19], then ldr x9, [slot] / str x9, [elem]: the piece is [X + d, X + d + W) (little-endian)

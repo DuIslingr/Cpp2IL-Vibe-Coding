@@ -598,15 +598,6 @@ public static class InductionArrayAccessRecovery
                 if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > -(1 << 20) and < 1 << 20 } init] } && (start == null || start == init.Value)) start = init.Value;  // (r5) the same start on several entry paths
                 else if (d is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, local))
                     stepList.Add(d.OpCode == OpCode.Add ? by.Value : -by.Value);
-                // (r5b) the out-of-SSA copy cycle of a loop phi: off = c where c is only ever the start constant or a copy of off
-                // itself (c = 32 before the loop, c = off on the back edge, off = c at the header) - off still starts there and
-                // only steps
-                else if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable carrier] } && !ReferenceEquals(carrier, local)
-                    && defs.TryGetValue(carrier, out var carrierDefs) && carrierDefs.All(c => c is { OpCode: OpCode.Move, Operands: [_, LocalVariable back] } && ReferenceEquals(back, local)
-                        || c is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > -(1 << 20) and < 1 << 20 }] })
-                    && carrierDefs.Select(c => c.Operands[1]).OfType<Immediate>().Select(i => i.Value).Distinct().ToList() is [var carried]
-                    && (start == null || start == carried))
-                    start = carried;
                 else { ok = false; break; }
             }
             if (ok && start != null && stepList.Count > 0) steps[local] = (start.Value, stepList);
@@ -634,11 +625,9 @@ public static class InductionArrayAccessRecovery
                 else continue;
                 var (q, off) = steps.ContainsKey(y) ? (x, y) : steps.ContainsKey(x) ? (y, x) : (null, null);
                 // Q = arr + D, D a local or (r5) a constant (arr + 0x20 hoisted out of the loop: storeActionSelectSendData)
-                // (r5b) or Q the array itself (P = arr + off, off starting at 0x20 + k*size: KinomiWork.UpdateGrowTime)
                 if (q == null || off == null) continue;
                 LocalVariable a; IOperand dOperand; Instruction? qDef;
-                if (q.Type is SzArrayTypeAnalysisContext) (a, dOperand, qDef) = (q, new Immediate(0), null);
-                else if (defs.TryGetValue(q, out var qDefs) && qDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable qa, var qd] } qAdd]
+                if (defs.TryGetValue(q, out var qDefs) && qDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable qa, var qd] } qAdd]
                     && qd is LocalVariable or Immediate) (a, dOperand, qDef) = (qa, qd, qAdd);
                 else continue;
                 if (a.Type is not SzArrayTypeAnalysisContext { ElementType: var element }
