@@ -631,10 +631,14 @@ public static class ArrayRecovery
                     if (field == null) { ElementBase(); continue; }
                     // (BDSP fork) an enum and its underlying integer are the same storage (FLAG_INDEX = Aregment.data)
                     static string Storage(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType ?? t : t).FullName;
+                    // (BDSP fork) a reference field read into a local / field of a base type (FieldPokemonEntity Pokemon into a
+                    // UnityEngine.Object local) is the same pointer
+                    static bool Holds(TypeAnalysisContext target, TypeAnalysisContext loaded) => Storage(target) == Storage(loaded)
+                        || !target.IsValueType && !loaded.IsValueType && Extensions.AccessibilityExtensions.IsAssignableTo(loaded, target);
                     if (slot == 1 && instruction.Operands[0] is FieldReference targetField
-                        && Storage(targetField.Field.FieldType) != Storage(field.Field.FieldType)) continue;
+                        && !Holds(targetField.Field.FieldType, field.Field.FieldType)) continue;
                     if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: { } known }
-                        && Storage(known) != Storage(field.Field.FieldType)) continue;
+                        && !Holds(known, field.Field.FieldType)) continue;
                     var prefix = new Instruction(nextIndex++, OpCode.Move, address, new AddressOf(new ArrayAccess(array, index)));
                     prefixes.Add(prefix);
                     method.Locals.Add(address);
