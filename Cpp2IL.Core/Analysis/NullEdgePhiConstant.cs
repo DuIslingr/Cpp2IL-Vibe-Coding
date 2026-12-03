@@ -53,7 +53,8 @@ public static class NullEdgePhiConstant
         bool ReturnedAsScalar(Instruction phi) => scalarReturn && phi.Destination is LocalVariable merged
             && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
         var count = 0;
-        foreach (var guard in graph.Blocks)
+        DominatorInfo? dominance = null;
+        foreach (var guard in graph.Blocks.ToList())
         {
             if (guard.Successors.Count != 2 || guard.Successors.Distinct().Count() != 2
                 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, LocalVariable condition] }
@@ -78,19 +79,38 @@ public static class NullEdgePhiConstant
                 && zero.Predecessors.Count == 1 && zero.Successors.Count == 1
                 && zero.Instructions.All(i => i.OpCode is OpCode.Nop or OpCode.Jump))
             { edgeFrom = zero; phiBlock = zero.Successors[0]; }
-            if (phiBlock.Predecessors.Count(p => ReferenceEquals(p, edgeFrom)) != 1) continue;
-            var slot = 1 + phiBlock.Predecessors.IndexOf(edgeFrom);
             var root = Root(tested);
-            foreach (var phi in phiBlock.Instructions.Where(i => i.OpCode == OpCode.Phi))
+            // (gap-rejects r11) and every phi edge from a block only the zero edge reaches (the zero successor dominates it): the
+            // tested SSA value is 0 there too, however far (ZukanMovingEqualizer.UpdateLevels: cbz x1, L; L: fmov s8, wzr; then
+            // the loop header's counter phi takes x20 = x1 - the null audioInstance's register as i = 0)
+            var edges = new List<(Block Phi, Block From)>();
+            if (phiBlock.Predecessors.Count(p => ReferenceEquals(p, edgeFrom)) == 1) edges.Add((phiBlock, edgeFrom));
+            if (zero.Predecessors.Count == 1 && ReferenceEquals(zero.Predecessors[0], guard))
             {
-                if (slot >= phi.Operands.Count || phi.Operands[slot] is not LocalVariable input) continue;
-                if (!ReferenceEquals(Root(input), root)) continue;
-                // only where the register was reused for an INTEGER: another input is provably narrow (a 32-bit register
-                // copy, a load of at most 4 bytes, 32-bit arithmetic, a non-zero constant). A phi of the same object on
-                // every edge (null bypass + cast success) is a cast kernel's shape and stays as it is.
-                if (!phi.Operands.Skip(1).Where((_, n) => n + 1 != slot).Any(o => Narrow(o, 0)) && !ReturnedAsScalar(phi)) continue;
-                phi.SetOperand(slot, new Immediate(0));
-                count++;
+                dominance ??= new DominatorInfo(graph);
+                foreach (var block in graph.Blocks)
+                {
+                    if (!block.Instructions.Any(i => i.OpCode == OpCode.Phi)) continue;
+                    foreach (var from in block.Predecessors.Distinct())
+                        if (!(ReferenceEquals(block, phiBlock) && ReferenceEquals(from, edgeFrom)) && block.Predecessors.Count(p => ReferenceEquals(p, from)) == 1
+                            && dominance.Dominates(zero, from))
+                            edges.Add((block, from));
+                }
+            }
+            foreach (var (phiTarget, from) in edges)
+            {
+                var slot = 1 + phiTarget.Predecessors.IndexOf(from);
+                foreach (var phi in phiTarget.Instructions.Where(i => i.OpCode == OpCode.Phi))
+                {
+                    if (slot >= phi.Operands.Count || phi.Operands[slot] is not LocalVariable input) continue;
+                    if (!ReferenceEquals(Root(input), root)) continue;
+                    // only where the register was reused for an INTEGER: another input is provably narrow (a 32-bit register
+                    // copy, a load of at most 4 bytes, 32-bit arithmetic, a non-zero constant). A phi of the same object on
+                    // every edge (null bypass + cast success) is a cast kernel's shape and stays as it is.
+                    if (!phi.Operands.Skip(1).Where((_, n) => n + 1 != slot).Any(o => Narrow(o, 0)) && !ReturnedAsScalar(phi)) continue;
+                    phi.SetOperand(slot, new Immediate(0));
+                    count++;
+                }
             }
         }
         return count;
