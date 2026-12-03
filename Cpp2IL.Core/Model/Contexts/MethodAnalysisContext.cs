@@ -631,6 +631,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ClassInitGuardFolder.Run(this); _prof?.Mark();
         TraceAnalysis("post-ssa-simplified"); _prof?.Mark();
         MethodInitFlagRecovery.Run(this); _prof?.Mark();
+        // (gap-e2e) a flag test kept as a value that only the constant reaches now: its branch folded
+        if (ConstantConditionLocalFold.Run(this) > 0) DeadCodeEliminator.Run(this); _prof?.Mark();
         LateMetadataAllocationRecovery.Run(this); _prof?.Mark();
 
         // Fix float literals
