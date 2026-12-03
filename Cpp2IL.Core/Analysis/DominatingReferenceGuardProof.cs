@@ -40,7 +40,22 @@ internal static class DominatingReferenceGuardProof
                 break;
             }
         }
+        // (gap-eh round 7) or something before it dereferences source (a field access, a load/store through it, a virtual call
+        // on it): a null source threw there (native fault / IL NullReferenceException) and never reaches the consumer
+        if(source.Type is {IsValueType:false} && graph.Blocks.Any(b=>!ReferenceEquals(b,consumer) && dominance.Dominates(b,consumer)
+               && b.Instructions.Any(i=>Dereferences(i,source))))return true;
         return EveryPath(graph,source,consumer,defs);
+    }
+
+    private static bool Dereferences(Instruction instruction,LocalVariable source)
+    {
+        if(instruction.OpCode is OpCode.Call or OpCode.CallVoid && instruction.NativeVirtualDispatch
+           && instruction.Operands.Count>(instruction.OpCode==OpCode.Call?2:1)
+           && instruction.Operands[0] is MethodAnalysisContext {IsStatic:false}
+           && ReferenceEquals(instruction.Operands[instruction.OpCode==OpCode.Call?2:1],source))return true;
+        if(instruction.OpCode!=OpCode.Move)return false;
+        return instruction.Operands.Any(o=>o is MemoryOperand {Base:LocalVariable b} && ReferenceEquals(b,source)
+            || o is FieldReference {Parent:null,Field.IsStatic:false} f && ReferenceEquals(f.Local,source));
     }
 
     // (BDSP gap-eh round 4) no single dominating guard, but every way in passes one: clang threads the non-null outcome of
