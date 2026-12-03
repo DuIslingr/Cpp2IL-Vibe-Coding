@@ -79,7 +79,8 @@ public static class PointerAccessRecovery
             if (index != null && scale == 0) scale = 1;
             var other = instruction.Operands[1 - slot];
             TypeAnalysisContext? element = null;
-            var otherType = other is LocalVariable l ? l.Type : null;
+            // (BDSP fork) or a field read straight into the store (*data = m_battleResultContext, a BTL_RESULT_CONTEXT* field)
+            var otherType = other switch { LocalVariable l => l.Type, FieldReference { Field.FieldType: var f } => f, _ => null };
             // the pointer's own element type when it is a scalar of exactly this width (uint* code; *code)
             var pointee = ((PointerTypeAnalysisContext)pointer.Type!).ElementType;
             var pointeeScalar = pointee != null && pointee.FullName != "System.Void" ? Scalar(pointee) : null;

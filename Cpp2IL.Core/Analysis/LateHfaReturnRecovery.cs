@@ -5,6 +5,8 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using Disarm;
+using Disarm.InternalDisassembly;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -119,6 +121,201 @@ public static class LateHfaReturnRecovery
             if (changedHere) count++;
         }
         return count;
+    }
+
+    // (gap-eh round 5) A float argument lane V<lane> natively holds what an earlier VIRTUAL call returned in it: `c = img.color;
+    // c.a = x; img.color = c` is get_color through the vtable (blr), then set_color with s0..s2 untouched. The lifter does not
+    // model a call writing V0..V3, so the lane names a stale SSA value from before that call (the colour came out (0,0,0,a),
+    // or the method was refused). Proof: on every IR path the last call before `at` is one resolved call C (a native bl/blr)
+    // whose return type is an HFA holding that lane (or a float: lane 0), and on every native path from C to `at` nothing
+    // writes V<lane> and nothing is called. The lane is then C's result lane, read right after C (a new local named
+    // `register`, so a raw argument layout keeps its register names).
+    internal static LocalVariable? LaneFromLastCall(MethodAnalysisContext method, Instruction at, int lane, Register register)
+    {
+        if (method.AppContext.InstructionSet is not InstructionSets.NewArmV8InstructionSet || method.ControlFlowGraph is not { } graph
+            || at.NativeAddress == 0 || lane is < 0 or > 7) return null;
+        if (LastCalls(graph, at) is not [{ OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] } call]
+            || call.NativeAddress == 0 || !IsNativeCall(method.AppContext, call.NativeAddress)
+            || result.Type == null || !TrivialConstructorRecovery.SameType(result.Type, target.ReturnType)
+            || graph.Instructions.Count(i => ReferenceEquals(i.Destination, result)) != 1) return null;
+        var system = method.AppContext.SystemTypes;
+        IOperand source;
+        TypeAnalysisContext laneType;
+        if (target.ReturnType == system.SystemSingleType || target.ReturnType == system.SystemDoubleType)
+        {
+            if (lane != 0) return null;
+            source = result; laneType = target.ReturnType;
+        }
+        else
+        {
+            if (Arm64HfaLayout.Fields(target.ReturnType) is not { } hfa || lane >= hfa.Length) return null;
+            laneType = hfa[lane].FieldType;
+            var width = laneType == system.SystemSingleType ? 4 : 8;
+            if (NestedFieldAccess.Find(target.ReturnType, result, hfa[lane].Offset, width, method) is not { } field) return null;
+            source = field;
+        }
+        if (NativeFloatWritesBetween(method.AppContext, call.NativeAddress, at.NativeAddress) is not { } written || written.Contains(lane))
+            return null;
+        var callBlock = graph.Blocks.First(b => b.Instructions.Contains(call));
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var version = method.Locals.Where(l => l.Register.Name == register.Name).Select(l => l.Register.Version).DefaultIfEmpty(0).Max() + 1000;
+        var value = new LocalVariable("hfa_return_lane_" + nextIndex, register.Copy(version), laneType);
+        method.Locals.Add(value);
+        // after C and the lane reads already inserted for it
+        var insertAt = callBlock.Instructions.IndexOf(call) + 1;
+        while (insertAt < callBlock.Instructions.Count && callBlock.Instructions[insertAt] is { OpCode: OpCode.Move, Destination: LocalVariable d }
+            && d.Name.StartsWith("hfa_return_lane_")) insertAt++;
+        callBlock.Instructions.Insert(insertAt, new Instruction(nextIndex, OpCode.Move, value, source) { NativeAddress = call.NativeAddress });
+        return value;
+    }
+
+    // A raw call's (target, result, X0..X7, V0..V7) float slots `wanted` picks, by LaneFromLastCall; the number replaced
+    internal static int DefineRawCallLanes(MethodAnalysisContext method, Instruction branch, int laneCount, Func<int, bool> wanted)
+    {
+        if (branch.Operands.Count != 18 || laneCount is < 1 or > 8
+            || method.AppContext.InstructionSet.CallingConventionResolver?.HasRawArgumentLayout(branch, method.AppContext) != true) return 0;
+        var replaced = 0;
+        foreach (var lane in Enumerable.Range(0, laneCount).Where(wanted).ToList())
+            if (branch.Operands[10 + lane] is LocalVariable stale && LaneFromLastCall(method, branch, lane, stale.Register) is { } value)
+            {
+                branch.SetOperand(10 + lane, value);
+                replaced++;
+            }
+        return replaced;
+    }
+
+    // (gap-eh round 5) The float argument lanes remaps took from V registers (BaseCallingConventionResolver.FloatArgumentLanes):
+    // a lane whose value was written before the last call is that call's return lane (LaneFromLastCall) - or, when natively
+    // nothing writes the register between a real call and this one, a stale value the IR cannot name: the call is refused
+    // (a direct Color.op_Addition(img.color, ..) after a virtual get_color read the colour from before it). Run in SSA
+    // before copy propagation (the lane's IR writer is still the native one).
+    public static int RepairArgumentLanes(MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not InstructionSets.NewArmV8InstructionSet || method.ControlFlowGraph is not { } graph) return 0;
+        var count = 0;
+        foreach (var call in graph.Instructions.Where(i => i.OpCode is OpCode.Call or OpCode.CallVoid).ToList())
+        {
+            if (!BaseCallingConventionResolver.FloatArgumentLanes.TryGetValue(call, out var lanes) || lanes.Count == 0
+                || call.NativeAddress == 0) continue;
+            foreach (var (holder, slot, lane) in lanes.ToList())
+            {
+                if (call.OpCode is not (OpCode.Call or OpCode.CallVoid)) break;
+                if (slot >= holder.Operands.Count || holder.Operands[slot] is not LocalVariable value
+                    || MetadataResolver.LaneWrittenSinceLastCall(method, call, value, callResults: true)) continue;
+                if (LaneFromLastCall(method, call, lane, value.Register) is { } fresh)
+                {
+                    holder.SetOperand(slot, fresh);
+                    count++;
+                    continue;
+                }
+                if (!ProvenStale(method, call, lane, value)) continue;
+                call.OpCode = OpCode.NotImplemented;
+                call.SetOperands(new StringLiteral($"Float argument lane V{lane} read after a call that clobbers it (unmodelled return)"));
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // `value` (one definition, not a phi, not a call's result) is what the IR passes, but on every path the last call before
+    // `at` is a native call after which nothing writes V<lane> on the way to `at`: natively the lane is a call's output there
+    private static bool ProvenStale(MethodAnalysisContext method, Instruction at, int lane, LocalVariable value)
+    {
+        if (method.ControlFlowGraph is not { } graph || at.NativeAddress == 0) return false;
+        var writers = graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList();
+        if (writers.Count > 1 || writers.Any(w => w.OpCode == OpCode.Phi || IsCallInstruction(w))) return false;
+        if (LastCalls(graph, at) is not { Count: > 0 } calls) return false;
+        return calls.All(call => call.NativeAddress != 0 && IsNativeCall(method.AppContext, call.NativeAddress)
+            && NativeFloatWritesBetween(method.AppContext, call.NativeAddress, at.NativeAddress) is { } written && !written.Contains(lane));
+    }
+
+    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall or OpCode.IndirectJump;
+
+    // the last call on every IR path into `at` (null: a path reaches the entry without one, unless allowEntry)
+    private static List<Instruction>? LastCalls(Graphs.ISILControlFlowGraph graph, Instruction at, bool allowEntry = false)
+    {
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(at));
+        if (block == null) return null;
+        var found = new List<Instruction>();
+        var seen = new HashSet<Block>();
+        var pending = new Queue<(Block Block, int End)>();
+        pending.Enqueue((block, block.Instructions.IndexOf(at)));
+        while (pending.TryDequeue(out var item))
+        {
+            if (item.Block.Instructions.Take(item.End).LastOrDefault(IsCallInstruction) is { } call)
+            {
+                if (!found.Contains(call)) found.Add(call);
+                continue;
+            }
+            if (ReferenceEquals(item.Block, graph.EntryBlock) || item.Block.Predecessors.Count == 0)
+            {
+                if (!allowEntry) return null;
+                continue;
+            }
+            foreach (var predecessor in item.Block.Predecessors)
+                if (seen.Add(predecessor)) pending.Enqueue((predecessor, predecessor.Instructions.Count));
+            if (seen.Count > 256) return null;
+        }
+        return found;
+    }
+
+    private static bool IsNativeCall(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not LibCpp2IL.NintendoSwitch.NsoFile nso || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
+        try { return Disassembler.Disassemble(word, address, new Disassembler.Options(true, true, false)).Single().Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR; }
+        catch (Exception) { return false; }
+    }
+
+    // The float/SIMD register numbers some instruction on a native path from `from` (a call: its successor) to `to` writes;
+    // null when a path calls, the walk does not reach `to`, or an instruction cannot be read
+    private static HashSet<int>? NativeFloatWritesBetween(ApplicationAnalysisContext app, ulong from, ulong to)
+    {
+        if (app.Binary is not LibCpp2IL.NintendoSwitch.NsoFile nso) return null;
+        var written = new HashSet<int>();
+        var visited = new HashSet<ulong>();
+        var pending = new Stack<ulong>();
+        pending.Push(from + 4);
+        var reached = false;
+        while (pending.TryPop(out var address))
+        {
+            if (address == to) { reached = true; continue; }
+            if (address == from || !visited.Add(address)) continue;
+            if (visited.Count > 512 || nso.ReadOnlyMappedData(address, 4) is not { } word) return null;
+            Disarm.Arm64Instruction n;
+            try { n = Disarm.Disassembler.Disassemble(word, address, new Disarm.Disassembler.Options(true, true, false)).Single(); }
+            catch (Exception) { return null; }
+            if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR
+                or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK) return null;
+            if (n.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.BR) continue;
+            var mnemonic = n.Mnemonic.ToString();
+            int? Fp(Disarm.InternalDisassembly.Arm64Register register)
+            {
+                var name = register.ToString();
+                return name.Length >= 2 && name[0] is 'S' or 'D' or 'V' or 'Q' or 'H' or 'B' && int.TryParse(name.AsSpan(1), out var k) ? k : null;
+            }
+            var stores = mnemonic.StartsWith("ST") || mnemonic is "FCMP" or "FCMPE" or "FCCMP" or "FCCMPE" or "CMP" or "CMN" or "TST"
+                or "CCMP" or "CCMN" or "B" or "CBZ" or "CBNZ" or "TBZ" or "TBNZ" or "NOP" or "PRFM";
+            if (!stores && n.Op0Kind == Arm64OperandKind.Register && Fp(n.Op0Reg) is { } d)
+            {
+                // multi-register loads (LD1..LD4 {v0..}) write registers the operands do not list: unprovable
+                if (mnemonic.StartsWith("LD") && !mnemonic.StartsWith("LDR") && !mnemonic.StartsWith("LDP") && !mnemonic.StartsWith("LDUR")
+                    && !mnemonic.StartsWith("LDNP")) return null;
+                written.Add(d);
+                if ((mnemonic.StartsWith("LDP") || mnemonic.StartsWith("LDNP")) && Fp(n.Op1Reg) is { } d2) written.Add(d2);
+            }
+            var target = n.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.CBZ
+                or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ
+                or Arm64Mnemonic.TBNZ
+                ? (ulong?)(n.Mnemonic is Arm64Mnemonic.B ? n.BranchTarget
+                    : (ulong)((long)n.Address + (n.Mnemonic is Arm64Mnemonic.TBZ
+                        or Arm64Mnemonic.TBNZ ? n.Op2Imm : n.Op1Imm)))
+                : null;
+            if (target is { } t) pending.Push(t);
+            var unconditional = n.Mnemonic == Arm64Mnemonic.B
+                && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+            if (!unconditional) pending.Push(address + 4);
+        }
+        return reached ? written : null;
     }
 
     // A struct returned in X0:X1 (AAPCS64: 9..16 bytes, not an HFA); 0 otherwise.

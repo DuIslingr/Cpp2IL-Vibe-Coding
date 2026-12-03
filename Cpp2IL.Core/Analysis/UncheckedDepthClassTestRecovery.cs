@@ -103,8 +103,7 @@ public static class UncheckedDepthClassTestRecovery
             || Own(klass) is not { OpCode: OpCode.Move, NativeReadSize: 8,
                 Operands: [_, MemoryOperand { Base: LocalVariable source, Index: null, Scale: 0, Addend: 0 }] } klassLoad) return false;
         if (source.Type is not { IsValueType: false }
-            || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
-            || !InlineClassTestRecovery.StableSource(method, source, block)) return false;
+            || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext) return false;
         kernel.AddRange([slot, add, shift, depth, table]);
         // nothing else reads the kernel's values (the depth is not compared anywhere: a checked kernel is not this one);
         // the class pointer may be shared with a later test: its load stays
@@ -119,6 +118,10 @@ public static class UncheckedDepthClassTestRecovery
         var mismatch = takenOnMismatch ? target : block.Successors.First(s => !ReferenceEquals(s, target));
         var match = block.Successors.First(s => !ReferenceEquals(s, mismatch));
         if (match.Predecessors.Count != 1 || ReferenceEquals(match, cfg.ExitBlock) || ReferenceEquals(mismatch, cfg.ExitBlock)) return false;
+        var diamond = SelectDiamond(cfg, block, match, mismatch, source);
+        if (!InlineClassTestRecovery.StableSource(method, source, block)
+            && !(diamond is { Selected: var selected, Zero: var zero } && ReferenceEquals(selected, source) && StableBesides(method, cfg, source, block, zero)))
+            return false;
 
         var thisSource = !method.IsStatic && source.IsThis && !cfg.Instructions.Any(i => ReferenceEquals(i.Destination, source));
         var nullFaults = thisSource || DominatingReferenceGuardProof.NonNullAt(method, source, block);
@@ -127,6 +130,55 @@ public static class UncheckedDepthClassTestRecovery
             // the native fault on [x] comes first: nothing effectful may follow it in this block
             var from = block.Instructions.IndexOf(klassLoad);
             if (block.Instructions.Skip(from + 1).Any(i => !kernel.Contains(i) && !Pure(i))) return false;
+        }
+
+        if (diamond is { } dm)
+        {
+            // (gap-eh round 5) r = (slot == T) ? x : null stored before the join (`csel x9, x9, xzr, eq`): r = x isinst T, straight
+            // to the join. x null: the native kernel faults on [x]; isinst gives null, which the join dereferences first
+            if (!nullFaults && !DereferencesFirst(dm.Join, dm.Selected)) return false;
+            // the blocks only the join reaches read the typed result (r may be x itself, coalesced): none of them writes r
+            var outside = new HashSet<Block>(); var walk = new Queue<Block>(); walk.Enqueue(cfg.EntryBlock);
+            while (walk.TryDequeue(out var b))
+            {
+                if (ReferenceEquals(b, dm.Join) || !outside.Add(b)) continue;
+                foreach (var next in b.Successors) walk.Enqueue(next);
+            }
+            var inside = cfg.Blocks.Where(b => !outside.Contains(b) && !ReferenceEquals(b, match) && !ReferenceEquals(b, mismatch)).ToList();
+            if (inside.SelectMany(b => b.Instructions).Any(i => ReferenceEquals(i.Destination, dm.Selected))) return false;
+            // blocks the join loops back to that read r: they saw r (x or null); with r coalesced into x that value is gone
+            var looped = new HashSet<Block>(); var forward = new Queue<Block>(dm.Join.Successors);
+            while (forward.TryDequeue(out var b)) if (looped.Add(b)) foreach (var next in b.Successors) forward.Enqueue(next);
+            var loopReads = looped.Where(outside.Contains).SelectMany(b => b.Instructions)
+                .Any(i => i.Operands.Where((o, n) => !(n == 0 && i.Destination != null && i.OpCode != OpCode.Call)).Any(o => NullSelectTailEquivalence.Uses(o, dm.Selected)));
+            if (loopReads && ReferenceEquals(dm.Selected, source)) return false;
+            var typed = new LocalVariable("isinst_" + block.ID, new(null, "isinst_" + block.ID), targetType);
+            method.Locals.Add(typed);
+            var at = jump.Index;
+            block.Instructions.RemoveAll(i => kernel.Contains(i));
+            block.Instructions.Add(new(at, OpCode.IsInst, typed, targetType, source));
+            // reads that bypass the join (a loop back to the kernel) still see r: keep it assigned
+            if (loopReads) block.Instructions.Add(new(at, OpCode.Move, dm.Selected, typed));
+            block.Instructions.Add(new(at, OpCode.Jump, dm.Join));
+            foreach (var b in inside)
+                foreach (var instruction in b.Instructions)
+                    for (var n = 0; n < instruction.Operands.Count; n++)
+                    {
+                        if (n == 0 && instruction.Destination != null && instruction.OpCode != OpCode.Call) continue;
+                        var before = instruction.Operands[n];
+                        var after = InlineClassCastRecovery.Replace(before, dm.Selected, typed);
+                        if (!ReferenceEquals(before, after) && !after.Equals(before)) instruction.SetOperand(n, after);
+                    }
+            foreach (var arm in new[] { match, mismatch })
+            {
+                cfg.RemoveEdge(block, arm);
+                cfg.RemoveEdge(arm, dm.Join);
+            }
+            block.Successors.Add(dm.Join);
+            dm.Join.Predecessors.Add(block);
+            cfg.RemoveUnreachableBlocks();
+            block.CalculateBlockType();
+            return true;
         }
 
         // rewrite: r = x isinst T; if (r == null) goto mismatch
@@ -180,14 +232,47 @@ public static class UncheckedDepthClassTestRecovery
         return true;
     }
 
-    private static bool Pure(Instruction i)
+    // the select's two arms: mismatch only `r = 0`, match empty (r is x itself, the copies coalesced) or only `r = x`, both
+    // entered from the kernel alone and going straight to one join that nothing else enters
+    private sealed record Diamond(Block Join, LocalVariable Selected, Instruction Zero);
+
+    private static Diamond? SelectDiamond(ISILControlFlowGraph cfg, Block kernel, Block match, Block mismatch, LocalVariable source)
+    {
+        static List<Instruction>? Body(Block arm, Block kernel)
+        {
+            if (arm.Predecessors.Count != 1 || !ReferenceEquals(arm.Predecessors[0], kernel) || arm.Successors.Count != 1) return null;
+            var body = arm.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList();
+            if (body.Count > 0 && body[^1] is { OpCode: OpCode.Jump, Operands: [Block to] } && ReferenceEquals(to, arm.Successors[0])) body.RemoveAt(body.Count - 1);
+            return body;
+        }
+        if (Body(match, kernel) is not { Count: <= 1 } matchBody || Body(mismatch, kernel) is not [{ OpCode: OpCode.Move,
+                Operands: [LocalVariable selected, Immediate { Value: 0 }] } zero]) return null;
+        var join = match.Successors[0];
+        if (!ReferenceEquals(join, mismatch.Successors[0]) || ReferenceEquals(join, cfg.ExitBlock) || join.Predecessors.Count != 2) return null;
+        if (matchBody.Count == 0 ? !ReferenceEquals(selected, source)
+                : matchBody[0] is not { OpCode: OpCode.Move, Operands: [LocalVariable copy, LocalVariable from] }
+                  || !ReferenceEquals(copy, selected) || !ReferenceEquals(from, source)) return null;
+        return new Diamond(join, selected, zero);
+    }
+
+    // source has one definition dominating the kernel besides the select's own `r = 0` (r coalesced with x)
+    private static bool StableBesides(MethodAnalysisContext method, ISILControlFlowGraph cfg, LocalVariable source, Block consumer, Instruction zero)
+    {
+        var writes = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, source) && !ReferenceEquals(i, zero)).ToArray();
+        if (method.ParameterLocals.Contains(source)) return writes.Length == 0;
+        if (writes.Length != 1 || cfg.Blocks.Where(b => b.Instructions.Contains(writes[0])).ToArray() is not [var home]) return false;
+        if (ReferenceEquals(home, consumer)) return consumer.Instructions.IndexOf(writes[0]) < consumer.Instructions.Count - 1;
+        return new DominatorInfo(cfg).Dominates(home, consumer);
+    }
+
+    internal static bool Pure(Instruction i)
         => i.OpCode is OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.ShiftLeft or OpCode.ShiftRight
                or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
                or OpCode.CheckLess or OpCode.CheckGreater or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual
            && i.Destination is null or LocalVariable && i.ImplicitDefinition == null;
 
     // the block's first operation (after private `z = 0`s) reads memory through `value` (or through such a z when value is null)
-    private static bool DereferencesFirst(Block block, LocalVariable? value)
+    internal static bool DereferencesFirst(Block block, LocalVariable? value)
     {
         var zeros = new HashSet<LocalVariable>();
         foreach (var i in block.Instructions)
