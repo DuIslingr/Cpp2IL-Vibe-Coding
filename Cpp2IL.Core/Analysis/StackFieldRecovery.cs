@@ -119,8 +119,13 @@ public static class StackFieldRecovery
                             is not { } nested || ChainOffset(nested) != delta) continue;
                     // (a nested leaf - enumerator.current.value - keeps its parent chain)
                     field = nested.Field; access = nested;
+                    // (gap-dispatch r3b) a field of the method's own generic parameter T that is a reference in every instance
+                    // sharing this body (List<T>.Enumerator.current in shared code): an 8-byte pointer, read as whatever
+                    // reference type its use gave the slot
                     if (field.FieldType.FullName != local.Type.FullName
-                        && !(reference && !field.FieldType.IsValueType && DerivesFrom(field.FieldType,local.Type))) continue;
+                        && !(reference && !field.FieldType.IsValueType && field.FieldType is not GenericParameterTypeAnalysisContext
+                             && DerivesFrom(field.FieldType,local.Type))
+                        && !(reference && SharedGenericContext.IsReferenceShared(method, field.FieldType))) continue;
                 }
                 else
                 {

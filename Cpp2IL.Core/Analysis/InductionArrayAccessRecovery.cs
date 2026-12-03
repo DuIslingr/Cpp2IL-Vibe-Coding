@@ -322,8 +322,15 @@ public static class InductionArrayAccessRecovery
                         if (slot == 0 && inner == 0 && instruction.Operands[1] is LocalVariable { Type: null }
                             && StructPrefixCopy(graph, defs, instruction, element, width) is { } firstCopy)
                         { structUses.Add((instruction, slot, null, rel - inner)); copies[instruction] = firstCopy; continue; }
+                        // (BDSP fork) the whole element copied to / from a local of the element type: arr[i] itself
+                        if (inner == 0 && width == size && instruction.Operands[1 - slot] is LocalVariable { Type: { } wholeType }
+                            && TrivialConstructorRecovery.SameType(wholeType, element))
+                        { accesses.Add((instruction, slot, rel)); continue; }
                         var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == inner).ToList();
-                        if (fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
+                        // never a field into (or out of) a local of a struct type of its own: that is a copy of more than the field
+                        var structLocal = instruction.Operands[1 - slot] is LocalVariable { Type: { IsValueType: true } otherType } && !otherType.IsEnumType
+                            && !TypeSizes.IsScalarValueType(otherType);
+                        if (!structLocal && fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
                         { structUses.Add((instruction, slot, only, sm.Addend + inner0 - inner)); continue; }
                         if (slot == 0 && inner == 0 && StructPrefixCopy(graph, defs, instruction, element, width) is { } copy)

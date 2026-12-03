@@ -273,4 +273,49 @@ public static class LateScalarTypeRecovery
         }
         return changes;
     }
+
+    // (gap-calls r10) after late field reads (the slot split's first-field reads): float arithmetic whose result is still untyped
+    // while every operand is the same float type (or a float literal) gives that type, as does a plain copy of such a value - the
+    // early fixpoint had run before these operands were known (Snowfield: x*x + y*y + z*z of a Vector3 field)
+    public static int FloatArithmetic(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var count = 0;
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var instruction in graph.Instructions)
+            {
+                if (instruction.Destination is not LocalVariable { Type: null } result) continue;
+                var sources = instruction.OpCode switch
+                {
+                    OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide => instruction.Operands.Skip(1).ToList(),
+                    OpCode.Negate or OpCode.Absolute => instruction.Operands.Skip(1).ToList(),
+                    OpCode.Move when instruction.Operands.Count == 2 && instruction.NativeReadSize == 0 && instruction.NativeWriteSize == 0
+                        && instruction.Operands[1] is LocalVariable => instruction.Operands.Skip(1).ToList(),
+                    _ => null,
+                };
+                if (sources is not { Count: > 0 }) continue;
+                TypeAnalysisContext? floating = null;
+                var ok = true;
+                foreach (var source in sources)
+                {
+                    var type = source switch
+                    {
+                        LocalVariable { Type: { FullName: "System.Single" or "System.Double" } t } => t,
+                        FloatLiteral => method.AppContext.SystemTypes.SystemSingleType,
+                        DoubleLiteral => method.AppContext.SystemTypes.SystemDoubleType,
+                        _ => null,
+                    };
+                    if (type == null || floating != null && !ReferenceEquals(floating, type)) { ok = false; break; }
+                    floating = type;
+                }
+                if (!ok || floating == null) continue;
+                result.Type = floating;
+                changed = true;
+                count++;
+            }
+        }
+        return count;
+    }
 }

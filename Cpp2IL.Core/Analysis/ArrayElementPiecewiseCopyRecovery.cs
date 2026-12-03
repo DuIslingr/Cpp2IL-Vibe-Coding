@@ -21,6 +21,7 @@ public static class ArrayElementPiecewiseCopyRecovery
         public readonly List<(long Start, long End)> Bytes = [];
         public readonly HashSet<FieldAnalysisContext> Fields = [];
         public readonly List<Instruction> Reads = [];
+        public bool Packed;
         public LocalVariable? Source;
         public bool Bad;
     }
@@ -34,27 +35,36 @@ public static class ArrayElementPiecewiseCopyRecovery
         var count = 0;
         foreach (var block in graph.Blocks)
         {
-            var groups = new Dictionary<(LocalVariable Array, long Index), Group>();
+            // (array, index local or null, constant index)
+            var groups = new Dictionary<(LocalVariable Array, LocalVariable? IndexLocal, long Index), Group>();
             // element address locals defined in this block: E = &arr[k]
-            var elementAddresses = new Dictionary<LocalVariable, (LocalVariable Array, long Index)>();
+            var elementAddresses = new Dictionary<LocalVariable, (LocalVariable Array, LocalVariable? IndexLocal, long Index)>();
             foreach (var instruction in block.Instructions)
             {
-                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable e, AddressOf { Target: ArrayAccess { Array: var a, Index: Immediate k } }] }
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable e, AddressOf { Target: ArrayAccess { Array: var a, Index: var at } }] }
                     && definitions.GetValueOrDefault(e) != null)
-                    elementAddresses[e] = (a, k.Value);
-                if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
-                // a raw store into a constant element of a struct array
-                if (instruction.Operands[0] is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: var element } } array, Index: null } memory
-                    && element is { IsValueType: true, IsEnumType: false } && !TypeSizes.IsScalarValueType(element) && !element.HasAnyGenericParameters()
-                    && element is not GenericInstanceTypeAnalysisContext
-                    && TypeSizes.UnboxedSize(element, 8) is var stride and > 0 && memory.Addend >= 0x20
-                    && instruction.NativeWriteSize > 0)
                 {
-                    var index = (memory.Addend - 0x20) / stride;
-                    var offset = (memory.Addend - 0x20) % stride;
+                    if (at is Immediate k) elementAddresses[e] = (a, null, k.Value);
+                    else if (at is LocalVariable atLocal) elementAddresses[e] = (a, Canonical(atLocal, definitions), 0);
+                }
+                if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
+                // a raw store into a constant element of a struct array, or into arr[i] through arr + i*size (madd x8, x9, x10, x8)
+                if (instruction.Operands[0] is MemoryOperand { Index: null } memory && instruction.NativeWriteSize > 0
+                    && ElementOf(memory, definitions, method) is var (array, indexLocal, index, offset, element, stride) && array != null)
+                {
                     var width = instruction.NativeWriteSize;
-                    if (!groups.TryGetValue((array, index), out var group)) groups[(array, index)] = group = new Group();
+                    if (!groups.TryGetValue((array, indexLocal, index), out var group)) groups[(array, indexLocal, index)] = group = new Group();
                     group.Pieces.Add(instruction);
+                    // (BDSP fork) a register packed from S's fields (the struct argument's x1: Count | VanishNew << 32 | ...)
+                    if (instruction.Operands[1] is LocalVariable packed && Packed(packed, definitions, offset, width, element) is var (packedSource, packedFields)
+                        && packedSource != null)
+                    {
+                        Bind(group, packedSource);
+                        group.Packed = true;
+                        foreach (var f in packedFields!) group.Fields.Add(f);
+                        group.Bytes.Add((offset, offset + width));
+                        continue;
+                    }
                     switch (instruction.Operands[1])
                     {
                         // the first bytes of the whole value
@@ -88,6 +98,14 @@ public static class ArrayElementPiecewiseCopyRecovery
                         value = readField;
                         group.Reads.Add(readDefinition);
                     }
+                    // (BDSP fork) or through conversions that keep at least the field's bits ((ulong)(uint)s.TotalCount into an int field)
+                    else if (value is LocalVariable converted && Unconverted(converted, definitions, FieldWidth(stored.Field)) is var (origin, originDefinition)
+                        && origin != null)
+                    {
+                        value = origin;
+                        group.Reads.Add(originDefinition!);
+                        group.Packed = true;
+                    }
                     if (value is FieldReference { Parent: null, Local: { } s } f && ReferenceEquals(f.Field, stored.Field))
                     {
                         Bind(group, s);
@@ -96,7 +114,7 @@ public static class ArrayElementPiecewiseCopyRecovery
                     else group.Bad = true;
                 }
             }
-            foreach (var ((array, index), group) in groups)
+            foreach (var ((array, indexLocal, index), group) in groups)
             {
                 // only where a raw piece is left (field-by-field copies already through the element are fine as they are)
                 if (group.Bad || group.Source is not { } source || group.Pieces.Count < 2
@@ -110,9 +128,10 @@ public static class ArrayElementPiecewiseCopyRecovery
                 var last = block.Instructions.IndexOf(group.Pieces[^1]);
                 if (first < 0 || last < 0) continue;
                 // a field value read from S beforehand: in this block, and S unchanged from that read on
-                if (group.Reads.Select(r => block.Instructions.IndexOf(r)).ToList() is var reads && reads.Any(r => r < 0)) continue;
-                first = reads.Append(first).Min();
-                var addresses = elementAddresses.Where(p => p.Value == (array, index)).Select(p => p.Key).ToList();
+                // (S never written at all - checked below for packed groups - lets the reads be anywhere before)
+                if (group.Reads.Select(r => block.Instructions.IndexOf(r)).ToList() is var reads && reads.Any(r => r < 0) && !group.Packed) continue;
+                first = reads.Where(r => r >= 0).Append(first).Min();
+                var addresses = elementAddresses.Where(p => p.Value == (array, indexLocal, index)).Select(p => p.Key).ToList();
                 var clean = true;
                 for (var n = first; n <= last && clean; n++)
                 {
@@ -128,8 +147,11 @@ public static class ArrayElementPiecewiseCopyRecovery
                 }
                 // the field values read from S before the pieces: S not written from the read to the pieces
                 if (!clean) continue;
+                // packed registers were read from S anywhere before: S is never written nor its address taken in the method
+                if (group.Packed && all.Any(i => i.Destination is { } pd && Names(pd, source)
+                        || i.Operands.Any(o => o is AddressOf ao && Names(ao, source)))) continue;
                 var copy = group.Pieces[^1];
-                copy.SetOperands(new ArrayAccess(array, new Immediate(index)), source);
+                copy.SetOperands(new ArrayAccess(array, indexLocal != null ? indexLocal : new Immediate(index)), source);
                 copy.NativeWriteSize = 0;
                 foreach (var piece in group.Pieces.Take(group.Pieces.Count - 1)) { piece.OpCode = OpCode.Nop; piece.SetOperands(); }
                 count++;
@@ -144,6 +166,105 @@ public static class ArrayElementPiecewiseCopyRecovery
             else if (!ReferenceEquals(group.Source, source)) group.Bad = true;
         }
     }
+
+    // the element a raw store writes: [arr + 0x20 + k*size + c] (constant k), or [B + 0x20 + c] with B = arr + i*size (one definition
+    // each; i an integer local of one definition or a parameter)
+    private static (LocalVariable? Array, LocalVariable? IndexLocal, long Index, long Offset, TypeAnalysisContext Element, long Stride) ElementOf(
+        MemoryOperand memory, Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
+    {
+        static bool StructElement(TypeAnalysisContext? e) => e is { IsValueType: true, IsEnumType: false } && !TypeSizes.IsScalarValueType(e)
+            && !e.HasAnyGenericParameters() && e is not GenericInstanceTypeAnalysisContext;
+        if (memory.Base is LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: var element } } array && StructElement(element)
+            && TypeSizes.UnboxedSize(element, 8) is var stride and > 0 && memory.Addend >= 0x20)
+            return (array, null, (memory.Addend - 0x20) / stride, (memory.Addend - 0x20) % stride, element, stride);
+        if (memory.Base is LocalVariable sum && definitions.GetValueOrDefault(sum) is { OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] })
+        {
+            var (a, t) = x.Type is SzArrayTypeAnalysisContext ? (x, y) : (y, x);
+            if (a.Type is SzArrayTypeAnalysisContext { ElementType: var e } && StructElement(e) && TypeSizes.UnboxedSize(e, 8) is var size and > 0
+                && definitions.GetValueOrDefault(t) is { } scale && memory.Addend >= 0x20 && memory.Addend - 0x20 < size
+                && (scale is { OpCode: OpCode.Multiply, Operands: [_, LocalVariable i1, Immediate { Value: var m }] } && m == size ? i1
+                    : scale is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable i2, Immediate { Value: >= 0 and < 16 } sh] } && 1L << (int)sh.Value == size ? i2
+                    : null) is { Type.FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64" } i
+                && (method.ParameterLocals.Contains(i) ? !definitions.ContainsKey(i) : definitions.GetValueOrDefault(i) != null)
+                && (method.ParameterLocals.Contains(a) ? !definitions.ContainsKey(a) : definitions.GetValueOrDefault(a) != null))
+                return (a, Canonical(i, definitions), 0, memory.Addend - 0x20, e, size);
+        }
+        return (null, null, 0, 0, null!, 0);
+    }
+
+    // a value packed little-endian from fields of one struct local S: Or / ShiftLeft (bytes) / widening conversions of S.f reads,
+    // each field at the byte its shift names, and every field of the element inside [offset, offset + width) among them
+    private static (LocalVariable? Source, List<FieldAnalysisContext>? Fields) Packed(LocalVariable value, Dictionary<LocalVariable, Instruction?> definitions,
+        long offset, int width, TypeAnalysisContext element)
+    {
+        var leaves = new List<(FieldReference Field, long Shift)>();
+        bool Walk(IOperand operand, long shift, int depth)
+        {
+            if (depth > 40) return false;
+            if (operand is FieldReference { Parent: null } read) { leaves.Add((read, shift)); return true; }
+            if (operand is not LocalVariable local || definitions.GetValueOrDefault(local) is not { } d) return false;
+            switch (d)
+            {
+                case { OpCode: OpCode.Or, Operands: [_, var a, var b] }: return Walk(a, shift, depth + 1) && Walk(b, shift, depth + 1);
+                case { OpCode: OpCode.ShiftLeft, Operands: [_, var x, Immediate { Value: var k }] } when k % 8 == 0 && k is >= 0 and < 64:
+                    return Walk(x, shift + k, depth + 1);
+                case { OpCode: OpCode.Move, Operands: [_, var x] }: return Walk(x, shift, depth + 1);
+                // a conversion keeping all the bits it is given (never narrower than its source)
+                case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, var x] }
+                    when TypeSizes.IsScalarValueType(to) && TypeSizes.IsScalarValueType(from)
+                         && TypeSizes.UnboxedSize(to, 8) >= TypeSizes.UnboxedSize(from, 8)
+                         && (to.IsEnumType ? to.EnumUnderlyingType : to)?.FullName is not ("System.Single" or "System.Double")
+                         && (from.IsEnumType ? from.EnumUnderlyingType : from)?.FullName is not ("System.Single" or "System.Double"):
+                    // a widening that sign-extends would set the bytes above the field: only zero-extension from unsigned
+                    return (TypeSizes.UnboxedSize(to, 8) == TypeSizes.UnboxedSize(from, 8) || IsUnsigned(from)) && Walk(x, shift, depth + 1);
+                default: return false;
+            }
+        }
+        if (!Walk(value, 0, 0) || leaves.Count < 2) return (null, null);
+        var sources = leaves.Select(l => l.Field.Local).Distinct().ToList();
+        if (sources is not [{ Type: { } st } source] || !TrivialConstructorRecovery.SameType(st, element)) return (null, null);
+        foreach (var (field, shift) in leaves)
+            if (field.Field.IsStatic || field.Field.Offset != offset + shift / 8 || field.Field.Offset + FieldWidth(field.Field) > offset + width) return (null, null);
+        var inside = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
+            && f.Offset < offset + width && f.Offset + FieldWidth(f) > offset).ToList();
+        if (inside.Any(f => !leaves.Any(l => ReferenceEquals(l.Field.Field, f)))) return (null, null);
+        return (source, leaves.Select(l => l.Field.Field).ToList());
+    }
+
+    // an index through its widenings ((long)i is i): the narrowest local of one definition that carries it
+    private static LocalVariable Canonical(LocalVariable index, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        for (var depth = 0; depth < 6; depth++)
+        {
+            if (definitions.GetValueOrDefault(index) is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" },
+                    TypeAnalysisContext { FullName: "System.Int32" }, LocalVariable { Type.FullName: "System.Int32" } narrow] }
+                && definitions.GetValueOrDefault(narrow) != null)
+                index = narrow;
+            else break;
+        }
+        return index;
+    }
+
+    private static (FieldReference? Field, Instruction? Read) Unconverted(LocalVariable value, Dictionary<LocalVariable, Instruction?> definitions, long width)
+    {
+        for (var depth = 0; depth < 6; depth++)
+        {
+            switch (definitions.GetValueOrDefault(value))
+            {
+                case { OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null } field] } read: return (field, read);
+                case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext, LocalVariable source] }
+                    when TypeSizes.IsScalarValueType(to) && TypeSizes.UnboxedSize(to, 8) >= width
+                         && (to.IsEnumType ? to.EnumUnderlyingType : to)?.FullName is not ("System.Single" or "System.Double"):
+                    value = source;
+                    continue;
+                default: return (null, null);
+            }
+        }
+        return (null, null);
+    }
+
+    private static bool IsUnsigned(TypeAnalysisContext type) => (type.IsEnumType ? type.EnumUnderlyingType ?? type : type).FullName
+        is "System.Byte" or "System.UInt16" or "System.UInt32" or "System.UInt64" or "System.Boolean" or "System.Char";
 
     private static long FieldWidth(FieldAnalysisContext field)
         => field.FieldType.IsValueType ? TypeSizes.UnboxedSize(field.FieldType, 8) : 8;

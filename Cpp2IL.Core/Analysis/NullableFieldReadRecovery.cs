@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -22,6 +23,14 @@ public static class NullableFieldReadRecovery
         {
             if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, FieldReference read] }) continue;
             var declared = read.Field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : read.Field;
+            if (ClassGetter(method, declared, read, destination) is { } getter)
+            {
+                instruction.OpCode = OpCode.Call;
+                instruction.SetOperands(getter, destination, read.Local);
+                instruction.NativeReadSize = 0;
+                count++;
+                continue;
+            }
             if (declared.DeclaringType?.FullName != "System.Nullable`1" || declared.IsStatic) continue;
             // the Nullable<T> instance: the parent field (a field of that type) or the local itself (a T? value local)
             TypeAnalysisContext? holder;
@@ -47,5 +56,32 @@ public static class NullableFieldReadRecovery
             count++;
         }
         return count;
+    }
+
+    // (round 4) private fields of framework classes whose .NET namesake differs (graft diffscan "bclfield"), read inline by IL2CPP
+    // from a public property: Mono's HashSet<T>._count is Count (.NET's _count also counts freed slots), IPEndPoint.m_Address /
+    // m_Port are Address / Port (.NET: _address / _port). Only a direct read of the field of the object local itself.
+    private static readonly Dictionary<(string Owner, string Field), string> Getters = new()
+    {
+        [("System.Collections.Generic.HashSet`1", "_count")] = "get_Count",
+        [("System.Net.IPEndPoint", "m_Address")] = "get_Address",
+        [("System.Net.IPEndPoint", "m_Port")] = "get_Port",
+    };
+
+    private static MethodAnalysisContext? ClassGetter(MethodAnalysisContext method, FieldAnalysisContext declared, FieldReference read, LocalVariable destination)
+    {
+        if (declared.IsStatic || read.Parent != null || declared.DeclaringType is not { IsValueType: false } definition
+            || !Getters.TryGetValue((definition.FullName, declared.Name), out var name)) return null;
+        var getter = definition.Methods.FirstOrDefault(m => m.Name == name && m.Parameters.Count == 0 && !m.IsStatic);
+        if (getter == null || !TrivialConstructorRecovery.SameType(getter.ReturnType.IsEnumType ? getter.ReturnType : getter.ReturnType, declared.FieldType)
+                && !(getter.ReturnType.FullName == declared.FieldType.FullName)) return null;
+        MethodAnalysisContext target = getter;
+        if (definition.GenericParameters.Count > 0)
+        {
+            if (read.Local.Type is not GenericInstanceTypeAnalysisContext owner || !TrivialConstructorRecovery.SameType(owner.GenericType, definition)) return null;
+            target = new ConcreteGenericMethodAnalysisContext(getter, owner.GenericArguments, []);
+        }
+        if (destination.Type != null && destination.Type.IsValueType != getter.ReturnType.IsValueType) return null;
+        return target;
     }
 }
