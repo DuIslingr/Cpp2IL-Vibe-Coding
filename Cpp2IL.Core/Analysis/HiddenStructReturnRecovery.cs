@@ -41,6 +41,11 @@ public static class HiddenStructReturnRecovery
         foreach(var block in graph.Blocks)
         foreach(var call in block.Instructions)
         {
+            // (gap-calls r10) an indirect call (a virtual call before its slot is resolved) made with X8 holding a stack slot's
+            // address: record the slot; the resolution makes it the result storage when the target returns through X8
+            if(call.OpCode==OpCode.IndirectCall
+                && ResolveStackAddress(block,block.Instructions.IndexOf(call),new Register(null,"X8")) is {} indirectBuffer)
+                call.NativeIndirectHiddenBufferSlot=indirectBuffer.Name;
             if(call.OpCode!=OpCode.Call || call.Operands[0] is not Immediate address
                 || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets)
                 || targets.Count==0) continue;

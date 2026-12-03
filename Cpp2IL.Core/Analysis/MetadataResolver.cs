@@ -1071,8 +1071,25 @@ public static class MetadataResolver
                 // .<Play>b__36_0, NoteIcon.Create, ... set (0,0,0,a))
                 if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null)
                     && !HfaLanesFresh(method, instruction, resolved, instruction.Operands.ToList())) continue;
+                // (gap-calls r10) a target returning a large struct through X8: the result is the stack slot X8 held (recorded
+                // before SSA), not X0 - TaskPostEffectCotrol.OnUpdate(frame, raito, ref p) returns its PfxParam into sp+0xb0. The
+                // slot's address is taken, so it is one local; X0's lifted result must be unused. Otherwise left unresolved
+                if (resolver != null && resolver.ReturnsViaHiddenBuffer(resolved))
+                {
+                    if (HiddenBufferLocal(method, instruction) is not { } bufferLocal
+                        || instruction.Operands[1] is LocalVariable unusedResult
+                            && method.ControlFlowGraph!.Instructions.Any(i => !ReferenceEquals(i, instruction) && i.Operands.Any(o => Mentions(o, unusedResult))))
+                        continue;
+                    instruction.OpCode = OpCode.Call;
+                    instruction.SetOperand(0, resolved);
+                    instruction.SetOperand(1, bufferLocal);
+                    instruction.NativeReturnStorageSize = (int)((Arm64CallingConventionResolver)resolver).ReturnStorageSize(resolved);
+                }
+                else
+                {
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
+                }
             }
 
             resolver?.RemapRawArguments(instruction, resolved, method);
@@ -1125,6 +1142,24 @@ public static class MetadataResolver
     // phis: each incoming value at the end of its edge); an operand with no writer is the method's incoming value, so no call
     // may precede the branch
     // (gap-eh round 5) callResults: a float a call returned (its result local, Single/Double) counts as written by that call
+    // (gap-calls r10) the local of the stack slot an indirect call's X8 pointed at: the one local whose address a plain move takes
+    private static LocalVariable? HiddenBufferLocal(MethodAnalysisContext method, Instruction call)
+    {
+        if (call.NativeIndirectHiddenBufferSlot is not { } slot || method.ControlFlowGraph is not { } cfg) return null;
+        var locals = cfg.Instructions.SelectMany(i => i.Operands).OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>()
+            .Where(l => l.Register.Name == slot).Distinct().ToList();
+        return locals.Count == 1 && locals[0].Type is null or { IsValueType: true } ? locals[0] : null;
+    }
+
+    private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+        AddressOf a => Mentions(a.Target, local),
+        FieldReference f => ReferenceEquals(f.Local, local),
+        _ => false,
+    };
+
     internal static bool LaneWrittenSinceLastCall(MethodAnalysisContext method, Instruction branch, IOperand operand, bool callResults = false)
     {
         if (method.ControlFlowGraph is not { } cfg || operand is not LocalVariable lane) return false;
