@@ -573,6 +573,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Phi removal leaves a copy per merged version, most of which can share one local
         CopyCoalescer.Run(this); _prof?.Mark();
         TraceAnalysis("copies-coalesced"); _prof?.Mark();
+        // (BDSP fork, fix pass) a load/store narrower than the integer field it starts at - before the simplifier folds the load
+        // into its user (get_camp_friendship: Return this._bitsC) and the width is gone; again late for fields resolved after this
+        NarrowFieldLoadRecovery.Run(this); _prof?.Mark();
 
         // Now out of SSA: clean up the per-edge copies that phi removal introduced (a local can have
         // several definitions merging at a join here, so this pass propagates conservatively), then
@@ -711,6 +714,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SelectedFieldOffsetRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
         PointerAccessRecovery.Run(this); _prof?.Mark();
+        // (BDSP fork, fix pass) narrow field accesses resolved since the first run
+        NarrowFieldLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) zero-extending loads of signed small storage keep the unsigned value
         UnsignedSmallLoadRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a one-scalar-field struct as an integer operand is its field
