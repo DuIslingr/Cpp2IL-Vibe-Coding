@@ -378,7 +378,8 @@ public static class MetadataResolver
                 // Do not fall back to the legacy reference-object header/zero
                 // metadata offsets for padding, split stores or partial reads.
                 if(staticOwner==null && owner.IsValueType && genericOwner!=null
-                    && (!owner.HasAnyGenericParameters() || SharedGenericReturnLayout.FieldsFor(method,owner)!=null))continue;
+                    && (!owner.HasAnyGenericParameters() || SharedGenericReturnLayout.FieldsFor(method,owner)!=null
+                        || SharedGenericReceiverLayout.FieldsFor(method,owner)!=null))continue;
 
                 if (staticOwner == null && GenericInstanceFieldLayout.FindInheritedFieldAtOffset(owner, memory.Addend, nativeWidth) is { } inherited)
                 {
