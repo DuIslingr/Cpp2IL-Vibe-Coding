@@ -170,6 +170,15 @@ public static class Arm64HfaRecovery
                     }
                     // (a laned pair read at offset 0 of its base - a struct method's `this` or a ref - keeps the lanes: a whole read
                     // there is not typed; the old field-wise copy stays)
+                    // (gap-memory r19) the halves loaded by one ldp from [B + off] that HeapFieldStackCopy also copied whole into a
+                    // frame struct in this block (KinomiWork.UpdateGrowTime: `ldp x0, x1, [x8]; stp x0, x1, [sp, #0x10];
+                    // CalcGrowCompleted(grow)` - grow = arr[i] walked by a byte offset): that frame struct is the argument (the same
+                    // 16 bytes, nothing between writing memory or the slot), so the raw 8-byte halves of the element are not read
+                    if(laned && AdjacentPairLoad(block,index,first,out _) is { Addend: 0 } atZero && FrameCopyOfPair(block,index,first,atZero) is { } frameCopy)
+                    {
+                        prefix.Add(new Instruction(-1,OpCode.Move,storage,frameCopy));
+                        return true;
+                    }
                     if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source && !(laned && source.Addend==0))
                     {
                         var read=new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16};
@@ -883,6 +892,35 @@ public static class Arm64HfaRecovery
         if (negative) text = text.Substring(1);
         if (!int.TryParse(text, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out var value)) return false;
         offset = negative ? -value : value; return true;
+    }
+
+    // (gap-memory r19) a 16-byte whole copy `stack_S = [B + off]` (HeapFieldStackCopy) of exactly the memory the pair halves were
+    // loaded from, in the call's block after both loads, with no write to memory or of B from the first load to the copy and no
+    // write of a frame slot inside S..S+16 from the copy to the call (the halves and the slot hold the same bytes): the frame slot S
+    private static Register? FrameCopyOfPair(Block block, int callIndex, int first, MemoryOperand source)
+    {
+        string low = "X" + first, high = "X" + (first + 1), baseName = ((Register)source.Base!).Name;
+        var firstLoad = -1;
+        for (var k = callIndex - 1; k >= 0; k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall) break;
+            if (i is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [Register { Name: var to }, MemoryOperand { Base: Register { Name: var b }, Index: null } m] }
+                && b == baseName && (to == low && m.Addend == source.Addend || to == high && m.Addend == source.Addend + 8)) firstLoad = k;
+        }
+        if (firstLoad < 0) return null;
+        Register? slot = null; var copyAt = -1;
+        for (var k = firstLoad + 1; k < callIndex && slot == null; k++)
+        {
+            var i = block.Instructions[k];
+            if (i is { OpCode: OpCode.Move, NativeReadSize: 16, Operands: [Register { Name: var s } to, MemoryOperand { Base: Register { Name: var b }, Index: null } m] }
+                && b == baseName && m.Addend == source.Addend && SlotOffset(s, out _)) { slot = to; copyAt = k; continue; }
+            if (i.Destination is MemoryOperand || i.Destination is Register { Name: var w } && w == baseName) return null;
+        }
+        if (slot == null || !SlotOffset(slot.Value.Name, out var at)) return null;
+        for (var k = copyAt + 1; k < callIndex; k++)
+            if (block.Instructions[k].Destination is Register { Name: var w } && SlotOffset(w, out var wo) && wo > at - 16 && wo < at + 16) return null;
+        return new Register(null, slot.Value.Name);
     }
 
     private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first) => AdjacentPairLoad(block, callIndex, first, out _);
