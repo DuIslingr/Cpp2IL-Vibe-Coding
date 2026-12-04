@@ -271,7 +271,8 @@ public static class PairParameterStoreRecovery
                     // (the trailing MethodInfo operand is no parameter: ResolveForManaged put it in X[n+1] for want of the pair)
                     && !incoming.Take(incoming.Length - 1).Any(o => o is Register { Name: var other } && other == "X" + (integer + 1)))
                     yield return (register, type, integer, layout.Size);
-                integer++;
+                // (gap-verify r4) such a struct occupies X[n] and X[n+1] (the resolver no longer gives X[n+1] to the next parameter)
+                integer += Arm64CallingConventionResolver.GenericCallSitePair(type) ? 2 : 1;
             }
         }
     }

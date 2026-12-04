@@ -111,11 +111,12 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
                 }
                 return;
             }
-            // (gap-verify r4) at call sites a closed generic 9..16-byte non-HFA struct (Nullable<Vector2>, ValueTuple<..>) is the
-            // first register taken as the whole value (as before), but it OCCUPIES both (AAPCS64): the parameters after it come
+            // (gap-verify r4) a closed generic 9..16-byte non-HFA struct (Nullable<Vector2>, ValueTuple<..>) not projected as a pair
+            // above (call sites; an own parameter whose halves are not plain scalars) is the first register taken as the whole value
+            // (as before), but it OCCUPIES both (AAPCS64): the parameters after it come
             // from x[n+2].. (MsgWindow.SetupWindowLayout: SetupLayout(pos, sortingOrder, isNetwork) passed pos.HasValue (x2) as
             // sortingOrder and sortingOrder (x3) as isNetwork)
-            if (par != null && !genericPairs && GenericCallSitePair(par.ParameterType))
+            if (par != null && GenericCallSitePair(par.ParameterType))
             {
                 if (integer + 2 <= IntegerRegisters.Length)
                 {
@@ -161,7 +162,7 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
     // (gap-verify r4) a closed generic struct that AAPCS64 passes in two X registers: 9..16 bytes by its per-instantiation layout,
     // not an HFA
-    private static bool GenericCallSitePair(TypeAnalysisContext type)
+    public static bool GenericCallSitePair(TypeAnalysisContext type)
         => type is GenericInstanceTypeAnalysisContext { IsValueType: true, IsEnumType: false } && !type.HasAnyGenericParameters()
            && Arm64HfaLayout.Fields(type) == null && ClosedGenericValueLayout.TryGet(type, PtrSize) is { Size: >= 9 and <= 16 };
 

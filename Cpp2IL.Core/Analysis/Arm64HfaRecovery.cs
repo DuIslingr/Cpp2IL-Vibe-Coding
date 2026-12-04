@@ -599,6 +599,8 @@ public static class Arm64HfaRecovery
                     yield return (storage, integer);
                 if (operands.Length > ordinal && operands[ordinal] is Register) integer += 2; else integer = 8;
             }
+            // (gap-verify r4) a closed generic pair passed as its first register still occupies two (see the resolver)
+            else if (Arm64CallingConventionResolver.GenericCallSitePair(type)) integer += 2;
             else if (Arm64HfaLayout.Fields(type) == null && !BaseCallingConventionResolver.IsFloatingPoint(type)) integer++;
         }
     }
@@ -1314,6 +1316,8 @@ public static class Arm64HfaRecovery
                     yield return new Pair(storage, type, integer, fields);
                 if (operands.Length > ordinal && operands[ordinal] is Register) integer += 2; else integer = 8;
             }
+            // (gap-verify r4) a closed generic pair passed as its first register still occupies two (see the resolver)
+            else if (Arm64CallingConventionResolver.GenericCallSitePair(type)) integer += 2;
             else if (Arm64HfaLayout.Fields(type) == null && !BaseCallingConventionResolver.IsFloatingPoint(type)) integer++;
         }
     }
