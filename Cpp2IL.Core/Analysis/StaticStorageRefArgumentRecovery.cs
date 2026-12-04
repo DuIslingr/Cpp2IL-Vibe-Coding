@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -83,6 +84,39 @@ public static class StaticStorageRefArgumentRecovery
                 phi.SetOperand(slot, reference);
             }
             merged.Type = new ByRefTypeAnalysisContext(element);
+            count++;
+        }
+        return count;
+    }
+    // (gap-memory r21, battle: MainModule.checkWinner) an untyped 8-byte read through a phi of field addresses `obj_i + k`, every
+    // obj_i's class holding at k the same reference-type field F (m_setupParam of `this` or of the MainModule a call handed back):
+    // the value read is an F, so later accesses through it resolve as its fields ([v + 0xE4] of BATTLE_SETUP_PARAM)
+    public static int TypeFieldAddressPhiLoads(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var count = 0;
+        foreach (var load in graph.Instructions)
+        {
+            if (load is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [LocalVariable { Type: null } loaded, MemoryOperand { Base: LocalVariable pointer, Index: null, Addend: 0 }] }
+                || definitions.GetValueOrDefault(pointer) is not [{ OpCode: OpCode.Phi } phi] || phi.Operands.Count < 3) continue;
+            TypeAnalysisContext? fieldType = null; var ok = true;
+            foreach (var input in phi.Operands.Skip(1))
+            {
+                if (input is not LocalVariable l || definitions.GetValueOrDefault(l) is not [{ OpCode: OpCode.Add,
+                        Operands: [_, LocalVariable { Type: { IsValueType: false } owner }, Immediate { Value: > 0 and < 0x10000 } offset] }]
+                    || owner is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+                        or StaticFieldStorageTypeAnalysisContext || owner.HasAnyGenericParameters()) { ok = false; break; }
+                FieldAnalysisContext? field = null;
+                for (var t = owner; t != null && field == null; t = t.BaseType)
+                    field = t.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == offset.Value);
+                if (field is not { FieldType: { IsValueType: false } ft } || ft is PointerTypeAnalysisContext || ft.HasAnyGenericParameters()
+                    || fieldType != null && !TrivialConstructorRecovery.SameType(fieldType, ft)) { ok = false; break; }
+                fieldType = ft;
+            }
+            if (!ok || fieldType == null) continue;
+            loaded.Type = fieldType;
             count++;
         }
         return count;
