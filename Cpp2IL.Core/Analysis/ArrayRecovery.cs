@@ -261,7 +261,7 @@ public static class ArrayRecovery
             case {OpCode:OpCode.Move,Operands:[_,LocalVariable source]}:
                 return UpperLane(source,definitions,depth+1);
             case {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable shifted,Immediate {Value:32}]}
-                when Low32(shifted,definitions,0) is { } value:
+                when (Low32(shifted,definitions,0) ?? Low32(shifted,definitions,0,true)) is { } value:
                 // the lane's value is read again at the access: one definition (or a parameter), so it is still the same there;
                 // (gap-memory r18) else (a loop counter) it is read right after the shift instead - the snapshot the register holds
                 if(value is not (LocalVariable or NarrowedLane) || (value as LocalVariable ?? ((NarrowedLane)value).Source) is var valueLocal
@@ -302,11 +302,12 @@ public static class ArrayRecovery
 
     // the 32-bit (or narrower) integer whose low 32 bits a value carries: itself, or through widening/same-width integer conversions;
     // the 64-bit max_length load of a (single-definition) array is its Length
-    private static IOperand? Low32(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
+    private static IOperand? Low32(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth,bool counters=false)
     {
         if(local.Type?.FullName is "System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte")
             return local;
-        if(depth<=4 && _laneCounters!=null && _laneCounters.Contains(local)) return new NarrowedLane(local);
+        // (only when nothing else names the lane: the counter rule is the fallback)
+        if(counters && depth<=4 && _laneCounters!=null && _laneCounters.Contains(local)) return new NarrowedLane(local);
         if(depth>4 || !definitions.TryGetValue(local,out var definition) || definition==null) return null;
         if(definition is {OpCode:OpCode.Move,Operands:[_,MemoryOperand {Base:LocalVariable {Type:SzArrayTypeAnalysisContext} array,
                 Index:null,Addend:var lengthOffset}]} && lengthOffset==3L*8
@@ -314,7 +315,7 @@ public static class ArrayRecovery
             return new ArrayLength(array);
         if(definition is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"
                 or "System.Int32" or "System.UInt32"},TypeAnalysisContext,LocalVariable source]}
-            && Low32(source,definitions,depth+1) is { } inner) return inner;
+            && Low32(source,definitions,depth+1,counters) is { } inner) return inner;
         // (BDSP fork) a 64-bit integer (an Int64[] element: lsl x8, x8, #32 of args[1]): its low half, converted where it is used.
         // Only a value that IS a 64-bit integer by where it comes from (an element / field of that type) - a register merely typed
         // UInt64 so far may still turn out to be a packed struct
