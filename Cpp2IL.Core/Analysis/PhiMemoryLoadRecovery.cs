@@ -18,8 +18,13 @@ public static class PhiMemoryLoadRecovery
     {
         if (method.ControlFlowGraph is not { } cfg) return 0;
         var count = 0;
+        var edgeReads = new HashSet<LocalVariable>();
         foreach (var block in cfg.Blocks.ToArray())
+        // (gap-e2e) the next leading read once one has moved onto the edges (EvCmd_DISPLAY_MESSAGE: ShowDisplayMessage(
+        // [x8], [x9]) of a shared tail - x8 and x9 each a literal slot on one way in, split[1] / split[0] on the other)
+        for (int pass = 0, last = -1; pass < 8 && last != count; pass++)
         {
+            last = count;
             var load = block.Instructions.FirstOrDefault(i => i.OpCode is not (OpCode.Phi or OpCode.Nop));
             // (gap-classmeta) plain reads into locals ahead of it in the join (`ldp s8, s9, [x20, #0xa8]` before the element load of a
             // shared tail): the pointer load may move above them - they neither write memory nor call
@@ -32,6 +37,9 @@ public static class PhiMemoryLoadRecovery
                 { load = candidate; break; }
                 if (candidate is not { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable, MemoryOperand or LocalVariable or Immediate] }
                     && candidate.OpCode is not (OpCode.Phi or OpCode.Nop)) break;
+                // (gap-e2e) a later pass moves a read only over constants and copies, never above another read (a class test's
+                // klass read before the field read it guards: BoxWindow.RestoreRangeSelect)
+                if (pass > 0 && candidate is { Operands: [_, MemoryOperand] }) break;
             }
             if (load != null && block.Instructions.Take(block.Instructions.IndexOf(load)).Any(i => i.OpCode is not (OpCode.Phi or OpCode.Nop)
                     && (i.Operands.Count < 2 || i.Operands[0] is not LocalVariable || i.NativeWriteSize != 0 || i.OpCode != OpCode.Move
@@ -66,13 +74,17 @@ public static class PhiMemoryLoadRecovery
                 if (owner == null || !dominance.Dominates(owner, predecessor)) { valid = false; break; }
             }
             if (!valid) continue;
+            // (gap-e2e) a later pass takes a read through a phi of the original ways in only, never one through the values an
+            // earlier pass read onto the edges (a chained dereference: navigator.userParam then its as-cast)
+            if (pass > 0 && phi.Operands.Skip(1).Any(o => o is LocalVariable l && edgeReads.Contains(l))) continue;
             var inputs = new IOperand[phi.Operands.Count]; inputs[0] = value;
             for (var n = 0; n < block.Predecessors.Count; n++)
             {
                 var predecessor = block.Predecessors[n];
-                var edgeValue = new LocalVariable("phi_read_" + block.ID + "_" + n,
-                    new(null, "phi_read_" + block.ID + "_" + n), value.Type);
-                method.Locals.Add(edgeValue); inputs[n + 1] = edgeValue;
+                // (a later pass over the same join names its reads apart: one register name is one variable downstream)
+                var edgeName = "phi_read_" + block.ID + "_" + n + (pass > 0 ? "_" + pass : "");
+                var edgeValue = new LocalVariable(edgeName, new(null, edgeName), value.Type);
+                method.Locals.Add(edgeValue); inputs[n + 1] = edgeValue; edgeReads.Add(edgeValue);
                 IOperand edgeSource = new MemoryOperand(phi.Operands[n + 1], addend: memory.Addend);
                 // Preserve a known object's split field address as [object+offset],
                 // not an untyped pointer that survives until IL emission. This

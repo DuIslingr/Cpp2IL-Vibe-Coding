@@ -231,7 +231,11 @@ public static class MetadataSelectTailDuplication
                 if (instruction.Destination is Register destination && destination.Name == name)
                 {
                     if (instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: null, Index: null, Scale: 0 } slot] })
-                        return IsMethodUsageSlot(method, unchecked((ulong)slot.Addend)) ? "slot:" + slot.Addend : null;
+                        return IsMethodUsageSlot(method, unchecked((ulong)slot.Addend)) ? "slot:" + slot.Addend
+                            // (gap-e2e) or a FieldInfo slot: `return flag ? new T[] { 6 values } : new T[] { 5 values }` shares one
+                            // allocation + InitializeArray(arr, <PrivateImplementationDetails> field handle) tail, the handle's slot
+                            // selected by a csel (ContestUtils.GetCanEntryCategory)
+                            : IsFieldUsageSlot(method, unchecked((ulong)slot.Addend)) ? "field:" + slot.Addend : null;
                     if (instruction is { OpCode: OpCode.Move, Operands: [_, Register copied] })
                     {
                         name = copied.Name;
@@ -330,6 +334,14 @@ public static class MetadataSelectTailDuplication
         if (!binary.TryMapVirtualAddressToRaw(slot, out _)) return false;
         var pointer = binary.ReadPointerAtVirtualAddress(slot);
         return pointer != 0 && method.AppContext.LibCpp2IlContext.GetRawTypeGlobalByAddress(pointer)?.Type is MetadataUsageType.TypeInfo or MetadataUsageType.Type;
+    }
+
+    private static bool IsFieldUsageSlot(MethodAnalysisContext method, ulong slot)
+    {
+        var binary = method.AppContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(slot, out _)) return false;
+        var pointer = binary.ReadPointerAtVirtualAddress(slot);
+        return pointer != 0 && method.AppContext.LibCpp2IlContext.GetRawFieldGlobalByAddress(pointer)?.Type is MetadataUsageType.FieldInfo;
     }
 
     private static bool IsMethodUsageSlot(MethodAnalysisContext method, ulong slot)

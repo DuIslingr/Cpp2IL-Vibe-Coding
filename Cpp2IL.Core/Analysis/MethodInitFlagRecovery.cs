@@ -24,8 +24,12 @@ public static class MethodInitFlagRecovery
         // (adrp x21, page; ...; strb w8, [x21, #off]) - the register defined once, by that constant.
         var constants = cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
-            .Select(g => g.Single()).Where(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 }] })
-            .ToDictionary(i => (LocalVariable)i.Destination!, i => ((Immediate)i.Operands[1]).Value);
+            .Select(g => g.Single()).Where(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 }] }
+                // (gap-e2e) or page + offset left as an add of two immediates (adrp x8, page; add x8, x8, #0x654; strb w21, [x8]:
+                // SessionConnector.GetAllSessionProperty)
+                or { OpCode: OpCode.Add, Operands: [_, Immediate { Value: > 0 }, Immediate { Value: >= 0 and < 0x1000 }] })
+            .ToDictionary(i => (LocalVariable)i.Destination!, i => i.OpCode == OpCode.Add
+                ? ((Immediate)i.Operands[1]).Value + ((Immediate)i.Operands[2]).Value : ((Immediate)i.Operands[1]).Value);
         // (BDSP) ...or the flag's address loaded from a GOT slot (ldr x20, [got]; ldrb w8, [x20]; ...; strb w8, [x20]):
         // keyed as the negated slot address - every load of that slot yields the same flag.
         // (several definitions are fine when every one loads the SAME slot: clang's two copies of the guard merged)
@@ -75,7 +79,8 @@ public static class MethodInitFlagRecovery
         long StoreAddress(Instruction store) => store.Operands[0] is MemoryOperand memory ? Key(memory) : 0;
         // the stored 1 may be a register set once to 1 (mov w8, #1; strb w8, [x20])
         var ones = cfg.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
-            .Where(g => g.Count() == 1 && g.Single() is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 1 }] })
+            // (gap-e2e) every definition the constant 1 (a callee-saved w27 = 1 set on two ways in: EffectManager OpLoad MoveNext)
+            .Where(g => g.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 1 }] }))
             .Select(g => g.Key).ToHashSet();
         var stores = cfg.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [MemoryOperand, var one] }
             && (one is Immediate { Value: 1 } || one is LocalVariable oneLocal && ones.Contains(oneLocal))
@@ -100,7 +105,8 @@ public static class MethodInitFlagRecovery
                 if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) { whenTrue = !whenTrue; c = inner; continue; }
                 compare = d; break;
             }
-            if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable masked, Immediate { Value: 0 }] }
+            // (gap-e2e) or the byte compared with 1 (`ldrb w10, [flag]; cmp w10, #1; b.ne init`: AudioInstance.Stop)
+            if (compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable masked, Immediate { Value: 0 or 1 } against] }
                 || !defs.TryGetValue(masked, out var and)) continue;
             // (flag & 1) == 0 (tbz), or the whole byte == 0 (cbz w8 after ldrb: the flag is only ever 0 or 1)
             IOperand flagValue;
@@ -112,7 +118,7 @@ public static class MethodInitFlagRecovery
                 && load is { OpCode: OpCode.Move, NativeReadSize: 1, Operands: [_, MemoryOperand m] }) flag = m;
             if (flag is not { } flagMemory || Key(flagMemory) is var address && address == 0) continue;
             // the arm the jump takes when the flag is clear is the init arm
-            var notSetWhenTrue = compare.OpCode == OpCode.CheckEqual;
+            var notSetWhenTrue = (compare.OpCode == OpCode.CheckEqual) == (against.Value == 0);
             var init = notSetWhenTrue == whenTrue ? taken : guard.Successors.First(b => !ReferenceEquals(b, taken));
             var initialized = guard.Successors.First(b => !ReferenceEquals(b, init));
             found.Add((guard, jump, init, initialized, address));

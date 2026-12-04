@@ -17,15 +17,26 @@ public static class ConstantConditionLocalFold
         if (method.ControlFlowGraph is not { } graph) return 0;
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToList());
+        // (gap-e2e) a local whose address is taken is written through it (`HashSet s = null; TryGetVector(k, out s)`: &stack_-28
+        // handed to the call - its one definition is not its only value), nor a frame slot at all
+        var addressed = new HashSet<LocalVariable>();
+        foreach (var instruction in graph.Instructions)
+            foreach (var operand in instruction.Operands)
+                if (operand is AddressOf { Target: LocalVariable taken }) addressed.Add(taken);
         long? Value(IOperand operand, int depth)
         {
             if (operand is Immediate immediate) return immediate.Value;
-            if (depth > 8 || operand is not LocalVariable local || method.ParameterLocals.Contains(local)
+            if (depth > 8 || operand is not LocalVariable local || method.ParameterLocals.Contains(local) || addressed.Contains(local)
+                || local.Register.Name?.StartsWith("stack", System.StringComparison.Ordinal) == true
                 || !definitions.TryGetValue(local, out var defs) || defs.Count != 1) return null;
             return defs[0] switch
             {
                 { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var source] } when source is Immediate or LocalVariable => Value(source, depth + 1),
                 { OpCode: OpCode.Not, Operands: [_, var inner] } => Value(inner, depth + 1) is { } v ? (v == 0 ? 1 : 0) : null,
+                // (gap-e2e) the flag value compared with 0 (`cbnz w8` after `mov w8, #1` on the only way left in: SetActiveForPofin)
+                // (only against 0, in the compare's native width)
+                { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var left, Immediate { Value: 0 }] } compare
+                    when Value(left, depth + 1) is { } l => ((compare.NativeComparisonSize switch { 1 => (byte)l, 2 => (ushort)l, 4 => (uint)l, _ => l }) == 0) == (compare.OpCode == OpCode.CheckEqual) ? 1 : 0,
                 _ => null,
             };
         }

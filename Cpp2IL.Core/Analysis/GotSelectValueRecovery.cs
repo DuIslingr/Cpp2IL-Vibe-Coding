@@ -108,21 +108,37 @@ public static class GotSelectValueRecovery
                 static bool Quiet(Instruction i) => !i.IsCall && i.OpCode != OpCode.Phi && i.Destination is not (MemoryOperand or FieldReference or ArrayAccess);
                 if (home == null || home.Instructions.TakeWhile(i => !ReferenceEquals(i, only)).Any(i => i.OpCode != OpCode.Phi && !Quiet(i))) continue;
                 var ok = true;
+                bool LeadsToRead(Instruction at)
+                {
+                    var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(at));
+                    return block != null && block.Successors is [var next] && ReferenceEquals(next, home)
+                        && !block.Instructions.SkipWhile(i => !ReferenceEquals(i, at)).Skip(1).Any(i => !Quiet(i) && i.OpCode is not (OpCode.Jump));
+                }
+                // (gap-e2e) the address computed before the select's branch (`add x8, x0, #0x18; cmp x0, #0; csel x8, x9, x8, eq`:
+                // the null arm takes the "" slot, mkstr_std_simple) is read where the arm copies it - only that arm dereferences
+                var readPoints = new Dictionary<Instruction, Instruction>();
                 foreach (var add in fieldAnchors)
                 {
-                    var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(add));
-                    if (block == null || block.Successors is not [var next] || !ReferenceEquals(next, home)
-                        || block.Instructions.SkipWhile(i => !ReferenceEquals(i, add)).Skip(1).Any(i => !Quiet(i) && i.OpCode is not (OpCode.Jump))) { ok = false; break; }
+                    if (LeadsToRead(add)) { readPoints[add] = add; continue; }
+                    var address = (LocalVariable)add.Destination!;
+                    var readers = all.Where(i => !ReferenceEquals(i, add) && Enumerable.Range(0, i.Operands.Count).Any(k => Names(i.Operands[k], [address]))).ToList();
+                    if (readers is [{ OpCode: OpCode.Move, NativeReadSize: 0, Operands: [LocalVariable copy, LocalVariable copied] } armCopy]
+                        && ReferenceEquals(copied, address) && web.Contains(copy) && LeadsToRead(armCopy))
+                    { readPoints[add] = armCopy; continue; }
+                    ok = false; break;
                 }
                 if (!ok) continue;
                 foreach (var add in fieldAnchors)
                 {
                     var root = (LocalVariable)add.Operands[1];
                     var offset = ((Immediate)add.Operands[2]).Value;
-                    add.OpCode = OpCode.Move;
-                    add.SetOperands(add.Destination!, new MemoryOperand(root, null, offset, 0));
-                    add.NativeArithmeticSize = 0;
-                    add.NativeReadSize = 8;
+                    var read = readPoints[add];
+                    read.OpCode = OpCode.Move;
+                    read.SetOperands(read.Destination!, new MemoryOperand(root, null, offset, 0));
+                    read.NativeArithmeticSize = 0;
+                    read.NativeRegisterCopySize = 0;
+                    read.NativeReadSize = 8;
+                    if (!ReferenceEquals(read, add)) { add.OpCode = OpCode.Nop; add.SetOperands(); add.NativeArithmeticSize = 0; }
                 }
             }
             foreach (var (anchor, value) in values)

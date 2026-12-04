@@ -124,7 +124,7 @@ public static class MixedWidthStackLoadRecovery
                     return true;
                 }
                 if (width == 8 && SplitCopy(block, index, target, start, reaching, ref serial)) return true;
-                if (Composed(block, index, target, start, width, reaching, ref serial)) return true;
+                if (Composed(block, index, target, start, width, reaching, failed, ref serial)) return true;
             }
         return false;
     }
@@ -134,7 +134,7 @@ public static class MixedWidthStackLoadRecovery
     // b__2: tonarihoriList[0] copied out as `str x9, [sp+0x10]; str w8, [sp+0x18]` (12-byte ValueTuple<int, Vector2Int>), Item2
     // read back as `ldur x0, [sp+0x14]` for DigPos.op_Implicit(Vector2Int) - the read of stack_14 named no store and was never
     // assigned: (0, 0) sent). Bit for bit the native load; a struct wanted there unpacks the integer (PackedStructArgumentRecovery)
-    private static bool Composed(Block block, int index, Register target, int start, int width, HashSet<Store>[] reaching, ref int serial)
+    private static bool Composed(Block block, int index, Register target, int start, int width, HashSet<Store>[] reaching, HashSet<Instruction> failed, ref int serial)
     {
         if (reaching.Any(r => r.Count != 1)) return false;
         var runs = new List<(Store Store, int From, int Count)>();
@@ -167,7 +167,11 @@ public static class MixedWidthStackLoadRecovery
             else
             {
                 IOperand value = Next("read");
-                added.Add(new Instruction(next++, OpCode.Move, value, new Register(null, SlotName(store.Offset))) { NativeReadSize = store.Width, NativeAddress = address });
+                // (gap-e2e) the store's own slot read whole: the bytes other stores overlap are masked off below - composing this
+                // read again nested the same expression once per round (64 rounds, ContestWork.ResetContestData)
+                var whole = new Instruction(next++, OpCode.Move, value, new Register(null, SlotName(store.Offset))) { NativeReadSize = store.Width, NativeAddress = address };
+                failed.Add(whole);
+                added.Add(whole);
                 if (shift > 0)
                 {
                     var down = Next("down");
