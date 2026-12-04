@@ -152,25 +152,37 @@ public static class GenericInstanceFieldLayout
             return null;
         try
         {
-            long end = 0, alignment = 1;
             var fields = fieldType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();
             if (fields.Length == 0) return null;
-            foreach (var field in fields)
+            var native = TypeSizes.UnboxedSize(fieldType, pointerSize);
+            (long Size, long Alignment)? Lay(long packing)
             {
-                if (GetSizeAndAlignment(field.FieldType, pointerSize, active) is not { } natural)
-                    return null;
-                var layout = pack > 0 && natural.Alignment > pack ? (natural.Size, Alignment: pack) : natural;
-                var offset = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
-                if (field.Offset != offset || offset > int.MaxValue - layout.Size) return null;
-                end = offset + layout.Size;
-                alignment = System.Math.Max(alignment, layout.Alignment);
+                long end = 0, alignment = 1;
+                foreach (var field in fields)
+                {
+                    if (GetSizeAndAlignment(field.FieldType, pointerSize, active) is not { } natural)
+                        return null;
+                    var layout = packing > 0 && natural.Alignment > packing ? (natural.Size, Alignment: packing) : natural;
+                    var offset = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
+                    if (field.Offset != offset || offset > int.MaxValue - layout.Size) return null;
+                    end = offset + layout.Size;
+                    alignment = System.Math.Max(alignment, layout.Alignment);
+                }
+                var size = (end + alignment - 1) & ~(alignment - 1);
+                // Explicit sequential Size is not uncertainty when ALL offsets,
+                // natural footprint and native unboxed size independently agree.
+                // Extra declared padding remains unsupported rather than guessed.
+                // (gap-memory r13) definition.Size is the metadata's native_size, the MARSHALLED size (a bool marshals as 4
+                // bytes, a ByValArray as its elements: DigAttackData {Vector2; bool} with Pack = 1 is 9 bytes, native_size 12),
+                // and the class-size-default bit is clear for a Pack-only [StructLayout] too, so neither states the managed
+                // layout. The native unboxed size (the binary's instance_size) does - an explicit Size's padding is in it - so
+                // it alone is the size evidence.
+                return CompleteValueSizeAgrees(0, size, native) ? (size, alignment) : null;
             }
-            var size = (end + alignment - 1) & ~(alignment - 1);
-            // Explicit sequential Size is not uncertainty when ALL offsets,
-            // natural footprint and native unboxed size independently agree.
-            // Extra declared padding remains unsupported rather than guessed.
-            return CompleteValueSizeAgrees(definition.Size,size,TypeSizes.UnboxedSize(fieldType,pointerSize))
-                ? (size, alignment) : null;
+            // (gap-memory r13) a Pack over a struct holding a managed reference is not applied to its storage (the runtime
+            // keeps references pointer-aligned: NetPlayerName {string; byte; byte} with Pack = 1 is 16 bytes, not 10) - the
+            // natural layout, again checked field by field against the metadata offsets and against the native size
+            return Lay(pack) ?? (pack > 0 && fields.Any(f => !f.FieldType.IsValueType && f.FieldType is not PointerTypeAnalysisContext) ? Lay(0) : null);
         }
         finally { active.Remove(fieldType); }
     }
