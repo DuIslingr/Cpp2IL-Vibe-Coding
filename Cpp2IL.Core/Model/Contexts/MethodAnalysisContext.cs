@@ -815,6 +815,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // `(cond ? parents.father : parents.mother).m_accessor` stayed [v + 0x20]) resolve like any other
         if (SelectedFieldOffsetRecovery.Run(this) > 0) MetadataResolver.ResolveFieldOffsets(this);
         _prof?.Mark();
+        // (gap-memory r14) struct pieces crossing padding copied into a field of the same struct type: leaf copies
+        StructPieceFieldCopyRecovery.Run(this); _prof?.Mark();
         // (gap-typetail-b) ---- the gap-typetail-b passes (Analysis/TypeTailBRecovery.cs) all run from this one spot ----
         TypeTailBRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
