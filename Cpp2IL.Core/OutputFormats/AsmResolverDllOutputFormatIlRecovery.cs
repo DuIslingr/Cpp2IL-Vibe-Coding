@@ -33,6 +33,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 
         IlGenerator.InjectHelpersType(context);
         BitCastValueRecovery.InjectPlayerCorlibMembers(context);
+        // (gap-enginefields) public accessors of non-public engine/BCL fields the dump stripped (Keyframe.get_outWeight, Vector3Int.set_z)
+        EngineFieldAccessorRecovery.PrepareAssemblies(context);
 
         return base.BuildAssemblies(context);
     }
