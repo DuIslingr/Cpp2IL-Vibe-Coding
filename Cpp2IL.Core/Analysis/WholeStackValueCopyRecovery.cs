@@ -223,7 +223,10 @@ public static class WholeStackValueCopyRecovery
         // defined: it would read its value from before the copy (the zeroing before the call). Define it from the copy's
         // source at its offset, at the one width all its loads use; a slot read any other way, at several widths or past the
         // end refuses the whole rewrite. Address-taken slots are the F4 case below.
+        // Only for a destination whose address is never taken: through &dest a call writes the slots (a struct enumerator's
+        // MoveNext(&e) sets e.current, which the later lane read must see - StackFieldRecovery folds those reads).
         var innerSlots = new List<(string Slot, int Inner, int Width)>();
+        if (!AddressTaken(graph, SlotName(destination)))
         for (var inner = 1; inner < size; inner++)
         {
             var slot = SlotName(destination + inner);
