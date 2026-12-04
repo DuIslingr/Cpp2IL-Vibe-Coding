@@ -21,15 +21,8 @@ public static class Arm64IntegerReturnCopyRecovery
         foreach(var block in cfg.Blocks.ToArray())
         foreach(var call in block.Instructions.ToArray())
         {
-            if(call is not {OpCode:OpCode.Call,Operands:[Immediate address,Register result,..]}
-                || result.Name!="X0" || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets)
-                || targets.Count!=1)continue;
-            var target=targets[0];var type=target.ReturnType;
-            if(target.IsVoid || !type.IsValueType || type.HasAnyGenericParameters()
-                || TypeSizes.IsScalarValueType(type) || Arm64HfaLayout.Fields(type)!=null
-                || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target))continue;
-            var size=TypeSizes.UnboxedSize(type,8);var highWidth=size-8;
-            if(highWidth is not (1 or 2 or 4 or 8))continue;
+            if(EligibleReturn(method,call) is not {} type)continue;
+            var size=TypeSizes.UnboxedSize(type,8);
             var at=block.Instructions.IndexOf(call)+1;var consumer=block;
             if(at==block.Instructions.Count)
             {
@@ -43,26 +36,91 @@ public static class Arm64IntegerReturnCopyRecovery
                     consumer=consumer.Successors[0];
                 }
             }
-            if(at+1>=consumer.Instructions.Count)continue;
-            var low=consumer.Instructions[at];var high=consumer.Instructions[at+1];
-            // the low half's destination: [base + off], or (gap-verify) a frame slot StackAnalyzer named stack_N (the struct's start)
-            if(low is not {OpCode:OpCode.Move,NativeWriteSize:8,Operands:[var lowOperand,Register lowValue]})continue;
-            Register basis;long lowAddend;
-            if(lowOperand is MemoryOperand {Base:Register memoryBase,Index:null,Scale:0} destination){basis=memoryBase;lowAddend=destination.Addend;}
-            else if(lowOperand is Register {Version:-1} lowSlot && SlotOffset(lowSlot.Name,out _)){basis=lowSlot;lowAddend=0;}
-            else continue;
-            if(lowValue.Name!="X0" || basis.Name is "X0" or "X1" || lowAddend>long.MaxValue-8
-                || high is not {OpCode:OpCode.Move,Operands:[var upperOperand,Register highValue]}
-                || highValue.Name!="X1" || high.NativeWriteSize!=highWidth
-                || !HighHalf(basis,lowAddend,upperOperand,lowOperand is Register)
-                || low.ImplicitDefinition!=null || high.ImplicitDefinition!=null
-                || !UnobservedAfter(method,consumer,at+2)
-                || upperOperand is Register upperSlot && SlotRead(cfg,upperSlot.Name))continue;
-            low.NativeWriteSize=checked((int)size);
-            high.OpCode=OpCode.Nop;high.SetOperands();high.NativeWriteSize=0;high.NativeZeroSize=0;
-            changed++;
+            if(TryWiden(method,cfg,consumer,at,size))changed++;
+        }
+        // (gap-verify) the copy at a join: `p = cond ? (AnimationClipPlayable)mixer.GetInput(i) : default; p.GetAnimationClip()` -
+        // every arm reaching the stp either comes from such a call (through its projection block and plain jumps) or sets
+        // X0 = X1 = 0 (the default struct); X0:X1 at the join are then the whole struct on every path
+        foreach(var join in cfg.Blocks.ToArray())
+        {
+            if(join.Predecessors.Count<2 || join.Instructions.Count<2)continue;
+            TypeAnalysisContext? type=null;var calls=0;var ok=true;
+            foreach(var predecessor in join.Predecessors)
+            {
+                var arm=predecessor;var next=join;
+                while(ok)
+                {
+                    if(arm.Successors.Count!=1 || arm.Successors[0]!=next){ok=false;break;}
+                    if(arm.Instructions.All(i=>i.OpCode is OpCode.Nop or OpCode.Jump) && arm.Predecessors.Count==1){next=arm;arm=arm.Predecessors[0];continue;}
+                    break;
+                }
+                if(!ok)break;
+                if(IsPairProjection(arm))
+                {
+                    if(arm.Predecessors is not [var callBlock] || callBlock.Successors.Count!=1 || callBlock.Instructions.Count==0
+                        || EligibleReturn(method,callBlock.Instructions[^1]) is not {} armType
+                        || type!=null && !TrivialConstructorRecovery.SameType(type,armType)){ok=false;break;}
+                    type=armType;calls++;
+                }
+                else if(!ZeroPair(arm)){ok=false;break;}
+            }
+            if(!ok || calls==0 || type==null)continue;
+            if(TryWiden(method,cfg,join,0,TypeSizes.UnboxedSize(type,8)))changed++;
         }
         return changed;
+    }
+
+
+    private static bool TryWiden(MethodAnalysisContext method,ISILControlFlowGraph cfg,Block consumer,int at,long size)
+    {
+        var highWidth=size-8;
+        if(at+1>=consumer.Instructions.Count)return false;
+        var low=consumer.Instructions[at];var high=consumer.Instructions[at+1];
+        // the low half's destination: [base + off], or (gap-verify) a frame slot StackAnalyzer named stack_N (the struct's start)
+        if(low is not {OpCode:OpCode.Move,NativeWriteSize:8,Operands:[var lowOperand,Register lowValue]})return false;
+        Register basis;long lowAddend;
+        if(lowOperand is MemoryOperand {Base:Register memoryBase,Index:null,Scale:0} destination){basis=memoryBase;lowAddend=destination.Addend;}
+        else if(lowOperand is Register {Version:-1} lowSlot && SlotOffset(lowSlot.Name,out _)){basis=lowSlot;lowAddend=0;}
+        else return false;
+        if(lowValue.Name!="X0" || basis.Name is "X0" or "X1" || lowAddend>long.MaxValue-8
+            || high is not {OpCode:OpCode.Move,Operands:[var upperOperand,Register highValue]}
+            || highValue.Name!="X1" || high.NativeWriteSize!=highWidth
+            || !HighHalf(basis,lowAddend,upperOperand,lowOperand is Register)
+            || low.ImplicitDefinition!=null || high.ImplicitDefinition!=null
+            || !UnobservedAfter(method,consumer,at+2)
+            || upperOperand is Register upperSlot && SlotRead(cfg,upperSlot.Name))return false;
+        low.NativeWriteSize=checked((int)size);
+        high.OpCode=OpCode.Nop;high.SetOperands();high.NativeWriteSize=0;high.NativeZeroSize=0;
+        return true;
+    }
+
+    // a direct call returning an ordinary 9..16-byte struct in X0:X1 (not HFA, not through a hidden buffer): its type
+    private static TypeAnalysisContext? EligibleReturn(MethodAnalysisContext method,Instruction call)
+    {
+        if(call is not {OpCode:OpCode.Call,Operands:[Immediate address,Register result,..]}
+            || result.Name!="X0" || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets)
+            || targets.Count!=1)return null;
+        var target=targets[0];var type=target.ReturnType;
+        if(target.IsVoid || !type.IsValueType || type.HasAnyGenericParameters()
+            || TypeSizes.IsScalarValueType(type) || Arm64HfaLayout.Fields(type)!=null
+            || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target))return null;
+        return TypeSizes.UnboxedSize(type,8)-8 is 1 or 2 or 4 or 8 ? type : null;
+    }
+
+    // the block's last writes of X0 and X1 are both the constant 0, with no call after them
+    private static bool ZeroPair(Block block)
+    {
+        bool x0=false,x1=false;
+        for(var i=block.Instructions.Count-1;i>=0 && !(x0 && x1);i--)
+        {
+            var instruction=block.Instructions[i];
+            if(instruction.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.Return or OpCode.IndirectJump)return false;
+            if(instruction.ImplicitDefinition is {Name:"X0" or "X1"})return false;
+            if(instruction.Destination is not Register {Name:var name} || name is not ("X0" or "X1"))continue;
+            if(instruction is not {OpCode:OpCode.Move,Operands:[_,Immediate {Value:0}]})return false;
+            if(name=="X0"){if(x0)continue;x0=true;}else{if(x1)continue;x1=true;}
+        }
+        return x0 && x1;
     }
 
     // the high half's destination: [base + off + 8] - or, when the low half went to [stack slot s + off] (an address-taken frame
