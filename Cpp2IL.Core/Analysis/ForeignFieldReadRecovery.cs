@@ -265,7 +265,6 @@ public static class ForeignFieldReadRecovery
     {
         var count = 0;
         var returnType = method?.ReturnType;
-        var returns = new List<(Instruction Return, IOperand Container, TypeAnalysisContext Type)>();
         foreach (var instruction in graph.Instructions)
         {
             var returned = instruction.OpCode == OpCode.Return && instruction.Operands.Count == 1 && returnType is { IsValueType: true };
@@ -287,21 +286,12 @@ public static class ForeignFieldReadRecovery
                 var declaringDefinition = declaring is GenericInstanceTypeAnalysisContext d ? d.GenericType : declaring;
                 if (!TrivialConstructorRecovery.SameType(containerType, declaring) && !TrivialConstructorRecovery.SameType(generic, declaringDefinition)
                     || TrivialConstructorRecovery.SameType(field.FieldType, containerType)) continue;
-                // a returned struct goes through a local of its type (the emitter's struct-return paths take locals)
-                if (returned) returns.Add((instruction, container, containerType));
-                else instruction.SetOperand(slot, container);
+                // (r2) a returned container is returned as it is: the emitter loads a struct field / a ref's referent / a local by value
+                // (the round-1 note that a Return of a struct field came out as default(T) did not reproduce - IlGeneratorTests.
+                // StructFieldValueLoadsTheFieldNotDefault runs every such shape)
+                instruction.SetOperand(slot, container);
                 count++;
             }
-        }
-        foreach (var (ret, container, type) in returns)
-        {
-            var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(ret));
-            if (block == null) { count--; continue; }
-            var name = "whole_return_" + method!.Locals.Count;
-            var local = new LocalVariable(name, new Register(null, name), type);
-            method.Locals.Add(local);
-            block.Instructions.Insert(block.Instructions.IndexOf(ret), new Instruction(ret.Index, OpCode.Move, local, container));
-            ret.SetOperand(0, local);
         }
         return count;
     }
