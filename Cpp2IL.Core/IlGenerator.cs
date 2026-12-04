@@ -993,6 +993,34 @@ public static class IlGenerator
                     StoreToOperand(instruction.Operands[1], method, locals, writeLine);
                     break;
                 }
+                // (gap-memory r20) a multi-dimensional array's runtime accessor: call instance E A::Get(int32, ..) / Set(int32, .., E)
+                if (instruction.Operands[0] is MultiDimArrayMethod arrayMethod)
+                {
+                    var arrayFirst = instruction.OpCode == OpCode.Call ? 2 : 1;
+                    var rank = arrayMethod.ArrayType.Rank;
+                    var elementType = arrayMethod.ArrayType.ElementType;
+                    var isSet = arrayMethod.Name == "Set";
+                    if (instruction.Operands.Count != arrayFirst + 1 + rank + (isSet ? 1 : 0))
+                        throw new DecompilerException($"Malformed {arrayMethod} call");
+                    LoadOperand(instruction.Operands[arrayFirst], method, locals, writeLine, arrayMethod.ArrayType);
+                    for (var dimension = 0; dimension < rank; dimension++)
+                        LoadOperand(instruction.Operands[arrayFirst + 1 + dimension], method, locals, writeLine, context.AppContext.SystemTypes.SystemInt32Type);
+                    if (isSet) LoadOperand(instruction.Operands[^1], method, locals, writeLine, elementType);
+                    var elementSignature = elementType.ToTypeSignature();
+                    var parameters = Enumerable.Repeat<TypeSignature>(module.CorLibTypeFactory.Int32, rank).ToList();
+                    if (isSet) parameters.Add(elementSignature);
+                    TypeSignature returns = arrayMethod.Name switch
+                    {
+                        "Get" => elementSignature,
+                        "Address" => elementSignature.MakeByReferenceType(),
+                        _ => module.CorLibTypeFactory.Void,
+                    };
+                    var arrayMember = new MemberReference(arrayMethod.ArrayType.ToTypeSignature().ToTypeDefOrRef(), arrayMethod.Name,
+                        MethodSignature.CreateInstance(returns, parameters));
+                    instructions.Add(CilOpCodes.Call, arrayMember);
+                    if (instruction.OpCode == OpCode.Call) StoreToOperand(instruction.Operands[1], method, locals, writeLine);
+                    break;
+                }
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     if (instruction.Operands[0] is Immediate targetAddress)

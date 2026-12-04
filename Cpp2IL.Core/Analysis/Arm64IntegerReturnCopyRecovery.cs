@@ -70,10 +70,21 @@ public static class Arm64IntegerReturnCopyRecovery
         return changed;
     }
 
-
     private static bool TryWiden(MethodAnalysisContext method,ISILControlFlowGraph cfg,Block consumer,int at,long size,TypeAnalysisContext type)
     {
         var highWidth=size-8;
+        // (gap-memory r20) the next call's argument setup may be scheduled between the returning call and the copy (`bl
+        // op_Explicit; ldr x2, [x25]; stp x0, x1, [sp]` - AnimationLayer.Play: IsValid's MethodInfo loaded first): register-only
+        // writes of other registers, loads included, no call; they cannot touch X0/X1 or the frame the copy writes
+        for(var skipped=0;skipped<4 && at<consumer.Instructions.Count;skipped++)
+        {
+            var before=consumer.Instructions[at];
+            if(before is {OpCode:OpCode.Move} && before.Operands.Count==2 && before.Operands[1] is Register {Name:"X0"})break;
+            if(before.IsCall || before.ImplicitDefinition!=null || before.OpCode is not (OpCode.Move or OpCode.NumericConvert or OpCode.Nop)
+                || before.OpCode!=OpCode.Nop && (before.Destination is not Register {Name:var preWritten} || preWritten is "X0" or "X1"
+                    || preWritten.StartsWith("stack",System.StringComparison.Ordinal)))return false;
+            at++;
+        }
         if(at+1>=consumer.Instructions.Count)return false;
         var low=consumer.Instructions[at];
         // (gap-verify F11) the high half's store may come a few register-only instructions after the low half's (`str x0, [sp];
@@ -255,6 +266,10 @@ public static class Arm64IntegerReturnCopyRecovery
                     if((live&1)!=0 && arguments.Any(o=>Uses(o,"X0")))return false;
                     live=0;break;
                 }
+                // (gap-memory r20) Arm64HfaRecovery's whole pair argument taken from X0 (`IsValid(p)` right after the copy:
+                // `Move pair_arg_0_cN, X0`) reads the returned struct whole, as the widened copy now does
+                if((live&1)!=0 && instruction is {OpCode:OpCode.Move,Operands:[Register {Name:var pairCopy},Register {Name:"X0"}]}
+                    && pairCopy.StartsWith("pair_arg_",System.StringComparison.Ordinal))continue;
                 foreach(var operand in instruction.Operands)
                     if(!(operand is Register && Equals(operand,instruction.Destination))
                         && ((live&1)!=0 && Uses(operand,"X0") || (live&2)!=0 && Uses(operand,"X1")))return false;

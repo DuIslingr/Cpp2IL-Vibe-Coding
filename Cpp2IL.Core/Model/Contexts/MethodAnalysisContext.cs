@@ -672,6 +672,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r20) elements and bounds lengths of multi-dimensional arrays: A.Get(i, j) / A.Set(i, j, v) / A.GetLength(k)
+        MultiDimArrayAccessRecovery.Run(this); _prof?.Mark();
 
         LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
         LocalVariables.TypeStringLiteralLocals(this); _prof?.Mark();
