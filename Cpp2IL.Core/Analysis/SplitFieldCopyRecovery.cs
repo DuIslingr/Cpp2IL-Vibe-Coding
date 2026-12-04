@@ -43,7 +43,16 @@ public static class SplitFieldCopyRecovery
             {
                 foreach (var first in group.OrderBy(p => p.SourceOffset).ToList())
                 {
-                    if (!block.Instructions.Contains(first.Store)) continue;
+                    if (!block.Instructions.Contains(first.Store) || StructLocal(first.TargetRoot) != null) continue;
+                    // (gap-memory r14) a struct LOCAL copied whole into the field (messageParam.wndAnchorPos = tmp, tmp a
+                    // Nullable<Vector2> built by its ctor on the stack): the source is the local itself, from offset 0
+                    if (StructLocal(first.SourceRoot) is { } localType)
+                    {
+                        if (first.SourceOffset != 0 || FieldAt(first.TargetRoot, first.TargetOffset) is not { } into
+                            || !TrivialConstructorRecovery.SameType(into.FieldType, localType)) continue;
+                        if (Copy(method, graph, block, group, first, ValueSize(localType), first.SourceRoot, into)) count++;
+                        continue;
+                    }
                     if (FieldAt(first.SourceRoot, first.SourceOffset) is not { } from || FieldAt(first.TargetRoot, first.TargetOffset) is not { } to
                         || !TrivialConstructorRecovery.SameType(from.FieldType, to.FieldType) || !from.FieldType.IsValueType
                         || from.FieldType.IsEnumType || TypeSizes.IsScalarValueType(from.FieldType)) continue;
@@ -94,6 +103,56 @@ public static class SplitFieldCopyRecovery
         return count;
     }
 
+    private static TypeAnalysisContext? StructLocal(LocalVariable root)
+        => root.Type is { IsValueType: true, IsEnumType: false } type && !TypeSizes.IsScalarValueType(type) && !type.HasAnyGenericParameters()
+            && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext) ? type : null;
+
+    private static long ValueSize(TypeAnalysisContext type)
+        => type is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.LayoutFields(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
+
+    // the run of pieces covering [0, size) of the source local at the same relative offsets, then `dst.into = local`
+    private static bool Copy(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, Graphs.Block block, IEnumerable<Piece> group,
+        Piece first, long size, LocalVariable local, FieldAnalysisContext into)
+    {
+        if (size <= 0 || size > 64) return false;
+        var run = new List<Piece>(); long covered = 0;
+        foreach (var piece in group.Where(p => p.SourceOffset - first.SourceOffset == p.TargetOffset - first.TargetOffset).OrderBy(p => p.SourceOffset))
+        {
+            if (piece.SourceOffset != covered) continue;
+            run.Add(piece); covered += piece.Width;
+            if (covered >= size) break;
+        }
+        if (covered != size || run.Count < 2) return false;
+        var all = run.SelectMany(p => new[] { p.Load, p.Store }).ToHashSet();
+        var start = run.Min(p => block.Instructions.IndexOf(p.Load));
+        var end = run.Max(p => block.Instructions.IndexOf(p.Store));
+        for (var k = start; k <= end; k++)
+        {
+            var x = block.Instructions[k];
+            if (all.Contains(x)) continue;
+            if (x.IsCall || x.NativeWriteSize > 0 || x.Destination is FieldReference or MemoryOperand or ArrayAccess or PointerAccess
+                || ReferenceEquals(x.Destination, local) || ReferenceEquals(x.Destination, first.TargetRoot)
+                || x.Operands.Any(o => o is AddressOf { Target: LocalVariable a } && ReferenceEquals(a, local))) return false;
+        }
+        if (run.Any(p => graph.Instructions.Count(x => ReferenceEquals(x.Destination, p.Temp)) != 1
+                || graph.Instructions.Count(x => !ReferenceEquals(x, p.Load) && x.Operands.Any(o => Mentions(o, p.Temp))) != 1)) return false;
+        var name = "field_copy_" + block.ID + "_" + start;
+        var whole = new LocalVariable(name, new Register(null, name), local.Type);
+        method.Locals.Add(whole);
+        var firstLoad = run.OrderBy(p => block.Instructions.IndexOf(p.Load)).First().Load;
+        var lastStore = run.OrderBy(p => block.Instructions.IndexOf(p.Store)).Last().Store;
+        firstLoad.SetOperands(whole, local);
+        firstLoad.NativeReadSize = 0;
+        lastStore.SetOperands(new FieldReference(into, first.TargetRoot, (int)into.Offset), whole);
+        lastStore.NativeWriteSize = (int)size;
+        foreach (var piece in run)
+        {
+            if (!ReferenceEquals(piece.Load, firstLoad)) block.Instructions.Remove(piece.Load);
+            if (!ReferenceEquals(piece.Store, lastStore)) block.Instructions.Remove(piece.Store);
+        }
+        return true;
+    }
+
     // the root local and the absolute byte offset an access reaches: [root + c] or a field chain root.F.f... (offsets summed)
     private static (LocalVariable? Root, long Offset) Locate(IOperand operand)
     {
@@ -102,6 +161,9 @@ public static class SplitFieldCopyRecovery
             case MemoryOperand { Base: LocalVariable root, Index: null, Scale: 0 } memory when root.Type is { IsValueType: false } and not
                 (StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext):
                 return (root, memory.Addend);
+            // (gap-memory r14) a piece of a struct local: [local + c] or local.f... (the copy's source side only)
+            case MemoryOperand { Base: LocalVariable structLocal, Index: null, Scale: 0 } piece when StructLocal(structLocal) != null:
+                return (structLocal, piece.Addend);
             case FieldReference field when !field.Field.IsStatic:
             {
                 long offset = 0; var current = field;
@@ -112,6 +174,7 @@ public static class SplitFieldCopyRecovery
                     if (current.Parent == null) break;
                     current = current.Parent;
                 }
+                if (current?.Local is { } structRoot && StructLocal(structRoot) != null) return (structRoot, offset);
                 return current?.Local is { Type: { IsValueType: false } and not (StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext
                     or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext) } root ? (root, offset) : (null, 0);
             }

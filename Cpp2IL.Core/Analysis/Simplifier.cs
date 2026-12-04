@@ -3,6 +3,7 @@ using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -175,6 +176,12 @@ public static class Simplifier
                     && next.Operands[0] is LocalVariable or MemoryOperand or FieldReference
                 || next.OpCode==OpCode.CallVoid && next.Operands.Count>1 && ReferenceEquals(next.Operands[1],local);
             if(!permitted)return false;
+            // (gap-memory r14, F9) a Return or call argument does not carry the load's native width: a narrower (or wider)
+            // read than the local's scalar type keeps its own move, where the width converts explicitly
+            // (Accessor.GetCheckSum: `ldrh w0, [p, #6]` returned as uint read 4 bytes)
+            if(next.OpCode!=OpCode.Move && block.Instructions[index] is {NativeReadSize:>0 and var width}
+                && local.Type is {IsValueType:true} type && (type.IsEnumType ? type.EnumUnderlyingType : type) is {} scalar
+                && TypeSizes.IsScalarValueType(scalar) && TypeSizes.UnboxedSize(scalar,8) is >0 and var size && size!=width)return false;
             var reads=0;
             foreach(var instruction in _graph.Instructions)
             for(var n=0;n<instruction.Operands.Count;n++)

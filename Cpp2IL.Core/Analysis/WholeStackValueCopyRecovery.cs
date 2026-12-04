@@ -217,6 +217,30 @@ public static class WholeStackValueCopyRecovery
             b += f.Width;
         }
         var whole = block.Instructions[completing];
+        // (gap-memory r14, F7) every other frame slot INSIDE the destination that is read after the copy (PiaPluginSession.
+        // GetConstantIdList: the result copied whole into sp+0x20, then `ldp x9, x8, [sp, #0x20]; ldr w8, [sp, #0x30]` read
+        // sp+0x28 / sp+0x30 for the return buffer) is StackAnalyzer's own register, which only the replaced piece stores
+        // defined: it would read its value from before the copy (the zeroing before the call). Define it from the copy's
+        // source at its offset, at the one width all its loads use; a slot read any other way, at several widths or past the
+        // end refuses the whole rewrite. Address-taken slots are the F4 case below.
+        // Only for a destination whose address is never taken: through &dest a call writes the slots (a struct enumerator's
+        // MoveNext(&e) sets e.current, which the later lane read must see - StackFieldRecovery folds those reads).
+        var innerSlots = new List<(string Slot, int Inner, int Width)>();
+        if (!AddressTaken(graph, SlotName(destination)))
+        for (var inner = 1; inner < size; inner++)
+        {
+            var slot = SlotName(destination + inner);
+            if (AddressTaken(graph, slot) || !graph.Instructions.Any(i => Reads(i, slot)) || !LiveAfter(graph, whole, slot)) continue;
+            var widths = new HashSet<int>();
+            foreach (var reader in graph.Instructions.Where(i => Reads(i, slot)))
+            {
+                if (reader is not { OpCode: OpCode.Move, Operands: [Register, Register { Name: var read }] } || read != slot
+                    || reader.NativeReadSize is not (1 or 2 or 4 or 8 or 16)) return false;
+                widths.Add(reader.NativeReadSize);
+            }
+            if (widths.Count != 1 || inner + widths.First() > size) return false;
+            innerSlots.Add((slot, inner, widths.First()));
+        }
         var destinationRegister = new Register(null, SlotName(destination));
         whole.SetOperands(destinationRegister, storage);
         whole.NativeReadSize = whole.NativeWriteSize = 0;
@@ -225,6 +249,8 @@ public static class WholeStackValueCopyRecovery
         var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         block.Instructions.InsertRange(completing + 1, fields.Select(f => new Instruction(serial++, OpCode.Move,
             new MemoryOperand(destinationRegister, addend: f.Offset), f.Value) { NativeWriteSize = f.Width }));
+        block.Instructions.InsertRange(completing + 1 + fields.Count, innerSlots.Select(f => new Instruction(serial++, OpCode.Move,
+            new Register(null, f.Slot), new MemoryOperand(storage, addend: f.Inner)) { NativeReadSize = f.Width }));
         // (gap-verify F4) a frame slot inside the copy whose ADDRESS is taken on its own (`add x19, x8, #8; bl
         // OkurimonoIdFlagInit(ref data.receiveFlag)`) is StackAnalyzer's separate register, which the whole copy did not define:
         // the callee got the slot's older value (the zeroing before the copy: null). Define it from the copy's SOURCE (same bytes;
@@ -244,7 +270,7 @@ public static class WholeStackValueCopyRecovery
                 defined.Add(new Instruction(serial++, OpCode.Move, new Register(null, slot), new MemoryOperand(storage, addend: inner))
                     { NativeReadSize = 8 });
             }
-            block.Instructions.InsertRange(completing + 1 + fields.Count, defined);
+            block.Instructions.InsertRange(completing + 1 + fields.Count + innerSlots.Count, defined);
         }
         return true;
     }
