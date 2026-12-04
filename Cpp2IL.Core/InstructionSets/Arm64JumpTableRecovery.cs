@@ -46,6 +46,29 @@ public static class Arm64JumpTableRecovery
         }
     }
 
+    // (gap-boot r2) BR at `index` whose register was last set by a load through a register other than SP / X29 (a vtable slot),
+    // with the frame record (x29, x30) restored after that load and before the BR - nothing between it and the BR but loads,
+    // moves and frame restores
+    private static bool IsTailCall(IReadOnlyList<Arm64Instruction> body, int index)
+    {
+        var branch = body[index];
+        bool restored = false, loaded = false;
+        for (var k = index - 1; k >= 0 && k >= index - 12 && !(restored && loaded); k--)
+        {
+            var i = body[k];
+            if (i.Address + (ulong)(4 * (index - k)) != branch.Address) return false;
+            if (i.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ) return false;
+            if (i.Mnemonic == Arm64Mnemonic.LDP && i.Op0Reg == Arm64Register.X29 && i.Op1Reg == Arm64Register.X30) { restored = true; continue; }
+            if (!loaded && i.Op0Kind == Arm64OperandKind.Register && i.Op0Reg == branch.Op0Reg)
+            {
+                if (i.Mnemonic != Arm64Mnemonic.LDR || i.MemBase is Arm64Register.X31 or Arm64Register.X29 || i.MemIndexMode != Arm64MemoryIndexMode.Offset) return false;
+                loaded = true;
+            }
+        }
+        return restored && loaded;
+    }
+
     // Recognize actual machine instructions before CFG removes switch arms.
     // The callback must read only immutable, file-backed native image bytes.
     public static Table? Recognize(IReadOnlyList<Arm64Instruction> body, int start,
@@ -65,7 +88,9 @@ public static class Arm64JumpTableRecovery
                 ?? RecognizeScheduled(body,start,readOnlyData,false)
                 ?? RecognizeCompressed(body,start,readOnlyData,false)) is { } table)tables.Add(table);
         if(tables.Count==0)return tables;
-        var branches=body.Select((i,n)=>(i,n)).Where(p=>p.i.Mnemonic==Arm64Mnemonic.BR).Select(p=>p.n).ToHashSet();
+        // (2026-12-04 gap-boot r2) a virtual tail call (`ldp x29, x30, [sp, ..]` restoring the frame, the target loaded from a
+        // vtable slot, `br x3`) leaves the method: no dispatch inside it (XMenuTop.<>c__DisplayClass40_0.<OpenItem>b__0's last case)
+        var branches=body.Select((i,n)=>(i,n)).Where(p=>p.i.Mnemonic==Arm64Mnemonic.BR && !IsTailCall(body,p.n)).Select(p=>p.n).ToHashSet();
         var traceAll=Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1";
         if(!branches.SetEquals(tables.Select(t=>t.BranchIndex))
             || tables.Select(t=>t.BranchIndex).Distinct().Count()!=tables.Count)
