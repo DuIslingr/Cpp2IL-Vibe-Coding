@@ -741,6 +741,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         AllocatedArrayElementClassRecovery.Run(this); _prof?.Mark();
         EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
+        // (gap-misc r2) a struct copied through a frame buffer (memmove in, pieces out): whole n-byte moves for the induction pass
+        FrameBufferPieceCopyRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {

@@ -49,6 +49,8 @@ public static class NativeStructCopyRecovery
             if (destination == null || source == null
                 || !TrivialConstructorRecovery.SameType(destination.Value.Type, source.Value.Type))
             {
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_STRUCTCOPY") == "1")
+                    Console.Error.WriteLine($"struct-copy {method.FullName}: {call} dst {destination?.Type?.FullName ?? "-"} src {source?.Type?.FullName ?? "-"}");
                 partial.Add((block, call));
                 continue;
             }
@@ -293,6 +295,23 @@ public static class NativeStructCopyRecovery
             case LocalVariable parameter when method.ParameterLocals.Contains(parameter) && Fits(parameter.Type)
                 && !definitions.ContainsKey(parameter):
                 return (parameter, parameter.Type!);
+            // (gap-misc r2) a `ref`/`in`/`out` struct parameter the method never reassigns, or a managed pointer defined once
+            // (&arr[i] from InductionArrayAccessRecovery): the struct it points at (BattlePostProcessFilter.UpdatePfxParam(in
+            // PfxParam param): memmove(&this._pfxParam, param, 0xb0))
+            case LocalVariable reference when !reference.IsThis
+                && reference.Type is ByRefTypeAnalysisContext { ElementType: var referent } && Fits(referent)
+                && (method.ParameterLocals.Contains(reference) ? !method.ControlFlowGraph!.Instructions.Any(i => ReferenceEquals(i.Destination, reference))
+                    : definitions.ContainsKey(reference))
+                && !method.ControlFlowGraph!.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: var t } && ReferenceEquals(t, reference))):
+                return (new MemoryOperand(reference), referent);
+            // (gap-misc r2) a register every definition of which is the address of one struct local (PostEffects..ctor: `mov x22,
+            // sp` on both arms of the Nullable test, then memcpy(&this._pfxParam, x22, 0xb0))
+            case LocalVariable alias when !method.ParameterLocals.Contains(alias) && alias.Type == null
+                && method.ControlFlowGraph!.Instructions.Where(i => ReferenceEquals(i.Destination, alias)).ToList() is { Count: > 0 } aliasDefs
+                && aliasDefs.All(d => d is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable }] })
+                && aliasDefs.Select(d => ((AddressOf)d.Operands[1]).Target).Distinct().Count() == 1
+                && ((AddressOf)aliasDefs[0].Operands[1]).Target is LocalVariable aliased && Fits(aliased.Type):
+                return (aliased, aliased.Type!);
             // (gap-calls r12) or through untyped single-definition addresses that are constant adds themselves (X22 = this + 0x40;
             // X22' = X22 + 8: &this._cameraData), summed
             case LocalVariable chained when definitions.TryGetValue(chained, out var chainedAddress)
