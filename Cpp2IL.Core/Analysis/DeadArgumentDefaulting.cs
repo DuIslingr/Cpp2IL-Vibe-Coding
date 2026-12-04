@@ -216,6 +216,9 @@ public static class DeadArgumentDefaulting
                         foreach (var input in def.Operands.Skip(1)) if (input is LocalVariable li) pending.Push(li);
                         break;
                     case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                    // a MethodInfo / class handle left in the register (BattleSequenceSystem.CommandCallback: x2 = param at entry, a
+                    // MethodInfo on the loop's back edge, then the viewSystem argument of PreloadCameraAnimationTrainer)
+                    case { OpCode: OpCode.Move, Operands: [_, RuntimeMethodInfoAnalysisContext or TypeAnalysisContext] } when wanted != 'P': return true;
                 }
         }
         return false;
