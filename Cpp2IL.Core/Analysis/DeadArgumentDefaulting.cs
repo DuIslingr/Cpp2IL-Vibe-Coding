@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -37,6 +38,21 @@ public static class DeadArgumentDefaulting
             IOperand[] abi;
             try { abi = resolver.ResolveForManaged(target); } catch (Exception) { continue; }
             var receiver = target.IsStatic ? 0 : 1;
+            // (2026-12-04 gap-boot) the receiver of a non-virtual instance call whose callee never reads X0 (`this` unused: clang
+            // passes whatever x0 holds - FieldConnector.<PrepareOperation>d__17.MoveNext called ZenmetuProc with x0 = PlayerWork's
+            // class handle from the class-init check, "stores O into a I local"): when it is a class handle or of another kind
+            // than a reference, null (a `call` never dereferences it; the callee does not either)
+            if (!target.IsStatic && target.DeclaringType is { IsValueType: false } && !target.IsVirtual && abi.Length > 0
+                && abi[0] is Register { Name: var receiverRegister }
+                && call.Operands[first - 1] is var receiverOperand
+                && (receiverOperand is TypeAnalysisContext or LocalVariable { Type: RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext }
+                    || receiverOperand is LocalVariable { Type: { } receiverType } && (receiverType.IsValueType || receiverType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+                    || receiverOperand is LocalVariable receiverHandle && ConstantSlotLoads(graph, receiverHandle))
+                && DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, receiverRegister))
+            {
+                call.SetOperand(first - 1, new Immediate(0));
+                count++;
+            }
             for (var p = 0; p < target.Parameters.Count; p++)
             {
                 var type = target.Parameters[p].ParameterType;
@@ -111,6 +127,37 @@ public static class DeadArgumentDefaulting
 
     // 'O' reference, 'I' integer-like (enum, bool, char, native int), 'F' float, 'P' managed/unmanaged pointer; null for anything
     // else (structs, generic parameters, unknown)
+    // (2026-12-04 gap-boot) every value the local can hold is a load of a constant address (a GOT slot: a class handle, `ldr x0,
+    // [x23]` with x23 = the slot's address), through phis and copies; never a parameter, `this` or a field of an object
+    private static bool ConstantSlotLoads(ISILControlFlowGraph graph, LocalVariable local)
+    {
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var i in graph.Instructions)
+            if (i.Destination is LocalVariable d) (definitions.TryGetValue(d, out var l) ? l : definitions[d] = []).Add(i);
+        var seen = new HashSet<LocalVariable>();
+        var pending = new Stack<LocalVariable>(); pending.Push(local);
+        while (pending.TryPop(out var current))
+        {
+            if (!seen.Add(current)) continue;
+            if (seen.Count > 32 || current.IsThis || current.ParameterIndex >= 0 || !definitions.TryGetValue(current, out var defs)) return false;
+            foreach (var def in defs)
+                switch (def)
+                {
+                    case { OpCode: OpCode.Phi }:
+                        foreach (var input in def.Operands.Skip(1)) if (input is LocalVariable li) pending.Push(li); else return false;
+                        break;
+                    case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                    case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: null, Index: null }] }: break;
+                    case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable slot, Index: null, Addend: 0 }] }
+                        when definitions.TryGetValue(slot, out var slotDefs) && slotDefs is [{ OpCode: OpCode.Move, Operands: [_, Immediate or MemoryOperand { Base: null, Index: null }] }]:
+                        break;
+                    case { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] }: break;
+                    default: return false;
+                }
+        }
+        return true;
+    }
+
     private static char? Kind(TypeAnalysisContext? type)
     {
         if (type == null || type is GenericParameterTypeAnalysisContext) return null;

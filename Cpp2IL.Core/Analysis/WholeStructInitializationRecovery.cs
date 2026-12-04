@@ -188,7 +188,21 @@ public static class WholeStructInitializationRecovery
             var position=-1;
             for(var k=call.OpCode==OpCode.CallVoid?1:2;k<call.Operands.Count;k++)
                 if(call.Operands[k] is Register {Name:var operandName} && operandName==pointer.Name) {position=k;break;}
-            if(position<0 || !copies.All(c=>ArgumentAggregateAssembly.AssembleAtEnd(method,c.Predecessor,c.Slot,type))) continue;
+            if(position<0) continue;
+            // (2026-12-04 gap-boot) a predecessor that is itself a small join (each of its predecessors leading only to it) whose
+            // copy is not one value at its end: its straight-line code is appended to each of its predecessors, which then make
+            // their own copies (PlayerWork.<SetWarp>g__GetLocationWork: the teleport / ananuke arms store 16 bytes each, the join
+            // stores the last 4 and sets x1 = &copy before Nullable<LOCATION_WORK>..ctor)
+            var assembled=true;
+            foreach(var copy in copies.ToList())
+            {
+                if(ArgumentAggregateAssembly.AssembleAtEnd(method,copy.Predecessor,copy.Slot,type)) continue;
+                if(SplitJoin(graph,copy.Predecessor,block) is not { } arms
+                    || !arms.All(arm=>ArgumentAggregateAssembly.AssembleAtEnd(method,arm,copy.Slot,type))){assembled=false;break;}
+                copies.Remove(copy);
+                copies.AddRange(arms.Select(arm=>(arm,copy.Slot)));
+            }
+            if(!assembled) continue;
             var value=new Register(null,"merged_argument_"+method.UnderlyingPointer.ToString("X")+"_"+block.Instructions.IndexOf(call)+"_"+pointer.Name);
             foreach(var (predecessor,slot) in copies)
             {
@@ -200,6 +214,43 @@ public static class WholeStructInitializationRecovery
             changed=true;
         }
         return changed;
+    }
+
+    // (2026-12-04 gap-boot) the join block `join` (2..4 predecessors, each leading only to it; no call, phi or computed jump; at most
+    // 12 instructions; its only successor `next`) folded into its predecessors: its instructions appended to each (a copy per
+    // predecessor), each then leading to `next`; the join leaves the graph. Its predecessors, or null when not that shape.
+    private static List<Block>? SplitJoin(ISILControlFlowGraph graph,Block join,Block next)
+    {
+        if(join==graph.EntryBlock || join.Predecessors.Count is <2 or >4 || join.Predecessors.Distinct().Count()!=join.Predecessors.Count
+            || join.Successors is not [var only] || only!=next || join.Instructions.Count>12
+            || join.Instructions.Any(i=>i.IsCall || i.OpCode is OpCode.Phi or OpCode.IndirectJump or OpCode.IndirectCall or OpCode.ConditionalJump or OpCode.Return))
+            return null;
+        foreach(var arm in join.Predecessors)
+            if(arm.Successors is not [var armNext] || armNext!=join || arm==join
+               || arm.Instructions.LastOrDefault() is { } armLast && (armLast.IsCall || armLast.OpCode is OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Return
+                   || armLast.OpCode==OpCode.Jump && !(armLast.Operands.Count>0 && armLast.Operands[0]==join)))
+                return null;
+        var nextIndex=graph.Instructions.Select(i=>i.Index).DefaultIfEmpty(0).Max()+1;
+        var arms=join.Predecessors.ToList();
+        foreach(var arm in arms)
+        {
+            if(arm.Instructions.LastOrDefault() is {OpCode:OpCode.Jump}) arm.Instructions.RemoveAt(arm.Instructions.Count-1);
+            foreach(var instruction in join.Instructions)
+            {
+                var clone=instruction.CloneWithIndex(nextIndex++);
+                if(clone.OpCode==OpCode.Jump && clone.Operands.Count>0 && clone.Operands[0]==join) continue;
+                arm.Instructions.Add(clone);
+            }
+            if(arm.Instructions.LastOrDefault()?.OpCode!=OpCode.Jump)
+                arm.Instructions.Add(new Instruction(nextIndex++,OpCode.Jump,next){NativeAddress=join.Instructions.LastOrDefault()?.NativeAddress??0});
+            arm.Successors=[next];
+            next.Predecessors.Add(arm);
+            arm.CalculateBlockType();
+        }
+        next.Predecessors.Remove(join);
+        join.Predecessors.Clear();join.Successors.Clear();
+        graph.Blocks.Remove(join);
+        return arms;
     }
 
     // the predecessors' own copies behind a call's by-value argument register: the call's block does not write the register,
