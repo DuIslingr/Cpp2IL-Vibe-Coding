@@ -304,8 +304,10 @@ public static class ForeignFieldReadRecovery
             + SetterWrites(method, graph) + DeadCopies(graph);
         foreach (var instruction in graph.Instructions)
         {
-            if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
-            for (var slot = 0; slot < 2; slot++)
+            // (gap-classmeta r8) any instruction's operand, not only a Move's: `return p.m_value` through a ref phi (Mathe.Rewind(in
+            // int value, in int min, in int max) returns one of the three refs' value) is `return *p`
+            if (instruction.OpCode == OpCode.Move ? instruction.Operands.Count != 2 : instruction.Operands.Count == 0) continue;
+            for (var slot = 0; slot < instruction.Operands.Count; slot++)
             {
                 if (instruction.Operands[slot] is not FieldReference { Parent: null, Offset: 0 } field || !IsPrimitiveStorage(field.Field)) continue;
                 var primitive = field.Field.DeclaringType!;
