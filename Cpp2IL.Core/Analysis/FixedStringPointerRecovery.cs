@@ -33,6 +33,7 @@ public static class FixedStringPointerRecovery
         }
         var count = 0;
         var system = method.AppContext.SystemTypes;
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_FIXEDSTRING") == method.UnderlyingPointer.ToString("X");
         foreach (var add in graph.Instructions.ToList())
         {
             if (add is not { OpCode: OpCode.Add, Operands: [LocalVariable pointer, LocalVariable a, LocalVariable b] }) continue;
@@ -72,15 +73,28 @@ public static class FixedStringPointerRecovery
                 if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } && set.Contains(source)) continue;
                 if (definition is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable stepped, Immediate] } && set.Contains(stepped)) continue;
                 if (definition is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) continue;
+                if (trace) System.Console.Error.WriteLine($"FIXEDSTRING definition refused {definition}");
                 ok = false;
                 break;
             }
-            if (!ok || stringDefinitions.Count(d => d.OpCode == OpCode.Add) != 1) continue;
+            if (!ok || stringDefinitions.Count(d => d.OpCode == OpCode.Add) != 1) { if (trace) System.Console.Error.WriteLine($"FIXEDSTRING defs ok={ok} {string.Join(" ; ", stringDefinitions)}"); continue; }
             // every other use of a set member: a 2-byte load or store through it, a step, a copy, a null test
             var loads = new List<Instruction>();
+            // (gap-memory r17) or a 2-byte read the field resolution named as a String field of the pointer (p typed String until
+            // here: ldrh [p, #0x10] = p.m_stringLength, ldrh [p, #0x14] = p.m_firstChar - copyString's chars 8 and 10): the bytes
+            // at the field's offset, read through p again
+            var fieldReads = new List<Instruction>();
             foreach (var use in graph.Instructions)
             {
                 if (stringDefinitions.Contains(use)) continue;
+                if (use is { OpCode: OpCode.Move, NativeReadSize: 2, Operands: [LocalVariable, FieldReference { Parent: null, Local: { } fieldRoot } stringField] }
+                    && set.Contains(fieldRoot) && !stringField.Field.IsStatic && stringField.Field.DeclaringType?.FullName == "System.String"
+                    && stringField.Offset > 0)
+                {
+                    fieldReads.Add(use);
+                    loads.Add(use);
+                    continue;
+                }
                 var sources = use.Operands.Skip(use.Destination != null ? 1 : 0).ToList();
                 var direct = sources.OfType<LocalVariable>().Any(set.Contains);
                 var throughMemory = use.Operands.OfType<MemoryOperand>().Any(m => m.Base is LocalVariable mb && set.Contains(mb));
@@ -88,13 +102,15 @@ public static class FixedStringPointerRecovery
                 if (throughMemory)
                 {
                     if (use is not { OpCode: OpCode.Move } || use.Operands.OfType<MemoryOperand>().Any(m => m.Index != null || m.Base is not LocalVariable)
-                        || use.NativeReadSize is not (0 or 2) || use.NativeWriteSize is not (0 or 2) || use.NativeReadSize + use.NativeWriteSize != 2) { ok = false; break; }
+                        || use.NativeReadSize is not (0 or 2) || use.NativeWriteSize is not (0 or 2) || use.NativeReadSize + use.NativeWriteSize != 2)
+                    { if (trace) System.Console.Error.WriteLine($"FIXEDSTRING memory use refused {use} r={use.NativeReadSize} w={use.NativeWriteSize}"); ok = false; break; }
                     if (use.Operands[1] is MemoryOperand) loads.Add(use);
                     continue;
                 }
                 if (use is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable] }
                     || use is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable, Immediate] }
                     || use is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable, Immediate { Value: 0 }] }) continue;
+                if (trace) System.Console.Error.WriteLine($"FIXEDSTRING use refused {use}");
                 ok = false;
                 break;
             }
@@ -102,6 +118,11 @@ public static class FixedStringPointerRecovery
             // a load's destination is a char only when nothing else defines it
             if (loads.Any(l => l.Destination is not LocalVariable loaded || set.Contains(loaded)
                     || graph.Instructions.Any(i => ReferenceEquals(i.Destination, loaded) && !loads.Contains(i)))) continue;
+            foreach (var read in fieldReads)
+            {
+                var field = (FieldReference)read.Operands[1];
+                read.SetOperand(1, new MemoryOperand(field.Local, null, field.Offset, 0));
+            }
             var pointerType = system.SystemCharType.MakePointerType();
             foreach (var member in set) member.Type = pointerType;
             foreach (var definition in stringDefinitions)

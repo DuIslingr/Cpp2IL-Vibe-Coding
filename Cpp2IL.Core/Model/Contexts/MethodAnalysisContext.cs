@@ -636,6 +636,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Phi removal leaves a copy per merged version, most of which can share one local
         CopyCoalescer.Run(this); _prof?.Mark();
         TraceAnalysis("copies-coalesced"); _prof?.Mark();
+        // (gap-memory r17) fixed (char* p = s) first here too: the narrow field passes below would read p's chars as String fields
+        FixedStringPointerRecovery.Run(this); _prof?.Mark();
         // (BDSP fork, fix pass) a load/store narrower than the integer field it starts at - before the simplifier folds the load
         // into its user (get_camp_friendship: Return this._bitsC) and the width is gone; again late for fields resolved after this
         NarrowFieldLoadRecovery.Run(this); _prof?.Mark();
