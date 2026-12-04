@@ -709,6 +709,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         _prof?.Mark();
         StackFieldZeroRecovery.Run(this); _prof?.Mark();
         PartialStructSlotRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r15) struct slots used as pointers: their first reference leaf (TV_DATA.UseRecord.int_data)
+        if (PartialStructSlotRecovery.RunPointerLeaves(this) > 0) ArrayRecovery.RecoverSplitAccesses(this);
+        _prof?.Mark();
         NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
         DeadCodeEliminator.Run(this); _prof?.Mark();
 

@@ -62,6 +62,57 @@ public static class PartialStructSlotRecovery
         return count;
     }
 
+    // (gap-memory r15) A struct stack slot used as a POINTER - a memory base or a pointer add (TvWork.GetRecordTvIntData:
+    // `get_tvData` into [sp], then `ldr x8, [sp]; ldr w9, [x8, #0x18]` = UseRecord.int_data.Length; the 8-byte load was
+    // coalesced away, leaving [tvData + 0x18] typed as an offset into the TV_DATA value): its first 8 bytes are the pointer.
+    // When those bytes are exactly a reference leaf at offset 0 (int_data, nested through UseRecord), that leaf is read
+    // into a temp and the access goes through it; the array/field recovery after this names it. A struct whose first 8
+    // bytes are anything else (scalars, a pointer-typed field, two fields) stays refused.
+    public static int RunPointerLeaves(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+            for (var n = 0; n < block.Instructions.Count; n++)
+            {
+                var use = block.Instructions[n];
+                LocalVariable? slot = null; FieldReference? leaf = null;
+                foreach (var operand in use.Operands.Skip(use.IsAssignment ? 1 : 0).Concat(use.Destination is MemoryOperand ? [use.Operands[0]] : []))
+                {
+                    var candidate = operand is MemoryOperand { Base: LocalVariable b } ? b
+                        : use is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: null or PointerTypeAnalysisContext } or LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.IntPtr" }, _, _] }
+                          && operand is LocalVariable l ? l : null;
+                    if (candidate == null || PointerLeaf(candidate, method) is not { } found) continue;
+                    slot = candidate; leaf = found; break;
+                }
+                if (slot == null || leaf == null) continue;
+                var name = "structPointer" + n + "_" + count;
+                var temp = new LocalVariable(name, new Register(null, name), leaf.Field.FieldType);
+                var read = new Instruction(-1, OpCode.Move, temp, leaf) { NativeReadSize = 8 };
+                for (var k = 0; k < use.Operands.Count; k++)
+                    if (use.Operands[k] is MemoryOperand { Base: LocalVariable mb } m && ReferenceEquals(mb, slot))
+                        use.SetOperand(k, new MemoryOperand(temp, m.Index, m.Addend, m.Scale));
+                    else if (use.OpCode == OpCode.Add && k >= 1 && ReferenceEquals(use.Operands[k], slot))
+                        use.SetOperand(k, temp);
+                block.Instructions.Insert(n, read);
+                method.Locals.Add(temp);
+                count++; n++;
+            }
+        return count;
+    }
+
+    private static FieldReference? PointerLeaf(LocalVariable slot, MethodAnalysisContext method)
+    {
+        if (slot.Type is not { IsValueType: true } type || type.IsEnumType || TypeSizes.IsScalarValueType(type)
+            || type is PointerTypeAnalysisContext || type.HasAnyGenericParameters() || Offset(slot) is null) return null;
+        var size = type is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.TryGet(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
+        if (size < 8) return null;
+        var leaf = NestedFieldAccess.Find(type, slot, 0, 8, method);
+        if (leaf == null || leaf.Field.FieldType.IsValueType) return null;
+        for (var link = leaf; link != null; link = link.Parent) if (link.Offset != 0) return null;
+        return leaf;
+    }
+
     private static FieldReference? Leaf(LocalVariable slot, int width, MethodAnalysisContext method)
     {
         if (slot.Type is not { IsValueType: true } type || type.IsEnumType || TypeSizes.IsScalarValueType(type)

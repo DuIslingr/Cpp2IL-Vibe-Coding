@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
@@ -17,7 +18,7 @@ public static class PhiMemoryLoadRecovery
     public static int Run(MethodAnalysisContext method, bool staticOnly = false)
     {
         if (method.ControlFlowGraph is not { } cfg) return 0;
-        var count = 0;
+        var count = staticOnly ? 0 : CollapseEqualAddressPhis(method, cfg);
         var edgeReads = new HashSet<LocalVariable>();
         foreach (var block in cfg.Blocks.ToArray())
         // (gap-e2e) the next leading read once one has moved onto the edges (EvCmd_DISPLAY_MESSAGE: ShowDisplayMessage(
@@ -108,6 +109,123 @@ public static class PhiMemoryLoadRecovery
         }
         return count;
     }
+
+    // (gap-memory r15) A pointer phi whose every input is the SAME address - root + c, the root reached through single-definition
+    // copies, one of them the frame slot clang spilled the object to and reloads on the loop's back edge (handler_Ikaku_MemberIn:
+    // `add x11, x23, #0x18` before the loop, `ldr x11, [sp]; add x11, x11, #0x18` in the latch; `ldr x11, [x11]` in the header
+    // reads desc.targetPokeID) - is that address: `phi = root + c` after the block's phis. The root's definition must dominate
+    // the join; a frame slot counts as a copy only when nothing takes its address and no other frame local overlaps it.
+    // A latch ending in a conditional branch kept the read from moving onto the edges; with one address there is no edge to move.
+    private static int CollapseEqualAddressPhis(MethodAnalysisContext method, ISILControlFlowGraph cfg)
+    {
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var i in cfg.Instructions)
+            if (i.Destination is LocalVariable d) { if (!definitions.TryGetValue(d, out var l)) definitions[d] = l = new(); l.Add(i); }
+        var bases = cfg.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>().Select(m => m.Base).OfType<LocalVariable>().ToHashSet();
+        var phis = cfg.Instructions.Where(i => i is { OpCode: OpCode.Phi } && i.Operands.Count > 2 && i.Operands[0] is LocalVariable p && bases.Contains(p)).ToList();
+        if (phis.Count == 0) return 0;
+        HashSet<string>? addressed = null;
+        bool PlainSlot(LocalVariable slot)
+        {
+            if (!slot.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)) return true;
+            addressed ??= cfg.Instructions.SelectMany(i => i.Operands).OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>()
+                .Select(l => l.Register.Name).ToHashSet();
+            if (addressed.Contains(slot.Register.Name) || FrameOffset(slot.Register.Name) is not { } at) return false;
+            // no other frame register within 8 bytes either side (a wider or overlapping piece store)
+            return !cfg.Instructions.Any(i => i.Destination is LocalVariable w && w.Register.Name != slot.Register.Name
+                && FrameOffset(w.Register.Name) is { } other && other < at + 8 && at < other + System.Math.Max(8, i.NativeWriteSize));
+        }
+        LocalVariable? Root(LocalVariable value, int depth)
+        {
+            if (depth > 8) return null;
+            if (!definitions.TryGetValue(value, out var writes)) return method.ParameterLocals.Contains(value) ? value : null;
+            if (writes is not [var write]) return null;
+            if (write is { OpCode: OpCode.Move, NativeReadSize: 0 or 8, Operands: [_, LocalVariable copied] } && PlainSlot(value)
+                && (copied.Type == null || !copied.Type.IsValueType || value.Type == null || TrivialConstructorRecovery.SameType(copied.Type, value.Type)))
+            {
+                if (PlainSlot(copied)) return Root(copied, depth + 1);
+                // a reload of a frame slot (not renamed in SSA: several stores, its address taken elsewhere): the value of the one
+                // store every path back from the reload meets first
+                if (ReachingStore(write, copied) is { Operands: [_, LocalVariable stored] } store && store.OpCode == OpCode.Move
+                    && store.NativeReadSize == 0 && !stored.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal))
+                    return Root(stored, depth + 1);
+            }
+            return value;
+        }
+        // the store into `slot` that every backward path from `read` reaches first, when no instruction taking the slot's address
+        // (or handing the slot to a call) can reach the read: then only direct stores change the slot's bytes on those paths
+        Instruction? ReachingStore(Instruction read, LocalVariable slot)
+        {
+            var name = slot.Register.Name;
+            if (FrameOffset(name) is not { } at) return null;
+            var home = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(read));
+            if (home == null) return null;
+            bool Touches(Instruction i) => i.Operands.Any(o => o is AddressOf { Target: LocalVariable t } && t.Register.Name == name)
+                || i.IsCall && i.Operands.Any(o => o is LocalVariable l && l.Register.Name == name);
+            bool Writes(Instruction i) => i.Destination is LocalVariable w && FrameOffset(w.Register.Name) is { } o
+                && o < at + 8 && at < o + System.Math.Max(1, i.NativeWriteSize == 0 ? 8 : i.NativeWriteSize);
+            // no address escape can reach the read
+            var reaching = new HashSet<Block>();
+            var stack = new Stack<Block>(); stack.Push(home);
+            while (stack.Count > 0) { var b = stack.Pop(); if (reaching.Add(b)) foreach (var p in b.Predecessors) stack.Push(p); }
+            foreach (var b in reaching)
+                for (var k = 0; k < b.Instructions.Count; k++)
+                    if (Touches(b.Instructions[k]) && !(ReferenceEquals(b, home) && k > b.Instructions.IndexOf(read)
+                            && !home.Predecessors.Any(reaching.Contains))) return null;
+            Instruction? found = null;
+            var seen = new HashSet<Block>();
+            var work = new Stack<(Block Block, int From)>();
+            work.Push((home, home.Instructions.IndexOf(read) - 1));
+            while (work.Count > 0)
+            {
+                var (b, from) = work.Pop();
+                var stopped = false;
+                for (var k = from; k >= 0; k--)
+                {
+                    var i = b.Instructions[k];
+                    if (!Writes(i)) continue;
+                    if (i.Destination is not LocalVariable w || w.Register.Name != name || found != null && !ReferenceEquals(found, i)) return null;
+                    found = i; stopped = true; break;
+                }
+                if (stopped) continue;
+                if (b.Predecessors.Count == 0) return null;
+                foreach (var p in b.Predecessors) if (seen.Add(p)) work.Push((p, p.Instructions.Count - 1));
+            }
+            return found;
+        }
+        DominatorInfo? dominance = null;
+        var count = 0;
+        foreach (var phi in phis)
+        {
+            var block = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(phi));
+            if (block == null || phi.Operands[0] is not LocalVariable destination) continue;
+            LocalVariable? root = null; long? offset = null; var same = true;
+            foreach (var input in phi.Operands.Skip(1))
+            {
+                if (input is not LocalVariable address || ReferenceEquals(address, destination)
+                    || !definitions.TryGetValue(address, out var writes) || writes is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable left, Immediate { Value: var c }] }]
+                    || Root(left, 0) is not { } r || r.Type is { IsValueType: true }
+                    || root != null && !ReferenceEquals(root, r) || offset != null && offset != c) { same = false; break; }
+                root = r; offset = c;
+            }
+            if (!same || root == null || offset == null) continue;
+            if (definitions.TryGetValue(root, out var rootWrites))
+            {
+                if (rootWrites is not [var rootWrite]) continue;
+                var owner = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(rootWrite));
+                if (owner == null || ReferenceEquals(owner, block) || !(dominance ??= new DominatorInfo(cfg)).Dominates(owner, block)) continue;
+            }
+            var at = block.Instructions.FindLastIndex(i => i.OpCode == OpCode.Phi) + 1;
+            block.Instructions.Insert(at, new Instruction(phi.Index, OpCode.Add, destination, root, new Immediate(offset.Value)) { NativeArithmeticSize = 8 });
+            phi.OpCode = OpCode.Nop; phi.SetOperands();
+            count++;
+        }
+        return count;
+    }
+
+    private static long? FrameOffset(string name)
+        => name.StartsWith("stack_", System.StringComparison.Ordinal) && long.TryParse(name.AsSpan(6).TrimStart('-'),
+            System.Globalization.NumberStyles.HexNumber, null, out var magnitude) ? (name[6] == '-' ? -magnitude : magnitude) : null;
 
     // (gap-classmeta) a read of class static storage through a phi of class handles (`klass = c ? typeof(A) : typeof(B);
     // klass->static_fields`, BattleStr.getTextDataModel), or of a static field through a phi of such storage: in IL these become
