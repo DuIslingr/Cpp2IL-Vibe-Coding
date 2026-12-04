@@ -24,10 +24,12 @@ public static class IndirectStructParameterRead
             if (trace && read.Operands.Count == 2 && read.Operands[1] is MemoryOperand { Base: LocalVariable pb } && method.ParameterLocals.Contains(pb))
                 System.Console.Error.WriteLine($"param-read {read} read={read.NativeReadSize} write={read.NativeWriteSize} indirect={(pb.Type != null && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(pb.Type))}");
             if (read is not { OpCode: OpCode.Move, Operands: [var destination, MemoryOperand { Base: LocalVariable { Type: { } type } parameter, Index: null, Addend: 0 }] }
-                || read.NativeWriteSize != 0 || !method.ParameterLocals.Contains(parameter) || parameter.IsThis || parameter.IsMethodInfo
+                || !method.ParameterLocals.Contains(parameter) || parameter.IsThis || parameter.IsMethodInfo
                 || parameter.IsReturnBuffer || !NativeIndirectValueArgumentRecovery.IsIndirectAggregate(type)) continue;
             var size = (int)TypeSizes.UnboxedSize(type, 8);
             if (read.NativeReadSize != 0 && read.NativeReadSize != size) continue;
+            // (gap-memory r19) a full-width copy coalesced into one memory-to-memory move keeps the store's width: the whole field
+            if (read.NativeWriteSize != 0 && !(read.NativeWriteSize == size && destination is FieldReference or ArrayAccess)) continue;
             if (destination is LocalVariable local)
             {
                 if (local.Type != null && !TrivialConstructorRecovery.SameType(local.Type, type) || method.ParameterLocals.Contains(local)) continue;
@@ -44,6 +46,7 @@ public static class IndirectStructParameterRead
             {
                 read.SetOperand(1, parameter);
                 read.NativeReadSize = 0;
+                read.NativeWriteSize = 0;
                 count++;
             }
         }

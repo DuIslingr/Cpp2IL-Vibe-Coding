@@ -17,7 +17,7 @@ namespace Cpp2IL.Core.Analysis;
 // returns changes no behaviour; nothing else is touched.
 public static class MetadataSelectTailDuplication
 {
-    private const int MaxTailInstructions = 48;
+    private const int MaxTailInstructions = 96;
     private const int MaxPredecessors = 512;
 
     public static int Run(MethodAnalysisContext method)

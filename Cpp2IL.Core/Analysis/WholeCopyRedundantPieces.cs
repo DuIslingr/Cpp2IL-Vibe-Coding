@@ -66,7 +66,103 @@ public static class WholeCopyRedundantPieces
             }
         }
         count += SplitWholeValueStores(graph, defs);
+        count += FieldCopyPieces(graph);
         if (count > 0) DeadCodeEliminator.Run(method);
+        return count;
+    }
+
+    // (gap-memory r19, e2e boot: FieldManager.update, PlayerWork.SetWarp) A struct local W copied whole into an object's struct field,
+    // `O.F = W`, with some of its bytes also stored raw just before (display.result = fishing.Update(..): `ldp x11, x10, [sp, #0x10];
+    // stp x11, x10, [x20, #0x20]` lifted as [O + off(F) + 0x10] = W.state and [O + off(F) + 0x18] = W.attriEx next to the whole copy;
+    // transitionLocation = GetLocationWork(): the tail of the Nullable read as [W + 0x10] into a frame temp, value.posY / posZ as
+    // lanes): a piece writing bytes k.. of O.F - [O + off(F) + k], or a field path under O.F at k - with bytes k.. of W - a field
+    // path under W at k, or a local defined once (in this block or a single-predecessor chain before it) by such a read or by
+    // [W + k] of the piece's width, W not written and its address not taken from that read on - earlier in the same block than the
+    // whole copy, with nothing between them calling or touching O, writes what the whole copy writes: it goes.
+    private static int FieldCopyPieces(ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        var homes = new Dictionary<Instruction, Block>();
+        foreach (var block in graph.Blocks) foreach (var instruction in block.Instructions) homes[instruction] = block;
+        // the offset of a field path below its top link (top = the link with no parent; each link's offset is inside its parent's
+        // type), and that top link
+        static (FieldReference Top, long Below)? Path(FieldReference f)
+        {
+            long below = 0;
+            var current = f;
+            for (var hop = 0; hop < 8; hop++)
+            {
+                if (current.Parent == null) return (current, below);
+                below += current.Offset;
+                current = current.Parent;
+            }
+            return null;
+        }
+        bool WritesW(Instruction x, LocalVariable w) => x.Destination != null && Mentions(x.Destination, w) || x.Operands.Any(o => o is AddressOf a && Mentions(a.Target, w));
+        foreach (var block in graph.Blocks)
+        foreach (var whole in block.Instructions.ToArray())
+        {
+            if (whole is not { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: { Type: { IsValueType: false } } owner } field, LocalVariable { Type: { } wType } source] }
+                || field.Field.IsStatic || !field.Field.FieldType.IsValueType || field.Field.FieldType.IsEnumType || TypeSizes.IsScalarValueType(field.Field.FieldType)
+                || !TrivialConstructorRecovery.SameType(wType, field.Field.FieldType)) continue;
+            var size = field.Field.FieldType is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.TryGet(field.Field.FieldType, 8)?.Size ?? 0
+                : TypeSizes.UnboxedSize(field.Field.FieldType, 8);
+            if (size <= 0) continue;
+            var w = block.Instructions.IndexOf(whole);
+            for (var p = w - 1; p >= 0; p--)
+            {
+                var piece = block.Instructions[p];
+                if (piece.IsCall) break;
+                long at = -1; int width = 0;
+                if (piece is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null } pm, _] } && ReferenceEquals(mb, owner) && piece.NativeWriteSize > 0)
+                { at = pm.Addend - field.Offset; width = piece.NativeWriteSize; }
+                else if (piece is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: not null } pf, _] } && Path(pf) is var (top, below)
+                    && ReferenceEquals(top.Local, owner) && ReferenceEquals(top.Field, field.Field))
+                { at = below; width = piece.NativeWriteSize > 0 ? piece.NativeWriteSize : Width(pf.Field.FieldType); }
+                long? valueAt = null; Instruction? readAt = null;
+                if (at >= 0 && width > 0 && at + width <= size)
+                {
+                    var value = piece.Operands[1];
+                    if (value is LocalVariable copy && defs.GetValueOrDefault(copy) is [{ OpCode: OpCode.Move, Operands: [_, var read] } definition])
+                    {
+                        if (read is MemoryOperand { Base: LocalVariable rb, Index: null } rm && ReferenceEquals(rb, source)
+                            && (definition.NativeReadSize == width || definition.NativeReadSize == 0)) { valueAt = rm.Addend; readAt = definition; }
+                        else if (read is FieldReference rf && Path(rf) is var (rtop, rbelow) && ReferenceEquals(rtop.Local, source)) { valueAt = rbelow + rtop.Offset; readAt = definition; }
+                    }
+                    else if (value is FieldReference vf && Path(vf) is var (vtop, vbelow) && ReferenceEquals(vtop.Local, source)) valueAt = vbelow + vtop.Offset;
+                }
+                if (valueAt == at)
+                {
+                    // nothing between the piece and the whole copy writes W, touches O or calls
+                    var quiet = true;
+                    for (var k = p + 1; k < w && quiet; k++)
+                    {
+                        var x = block.Instructions[k];
+                        if (x.IsCall || WritesW(x, source) || x.Operands.Any(o => Mentions(o, owner))) quiet = false;
+                    }
+                    // W unchanged from an earlier read to the piece (this block, or a chain of single predecessors)
+                    if (quiet && readAt != null && homes.TryGetValue(readAt, out var readHome))
+                    {
+                        var current = block; var end = p;
+                        for (var hop = 0; quiet; hop++)
+                        {
+                            var start = ReferenceEquals(current, readHome) ? current.Instructions.IndexOf(readAt) + 1 : 0;
+                            for (var k = start; k < end && quiet; k++) if (WritesW(current.Instructions[k], source)) quiet = false;
+                            if (ReferenceEquals(current, readHome)) break;
+                            if (hop >= 8 || current.Predecessors is not [var only]) { quiet = false; break; }
+                            current = only; end = current.Instructions.Count;
+                        }
+                    }
+                    if (!quiet) continue;
+                    piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0; piece.NativeReadSize = 0;
+                    count++;
+                    continue;
+                }
+                // another instruction that touches O or writes W ends the run of pieces
+                if (piece.Operands.Any(o => Mentions(o, owner)) || WritesW(piece, source)) break;
+            }
+        }
         return count;
     }
 
