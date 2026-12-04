@@ -845,6 +845,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("pre-struct-copy");
+        // (gap-misc r2) whole-T memcpy copies and RGCTX calls taking T in a generic definition whose body is a value instantiation
+        GenericValueCopyRecovery.Run(this); _prof?.Mark();
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
         // (gap-e2e) memset over whole struct fields of an object; a register-pair struct stored into a field in pieces
         HeapFieldAggregateRecovery.Run(this); _prof?.Mark();
