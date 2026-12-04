@@ -1214,6 +1214,36 @@ public static class InductionArrayAccessRecovery
         return by.Value;
     }
 
+    // (gap-boot r3) a loop-invariant base B = arr + c (one definition, arr an array local defined once) used as [B + X*s + A]:
+    // the same address as [arr + X*s + (A + c)], which BiasedIndexAccesses then names (BattleEffectComponentData.ChooseCmdSeq:
+    // `add x27, x24, #0x1f` hoisted out of the loop, `ldrb w8, [x27, x22]` = cond[count - 1] - "Unmanaged memory load"; the
+    // native code checked count - 1 against cond.Length before the load). The Add is left for dead-code elimination.
+    private static void FoldOffsetArrayBases(ISILControlFlowGraph graph)
+    {
+        Dictionary<LocalVariable, List<Instruction>>? defs = null;
+        foreach (var access in graph.Instructions)
+        {
+            if (access.OpCode is not (OpCode.Move or OpCode.Call or OpCode.CallVoid)) continue;
+            for (var slot = 0; slot < access.Operands.Count; slot++)
+            {
+                if (access.Operands[slot] is not MemoryOperand { Base: LocalVariable based, Index: LocalVariable index } memory
+                    || based.Type is SzArrayTypeAnalysisContext || ReferenceEquals(based, index)) continue;
+                defs ??= graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+                    .ToDictionary(g => g.Key, g => g.ToList());
+                if (defs.GetValueOrDefault(based) is not [{ OpCode: OpCode.Add, Operands: [_, var x, var y] }]) continue;
+                var (array, offset) = x is LocalVariable { Type: SzArrayTypeAnalysisContext } ax && y is Immediate iy ? (ax, iy.Value)
+                    : y is LocalVariable { Type: SzArrayTypeAnalysisContext } ay && x is Immediate ix ? (ay, ix.Value) : (null, 0);
+                if (array == null || offset is < 0 or > 0x10000 || defs.GetValueOrDefault(array) is not [var arrayDef] || array.IsThis) continue;
+                // the array's definition and B's in one block (B after it): every path to the access passes both, in that order
+                var home = graph.Blocks.First(b => b.Instructions.Contains(arrayDef));
+                var baseDef = defs[based][0];
+                if (!home.Instructions.Contains(baseDef) || home.Instructions.IndexOf(baseDef) < home.Instructions.IndexOf(arrayDef)
+                    || home.Instructions.Contains(access) && home.Instructions.IndexOf(access) < home.Instructions.IndexOf(baseDef)) continue;
+                access.SetOperand(slot, new MemoryOperand(array, index, memory.Addend + offset, memory.Scale));
+            }
+        }
+    }
+
     // (gap-dispatch) [arr + X*size + A] over a scalar or reference element array whose index register X is scaled by exactly the
     // element size but carries the header in its value (`j = i + 4; ldr x0, [arr, j, lsl #3]`, a counter counting down from
     // count - 1 + 4): the address names element X + (A - 0x20)/size whatever X is - an identity of the address arithmetic, and the
@@ -1224,6 +1254,7 @@ public static class InductionArrayAccessRecovery
         var graph = method.ControlFlowGraph!;
         var system = method.AppContext.SystemTypes;
         var count = 0;
+        FoldOffsetArrayBases(graph);
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
         {
