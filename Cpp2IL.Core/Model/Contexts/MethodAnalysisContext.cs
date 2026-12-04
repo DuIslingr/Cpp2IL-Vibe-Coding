@@ -529,6 +529,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UndefinedReadTrace.Run(this, "typed"); _prof?.Mark();
         // (gap-memory r21) a phi of static field addresses where one way passes the bare static storage (the field at offset 0)
         if (StaticStorageRefArgumentRecovery.RunPhis(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-memory r21) a read through a phi of the same reference field's addresses in several objects: that field's type
+        if (StaticStorageRefArgumentRecovery.TypeFieldAddressPhiLoads(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-dispatch r5) flag conditions whose arithmetic IL cannot hold (mixed widths, references), folded now types are known
         FlagConditionRecovery.RunTyped(this); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes

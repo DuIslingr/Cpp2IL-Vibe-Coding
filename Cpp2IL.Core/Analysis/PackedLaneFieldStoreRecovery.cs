@@ -109,7 +109,65 @@ public static class PackedLaneFieldStoreRecovery
             n += replacement.Count - 1;
             count++;
         }
+        count += SplitIntegralStores(method, graph);
         if (count > 0) DeadCodeEliminator.Run(graph);
+        return count;
+    }
+
+    // (gap-memory r21, battle: BTL_CLIENT.canUseBall / is_unselectable_waza) a raw 2/4/8-byte store of an integer into an OBJECT
+    // whose bytes are two or more integral / bool / enum fields lying wholly inside them (the rest padding): BTLV_STRPARAM.Setup
+    // inlined as `str w8, [x19, #0x10]` of strID | wait << 16 | strType << 24, the value a phi of a constant and `id | 0x01000000`).
+    // Little-endian, the store is exactly each field = (narrow)((unsigned)v >> 8 * (field offset - o)).
+    private static int SplitIntegralStores(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var system = method.AppContext.SystemTypes;
+        var count = 0;
+        var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var block in graph.Blocks)
+        for (var n = 0; n < block.Instructions.Count; n++)
+        {
+            var store = block.Instructions[n];
+            var width = store.NativeWriteSize;
+            if (width is not (2 or 4 or 8) || store is not { OpCode: OpCode.Move,
+                    Operands: [MemoryOperand { Base: LocalVariable { Type: { IsValueType: false } } root, Index: null, Addend: > 0 and var o }, LocalVariable value] }
+                || Owner(root) is not { IsValueType: false } owner
+                || value.Type is { } vt && vt.FullName is not ("System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")) continue;
+            var fields = new List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>();
+            var ok = true;
+            for (var t = owner; t != null && ok; t = t.BaseType)
+                foreach (var f in t.Fields)
+                {
+                    if (f.IsStatic || (f.Attributes & System.Reflection.FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
+                    var size = f.FieldType.IsValueType ? TypeSizes.UnboxedSize(FieldStorage(f.FieldType) ?? f.FieldType, 8) : 8;
+                    if (f.Offset + size <= o || f.Offset >= o + width) continue;
+                    if (f.Offset < o || f.Offset + size > o + width || FieldStorage(f.FieldType) is not { } storage || !TypeSizes.IsScalarValueType(storage)
+                        || storage.FullName is "System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr") { ok = false; break; }
+                    fields.Add((f, f.Offset, storage));
+                }
+            if (!ok || fields.Count < 2) continue;
+            var wide = width == 8 ? system.SystemUInt64Type : width == 4 ? system.SystemUInt32Type : system.SystemUInt16Type;
+            LocalVariable Temp(TypeAnalysisContext type) { var name = "split_store_" + serial; var l = new LocalVariable(name, new Register(null, name), type); method.Locals.Add(l); return l; }
+            var replacement = new List<Instruction>();
+            var bits = Temp(wide);
+            replacement.Add(new Instruction(serial++, OpCode.NumericConvert, bits, wide, value.Type ?? wide, value));
+            foreach (var (field, offset, storage) in fields.OrderBy(f => f.Offset))
+            {
+                IOperand part = bits;
+                if (offset > o)
+                {
+                    var shifted = Temp(wide);
+                    replacement.Add(new Instruction(serial++, OpCode.ShiftRightUnsigned, shifted, bits, new Immediate(8 * (offset - o))));
+                    part = shifted;
+                }
+                var narrow = Temp(storage);
+                replacement.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, storage, wide, part));
+                replacement.Add(new Instruction(store.Index, OpCode.Move, new FieldReference(field, root, (int)offset), narrow) { NativeAddress = store.NativeAddress });
+            }
+            block.Instructions.RemoveAt(n);
+            block.Instructions.InsertRange(n, replacement);
+            n += replacement.Count - 1;
+            count++;
+        }
         return count;
     }
 
