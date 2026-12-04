@@ -435,7 +435,7 @@ public static class Arm64JumpTableRecovery
         if(scheduledMoves.Any(Harmful))
         {if(trace)Console.Error.WriteLine(" scheduled move");return null;}
         var wideSelector=cmp.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30;
-        if(copied==Arm64Register.INVALID && !wideSelector && !ZeroExtendedSeed(body,start,cmp.Op0Reg)){if(trace)Console.Error.WriteLine(" seed");return null;}
+        if(copied==Arm64Register.INVALID && !wideSelector && !ZeroExtendedSeed(body,start,cmp.Op0Reg) && !ZeroExtendedAllPaths(body,start,cmp.Op0Reg)){if(trace)Console.Error.WriteLine(" seed");return null;}
         var branch=body[branchIndex];var nativeAddresses=body.Select(i=>i.Address).ToHashSet();
         // (the default may be laid out before the dispatch; it must only not land inside it)
         // (a default that branches back to the CMP itself - `b.hi <cmp>` - re-runs the whole guarded dispatch: allowed)
@@ -561,6 +561,76 @@ public static class Arm64JumpTableRecovery
                 Op2Kind: Arm64OperandKind.Immediate } dupSeed && dupSeed.Address+4==check.Address && dupSeed.Op0Reg==seed.Op0Reg
                 && dupSeed.Op1Reg==seed.Op1Reg && dupSeed.Op2Imm==seed.Op2Imm && dupSeed.Op3Kind!=Arm64OperandKind.Immediate))return false;
         return branch.MnemonicConditionCode==Arm64ConditionCode.LS ? check.Op1Imm<=cmp.Op1Imm : check.Op1Imm<=cmp.Op1Imm+1;
+    }
+
+    // (gap-boot r3) the same proof on every path, loops included (BattleViewSystem.SetupWazaTarget: the inner switch's selector
+    // w23 = wazaRange - 8 from `subs w23, w23, #8` on three paths before the loop, the dispatch inside it): walking back from the
+    // CMP over fall-through and direct-branch edges, each instruction once, every path must meet a 32-bit write of the selector
+    // (the forms ZeroExtendedSeed accepts) before anything else writes it; a call keeps only a callee-saved selector (x19-x28);
+    // an instruction that no known edge reaches (a computed jump's target, the function entry) fails, and since a computed
+    // jump's targets are not known here every other BR of the function (but a virtual tail call) counts as a predecessor of
+    // everything: the walk goes back from each of them too
+    private static bool ZeroExtendedAllPaths(IReadOnlyList<Arm64Instruction> body,int start,Arm64Register w)
+    {
+        if(w is < Arm64Register.W0 or > Arm64Register.W30)return false;
+        var x=Arm64Register.X0+(w-Arm64Register.W0);
+        var calleeSaved=x is >= Arm64Register.X19 and <= Arm64Register.X28;
+        var sources=new Dictionary<ulong,List<int>>();
+        for(var n=0;n<body.Count;n++)
+        {
+            var i=body[n];
+            ulong? t=i.Mnemonic switch
+            {
+                Arm64Mnemonic.B=>i.BranchTarget,
+                Arm64Mnemonic.BC=>i.Op0PcRelImm,
+                Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ=>unchecked((ulong)((long)i.Address+i.Op1Imm)),
+                Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)i.Address+i.Op2Imm)),
+                _=>null
+            };
+            if(t is {} v){if(!sources.TryGetValue(v,out var list))sources[v]=list=new();list.Add(n);}
+        }
+        static bool Unconditional(Arm64Instruction i)=>i.Mnemonic is Arm64Mnemonic.BR or Arm64Mnemonic.RET
+            || i.Mnemonic==Arm64Mnemonic.B && i.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL;
+        var seen=new HashSet<int>();
+        var pending=new Stack<int>();
+        var computed=Enumerable.Range(0,body.Count).Where(n=>body[n].Mnemonic==Arm64Mnemonic.BR && !IsTailCall(body,n)).ToList();
+        // the predecessors of `at` (false: none known - the entry, or an instruction only a computed jump reaches when there is none)
+        bool Into(int at)
+        {
+            if(at==0)return false;
+            var any=false;
+            if(sources.TryGetValue(body[at].Address,out var from))foreach(var j in from){any=true;pending.Push(j);}
+            if(body[at-1].Address+4==body[at].Address && !Unconditional(body[at-1])){any=true;pending.Push(at-1);}
+            return any || computed.Count>0;
+        }
+        if(!Into(start))return false;
+        foreach(var n in computed)pending.Push(n);
+        while(pending.TryPop(out var k))
+        {
+            if(!seen.Add(k))continue;
+            if(seen.Count>16384)return false;
+            var i=body[k];
+            if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+            {
+                if(!calleeSaved)return false;
+            }
+            else if(i.Op0Reg==w && !PlainStore(i) && i.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR or Arm64Mnemonic.MOV
+                        or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
+                        or Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH or Arm64Mnemonic.LDURSB or Arm64Mnemonic.LDURSH
+                        or Arm64Mnemonic.MOVZ or Arm64Mnemonic.ADD or Arm64Mnemonic.SUB
+                        or Arm64Mnemonic.ADDS or Arm64Mnemonic.SUBS or Arm64Mnemonic.ANDS
+                        or Arm64Mnemonic.AND or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR
+                        or Arm64Mnemonic.UBFX or Arm64Mnemonic.SBFX or Arm64Mnemonic.UXTB or Arm64Mnemonic.UXTH
+                        or Arm64Mnemonic.SXTB or Arm64Mnemonic.SXTH or Arm64Mnemonic.LSR or Arm64Mnemonic.LSL or Arm64Mnemonic.ASR
+                        or Arm64Mnemonic.CSEL or Arm64Mnemonic.CSINC or Arm64Mnemonic.MUL or Arm64Mnemonic.MADD
+                    && !(i.MemIndexMode is Arm64MemoryIndexMode.PreIndex or Arm64MemoryIndexMode.PostIndex && i.MemBase==x))
+                continue;   // a zero-extending write: this path is proven
+            else if(Writes(i,x) || i.Op0Reg==w && !PlainStore(i) && i.Mnemonic is not (Arm64Mnemonic.CMP or Arm64Mnemonic.CMN
+                        or Arm64Mnemonic.TST or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ))
+                return false;
+            if(!Into(k))return false;
+        }
+        return true;
     }
 
     // The selector's high bits are zero when its latest definition before the CMP,
