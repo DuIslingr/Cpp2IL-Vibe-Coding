@@ -191,6 +191,16 @@ public static class Arm64HfaRecovery
                         prefix.Add(new Instruction(-1,OpCode.Move,storage,frameCopy));
                         return true;
                     }
+                    // (gap-classmeta r8, e2e battle: BattleAnimationPlayer.Initialize) offset 0 of an interior pointer `Add B, R, #off`
+                    // (str x0, [x20, #0x30]! - x20 = &this._graph): the same bytes are [R + off], a typed field read of the whole struct
+                    if(laned && AdjacentPairLoad(block,index,first,out var interiorAt) is { Addend: 0 } interiorZero
+                        && RebaseInterior(block,interiorAt>=0?interiorAt:index,index,interiorZero) is { } rebased)
+                    {
+                        var read=new Instruction(-1,OpCode.Move,storage,rebased){NativeReadSize=16};
+                        if(interiorAt<0) prefix.Add(read);
+                        else {block.Instructions.Insert(interiorAt,read);index++;}
+                        return true;
+                    }
                     if(AdjacentPairLoad(block,index,first,out var earlyAt) is { } source && !(laned && source.Addend==0))
                     {
                         var read=new Instruction(-1,OpCode.Move,storage,source){NativeReadSize=16};
@@ -201,6 +211,13 @@ public static class Arm64HfaRecovery
                     // (gap-classmeta r7) both halves loaded by one adjacent pair of 8-byte loads in an earlier block and carried to the
                     // call in callee-saved registers across other calls (op_Addition(this._currentNum, num): ldp x20, x21, [x19, #0x70];
                     // class init; mov x0, x20; mov x1, x21): the whole field read where the halves were loaded
+                    if(laned && SavedPairLoad(block,index,first) is { Source.Addend: 0 } savedZero
+                        && RebaseInterior(savedZero.Block,savedZero.At,savedZero.At,savedZero.Source) is { } savedRebased)   // (as above)
+                    {
+                        savedZero.Block.Instructions.Insert(savedZero.At,new Instruction(-1,OpCode.Move,storage,savedRebased){NativeReadSize=16});
+                        if(ReferenceEquals(savedZero.Block,block) && savedZero.At<=index) index++;
+                        return true;
+                    }
                     if(SavedPairLoad(block,index,first) is { } saved && !(laned && saved.Source.Addend==0))   // (offset 0: as AdjacentPairLoad)
                     {
                         saved.Block.Instructions.Insert(saved.At,new Instruction(-1,OpCode.Move,storage,saved.Source){NativeReadSize=16});
@@ -1006,6 +1023,58 @@ public static class Arm64HfaRecovery
             found = r;
         }
         return found;
+    }
+
+    // (gap-classmeta r8) a pair read at offset 0 of base register B, where B was last set in this block (before `from`) by
+    // `Add B, R, #off` with off > 0 - B an interior pointer into R's object (a pre-indexed store `str x0, [x20, #0x30]!` after
+    // `mov x20, x19`): the same bytes as [R + off], provided R holds the same value from there to `until` (not written; a
+    // caller-saved R not across a call). A writeback Add (R = B) follows B's previous definition `Move B, R'` in the block.
+    // [R + off] resolves as R's field of the struct's type (a whole typed read); [B] at offset 0 of a ref stays untyped.
+    private static MemoryOperand? RebaseInterior(Block block, int from, int until, MemoryOperand source)
+    {
+        if (source is not { Base: Register { Name: var name }, Index: null } || source.Addend != 0) return null;
+        // this block up to `until`, preceded by its chain of single predecessors (calls end blocks here)
+        var sequence = block.Instructions.Take(System.Math.Min(until, block.Instructions.Count)).ToList();
+        var fromAt = System.Math.Min(from, sequence.Count);
+        var current = block;
+        for (var hop = 0; hop < 8 && current.Predecessors is [var only] && !ReferenceEquals(only, block); hop++)
+        {
+            sequence.InsertRange(0, only.Instructions);
+            fromAt += only.Instructions.Count;
+            current = only;
+        }
+        bool Stable(string register, int start)
+        {
+            for (var k = start + 1; k < sequence.Count; k++)
+            {
+                var i = sequence[k];
+                if (i.Destination is Register { Name: var w } && w == register) return false;
+                if (i.IsCall && CallerSaved(register)) return false;
+            }
+            return true;
+        }
+        for (var k = fromAt - 1; k >= 0; k--)
+        {
+            var i = sequence[k];
+            if (i.Destination is not Register { Name: var written } || written != name) continue;
+            if (i is not { OpCode: OpCode.Add, Operands: [_, Register { Name: var root }, Immediate { Value: var offset and > 0 and < 1 << 16 }] }) return null;
+            var rootAt = k;
+            if (root == name)
+            {
+                rootAt = -1;
+                for (var j = k - 1; j >= 0; j--)
+                    if (sequence[j].Destination is Register { Name: var w } && w == name)
+                    {
+                        if (sequence[j] is not { OpCode: OpCode.Move, Operands: [_, Register { Name: var copied }] } || !copied.StartsWith('X')) return null;
+                        root = copied; rootAt = j;
+                        break;
+                    }
+                if (rootAt < 0) return null;
+            }
+            if (root is "X31" or "SP" or "X29" || root == name || !Stable(root, rootAt)) return null;
+            return new MemoryOperand(new Register(null, root), addend: offset);
+        }
+        return null;
     }
 
     private static bool CallerSaved(string name) => name.Length > 1 && name[0] == 'X' && int.TryParse(name.Substring(1), out var n) && n <= 18;

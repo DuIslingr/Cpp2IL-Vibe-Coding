@@ -78,6 +78,25 @@ public static class UncheckedDowncastLocalRecovery
         bool Candidate(LocalVariable l) => l.Type is { IsValueType: false } t && !method.ParameterLocals.Contains(l) && !l.IsThis
             && !t.IsInterface && !t.HasAnyGenericParameters() && t is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext
                 or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext or GenericParameterTypeAnalysisContext);
+        // (gap-memory r21) a copy `X = L` where an isinst on L has succeeded (its success edge dominates the copy, L not redefined
+        // there) and L holds a value wider than its declared class: X gets the test's result - the same object, as the tested
+        // class (SceneBrowser.IsFinishedPrepareForSceneSwitching: `callback as PrepareForSceneSwitching` built as a select of the
+        // Delegate[] element). L and X then stop being one web, and L alone can take its wide type back.
+        foreach (var test in graph.Instructions.Where(i => i is { OpCode: OpCode.IsInst, Operands: [LocalVariable, TypeAnalysisContext, LocalVariable] }).ToList())
+        {
+            var tested = (LocalVariable)test.Operands[2]; var result = (LocalVariable)test.Operands[0]; var target = (TypeAnalysisContext)test.Operands[1];
+            if (!Candidate(tested) || !homes.TryGetValue(test, out var testBlock)
+                || !(definitions.GetValueOrDefault(tested) ?? []).Any(d => WideSource(d) is { IsValueType: false } w && !w.HasAnyGenericParameters() && Wider(tested.Type!, w))
+                || SuccessEdge(testBlock, result) is not { Predecessors.Count: 1 } success) continue;
+            dominance ??= new DominatorInfo(graph);
+            if ((definitions.GetValueOrDefault(tested) ?? []).Any(d => homes.TryGetValue(d, out var db) && dominance.Dominates(success, db))) continue;
+            foreach (var copy in graph.Instructions.Where(Copy).ToList())
+                if (ReferenceEquals(copy.Operands[1], tested) && copy.Operands[0] is LocalVariable to && !ReferenceEquals(to, tested)
+                    && to.Type is { } toType && (SameOrDerives(target, toType) || ImplementsOrSame(target, toType))
+                    && homes.TryGetValue(copy, out var copyBlock) && dominance.Dominates(success, copyBlock))
+                    copy.SetOperand(1, result);
+        }
+
         var done = new HashSet<LocalVariable>();
         foreach (var start in definitions.Keys.ToList())
         {
@@ -105,7 +124,7 @@ public static class UncheckedDowncastLocalRecovery
             var wide = nonNull.FirstOrDefault(w => nonNull.All(o => SameOrDerives(o!, w!) || ImplementsOrSame(o!, w!)));
             if (wide == null) continue;
             var tests = graph.Instructions.Where(i => i is { OpCode: OpCode.IsInst or OpCode.CastClass, Operands: [LocalVariable, TypeAnalysisContext target, LocalVariable tested] }
-                && web.Contains(tested) && (SameOrDerives(narrow, target) || ImplementsOrSame(narrow, target) || SameOrDerives(target, wide!))).ToList();
+                && web.Contains(tested) && (SameOrDerives(narrow, target) || ImplementsOrSame(narrow, target) || SameOrDerives(target, wide!) || ImplementsOrSame(target, wide!))).ToList();
             if (tests.Count == 0) continue;
             dominance ??= new DominatorInfo(graph);
             var plan = new List<(Instruction Use, LocalVariable Local, LocalVariable Result)>();
@@ -116,10 +135,18 @@ public static class UncheckedDowncastLocalRecovery
                 if (Neutral(use, member) || Copy(use) && web.Contains((LocalVariable)use.Operands[0]) && ReferenceEquals(use.Operands[1], member)) continue;
                 // a definition naming the local only as its destination (a call's result operand) does not read it
                 if (ReferenceEquals(use.Destination, member) && use.Operands.Count(o => Mentions(o, member)) == 1) continue;
+                // (gap-memory r21) a use that needs only a class W already is (a base class's field, a method declared on a base
+                // class or interface of W, a parameter W fits) reads the local as it is (DanceSection.OnLeaveOtherPlayer's
+                // player.PlayerType read before the class tests)
+                var need = Need(method, use, member);
+                if (need != null && Satisfies(wide, need)) continue;
+                need ??= narrow;
                 if (!homes.TryGetValue(use, out var useBlock)) { ok = false; break; }
                 LocalVariable? chosen = null;
                 foreach (var test in tests)
                 {
+                    // the test's class must be what the use needs (a SealPreviewViewSystem method on the `is SealPreviewViewSystem` result)
+                    if (!Satisfies((TypeAnalysisContext)test.Operands[1], need)) continue;
                     if (!homes.TryGetValue(test, out var testBlock)) continue;
                     // castclass: everything after it in its block and what that block dominates (a failed cast throws)
                     if (test.OpCode == OpCode.CastClass)
@@ -152,6 +179,37 @@ public static class UncheckedDowncastLocalRecovery
         }
         return count;
     }
+
+    // the class a use needs its operand `local` to be, when the use names it exactly once in a place whose type is known: the
+    // object of a field access, the receiver or an argument of a direct call, the value returned; null otherwise
+    private static TypeAnalysisContext? Need(MethodAnalysisContext method, Instruction use, LocalVariable local)
+    {
+        var places = use.Operands.Select((o, k) => (o, k)).Where(p => Mentions(p.o, local)).ToList();
+        if (places.Count != 1) return null;
+        var (operand, index) = places[0];
+        switch (operand)
+        {
+            case FieldReference { Parent: null } f when ReferenceEquals(f.Local, local) && f.Field.DeclaringType is { IsValueType: false } declaring:
+                return use.OpCode == OpCode.Move ? declaring : null;
+            case LocalVariable when use is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext callee, ..] }:
+            {
+                var ordinal = index - (use.OpCode == OpCode.CallVoid ? 1 : 2);
+                if (ordinal < 0) return null;
+                if (!callee.IsStatic && ordinal == 0) return callee.DeclaringType is { IsValueType: false } d ? d : null;
+                var parameter = ordinal - (callee.IsStatic ? 0 : 1);
+                return parameter < callee.Parameters.Count && callee.Parameters[parameter].ParameterType is { IsValueType: false } p
+                    && p is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext) && !p.HasAnyGenericParameters() ? p : null;
+            }
+            case LocalVariable when use is { OpCode: OpCode.Return } && method.ReturnType is { IsValueType: false } returned && !returned.HasAnyGenericParameters():
+                return returned;
+            default:
+                return null;
+        }
+    }
+
+    // a value of class `type` can stand where `need` is wanted
+    private static bool Satisfies(TypeAnalysisContext type, TypeAnalysisContext need)
+        => need.FullName == "System.Object" || SameOrDerives(type, need) || ImplementsOrSame(type, need);
 
     // the successor taken when the isinst result is non-null: the block's last branch on (result == 0) / (result != 0), through Nots
     private static Block? SuccessEdge(Block block, LocalVariable result)
