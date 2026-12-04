@@ -226,7 +226,9 @@ public static class WholeStackValueCopyRecovery
         // Only for a destination whose address is never taken: through &dest a call writes the slots (a struct enumerator's
         // MoveNext(&e) sets e.current, which the later lane read must see - StackFieldRecovery folds those reads).
         var innerSlots = new List<(string Slot, int Inner, int Width)>();
-        if (!AddressTaken(graph, SlotName(destination)))
+        // (gap-memory r17, F13 half 2: NotificationEventInt.ExchangePtrToStruct) an address of the destination that is computed and
+        // never used (`add x8, sp, #0x30` whose only use, &ev + 0x18, StackAnalyzer already resolved to its own slot) takes nothing
+        if (!AddressTakenLive(graph, SlotName(destination)))
         for (var inner = 1; inner < size; inner++)
         {
             var slot = SlotName(destination + inner);
@@ -265,14 +267,65 @@ public static class WholeStackValueCopyRecovery
             for (var inner = 8; inner + 8 <= size; inner += 8)
             {
                 var slot = SlotName(destination + inner);
-                if (!AddressTaken(graph, slot) || NestedFieldAccess.Find(type, proof, inner, 8) is not { } access
-                    || ChainOffset(access) != inner || (access.Field.FieldType.IsValueType ? TypeSizes.UnboxedSize(access.Field.FieldType, 8) : 8) != 8) continue;
+                if (!AddressTaken(graph, slot)) continue;
+                long width;
+                // (gap-memory r17, F13 half 2) the slot is a struct FIELD of the copy whose address a call takes (&ev.stringParam,
+                // a 16-byte CppArray { int count; IntPtr ptr }, the receiver of ToStr): all of the field's bytes
+                if (OuterFieldAt(type, inner) is { } outer && outer > 8 && inner + outer <= size) width = outer;
+                else if (NestedFieldAccess.Find(type, proof, inner, 8) is { } access && ChainOffset(access) == inner
+                    && (access.Field.FieldType.IsValueType ? TypeSizes.UnboxedSize(access.Field.FieldType, 8) : 8) == 8) width = 8;
+                else continue;
+                if (width != 8 && width != 16) continue;
                 defined.Add(new Instruction(serial++, OpCode.Move, new Register(null, slot), new MemoryOperand(storage, addend: inner))
-                    { NativeReadSize = 8 });
+                    { NativeReadSize = (int)width });
             }
             block.Instructions.InsertRange(completing + 1 + fields.Count + innerSlots.Count, defined);
         }
         return true;
+    }
+
+    // the size of the outermost field of a (non-generic) struct starting exactly at `offset` (a nested struct field: its whole size)
+    private static long? OuterFieldAt(TypeAnalysisContext type, long offset, int depth = 0)
+    {
+        if (depth > 6 || type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext) return null;
+        foreach (var f in type.Fields)
+        {
+            if (f.IsStatic || (f.Attributes & System.Reflection.FieldAttributes.Literal) != 0) continue;
+            var ft = f.FieldType;
+            var size = !ft.IsValueType ? 8 : TypeSizes.UnboxedSize(ft.IsEnumType ? ft.EnumUnderlyingType ?? ft : ft, 8);
+            if (size <= 0 || offset < f.Offset || offset >= f.Offset + size) continue;
+            if (offset == f.Offset) return size;
+            return ft.IsValueType && !ft.IsEnumType && !TypeSizes.IsScalarValueType(ft) ? OuterFieldAt(ft, offset - f.Offset, depth + 1) : null;
+        }
+        return null;
+    }
+
+    // an address of the slot that something uses: a `Move r, &slot` whose register is overwritten in its block before any read
+    // of it (and is not read by the instructions between) takes nothing
+    private static bool AddressTakenLive(ISILControlFlowGraph graph, string slot)
+    {
+        foreach (var block in graph.Blocks)
+        for (var n = 0; n < block.Instructions.Count; n++)
+        {
+            var i = block.Instructions[n];
+            if (!i.Operands.Any(o => o is AddressOf { Target: Register { Name: var t } } && t == slot)) continue;
+            if (i is not { OpCode: OpCode.Move, Operands: [Register { Name: var held }, AddressOf] }) return true;
+            var dead = false;
+            for (var m = n + 1; m < block.Instructions.Count; m++)
+            {
+                var later = block.Instructions[m];
+                bool Mentions(IOperand o) => o is Register { Name: var r } && r == held || o is MemoryOperand mo && (mo.Base is Register { Name: var b } && b == held || mo.Index is Register { Name: var x } && x == held);
+                var operands = later.Operands.ToList();
+                var writes = operands.Count > 0 && later.Destination is Register { Name: var d } && d == held;
+                if (operands.Skip(writes ? 1 : 0).Any(Mentions)) break;
+                if (writes) { dead = true; break; }
+                // a call that does not take it clobbers a caller-saved register (x0-x17)
+                if (later.IsCall && held.Length is 2 or 3 && held[0] == 'X' && int.TryParse(held.AsSpan(1), out var number) && number <= 17)
+                { dead = true; break; }
+            }
+            if (!dead) return true;
+        }
+        return false;
     }
 
     private static bool AddressTaken(ISILControlFlowGraph graph, string slot)
