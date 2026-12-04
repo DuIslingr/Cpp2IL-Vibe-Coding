@@ -1004,7 +1004,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         {
             if (context.IsVoid)
                 Add(address, OpCode.Return);
-            else if (SmallStructUpperHalf())
+            else if (SmallStructUpperHalf() || FramePairLoaded())
                 Add(address, OpCode.Return, CallingConventions.ReturnRegister(context), new Register(null, "X1"));
             else
                 Add(address, OpCode.Return, CallingConventions.ReturnRegister(context));
@@ -1032,6 +1032,30 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 if (written == "X0" && !constant || written == "X1" && !constant) return false;
             }
             return x0 == true && x1 == true;
+        }
+
+        // (gap-verify r3) a 9..16-byte struct the code built in a frame slot and returns as `ldp x0, x1, [sp, #k]` (the last writes
+        // of X0 and X1, from frame offsets k and k + 8, 8 bytes each, in straight-line code): X1 carries the upper half. The frame
+        // struct was split into its field slots, so the plain return kept only the head field (TopMenuWork.Create returned its
+        // items array - "returns O from a V method")
+        bool FramePairLoaded()
+        {
+            // only for a struct with a whole-register reference field: an all-integer struct loaded from its frame copy keeps its
+            // own recovery (the frame slot is the typed struct: WwiseObjectReference.get_Guid's Guid, GetStatueRect's RectInt)
+            if (Arm64SmallStructReturn.Leaves(context) != null || Arm64SmallStructReturn.Leaves(context, true) == null
+                || Arm64SmallStructReturn.Size(context) <= 8) return false;
+            int? x0 = null, x1 = null;
+            for (var k = instructions.Count - 1; k >= 0 && (x0 == null || x1 == null); k--)
+            {
+                var previous = instructions[k];
+                if (previous.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Return or OpCode.Call
+                        or OpCode.CallVoid or OpCode.IndirectCall)
+                    return false;
+                if (previous.Operands.Count == 0 || previous.Operands[0] is not Register { Name: var written and ("X0" or "X1") }) continue;
+                if (previous is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, StackOffset { Offset: var from }] }) return false;
+                if (written == "X0") x0 ??= from; else x1 ??= from;
+            }
+            return x0 != null && x1 == x0 + 8;
         }
 
         // (BDSP fork) a pre-indexed access through an ordinary base - `str x19, [x0, #0x18]!` before a write barrier - is lifted

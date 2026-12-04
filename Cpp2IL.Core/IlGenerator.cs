@@ -1246,10 +1246,17 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Ret);
                     break;
                 }
-                if (!context.IsVoid && instruction.Operands.Count is 1 or 2 && Arm64SmallStructReturn.Leaves(context) is { } leaves
-                    && instruction.Operands.All(o => o is Immediate || DestinationType(o) is { IsValueType: true } t && TypeSizes.IsScalarValueType(t) && !t.IsEnumType
-                        && !BaseCallingConventionResolver.IsFloatingPoint(t))
-                    && (Arm64SmallStructReturn.Size(context) <= 8 || instruction.Operands.Count == 2))
+                // (gap-verify r3) a register that is all of one reference field (offset 0 / 8) carries that reference itself
+                bool ReferenceRegister(List<Arm64SmallStructReturn.Leaf> all, int register)
+                    => all.Where(l => l.Offset / 8 == register).ToList() is [{ Type.IsValueType: false }];
+                if (!context.IsVoid && instruction.Operands.Count is 1 or 2 && Arm64SmallStructReturn.Leaves(context, true) is { } leaves
+                    && instruction.Operands.Select((o, r) => ReferenceRegister(leaves, r)
+                            ? IsZeroConstant(o) || DestinationType(o) is { IsValueType: false } and not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+                            : o is Immediate || DestinationType(o) is { IsValueType: true } t && TypeSizes.IsScalarValueType(t) && !t.IsEnumType
+                              && !BaseCallingConventionResolver.IsFloatingPoint(t))
+                        .All(x => x)
+                    && (Arm64SmallStructReturn.Size(context) <= 8 || instruction.Operands.Count == 2)
+                    && (leaves.All(l => l.Type.IsValueType) || leaves.Where(l => !l.Type.IsValueType).All(l => l.Offset / 8 < instruction.Operands.Count)))
                 {
                     var structType = context.ReturnType.ToTypeSignature();
                     var built = new CilLocalVariable(structType);
@@ -1264,6 +1271,12 @@ public static class IlGenerator
                         foreach (var outer in leaf.Path.Take(leaf.Path.Length - 1))
                             instructions.Add(CilOpCodes.Ldflda, outer.ToFieldDescriptor());
                         var packed = instruction.Operands[(int)(leaf.Offset / 8)];
+                        if (!leaf.Type.IsValueType)
+                        {
+                            LoadOperand(packed, method, locals, writeLine, leaf.Type);
+                            instructions.Add(CilOpCodes.Stfld, leaf.Path[^1].ToFieldDescriptor());
+                            continue;
+                        }
                         if (packed is Immediate { Value: var bits })
                             instructions.Add(CilOpCodes.Ldc_I8, (long)((ulong)bits >> (int)(leaf.Offset % 8 * 8)));
                         else
