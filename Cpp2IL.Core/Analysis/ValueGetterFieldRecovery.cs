@@ -147,6 +147,13 @@ public static class ValueGetterFieldRecovery
             if(k==copyAt || k==valueAt)continue;
             if(block.Instructions[k].Operands.Any(o=>Mentions(o,root) || Mentions(o,source) || alias!=null && Mentions(o,alias)))return null;
         }
+        // (gap-verify r4) the alias carries all of E then (W = E; S = W: the copy's other pieces are gone): typed as E and moved whole
+        // (an untyped W was an object local: "stores V:Enumerator into a O local", StartLoadAllCharacter)
+        if(alias!=null && alias.Type==null)
+        {
+            alias.Type=source.Type;
+            foreach(var whole in new[]{block.Instructions[aliasAt],block.Instructions[copyAt]}){whole.NativeReadSize=0;whole.NativeWriteSize=0;}
+        }
         // the read before the copy must not be separated from it by a write of E (checked above); a read after the copy reads E
         // after S = E, equally E.f
         return read;

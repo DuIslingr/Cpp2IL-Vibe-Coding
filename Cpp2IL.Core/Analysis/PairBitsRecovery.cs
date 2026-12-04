@@ -26,7 +26,10 @@ public static class PairBitsRecovery
             for (var k = 1; k < use.Operands.Count; k++)
             {
                 if (use.Operands[k] is not LocalVariable { Type: GenericInstanceTypeAnalysisContext pairType } pair
-                    || Arm64HfaRecovery.GenericReturnPairFields(pairType) is not [var lane0, ..] || lane0.Item2 != 0 || lane0.Item3 != 8) continue;
+                    || Arm64HfaRecovery.GenericReturnPairFields(pairType, structHalves: true) is not [var lane0, ..] || lane0.Item2 != 0 || lane0.Item3 != 8
+                    // (gap-verify r4) the other half may be a whole 8-byte struct (ValueTuple<MessageTextParseDataModel, MsgShowParam>:
+                    // X0 = Item1); lane 0 itself stays a reference or a scalar (not Nullable<Vector2>.value)
+                    || lane0.Item4.IsValueType && !lane0.Item4.IsEnumType && !TypeSizes.IsScalarValueType(lane0.Item4)) continue;
                 TypeAnalysisContext? wanted = null;
                 if (use.OpCode == OpCode.Move && use.Operands.Count == 2 && k == 1)
                     wanted = use.Operands[0] switch { FieldReference f => f.Field.FieldType, LocalVariable { Type: { } t } => t, _ => null };
