@@ -51,6 +51,8 @@ public static class ArgumentAggregateAssembly
     public static bool AssembleAtEnd(MethodAnalysisContext method, Block block, Register storage, TypeAnalysisContext type)
     {
         var changed = Assemble(method, block, null, storage, type, false, out var proven);
+        // (2026-12-04 gap-boot) refused: the wide mode once, as for a call's own copy (Run)
+        if (!changed && !proven) changed = Assemble(method, block, null, storage, type, true, out proven);
         return changed || proven;
     }
 
@@ -712,7 +714,10 @@ public static class ArgumentAggregateAssembly
         // (gap-calls r8) a struct read whole from the heap: every byte comes from one heap region at contiguous offsets, memory
         // unchanged since (same epoch): `copy = *(T*)(base + c)`, which typing turns into the field read (this.param) or refuses.
         // The base register as it was at the loads: itself when not written since, else a copy taken right before the first load
-        if (!wide && copy[0].Region >= 0 && regions[copy[0].Region] is { Heap: true } heap && heap.Epoch == epoch
+        // (2026-12-04 gap-boot) also in the wide mode when the heap loads were made in the block the copy is assembled for
+        // (PlayerWork.<SetWarp>g__GetLocationWork: worpPoint.zenmetu reached through two frame shuffles, per switch arm)
+        if (copy[0].Region >= 0 && regions[copy[0].Region] is { Heap: true } heap && heap.Epoch == epoch
+            && (!wide || ReferenceEquals(heap.StoreBlock, block) && heap.FirstLoad >= 0 && heap.FirstLoad < block.Instructions.Count)
             && copy.Select((b, k) => b.Region == copy[0].Region && b.Offset == copy[0].Offset + k).All(x => x))
         {
             IOperand heapBase = heap.Slot;
