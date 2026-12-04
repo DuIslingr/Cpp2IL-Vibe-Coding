@@ -196,16 +196,25 @@ public static class StructArrayFieldRecovery
             var groups = new Dictionary<(LocalVariable Array, long Element), List<(Instruction Store, long Inner, int Width, int Source)>>();
             foreach (var store in block.Instructions)
             {
-                if (store is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Index: null } target, LocalVariable value] }
+                if (store is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Index: null } target, var stored] }
                     || store.NativeWriteSize is not (1 or 2 or 4 or 8)) continue;
+                // (gap-memory r18) the piece's load already named by the first field it starts at (`stp x10, x9, [x20, #0x28]` of a
+                // Keyframe's m_InTangent+m_OutTangent read as v.m_InTangent - 8 bytes from the slot at that field's offset)
+                int? namedSource = stored is FieldReference { Parent: null, Local: { } namedSlot } named && named.Offset >= 0
+                    && SlotOffset(namedSlot.Register.Name) is { } namedBase ? namedBase + named.Offset : null;
+                if (stored is not LocalVariable value)
+                {
+                    if (namedSource == null) continue;
+                    value = ((FieldReference)stored).Local;
+                }
                 var element = arrayType.ElementType;
                 if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()
                     || element is GenericInstanceTypeAnalysisContext || target.Addend < 0x20) continue;
                 var size = TypeSizes.UnboxedSize(element, 8);
                 if (size <= 8) continue;
                 // the stored value: a load of the same width from a stack slot
-                int? source = SlotOffset(value.Register.Name);
-                if (source == null && singleDefinitions.TryGetValue(value, out var load) && load is { OpCode: OpCode.Move, Operands: [_, LocalVariable loaded] }
+                int? source = namedSource ?? SlotOffset(value.Register.Name);
+                if (source == null && namedSource == null && singleDefinitions.TryGetValue(value, out var load) && load is { OpCode: OpCode.Move, Operands: [_, LocalVariable loaded] }
                     && (load.NativeReadSize == store.NativeWriteSize || load.NativeReadSize == 0)) source = SlotOffset(loaded.Register.Name);
                 if (source == null) continue;
                 var key = (array, (target.Addend - 0x20) / size);

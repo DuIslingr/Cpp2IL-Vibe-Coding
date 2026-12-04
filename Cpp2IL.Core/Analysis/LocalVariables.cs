@@ -584,6 +584,7 @@ public static class LocalVariables
     {
         var changed = false;
         Dictionary<LocalVariable, LocalVariable>? copySources = null;
+        HashSet<LocalVariable>? livePhis = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -593,8 +594,15 @@ public static class LocalVariables
                     changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes);
                     break;
                 case OpCode.Phi:
+                    // (gap-memory r18) a phi whose value nothing but other such phis reads (a register reused for unrelated values
+                    // across a loop: SceneBrowser.Open's X21 holds a bool flag in one loop and a SceneEntity / String in an inner
+                    // one) carries no value: its type is not pushed BACK into its inputs (that made the inner loop's SceneEntity an
+                    // Int32); forward typing and handle webs stay as they were
+                    livePhis ??= LivePhis(method);
                     copySources ??= CopySources(method);
-                    changed |= PropagatePhi(instruction, copySources) || PropagateHandlePhiWeb(instruction, method);
+                    changed |= PropagatePhi(instruction, copySources,
+                            backward: instruction.Operands[0] is not LocalVariable phiResult || livePhis.Contains(phiResult))
+                        || PropagateHandlePhiWeb(instruction, method);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateScalarIntegerArithmetic(instruction,method);
@@ -861,6 +869,50 @@ public static class LocalVariables
         return true;
     }
 
+    // phi results something other than a dead phi reads (a phi read by a live phi is live); a phi web read only by itself is dead
+    private static HashSet<LocalVariable> LivePhis(MethodAnalysisContext method)
+    {
+        var phis = method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Operands.Count > 0 && i.Operands[0] is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Operands[0]).ToDictionary(g => g.Key, g => g.ToList());
+        static void Locals(IOperand? operand, List<LocalVariable> into)
+        {
+            switch (operand)
+            {
+                case LocalVariable l: into.Add(l); break;
+                case MemoryOperand m: Locals(m.Base, into); Locals(m.Index, into); break;
+                case FieldReference f: into.Add(f.Local); Locals(f.Parent, into); break;
+                case AddressOf a: Locals(a.Target, into); break;
+                case ArrayAccess a: into.Add(a.Array); Locals(a.Index, into); break;
+                case ArrayLength a: into.Add(a.Array); break;
+            }
+        }
+        var live = new HashSet<LocalVariable>();
+        var work = new Stack<LocalVariable>();
+        var read = new List<LocalVariable>();
+        // read by a real instruction (any operand but a plain destination)
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        {
+            if (instruction.OpCode == OpCode.Phi) continue;
+            read.Clear();
+            for (var k = 0; k < instruction.Operands.Count; k++)
+            {
+                var operand = instruction.Operands[k];
+                if (k == 0 && instruction.Destination != null && ReferenceEquals(operand, instruction.Destination)) continue;
+                Locals(operand, read);
+            }
+            foreach (var local in read)
+                if (phis.ContainsKey(local) && live.Add(local)) work.Push(local);
+        }
+        // a live phi's phi inputs are live
+        while (work.Count > 0)
+            foreach (var definition in phis[work.Pop()])
+                foreach (var input in definition.Operands.Skip(1).OfType<LocalVariable>())
+                    if (phis.ContainsKey(input) && live.Add(input)) work.Push(input);
+        // non-phi locals are not this function's business: everything that is not a phi counts as live
+        return new HashSet<LocalVariable>(method.ControlFlowGraph.Instructions.Where(i => i.Destination is LocalVariable)
+            .Select(i => (LocalVariable)i.Destination!).Where(l => !phis.ContainsKey(l)).Concat(live));
+    }
+
     // (gap-calls r8) locals defined by a plain copy of another local (Move a, b), by their only definition
     private static Dictionary<LocalVariable, LocalVariable> CopySources(MethodAnalysisContext method)
     {
@@ -877,7 +929,7 @@ public static class LocalVariables
         return sources;
     }
 
-    internal static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, LocalVariable>? copySources = null)
+    internal static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, LocalVariable>? copySources = null, bool backward = true)
     {
         if (phi.Operands[0] is not LocalVariable destination)
             return false;
@@ -927,7 +979,7 @@ public static class LocalVariables
         // copy of an already typed local: the copy gives it that type (an allocation of one class merged with allocations of
         // others: TitlePlayer.OnUpdate's iterators, Sequencer.Start(x) after the join - the phi's first type made every input that
         // class, and the object's own field stores resolved against the wrong class)
-        if (destination.Type != null)
+        if (destination.Type != null && backward)
         {
             for (var i = 1; i < phi.Operands.Count; i++)
             {
