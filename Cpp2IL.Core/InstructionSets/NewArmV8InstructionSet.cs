@@ -1988,8 +1988,27 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             case Arm64Mnemonic.FABD:
                 if(ScalarFloatingPointWidth(instruction,OpCode.Subtract)==0)
                 {Add(address,OpCode.NotImplemented,new StringLiteral("Unsupported non-scalar FABD"));break;}
-                Add(address, OpCode.Subtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
-                Add(address, OpCode.Absolute, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
+                {
+                    // (gap-memory r13, F5) Disarm decodes scalar FABD's Rm as Rn (`fabd s1, s9, s10` came out as s9 - s9: every
+                    // |a - b| was 0 - FieldObjectEntity.OnLateUpdate, IsEyeHit): Rm is taken from the encoding (bits 16..20), the
+                    // register class from the destination's
+                    var subtrahend = ConvertOperand(instruction, 2);
+                    var start = AnalysisPointer(context); var at = (long)(instruction.Address - start);
+                    if (at >= 0 && at + 4 <= context.RawBytes.Length && instruction.Op0Kind == Arm64OperandKind.Register)
+                    {
+                        var word = BitConverter.ToUInt32(context.RawBytes.AsSpan().Slice((int)at, 4));
+                        var rm = (int)((word >> 16) & 0x1F);
+                        var floor = instruction.Op0Reg is >= Arm64Register.S0 and <= Arm64Register.S31 ? Arm64Register.S0
+                            : instruction.Op0Reg is >= Arm64Register.D0 and <= Arm64Register.D31 ? Arm64Register.D0
+                            : instruction.Op0Reg is >= Arm64Register.H0 and <= Arm64Register.H31 ? Arm64Register.H0 : Arm64Register.INVALID;
+                        if (floor == Arm64Register.INVALID || (word & 0xFFA0FC00u) != 0x7EA0D400u)
+                        {Add(address,OpCode.NotImplemented,new StringLiteral("Unverified scalar FABD encoding"));break;}
+                        subtrahend = Reg(floor + rm);
+                    }
+                    else {Add(address,OpCode.NotImplemented,new StringLiteral("Unverified scalar FABD encoding"));break;}
+                    Add(address, OpCode.Subtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), subtrahend);
+                    Add(address, OpCode.Absolute, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
+                }
                 break;
             case Arm64Mnemonic.BL:
                 AddCallAt(instruction.BranchTarget);
