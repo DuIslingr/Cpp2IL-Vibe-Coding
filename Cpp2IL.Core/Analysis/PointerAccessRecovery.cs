@@ -52,11 +52,15 @@ public static class PointerAccessRecovery
         foreach (var instruction in block.Instructions.ToArray())
         {
             // (BDSP fork 2026-12-02) `return *(uint*)p` folded into the return: [p] of the method's scalar return type
-            if (instruction is { OpCode: OpCode.Return, Operands: [MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext } returnPointer, Index: null } returned] }
+            // (gap-memory r21) also with an integer index register (ServerCommandQueue.scque_read1byte: `ldrb w0, [x8, w9, uxtw]`,
+            // return m_buffer[m_readPtr++])
+            if (instruction is { OpCode: OpCode.Return, Operands: [MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext } returnPointer } returned] }
+                && (returned.Index == null || returned.Index is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" or "System.Byte" or "System.UInt16" })
                 && method.ReturnType is { } returnType && Scalar(returnType) is { } returnScalar
                 && (instruction.NativeReadSize == 0 || instruction.NativeReadSize == Size(returnScalar)))
             {
-                instruction.SetOperand(0, new PointerAccess(returnPointer, null, 0, returned.Addend, returnType.IsEnumType ? returnScalar : returnType));
+                instruction.SetOperand(0, new PointerAccess(returnPointer, returned.Index, returned.Index == null ? 0 : returned.Scale == 0 ? 1 : returned.Scale,
+                    returned.Addend, returnType.IsEnumType ? returnScalar : returnType));
                 instruction.NativeReadSize = 0;
                 count++;
                 continue;
@@ -179,6 +183,18 @@ public static class PointerAccessRecovery
             if (!store && instruction.Operands[1] is not MemoryOperand) continue;
             var memory = (MemoryOperand)instruction.Operands[store ? 0 : 1];
             var width = store ? instruction.NativeWriteSize : instruction.NativeReadSize;
+            // (gap-memory r21) or an element picked by a register index: [O + (i << k) + off] through p = O + (i << k) defined once
+            // (BTL_CLIENT.cmdLimit_Start: m_syncClientTime.limitTime[m_myID], `add x8, x0, w8, lsl #1; ldrh w2, [x8, #0xd8]`)
+            LocalVariable? elementIndex = null;
+            if (memory is { Base: LocalVariable indexedBase, Index: null } && indexedBase.Type == null
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, indexedBase)).ToList() is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable addRoot, LocalVariable addShifted] }]
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, addShifted)).ToList() is [{ OpCode: OpCode.ShiftLeft,
+                    Operands: [_, LocalVariable { Type.FullName: "System.Byte" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" } shiftedIndex, Immediate { Value: >= 0 and < 4 } shiftBy] }]
+                && (1 << (int)shiftBy.Value) == width && !ReferenceEquals(addRoot, indexedBase))
+            {
+                memory = new MemoryOperand(addRoot, null, memory.Addend, 0);
+                elementIndex = shiftedIndex;
+            }
             if (memory is not { Base: LocalVariable { Type: { } rootType } root, Index: null, Addend: var offset } || width <= 0 || offset < 0) continue;
             TypeAnalysisContext? owner = rootType switch
             {
@@ -195,7 +211,7 @@ public static class PointerAccessRecovery
             var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
             method.Locals.Add(address);
             block.Instructions.Insert(block.Instructions.IndexOf(instruction), new Instruction(nextIndex++, OpCode.Move, address, new AddressOf(first)));
-            instruction.SetOperand(store ? 0 : 1, new PointerAccess(address, null, 0, offset - bufferStart, element));
+            instruction.SetOperand(store ? 0 : 1, new PointerAccess(address, elementIndex, elementIndex == null ? 0 : width, offset - bufferStart, element));
             if (store) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
             count++;
         }

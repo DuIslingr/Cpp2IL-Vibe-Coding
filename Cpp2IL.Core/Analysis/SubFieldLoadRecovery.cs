@@ -29,11 +29,18 @@ public static class SubFieldLoadRecovery
                     MemoryOperand { Index: null, Scale: 0, Base: LocalVariable { Type: { } baseType } root, Addend: > 0 and <= int.MaxValue } memory] })
                 continue;
             // (gap-typetail) a load folded straight into a store ([out] = [ref+4]): the part goes through a new local
-            if (loadTarget is not (LocalVariable or MemoryOperand)) continue;
+            // (gap-memory r21) or a field the part is stored into whole ([out] = [ref+4] as high.m_value = ..., SICKCONT.Split32bit)
+            var fieldTargetWidth = loadTarget is FieldReference { Field.FieldType: { IsValueType: true } targetType }
+                && (targetType.IsEnumType ? targetType.EnumUnderlyingType : targetType) is { } targetScalar && TypeSizes.IsScalarValueType(targetScalar)
+                ? TypeSizes.UnboxedSize(targetScalar, 8) : 0;
+            if (loadTarget is not (LocalVariable or MemoryOperand) && fieldTargetWidth == 0) continue;
             var destination = loadTarget as LocalVariable;
             var width = load.NativeReadSize;
             // ISIL does not keep LDRSB/LDRSH apart from LDRB/LDRH: read the word, require opc=01 (zero-extending load).
-            if (!UnsignedLoad(method.AppContext, load.NativeAddress)) continue;
+            // (gap-memory r21) a load folded into a store of the same width copies the bytes whatever the extension (SICKCONT
+            // .Split32bit: `ldr w8, [x0, #4]; str w8, [x1]`, the move carrying the store's address)
+            if (!(loadTarget is MemoryOperand && load.NativeWriteSize == width || fieldTargetWidth == width) && !UnsignedLoad(method.AppContext, load.NativeAddress)) continue;
+            if (loadTarget is FieldReference && fieldTargetWidth != width) continue;
             var isStatic = baseType is StaticFieldStorageTypeAnalysisContext;
             var owner = baseType is StaticFieldStorageTypeAnalysisContext storage ? storage.OwnerType : baseType;
             // (gap-typetail) a pointer to a struct: a ref to it, or `this` of the struct's own instance method (BTL_SICKCONT
