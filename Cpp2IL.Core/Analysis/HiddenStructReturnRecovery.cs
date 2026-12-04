@@ -82,16 +82,16 @@ public static class HiddenStructReturnRecovery
     public static Register? ResolveStackAddress(Block block,int before,Register pointer)
         => Resolve(block,before,pointer,new HashSet<Block>(),128);
 
-    // (2026-12-04 gap-boot) as ResolveStackAddress; viaJoin: the address came from the predecessors of a join
-    public static Register? ResolveStackAddress(Block block,int before,Register pointer,out bool viaJoin)
+    // (2026-12-04 gap-boot) as ResolveStackAddress, also through joins (allowJoins); viaJoin: the address came from the
+    // predecessors of a join. Only WholeStructInitializationRecovery's by-value copies ask for joins.
+    public static Register? ResolveStackAddress(Block block,int before,Register pointer,bool allowJoins,out bool viaJoin)
     {
-        joined=false;
-        var result=Resolve(block,before,pointer,new HashSet<Block>(),128);
-        viaJoin=joined;
-        return result;
+        joined=false;joins=allowJoins;
+        try{return Resolve(block,before,pointer,new HashSet<Block>(),128);}
+        finally{viaJoin=joined;joins=false;}
     }
 
-    [System.ThreadStatic] private static bool joined;
+    [System.ThreadStatic] private static bool joined,joins;
 
     private static Register? Resolve(Block block,int before,Register pointer,HashSet<Block> seen,int remaining)
     {
@@ -114,7 +114,7 @@ public static class HiddenStructReturnRecovery
         }
         // (2026-12-04 gap-boot) at a join: the one slot every predecessor leaves in the register (FieldManager.SetBgmEvent: `mov x20,
         // sp` on both paths into the tail-merged SystemData copy, then `mov x0, x20; bl set_SystemData`)
-        if(block.Predecessors.Count is >= 2 and <= 8)
+        if(joins && block.Predecessors.Count is >= 2 and <= 8)
         {
             Register? common=null;
             foreach(var predecessor in block.Predecessors)

@@ -69,7 +69,7 @@ public static class WholeStructInitializationRecovery
                 var storage=operand switch
                 {
                     AddressOf {Target:Register direct}=>direct,
-                    Register pointer=>HiddenStructReturnRecovery.ResolveStackAddress(block,block.Instructions.IndexOf(call),pointer,out viaJoin),
+                    Register pointer=>HiddenStructReturnRecovery.ResolveStackAddress(block,block.Instructions.IndexOf(call),pointer,value,out viaJoin),
                     _=>(Register?)null
                 };
                 // (2026-12-04 gap-boot) an address every predecessor of a join left (through a copy into the argument register):
