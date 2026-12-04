@@ -120,6 +120,17 @@ public static class Arm64HfaRecovery
                 // writes; a lane slot this method never writes at the lane's width leaves the single-slot operand (refused)
                 foreach(var (ordinal,type,lanes,slot) in StackParameters(target,arguments))
                 {
+                    // (2026-12-04 gap-boot) the outgoing area copied from one contiguous run of memory by stores of any width
+                    // (EnvironmentController.SetLight: farColor = `ldr s16, [x22, #0xcc]; ldr x8, [x22, #0xd0]; ldr s17, [x22,
+                    // #0xd8]; str s17, [sp, #0xc]; stur x8, [sp, #4]; str s16, [sp]` - g and b moved as one 8-byte lane pair):
+                    // the argument is that memory read whole, as for a pair argument loaded by one ldp
+                    if(StackAreaFromMemory(block,index,slot,TypeSizes.UnboxedSize(type,8)) is { } copied)
+                    {
+                        var whole=new Register(null,"hfa_stack_out_"+serial++);
+                        prefix.Add(new Instruction(-1,OpCode.Move,whole,copied){NativeReadSize=(int)TypeSizes.UnboxedSize(type,8)});
+                        arguments[ordinal]=whole;
+                        continue;
+                    }
                     if(!lanes.All(field=>WritesSlot(graph,SlotName(slot+field.Offset),LaneWidth(field)))) continue;
                     var storage=new Register(null,"hfa_stack_out_"+serial++);
                     prefix.Add(Move(storage,new DefaultStructValue(type)));
@@ -347,6 +358,53 @@ public static class Arm64HfaRecovery
     }
 
     private static string SlotName(long offset) => offset < 0 ? $"stack_-{-offset:X}" : $"stack_{offset:X}";
+
+    // (2026-12-04 gap-boot) the outgoing stack bytes [slot, slot + size) as the call sees them, when every byte was last written in
+    // the call's block (after its last earlier call) by a store of a register that a load of the same width from [base + k] set
+    // there, all bytes from one base at one contiguous run (byte b at addend0 + b - slot), the base not rewritten and no store
+    // through memory between the first of those loads and the call: [base + addend0] read whole at the call. Anything else: null.
+    private static MemoryOperand? StackAreaFromMemory(Block block,int callIndex,long slot,long size)
+    {
+        if(size is <= 0 or > 64) return null;
+        var source=new (string Base,long Address)?[size];
+        var firstLoad=callIndex;
+        for(var k=callIndex-1;k>=0;k--)
+        {
+            var store=block.Instructions[k];
+            if(store.IsCall) break;
+            if(store is not {OpCode:OpCode.Move,Operands:[Register {Name:var name},Register {Name:var value}],NativeWriteSize:var width and >0}
+                || !TrySlot(name,out var at) || at+width<=slot || at>=slot+size) continue;
+            // the register's value at the store: the latest write of it before, in this block after any call
+            MemoryOperand? loaded=null;
+            for(var j=k-1;j>=0;j--)
+            {
+                var def=block.Instructions[j];
+                if(def.IsCall) return null;
+                if(def.Destination is not Register {Name:var written} || written!=value) continue;
+                if(def is not {OpCode:OpCode.Move,Operands:[_,MemoryOperand {Base:Register {Name:var b},Index:null,Scale:0} m]}
+                   || def.NativeReadSize!=width || b is "X31" or "SP" or "X29" || b.StartsWith("stack_",System.StringComparison.Ordinal)) return null;
+                loaded=m;firstLoad=System.Math.Min(firstLoad,j);
+                break;
+            }
+            if(loaded is not { } load) return null;
+            for(var b=0;b<width;b++)
+            {
+                var offset=at+b-slot;
+                if(offset<0 || offset>=size || source[offset]!=null) continue;   // outside, or a later store wins
+                source[offset]=(((Register)load.Base!).Name,load.Addend+b);
+            }
+        }
+        if(source.Any(x=>x==null)) return null;
+        var first=source[0]!.Value;
+        for(var o=1;o<size;o++)
+            if(source[o]!.Value.Base!=first.Base || source[o]!.Value.Address!=first.Address+o) return null;
+        for(var k=firstLoad;k<callIndex;k++)
+        {
+            var i=block.Instructions[k];
+            if(i.IsCall || i.Destination is MemoryOperand || i.Destination is Register {Name:var w} && w==first.Base) return null;
+        }
+        return new MemoryOperand(new Register(null,first.Base),addend:first.Address);
+    }
 
     private static bool TrySlot(string name,out long offset)
     {

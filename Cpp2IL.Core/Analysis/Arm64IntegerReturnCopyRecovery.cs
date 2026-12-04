@@ -245,6 +245,16 @@ public static class Arm64IntegerReturnCopyRecovery
                 if(++budget>512)return false;
                 var instruction=point.Block.Instructions[i];
                 if(instruction.OpCode==OpCode.Return && method.IsVoid)break;
+                // (2026-12-04 gap-boot) an IL2CPP class/metadata init helper lifted with the raw x0..x7/v0..v7 list reads only x0 and
+                // clobbers the caller-saved rest (DailyEventWork.UpdateDateCheck: GMTIME in X0:X1, then a class-init guard
+                // before `mov x1, xzr`)
+                if(instruction is {OpCode:OpCode.Call or OpCode.CallVoid} && instruction.Operands.Count>0 && instruction.Operands[0] is Immediate helper
+                    && InitHelpers(method).Contains(helper.UnsignedValue))
+                {
+                    var arguments=instruction.Operands.Skip(instruction.OpCode==OpCode.Call?2:1).Take(1);
+                    if((live&1)!=0 && arguments.Any(o=>Uses(o,"X0")))return false;
+                    live=0;break;
+                }
                 foreach(var operand in instruction.Operands)
                     if(!(operand is Register && Equals(operand,instruction.Destination))
                         && ((live&1)!=0 && Uses(operand,"X0") || (live&2)!=0 && Uses(operand,"X1")))return false;
@@ -259,6 +269,15 @@ public static class Arm64IntegerReturnCopyRecovery
         }
         return true;
     }
+    private static HashSet<ulong> InitHelpers(MethodAnalysisContext method)
+    {
+        var keys=method.AppContext.GetOrCreateKeyFunctionAddresses();
+        var set=new HashSet<ulong>{keys.il2cpp_codegen_runtime_class_init,keys.il2cpp_runtime_class_init_actual,keys.il2cpp_runtime_class_init_export,
+            keys.il2cpp_codegen_initialize_method,keys.il2cpp_vm_metadatacache_initializemethodmetadata,keys.il2cpp_codegen_initialize_runtime_metadata};
+        set.Remove(0);
+        return set;
+    }
+
     private static bool Uses(IOperand operand,string name)=>operand switch
     {
         Register r=>r.Name==name,
