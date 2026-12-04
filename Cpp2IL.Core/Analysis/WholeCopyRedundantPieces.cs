@@ -110,6 +110,16 @@ public static class WholeCopyRedundantPieces
                 : TypeSizes.UnboxedSize(field.Field.FieldType, 8);
             if (size <= 0) continue;
             var w = block.Instructions.IndexOf(whole);
+            // (gap-memory r21) W may be a plain copy of S made earlier in this block (BattlePokemonEntity.Initialize: `tmp = new
+            // SimpleParam(catalog, isContest)` in a frame slot, w = tmp (ldp), the pieces read tmp's fields): pieces of S count too
+            var roots = new List<LocalVariable> { source };
+            for (var hop = 0; hop < 4 && defs.GetValueOrDefault(roots[^1]) is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } upType } up] } copyDef]
+                    && TrivialConstructorRecovery.SameType(upType, wType) && homes.TryGetValue(copyDef, out var copyHome) && ReferenceEquals(copyHome, block)
+                    && block.Instructions.IndexOf(copyDef) < w; hop++)
+                roots.Add(up);
+            bool Root(LocalVariable? l) => l != null && roots.Any(r => ReferenceEquals(r, l));
+            bool WritesRoot(Instruction x) => roots.Any(r => WritesW(x, r)) && !(x.OpCode == OpCode.Move && x.Operands is [LocalVariable d, LocalVariable from]
+                && Root(d) && Root(from));
             for (var p = w - 1; p >= 0; p--)
             {
                 var piece = block.Instructions[p];
@@ -126,11 +136,11 @@ public static class WholeCopyRedundantPieces
                     var value = piece.Operands[1];
                     if (value is LocalVariable copy && defs.GetValueOrDefault(copy) is [{ OpCode: OpCode.Move, Operands: [_, var read] } definition])
                     {
-                        if (read is MemoryOperand { Base: LocalVariable rb, Index: null } rm && ReferenceEquals(rb, source)
+                        if (read is MemoryOperand { Base: LocalVariable rb, Index: null } rm && Root(rb)
                             && (definition.NativeReadSize == width || definition.NativeReadSize == 0)) { valueAt = rm.Addend; readAt = definition; }
-                        else if (read is FieldReference rf && Path(rf) is var (rtop, rbelow) && ReferenceEquals(rtop.Local, source)) { valueAt = rbelow + rtop.Offset; readAt = definition; }
+                        else if (read is FieldReference rf && Path(rf) is var (rtop, rbelow) && Root(rtop.Local)) { valueAt = rbelow + rtop.Offset; readAt = definition; }
                     }
-                    else if (value is FieldReference vf && Path(vf) is var (vtop, vbelow) && ReferenceEquals(vtop.Local, source)) valueAt = vbelow + vtop.Offset;
+                    else if (value is FieldReference vf && Path(vf) is var (vtop, vbelow) && Root(vtop.Local)) valueAt = vbelow + vtop.Offset;
                 }
                 if (valueAt == at)
                 {
@@ -139,7 +149,7 @@ public static class WholeCopyRedundantPieces
                     for (var k = p + 1; k < w && quiet; k++)
                     {
                         var x = block.Instructions[k];
-                        if (x.IsCall || WritesW(x, source) || x.Operands.Any(o => Mentions(o, owner))) quiet = false;
+                        if (x.IsCall || WritesRoot(x) || x.Operands.Any(o => Mentions(o, owner))) quiet = false;
                     }
                     // W unchanged from an earlier read to the piece (this block, or a chain of single predecessors)
                     if (quiet && readAt != null && homes.TryGetValue(readAt, out var readHome))
@@ -148,7 +158,7 @@ public static class WholeCopyRedundantPieces
                         for (var hop = 0; quiet; hop++)
                         {
                             var start = ReferenceEquals(current, readHome) ? current.Instructions.IndexOf(readAt) + 1 : 0;
-                            for (var k = start; k < end && quiet; k++) if (WritesW(current.Instructions[k], source)) quiet = false;
+                            for (var k = start; k < end && quiet; k++) if (WritesRoot(current.Instructions[k])) quiet = false;
                             if (ReferenceEquals(current, readHome)) break;
                             if (hop >= 8 || current.Predecessors is not [var only]) { quiet = false; break; }
                             current = only; end = current.Instructions.Count;
@@ -160,7 +170,7 @@ public static class WholeCopyRedundantPieces
                     continue;
                 }
                 // another instruction that touches O or writes W ends the run of pieces
-                if (piece.Operands.Any(o => Mentions(o, owner)) || WritesW(piece, source)) break;
+                if (piece.Operands.Any(o => Mentions(o, owner)) || WritesRoot(piece)) break;
             }
             // (gap-memory r20) the same pieces just AFTER the whole copy (BattleViewSystem.InitializeMember: `m_wazaParam =
             // BTLV_WAZA_EFF_PARAM.Factory()` then [this + A8] = w.m_damageAbout, [this + B0] = w.m_frame, ... - the copy's
@@ -170,7 +180,7 @@ public static class WholeCopyRedundantPieces
             {
                 var piece = block.Instructions[p];
                 if (piece.OpCode == OpCode.Nop) continue;
-                if (piece.IsCall || WritesW(piece, source)) break;
+                if (piece.IsCall || WritesRoot(piece)) break;
                 long at = -1; int width = 0;
                 if (piece is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null } pm, _] } && ReferenceEquals(mb, owner) && piece.NativeWriteSize > 0)
                 { at = pm.Addend - field.Offset; width = piece.NativeWriteSize; }
@@ -200,7 +210,7 @@ public static class WholeCopyRedundantPieces
                     && (ReferenceEquals(pieceValue, piece.Operands[1]) || pw >= width || ConstantStoreLaneRecovery.LeafRanges(field.Field.FieldType) is { } wLeaves
                         && !wLeaves.Any(l => l.Offset < at + width && at + pw < l.Offset + l.Size));
                 if (at < 0 || width <= 0 || at + width > size || !paddingOk
-                    || pieceValue is not FieldReference vf || Path(vf) is not var (vtop, vbelow) || !ReferenceEquals(vtop.Local, source)
+                    || pieceValue is not FieldReference vf || Path(vf) is not var (vtop, vbelow) || !Root(vtop.Local)
                     || vbelow + vtop.Offset != at || Width(vf.Field.FieldType) is var vw && vw > width)
                 {
                     if (piece.Operands.Any(o => Mentions(o, owner))) break;

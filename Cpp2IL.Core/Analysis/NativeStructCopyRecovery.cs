@@ -205,6 +205,14 @@ public static class NativeStructCopyRecovery
                 return Leaves(owner, root, start, size, method) is { } leaves
                     ? new Range(null, leaf => NestedFieldAccess.Find(owner, root, start + leaf.Offset, leaf.Width, method)!, leaves) : null;
             }
+            // (gap-memory r21) a struct parameter passed by reference (AAPCS64 > 16 bytes) or a ref/in struct parameter, never
+            // reassigned: its own leaves from its start (BattlePlayerEntity.Initialize: memmove(&this.TrainerSimpleParam, param,
+            // 0x24) - the first 0x24 bytes of the struct assignment, the rest stored field by field)
+            case LocalVariable parameter when method.ParameterLocals.Contains(parameter) && !definitions.ContainsKey(parameter)
+                && (parameter.Type is ByRefTypeAnalysisContext { ElementType: { } e } ? e : parameter.Type) is { IsValueType: true, IsEnumType: false } structType
+                && !TypeSizes.IsScalarValueType(structType) && !structType.HasAnyGenericParameters():
+                return Leaves(structType, parameter, 0, size, method) is { } parameterLeaves
+                    ? new Range(null, leaf => NestedFieldAccess.Find(structType, parameter, leaf.Offset, leaf.Width, method)!, parameterLeaves) : null;
             default:
                 return null;
         }
