@@ -1245,7 +1245,7 @@ public static class MetadataResolver
     // may precede the branch
     // (gap-eh round 5) callResults: a float a call returned (its result local, Single/Double) counts as written by that call
     // (gap-calls r10) the local of the stack slot an indirect call's X8 pointed at: the one local whose address a plain move takes
-    private static LocalVariable? HiddenBufferLocal(MethodAnalysisContext method, Instruction call)
+    internal static LocalVariable? HiddenBufferLocal(MethodAnalysisContext method, Instruction call)
     {
         if (call.NativeIndirectHiddenBufferSlot is not { } slot || method.ControlFlowGraph is not { } cfg) return null;
         var locals = cfg.Instructions.SelectMany(i => i.Operands).OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>()
@@ -1253,7 +1253,7 @@ public static class MetadataResolver
         return locals.Count == 1 && locals[0].Type is null or { IsValueType: true } ? locals[0] : null;
     }
 
-    private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+    internal static bool Mentions(IOperand operand, LocalVariable local) => operand switch
     {
         LocalVariable l => ReferenceEquals(l, local),
         MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),

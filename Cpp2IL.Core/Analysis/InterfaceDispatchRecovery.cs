@@ -788,7 +788,7 @@ public static class InterfaceDispatchRecovery
         return null;
     }
 
-    private static MethodAnalysisContext? ResolveInterfaceSlot(TypeAnalysisContext declaringInterface, int slot)
+    internal static MethodAnalysisContext? ResolveInterfaceSlot(TypeAnalysisContext declaringInterface, int slot)
     {
         if (declaringInterface is GenericInstanceTypeAnalysisContext genericInstance)
         {
@@ -930,6 +930,7 @@ public static class InterfaceDispatchRecovery
         var originalOpCode = dispatch.OpCode;
         var originalOperands = dispatch.Operands.ToList();
         var originalVirtual = dispatch.NativeVirtualDispatch;
+        var originalStorage = dispatch.NativeReturnStorageSize;
         var wasRaw = callingConventions?.HasRawArgumentLayout(dispatch, resolved.AppContext) == true;
         // (gap-dispatch) float lanes of an HFA parameter (SetRotationVec(Vector3) in s0..s2): an earlier call's HFA return lane
         // is named as that call's result; every lane must be written after the last call before this one (else refused)
@@ -964,6 +965,17 @@ public static class InterfaceDispatchRecovery
         {
             if (resolved.IsVoid)
                 dispatch.RemoveOperandAt(1);
+            // (2026-12-04 gap-boot r4) a target returning a large struct through X8 (the slot recorded before SSA): the result is
+            // that slot's local, not X0 - as MetadataResolver does for virtual calls (gap-calls r10). CheckAttackMotionTimming's
+            // `wazaParam = pViewSystem.GetWazaParam()` landed in an unused X0 local, the copy of the buffer read an unassigned one
+            else if (callingConventions is Arm64CallingConventionResolver arm64 && arm64.ReturnsViaHiddenBuffer(resolved)
+                && arm64.HiddenReturnBufferRegister(resolved)?.Name == "X8" && MetadataResolver.HiddenBufferLocal(method, dispatch) is { } bufferLocal
+                && !(dispatch.Operands[1] is LocalVariable unusedResult && method.ControlFlowGraph!.Instructions
+                    .Any(i => !ReferenceEquals(i, dispatch) && i.Operands.Any(o => MetadataResolver.Mentions(o, unusedResult)))))
+            {
+                dispatch.SetOperand(1, bufferLocal);
+                dispatch.NativeReturnStorageSize = (int)arm64.ReturnStorageSize(resolved);
+            }
 
             dispatch.SetOperand(0, resolved);
         }
@@ -978,6 +990,7 @@ public static class InterfaceDispatchRecovery
             dispatch.OpCode = originalOpCode;
             dispatch.SetOperands(originalOperands);
             dispatch.NativeVirtualDispatch = originalVirtual;
+            dispatch.NativeReturnStorageSize = originalStorage;
             return false;
         }
 
