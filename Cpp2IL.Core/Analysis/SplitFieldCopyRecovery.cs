@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
@@ -24,6 +25,7 @@ public static class SplitFieldCopyRecovery
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
         var count = 0;
+        var slotPieces = SlotPieces(graph);
         foreach (var block in graph.Blocks)
         {
             var pieces = new List<Piece>();
@@ -34,8 +36,27 @@ public static class SplitFieldCopyRecovery
                 var (targetRoot, targetOffset) = Locate(target);
                 if (targetRoot == null) continue;
                 var load = block.Instructions.Take(i).LastOrDefault(x => ReferenceEquals(x.Destination, temp));
+                // (gap-memory r15) the piece stored straight from a frame slot (its load coalesced away: `[param+48] = stack_-38`)
+                if (load == null && (slotPieces.Inner.ContainsKey(temp) || slotPieces.Roots.Contains(temp)))
+                {
+                    var (directRoot, directOffset) = slotPieces.Inner.TryGetValue(temp, out var directInside) ? directInside
+                        : StructLocal(temp) is { } directType && store.NativeWriteSize < ValueSize(directType) ? (temp, 0L) : (null!, 0L);
+                    if (directRoot != null) pieces.Add(new(store, store, temp, directRoot, directOffset, targetRoot, targetOffset, store.NativeWriteSize));
+                    continue;
+                }
                 if (load is not { OpCode: OpCode.Move, Operands: [_, var source] } || load.NativeReadSize != store.NativeWriteSize) continue;
                 var (sourceRoot, sourceOffset) = Locate(source);
+                // (gap-memory r15) a piece read straight from the frame: the struct local's own slot read narrower than the
+                // struct (its bytes from 0), or a never-written slot inside it (stack_-38 = bytes 8..11 of the Nullable<Vector2>
+                // at stack_-40 that its ctor wrote through &tmp: has_value + padding) - the copy below must still cover the
+                // whole struct, so the slot's own type (none, or a bool lane read 4 bytes wide) never names a value
+                if (sourceRoot == null && source is LocalVariable sourceSlot)
+                {
+                    if (StructLocal(sourceSlot) is { } narrowType && load.NativeReadSize > 0 && load.NativeReadSize < ValueSize(narrowType)
+                        && slotPieces.Roots.Contains(sourceSlot))
+                        (sourceRoot, sourceOffset) = (sourceSlot, 0);
+                    else if (slotPieces.Inner.TryGetValue(sourceSlot, out var inside)) (sourceRoot, sourceOffset) = inside;
+                }
                 if (sourceRoot == null) continue;
                 pieces.Add(new(load, store, temp, sourceRoot, sourceOffset, targetRoot, targetOffset, store.NativeWriteSize));
             }
@@ -103,6 +124,58 @@ public static class SplitFieldCopyRecovery
         return count;
     }
 
+    // (gap-memory r15) struct locals living in frame slots (one local per slot: not split into webs) and the never-written,
+    // never address-taken frame slots lying strictly inside exactly one of them: StackAnalyzer's separate registers for bytes
+    // of the struct that only the struct's own writes (whole stores, a callee through its address) define
+    private static (HashSet<LocalVariable> Roots, Dictionary<LocalVariable, (LocalVariable Root, long Offset)> Inner) SlotPieces(Graphs.ISILControlFlowGraph graph)
+    {
+        var roots = new HashSet<LocalVariable>();
+        var inner = new Dictionary<LocalVariable, (LocalVariable, long)>();
+        var locals = graph.Instructions.SelectMany(i => i.Operands).SelectMany(Locals).Distinct().ToList();
+        var byName = locals.GroupBy(l => l.Register.Name).ToDictionary(g => g.Key, g => g.ToList());
+        var written = graph.Instructions.Select(i => i.Destination).OfType<LocalVariable>().ToHashSet();
+        var addressed = graph.Instructions.SelectMany(i => i.Operands).OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>().ToHashSet();
+        var structs = new List<(LocalVariable Local, long Start, long Size)>();
+        foreach (var local in locals)
+        {
+            if (StructLocal(local) is not { } type || FrameOffset(local) is not { } start || byName[local.Register.Name].Count != 1) continue;
+            var size = ValueSize(type);
+            if (size <= 0 || size > 64) continue;
+            // no other frame local written over any byte of it (a piece store of its own would change bytes the struct does not see)
+            if (graph.Instructions.Any(i => i.Destination is LocalVariable w && !ReferenceEquals(w, local) && FrameOffset(w) is { } wStart
+                    && wStart < start + size && start < wStart + System.Math.Max(8, System.Math.Max(i.NativeWriteSize,
+                        w.Type is { IsValueType: true } wt ? TypeSizes.UnboxedSize(wt, 8) : 8)))) continue;
+            roots.Add(local);
+            structs.Add((local, start, size));
+        }
+        foreach (var local in locals)
+        {
+            if (written.Contains(local) || addressed.Contains(local) || byName[local.Register.Name].Count != 1 || roots.Contains(local)
+                || FrameOffset(local) is not { } at) continue;
+            // (any other struct local overlapping it - a slot reused for another value - is not provable)
+            var containing = structs.Where(s => at > s.Start && at < s.Start + s.Size).ToList();
+            if (containing.Count != 1 || locals.Any(l => !ReferenceEquals(l, containing[0].Local) && !ReferenceEquals(l, local)
+                    && l.Type is { IsValueType: true } t && !TypeSizes.IsScalarValueType(t) && !t.IsEnumType
+                    && FrameOffset(l) is { } other && other <= at && at < other + TypeSizes.UnboxedSize(t, 8))) continue;
+            inner[local] = (containing[0].Local, at - containing[0].Start);
+        }
+        return (roots, inner);
+    }
+
+    private static IEnumerable<LocalVariable> Locals(IOperand operand) => operand switch
+    {
+        LocalVariable l => [l],
+        AddressOf a => Locals(a.Target),
+        MemoryOperand m => (m.Base != null ? Locals(m.Base) : []).Concat(m.Index != null ? Locals(m.Index) : []),
+        FieldReference f => f.Parent != null ? Locals(f.Parent).Append(f.Local) : [f.Local],
+        ArrayAccess a => Locals(a.Array).Concat(Locals(a.Index)),
+        _ => []
+    };
+
+    private static long? FrameOffset(LocalVariable local)
+        => local.Register.Name is { } name && name.StartsWith("stack_", System.StringComparison.Ordinal) && long.TryParse(name.AsSpan(6).TrimStart('-'),
+            System.Globalization.NumberStyles.HexNumber, null, out var magnitude) ? (name[6] == '-' ? -magnitude : magnitude) : null;
+
     private static TypeAnalysisContext? StructLocal(LocalVariable root)
         => root.Type is { IsValueType: true, IsEnumType: false } type && !TypeSizes.IsScalarValueType(type) && !type.HasAnyGenericParameters()
             && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext) ? type : null;
@@ -134,21 +207,30 @@ public static class SplitFieldCopyRecovery
                 || ReferenceEquals(x.Destination, local) || ReferenceEquals(x.Destination, first.TargetRoot)
                 || x.Operands.Any(o => o is AddressOf { Target: LocalVariable a } && ReferenceEquals(a, local))) return false;
         }
-        if (run.Any(p => graph.Instructions.Count(x => ReferenceEquals(x.Destination, p.Temp)) != 1
-                || graph.Instructions.Count(x => !ReferenceEquals(x, p.Load) && x.Operands.Any(o => Mentions(o, p.Temp))) != 1)) return false;
+        // (a piece stored straight from a frame slot has no temporary of its own)
+        if (run.Any(p => !ReferenceEquals(p.Load, p.Store) && (graph.Instructions.Count(x => ReferenceEquals(x.Destination, p.Temp)) != 1
+                || graph.Instructions.Count(x => !ReferenceEquals(x, p.Load) && x.Operands.Any(o => Mentions(o, p.Temp))) != 1))) return false;
         var name = "field_copy_" + block.ID + "_" + start;
         var whole = new LocalVariable(name, new Register(null, name), local.Type);
-        method.Locals.Add(whole);
         var firstLoad = run.OrderBy(p => block.Instructions.IndexOf(p.Load)).First().Load;
         var lastStore = run.OrderBy(p => block.Instructions.IndexOf(p.Store)).Last().Store;
+        if (ReferenceEquals(firstLoad, lastStore))
+        {
+            lastStore.SetOperands(new FieldReference(into, first.TargetRoot, (int)into.Offset), local);
+            lastStore.NativeReadSize = 0; lastStore.NativeWriteSize = (int)size;
+            foreach (var piece in run)
+                if (!ReferenceEquals(piece.Load, lastStore)) { block.Instructions.Remove(piece.Load); block.Instructions.Remove(piece.Store); }
+            return true;
+        }
+        method.Locals.Add(whole);
         firstLoad.SetOperands(whole, local);
-        firstLoad.NativeReadSize = 0;
+        firstLoad.NativeReadSize = 0; firstLoad.NativeWriteSize = 0;
         lastStore.SetOperands(new FieldReference(into, first.TargetRoot, (int)into.Offset), whole);
         lastStore.NativeWriteSize = (int)size;
         foreach (var piece in run)
         {
-            if (!ReferenceEquals(piece.Load, firstLoad)) block.Instructions.Remove(piece.Load);
-            if (!ReferenceEquals(piece.Store, lastStore)) block.Instructions.Remove(piece.Store);
+            if (!ReferenceEquals(piece.Load, firstLoad) && !ReferenceEquals(piece.Load, lastStore)) block.Instructions.Remove(piece.Load);
+            if (!ReferenceEquals(piece.Store, lastStore) && !ReferenceEquals(piece.Store, firstLoad)) block.Instructions.Remove(piece.Store);
         }
         return true;
     }
