@@ -1051,6 +1051,20 @@ public static class LocalVariables
             }
         }
 
+        // (gap-verify r3) a phi of the addresses of DIFFERENT locals (one `out bool` argument register filled with &a on one path
+        // and &b on another before the shared call: FieldPlayerEntity.ProcessSequence's JumpCalculator.Process(dt, out finished)):
+        // each of those locals is what the parameter refers to
+        var addressSets = new Dictionary<LocalVariable, List<LocalVariable>>();
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Phi, Operands: [LocalVariable joined, _, ..] } || addressesOf.ContainsKey(joined)) continue;
+            var pointees = new List<LocalVariable>();
+            for (var i = 1; i < instruction.Operands.Count && pointees != null; i++)
+                if (instruction.Operands[i] is LocalVariable input && addressesOf.TryGetValue(input, out var pointee)) pointees.Add(pointee);
+                else pointees = null;
+            if (pointees is { Count: > 1 }) addressSets[joined] = pointees.Distinct().ToList();
+        }
+
         LocalVariable? Addressed(IOperand operand) => operand switch
         {
             AddressOf { Target: LocalVariable direct } => direct,
@@ -1125,6 +1139,12 @@ public static class LocalVariables
                     changed |= SetTypeIfUnknown(referenced, referenced.Type == null && WholeStructHeld(method, referenced) is { } holderType
                         && FirstFieldIs(holderType, referencedType) ? holderType : referencedType);
                     continue;
+                }
+                if (parameterType is ByRefTypeAnalysisContext { ElementType: { } setReferent }
+                    && instruction.Operands[i] is LocalVariable joinedAddress && addressSets.TryGetValue(joinedAddress, out var referencedSet))
+                {
+                    foreach (var each in referencedSet) changed |= SetTypeIfUnknown(each, setReferent);
+                    // (the joined address itself is still typed as the parameter below)
                 }
 
                 // (gap-calls r15) the address of a local handed to a T** / T* parameter (Adapter.GetRecvData(void** ppRecv) given
