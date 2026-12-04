@@ -829,6 +829,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-rejects r9) a struct local that holds a scalar on some paths and is only read as its offset-0 field
         ScalarStructLocalSplit.Run(this); _prof?.Mark();
         PackedStructArgumentRecovery.Run(this); _prof?.Mark();
+        // (gap-verify) the same packing stored into a field of the struct's type with one store of its size
+        PackedStructArgumentRecovery.RunStores(this); _prof?.Mark();
         // (gap-e2e) a one-field struct argument lifted as its field's value: a temp of the struct with the field set
         SingleFieldStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
