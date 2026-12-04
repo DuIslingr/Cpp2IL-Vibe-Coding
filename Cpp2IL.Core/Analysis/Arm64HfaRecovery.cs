@@ -1326,7 +1326,9 @@ public static class Arm64HfaRecovery
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? PairFields(TypeAnalysisContext type)
     {
         // (gap-e2e) a closed generic pair argument: laid out per instantiation
-        if (type is GenericInstanceTypeAnalysisContext) return GenericReturnPairFields(type);
+        // (gap-verify r4) a half that is one whole 8-byte struct field too (an own Nullable<Vector2> parameter: X[n] = value, X[n+1] =
+        // hasValue - WindowUIContents.SetupLayout tests `w2 & 0xff`)
+        if (type is GenericInstanceTypeAnalysisContext) return GenericReturnPairFields(type, structHalves: true);
         // (gap-classmeta r5) a float field travels as its bits in the integer half (UnionSaveData {bool, int, float} passed to
         // set_unionSaveData in X0:X1: the caller's `and x1, x1, #0xffffffff` keeps penartyTime's bits) - packed with
         // SingleToInt32Bits, unpacked with Int32BitsToSingle

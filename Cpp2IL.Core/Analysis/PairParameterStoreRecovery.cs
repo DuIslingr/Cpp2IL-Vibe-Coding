@@ -191,15 +191,19 @@ public static class PairParameterStoreRecovery
                 {
                     // nothing between the two writes the base or the stored registers, calls, or touches memory
                     var from = Math.Min(i, j) + 1; var to = Math.Max(i, j);
-                    for (var k = from; k < to; k++)
+                    var clean = true;
+                    for (var k = from; k < to && clean; k++)
                     {
                         var between = block.Instructions[k];
                         if (between.IsCall || between.OpCode is not (OpCode.Move or OpCode.Nop) || between.NativeWriteSize > 0 || between.NativeReadSize > 0
                             || between.Operands.Any(o => o is MemoryOperand)
                             || between.Destination is Register { Name: var d } && (d == low.Base || d == low.Value || d == high.Value || d.StartsWith("stack_", StringComparison.Ordinal)))
-                            return -1;
+                            clean = false;
                     }
-                    return j;
+                    if (clean) return j;
+                    // (gap-verify r4) a frame slot may still pair by the looser rule below
+                    if (low.Base != null) return -1;
+                    goto Far;
                 }
                 if (candidate.IsCall || candidate.Destination is MemoryOperand || candidate.Destination is Register { Name: var w } && (w == low.Base || w.StartsWith("stack_", StringComparison.Ordinal)))
                     break;
@@ -207,7 +211,8 @@ public static class PairParameterStoreRecovery
         // (gap-verify r4) a frame slot whose high half the prologue stores early, paired with a callee-saved register save
         // (`stp x2, x23, [sp, #0x18]` ... `str x1, [sp, #0x10]`: AkEventPlayable.CreatePlayable's PlayableGraph, its m_Version
         // was lost and GetResolver(&graph) saw version 0): farther apart, when nothing between calls, touches the slot's bytes or
-        // writes a stored register (other frame stores, register copies and memory reads are fine)
+        // touches the slot's bytes (other frame stores, register copies and memory reads are fine)
+        Far:
         if (low.Base == null)
             for (var direction = -1; direction <= 1; direction += 2)
                 for (var j = i + direction; j >= 0 && j < block.Instructions.Count && Math.Abs(j - i) <= 32; j += direction)
@@ -221,8 +226,9 @@ public static class PairParameterStoreRecovery
                         for (var k = from; k < to; k++)
                         {
                             var between = block.Instructions[k];
-                            if (between.IsCall || between.OpCode == OpCode.IndirectCall || between.Operands.Any(o => TouchesSlot(o, low.Offset, size))
-                                || between.Destination is Register { Name: var d } && (d == low.Value || d == high.Value))
+                            // (a stored register rewritten after its own store is fine: each store's value is checked to be the
+                            // entry copy at that store - SetupLayout: `str x23, [sp]; adrp x23, ..; ldrb w8, [x23, ..]; str w22, [sp, #8]`)
+                            if (between.IsCall || between.OpCode == OpCode.IndirectCall || between.Operands.Any(o => TouchesSlot(o, low.Offset, size)))
                                 return -1;
                         }
                         return j;
