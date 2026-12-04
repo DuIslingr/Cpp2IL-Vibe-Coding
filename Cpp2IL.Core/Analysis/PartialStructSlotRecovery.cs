@@ -72,6 +72,12 @@ public static class PartialStructSlotRecovery
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
         var count = 0;
+        // (gap-memory r18) a struct whose ADDRESS is still taken here (&tmp the receiver of ValueTuple..ctor) lives in the frame:
+        // [tmp + k] is a frame access of its own bytes (AddressedStackFieldStoreRecovery's [root + k]), never a load through its
+        // first leaf (BUISituationDetail..ctor: [tmp + 8] of Item2 read as [tmp.Item1 + 8]). TvWork's coalesced pointer base has no
+        // address taken (the hidden-return buffer became the call's destination).
+        var addressed = graph.Instructions.SelectMany(i => i.Operands).OfType<AddressOf>().Select(a => a.Target)
+            .OfType<LocalVariable>().ToHashSet();
         foreach (var block in graph.Blocks)
             for (var n = 0; n < block.Instructions.Count; n++)
             {
@@ -82,7 +88,7 @@ public static class PartialStructSlotRecovery
                     var candidate = operand is MemoryOperand { Base: LocalVariable b } ? b
                         : use is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: null or PointerTypeAnalysisContext } or LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.IntPtr" }, _, _] }
                           && operand is LocalVariable l ? l : null;
-                    if (candidate == null || PointerLeaf(candidate, method) is not { } found) continue;
+                    if (candidate == null || addressed.Contains(candidate) || PointerLeaf(candidate, method) is not { } found) continue;
                     slot = candidate; leaf = found; break;
                 }
                 if (slot == null || leaf == null) continue;

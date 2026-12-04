@@ -320,6 +320,9 @@ public static class TypeTailRecovery
     public static FieldReference? PaddedLeaf(TypeAnalysisContext owner, LocalVariable root, long offset, int width, IOperand other,
         MethodAnalysisContext method)
     {
+        // (gap-memory r18) a zero stored over one leaf and the padding after it (`str xzr, [sp, #0x48]` of a ValueTuple's
+        // Item2 enum + 4 padding bytes, the second half of the stp that zeroes the tuple before its constructor): the leaf = 0
+        if (other is Immediate { Value: 0 } && ZeroPaddedLeaf(owner, root, offset, width, method) is { } zeroed) return zeroed;
         if (other is not LocalVariable { Type: { } valueType } || valueType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext) return null;
         var storage = valueType.IsEnumType ? valueType.EnumUnderlyingType : valueType;
         if (storage == null || !TypeSizes.IsScalarValueType(storage)) return null;
@@ -330,6 +333,20 @@ public static class TypeTailRecovery
         if (ConstantStoreLaneRecovery.LeafRanges(owner) is not { } ranges
             || ranges.Any(r => r.Offset < offset + width && offset + size < r.Offset + r.Size && !(r.Offset == offset && r.Size == size))) return null;
         return leaf;
+    }
+
+    // the one integral/enum leaf at `offset` of a value type when everything else in [offset, offset + width) is padding
+    private static FieldReference? ZeroPaddedLeaf(TypeAnalysisContext owner, LocalVariable root, long offset, int width, MethodAnalysisContext method)
+    {
+        if (!owner.IsValueType || owner.IsEnumType || TypeSizes.IsScalarValueType(owner) || width is not (2 or 4 or 8)
+            || AddressedStackFieldStoreRecovery.PrivateFrameworkLayout(owner)) return null;
+        var ranges = ConstantStoreLaneRecovery.LeafRanges(owner)
+            ?? (owner is GenericInstanceTypeAnalysisContext ? AddressedStackFieldStoreRecovery.Layout(owner)?.Leaves : null);
+        if (ranges == null || ranges.Where(r => r.Offset < offset + width && r.Offset + r.Size > offset).ToList() is not [var only]
+            || only.Offset != offset || only.Size >= width) return null;
+        if (NestedFieldAccess.Find(owner, root, offset, (int)only.Size, method) is not { } leaf) return null;
+        var type = leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType : leaf.Field.FieldType;
+        return type != null && TypeSizes.IsScalarValueType(type) && type.FullName is not ("System.Single" or "System.Double") ? leaf : null;
     }
 
     // (gap-typetail r5) A struct copied between an array element and another struct of the same type in raw W-byte pieces that
@@ -345,7 +362,10 @@ public static class TypeTailRecovery
         Func<Instruction, Cpp2IL.Core.Graphs.Block?> home, ref int nextIndex, List<Instruction> prefixes)
     {
         if (access.OpCode != OpCode.Move || access.Operands.Count != 2 || width is < 1 or > 16) return false;
-        if (ConstantStoreLaneRecovery.LeafRanges(element) is not { } ranges) return false;
+        // (gap-memory r18) closed generic elements (ValueTuple<string, ValueID>[]) by their per-instantiation layout
+        if ((ConstantStoreLaneRecovery.LeafRanges(element) ?? (element is GenericInstanceTypeAnalysisContext
+                && !AddressedStackFieldStoreRecovery.PrivateFrameworkLayout(element)
+                ? AddressedStackFieldStoreRecovery.Layout(element)?.Leaves : null)) is not { } ranges) return false;
         var inside = new List<(long Offset, long Size)>();
         foreach (var (o, sz) in ranges.OrderBy(r => r.Offset))
         {

@@ -52,7 +52,10 @@ public static class FieldAddressValueRecovery
             }
             // ... and the storage pointer itself kept as a `ref` value: the address of the static field at offset 0 (ref
             // _isCrossMode passed to a call: the static_fields load or a copy of it into a ref-typed local)
-            if (add is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext } refLocal, var pointerSource] }
+            // (gap-memory r18) also into a still untyped local (SceneDatabase.GetAssetBundleName: `p = IsNullOrEmpty(prop.name) ?
+            // &String.Empty : &prop.name; return *p` - the storage pointer and a field add merged into one local); the set's uses
+            // below still have to be full-width accesses through it
+            if (add is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext or null } refLocal, var pointerSource] }
                 && (pointerSource is LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storageAtZero } atZero
                         && StaticFieldStorageRecovery.FieldAt(storageAtZero.OwnerType, atZero, 0) is { } copiedField
                         && (cands[add] = (copiedField, null)) is var _
