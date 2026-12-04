@@ -312,7 +312,7 @@ public static class Arm64HfaRecovery
                 // KeyValuePair<int, string>): its per-instantiation layout. Only X1 is written here (the call clobbers it natively), so a
                 // body that never reads X1 after the call is unchanged; one that did read the stale pre-call X1 now reads Item2
                 else if(instruction.OpCode==OpCode.Call && (Arm64CallingConventionResolver.PairSize(target.ReturnType)>0
-                        ? ReturnPairFields(target.ReturnType) : GenericReturnPairFields(target.ReturnType)) is { } pairFields
+                        ? ReturnPairFields(target.ReturnType) : GenericReturnPairFields(target.ReturnType, structHalves: true)) is { } pairFields
                     && instruction.Destination is Register { Name: "X0" } x0)
                 {
                     var suffix=PackPair(method,new Pair(x0,target.ReturnType,0,pairFields),ref serial,onlyHalf:1).ToList();
@@ -1334,7 +1334,7 @@ public static class Arm64HfaRecovery
     // .get_currentPlayable cast the mixer instead of GetInput's result, 2026-12-01)
     // (gap-calls r12) a closed generic struct returned in X0:X1: 9..16 bytes, not an HFA, every field a scalar or a reference
     // within one 8-byte half (laid out per instantiation); null otherwise
-    internal static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? GenericReturnPairFields(TypeAnalysisContext type)
+    internal static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? GenericReturnPairFields(TypeAnalysisContext type, bool structHalves = false)
     {
         if (type is not GenericInstanceTypeAnalysisContext || !type.IsValueType || type.IsEnumType || Arm64HfaLayout.Fields(type) != null
             || ClosedGenericValueLayout.TryGet(type, 8) is not { Size: >= 9 and <= 16 } || ClosedGenericValueLayout.Fields(type, 8) is not { } fields) return null;
@@ -1348,6 +1348,11 @@ public static class Arm64HfaRecovery
             else if (fieldType.FullName is "System.Char" or "System.Int16" or "System.UInt16") size = 2;
             else if (fieldType.FullName is "System.Int32" or "System.UInt32" or "System.Single") size = 4;
             else if (fieldType.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr") size = 8;
+            // (gap-verify r4) a struct field that fills a whole 8-byte half (ValueTuple<MessageTextParseDataModel, MsgShowParam>
+            // .Item2, {int, bool}): that half is the field itself (`bl Dequeue; str x1, [x20, #0xb8]` = `_showParam = item.Item2`).
+            // Only for the X1 projection after a call (structHalves); PairBitsRecovery's X0 reads keep the scalar-only layouts
+            // (Nullable<Vector2>, value first in this corlib, would otherwise read X0 as .value)
+            else if (structHalves && field.Size == 8 && field.Offset % 8 == 0 && TypeSizes.UnboxedSize(fieldType, 8) == 8) size = 8;
             else return null;
             if (size != field.Size || field.Offset / 8 != (field.Offset + size - 1) / 8 || field.Offset + size > 16) return null;
             list.Add((field.Field, field.Offset, size, fieldType));
