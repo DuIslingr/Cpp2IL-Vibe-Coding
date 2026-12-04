@@ -39,6 +39,19 @@ public static class SingleFieldStructIntegerRecovery
                                 && graph.Instructions.Count(i => ReferenceEquals(i.Destination, floatResult)) == 1)
                                 floatResult.Type = leadFloat.FieldType;
                         }
+                // (gap-memory r14, F10) a field of a one-field struct type moved to/from a value of that ONE field's type (the native
+                // store of TradePokeData data's 8 bytes is its byte[] pokeData: `v.data = param.m_coreData` lost the .pokeData):
+                // the field's leaf. Same width by construction (the struct is exactly its field); whole-struct moves stay.
+                if (instruction is { OpCode: OpCode.Move, Operands: [var to, var from] })
+                    for (var side = 0; side < 2; side++)
+                        if ((side == 0 ? to : from) is FieldReference { Field.FieldType: { } holderType } holder
+                            && OperandType(side == 0 ? from : to) is { } valueType
+                            && OnlyLeaf(holderType, valueType) is { } leaf)
+                        {
+                            instruction.SetOperand(side, new FieldReference(leaf, holder.Local, 0) { Parent = holder });
+                            changed++;
+                            break;
+                        }
                 // integer reads of the struct local: its field
                 if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft
                         or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.CheckEqual or OpCode.CheckNotEqual)
@@ -74,6 +87,40 @@ public static class SingleFieldStructIntegerRecovery
                 changed++;
             }
         return changed;
+    }
+
+    private static TypeAnalysisContext? OperandType(IOperand operand) => operand switch
+    {
+        LocalVariable { Type: { } t } => t,
+        FieldReference { Field.FieldType: { } t } => t,
+        _ => null
+    };
+
+    // the one instance field filling the whole struct (offset 0, its storage = the struct's size), when the value moved is of that
+    // field's kind and not the struct itself: the same type for a value field, any reference for a reference field
+    private static FieldAnalysisContext? OnlyLeaf(TypeAnalysisContext holder, TypeAnalysisContext value)
+    {
+        if (holder is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(holder) || holder.HasAnyGenericParameters()
+            || TrivialConstructorRecovery.SameType(holder, value) || holder.FullName == value.FullName) return null;
+        FieldAnalysisContext only; long size;
+        if (holder is GenericInstanceTypeAnalysisContext)
+        {
+            if (ClosedGenericValueLayout.LayoutFields(holder, 8) is not { Fields: [var stored] } layout || stored.Offset != 0
+                || stored.Size != layout.Size) return null;
+            only = stored.Field; size = layout.Size;
+        }
+        else
+        {
+            var fields = holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+            if (fields is not [var single] || single.Offset != 0) return null;
+            only = single; size = TypeSizes.UnboxedSize(holder, 8);
+            var leafSize = single.FieldType.IsValueType ? TypeSizes.UnboxedSize(single.FieldType, 8) : 8;
+            if (size <= 0 || leafSize != size) return null;
+        }
+        var leafType = only.FieldType;
+        if (leafType.HasAnyGenericParameters()) return null;
+        if (!leafType.IsValueType) return !value.IsValueType && value is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext) ? only : null;
+        return TrivialConstructorRecovery.SameType(leafType, value) || leafType.FullName == value.FullName ? only : null;
     }
 
     private static bool Integral(TypeAnalysisContext type)
