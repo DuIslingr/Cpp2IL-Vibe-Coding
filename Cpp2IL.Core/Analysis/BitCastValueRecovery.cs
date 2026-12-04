@@ -181,6 +181,17 @@ public static class BitCastValueRecovery
                         && (from.IsEnumType ? from.EnumUnderlyingType : from)?.FullName is "System.Byte" or "System.SByte" or "System.Int16"
                             or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
                     { reads++; continue; }
+                    // (gap-misc r2, F14) an integer compare of the register - `cmp w8, w9` lifted as the flag computations of the cast's
+                    // width (FloatBits.IsInRange: fmov w8, s2; fmov w9, s0; cmp w8, w9; cset ls compares the BITS unsigned)
+                    var width = wide ? 8 : 4;
+                    if (n >= 1 && operand is LocalVariable
+                        && (instruction.OpCode is OpCode.CheckLess or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckGreater
+                                or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual && instruction.NativeComparisonSize == width
+                            || instruction.OpCode is OpCode.Subtract or OpCode.Add && instruction.NativeArithmeticSize == width
+                            || instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.NativeLogicalSize == width))
+                    { reads++; continue; }
+                    if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_BITCAST") == "1")
+                        System.Console.Error.WriteLine($"bitcast-read {method.FullName}: {instruction} (n {n}, cmp {instruction.NativeComparisonSize}, arith {instruction.NativeArithmeticSize}, logic {instruction.NativeLogicalSize})");
                     ok = false;
                 }
                 if (!ok) break;
