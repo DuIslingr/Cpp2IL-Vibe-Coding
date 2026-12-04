@@ -1011,6 +1011,34 @@ public static class LocalVariables
                 && instruction.Operands[1] is AddressOf { Target: LocalVariable pointee })
                 addressesOf[pointer] = pointee;
         }
+        // (gap-verify r3) a phi whose every input is the address of one and the same local carries that address too: several
+        // paths each build the same stack temporary and join at one constructor call (get_currentPeriodOfDayEx: five arms zero
+        // the ValueTuple`3 slot, set X0 = &slot and jump to the shared .ctor(X0, ..) - the slot stayed untyped, so object)
+        for (var grew = addressesOf.Count > 0; grew;)
+        {
+            grew = false;
+            foreach (var instruction in method.ControlFlowGraph.Instructions)
+            {
+                if (instruction is not { OpCode: OpCode.Phi, Operands: [LocalVariable joined, _, ..] } || addressesOf.ContainsKey(joined))
+                    continue;
+                LocalVariable? common = null;
+                for (var i = 1; i < instruction.Operands.Count; i++)
+                {
+                    if (instruction.Operands[i] is not LocalVariable input || !addressesOf.TryGetValue(input, out var pointee)
+                        || common != null && !ReferenceEquals(common, pointee))
+                    {
+                        common = null;
+                        break;
+                    }
+                    common = pointee;
+                }
+                if (common != null)
+                {
+                    addressesOf[joined] = common;
+                    grew = true;
+                }
+            }
+        }
 
         LocalVariable? Addressed(IOperand operand) => operand switch
         {
