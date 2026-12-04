@@ -86,6 +86,7 @@ public static class LateScalarTypeRecovery
                 || o is FieldReference field && Copyable(field.Field.FieldType)
                 || o is LocalVariable copied && Copyable(copied.Type)
                 || o is ArrayLength
+                || o is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext } }
                 || o is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } && Copyable(element)))) return 0;
         var definitions = instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToArray());
@@ -159,6 +160,19 @@ public static class LateScalarTypeRecovery
                         type = ArithmeticWidth(instruction) == 4
                             ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
                 }
+                // (gap-verify r3) a bitwise not / negation of an integer typed late: the same stack width (`~len` of a W value
+                // in CheckMessageWidth, `~n` of an Int64 in copyString were object locals). Booleans keep their own rule.
+                else if (instruction is {OpCode: OpCode.Not or OpCode.Negate, NativeFloatingPointSize: 0, Operands: [_, LocalVariable negated]}
+                    && Scalar(negated.Type) && negated.Type!.FullName != "System.Boolean" && StableAt(negated, instruction))
+                    type = StackWidth(negated.Type) == 8
+                        ? method.AppContext.SystemTypes.SystemInt64Type : method.AppContext.SystemTypes.SystemUInt32Type;
+                // (gap-verify r3) a scalar read through a managed pointer typed late (`v = *(int*)unboxed` of an unbox's Int32&)
+                else if (instruction is {OpCode: OpCode.Move, NativeWriteSize: 0,
+                        Operands: [_, MemoryOperand {Index: null, Scale: 0, Addend: 0, Base: LocalVariable {Type: ByRefTypeAnalysisContext {ElementType: var pointee}} pointer}]}
+                    && Copyable(pointee) && StableAt(pointer, instruction)
+                    && (instruction.NativeReadSize == 0
+                        || instruction.NativeReadSize == TypeSizes.UnboxedSize(pointee, method.AppContext.Binary.PointerSizeBytes)))
+                    type = pointee;
                 else if (instruction is {OpCode: OpCode.Move, Operands: [_, LocalVariable source]}
                     && Copyable(source.Type) && StableAt(source, instruction)
                     && (instruction.NativeRegisterCopySize == TypeSizes.UnboxedSize(source.Type!, method.AppContext.Binary.PointerSizeBytes)
