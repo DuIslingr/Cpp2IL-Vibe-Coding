@@ -120,7 +120,7 @@ public static class RefPieceCopyRecovery
             if (covered != size) return false;
             inside.Add((o, size));
         }
-        if (inside.Count == 0) return false;
+        if (inside.Count == 0) return PaddingRoundTrip(method, owner, stores, bytes, Shift, bases);
         // the other stored bytes must be alignment padding: a byte past a struct's last field AND its natural alignment is
         // storage the metadata does not name (a fixed buffer's elements 1..n-1: RAIDBOSS_CAPTURE_RESULT's fixed bool isThrow[5]
         // is a 5-byte struct of one bool FixedElementField) - copying only the named leaves would drop it
@@ -216,6 +216,42 @@ public static class RefPieceCopyRecovery
             store.NativeWriteSize = 0;
         }
         RemoveDeadPieces(method, values);
+        return true;
+    }
+
+    // (gap-memory r16) stores that write only alignment padding of a struct (bytes no field covers), each byte the same padding
+    // byte of a struct of the same type read raw (NetworkHelper.InitNetworkData: `var d = PlayerWork.networkData; d.x = 0; ...;
+    // PlayerWork.networkData = d` keeps PLAYER_NETWORK_DATA's tail 0x22..0x27 past publicKeyversion as ldur/ldrh, stur/strh
+    // through the two ref returns): padding is no managed state, so the copy of it is a no-op - the stores and their reads go.
+    // Only when every stored value is a raw read used by these stores alone; a value used any other way refuses.
+    private static bool PaddingRoundTrip(MethodAnalysisContext method, TypeAnalysisContext owner, List<Instruction> stores,
+        Dictionary<long, Origin> bytes, System.Func<LocalVariable, long> shift, Dictionary<LocalVariable, ElementBase> bases)
+    {
+        if (!owner.IsValueType || bytes.Count == 0) return false;
+        foreach (var (b, origin) in bytes)
+        {
+            if (!Padding(owner, b, 0) || origin.Kind != 2 || origin.Root is not { } root || origin.Offset - shift(root) != b) return false;
+            var rootOwner = Owner(root) ?? (bases.TryGetValue(root, out var e) ? e.Element : null);
+            if (rootOwner is not { IsValueType: true } || !TrivialConstructorRecovery.SameType(rootOwner, owner)) return false;
+        }
+        var graph = method.ControlFlowGraph!;
+        var reads = new List<Instruction>();
+        foreach (var store in stores)
+        {
+            if (store.Operands[1] is not LocalVariable value) return false;
+            var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList();
+            if (definitions is not [{ OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable, Index: null }] } read]
+                || read.NativeReadSize != store.NativeWriteSize) return false;
+            if (graph.Instructions.Any(i => !ReferenceEquals(i, read) && !stores.Contains(i)
+                    && Enumerable.Range(0, i.Operands.Count).Any(k => Uses(i.Operands[k], value)))) return false;
+            reads.Add(read);
+        }
+        foreach (var dead in stores.Concat(reads).Distinct())
+        {
+            dead.OpCode = OpCode.Nop;
+            dead.SetOperands();
+            dead.NativeReadSize = dead.NativeWriteSize = 0;
+        }
         return true;
     }
 
