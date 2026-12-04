@@ -24,7 +24,7 @@ public static class InlineClassTestRecovery
         SwapHoistedGuards(method);
         for(var round=0;round<4;round++)
         {
-            var count=Recover(method);
+            var count=Recover(method)+ValueTests(method);
             total+=count;
             if(count==0)break;
         }
@@ -139,6 +139,199 @@ public static class InlineClassTestRecovery
             DeadCodeEliminator.Run(cfg);
         }
         return count;
+    }
+
+    // (gap-memory r20) `n -= x is T ? 1 : 0` (UIManager.IsFieldOpenMenu: `if (w is A || w is B) count--`, the B test lowered to a
+    // value): the hierarchy-slot compare is not a branch but a flag (cset) consumed by `n = n - z` / `n = n + z`:
+    //
+    //   D: if (klass(x).depth < T.depth) goto F
+    //   A: z = klass(x).hierarchy[T.depth-1] == T; n -= z; <rest>          (A's only predecessor is D)
+    //
+    // x proven non-null at D. `z = x isinst T != null` is the whole test; it is false on the depth failure too, so D can go to A
+    // unconditionally (z computed in D) when A with z = 0 does exactly what F does: A's instructions without the kernel and
+    // without the `n -= z` updates (identities at z = 0) equal F's, one for one (block-local temporaries matched up, a
+    // compare-and-branch pair may be the negated one with its targets swapped), and A and F have the same successors.
+    private static int ValueTests(MethodAnalysisContext method)
+    {
+        if(method.ControlFlowGraph is not { } cfg)return 0;
+        var count=0;
+        foreach(var depth in cfg.Blocks.ToArray())
+        {
+            if(!cfg.Blocks.Contains(depth) || depth.Successors.Count!=2 || depth.Successors.Distinct().Count()!=2
+               || depth.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump,Operands:[Block jumpTarget,LocalVariable condition]})continue;
+            var defs=cfg.Instructions.Where(i=>i.Destination is LocalVariable)
+                .GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.Single());
+            IOperand Resolve(IOperand value)
+            {
+                var seen=new HashSet<LocalVariable>();
+                while(value is LocalVariable local && seen.Add(local) && defs.TryGetValue(local,out var d)
+                      && d is {OpCode:OpCode.Move,Operands:[_,var source]})value=source;
+                return value;
+            }
+            // the branch condition through Not chains to a depth compare in D
+            var inverted=false;IOperand current=condition;Instruction? compare=null;
+            for(var n=0;n<8 && current is LocalVariable c && defs.TryGetValue(c,out var d) && depth.Instructions.Contains(d);n++)
+            {
+                if(d is {OpCode:OpCode.Not,Operands:[_,LocalVariable inner]}){inverted=!inverted;current=inner;continue;}
+                if(d is {OpCode:OpCode.Move,Operands:[_,LocalVariable copy]}){current=copy;continue;}
+                compare=d;break;
+            }
+            if(compare is not {OpCode:OpCode.CheckLess or OpCode.CheckGreaterOrEqual,Operands:[_,var first,var second]})continue;
+            var failure=(compare.OpCode==OpCode.CheckLess)!=inverted?jumpTarget:depth.Successors.Single(b=>!ReferenceEquals(b,jumpTarget));
+            var ancestor=depth.Successors.Single(b=>!ReferenceEquals(b,failure));
+            if(Resolve(first) is not MemoryOperand {Addend:var objectDepth,Index:null,Base:LocalVariable klass}
+               || Resolve(second) is not MemoryOperand {Addend:var targetDepth,Index:null,Base:{ } targetClass}
+               || objectDepth!=RuntimeMetadataLayout.HierarchyDepth || targetDepth!=RuntimeMetadataLayout.HierarchyDepth
+               || Resolve(klass) is not MemoryOperand {Addend:0,Index:null,Base:LocalVariable source}
+               || source.Type is not {IsValueType:false} || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext)continue;
+            var target=ClassOf(targetClass) ?? ClassOf(Resolve(targetClass));
+            if(target==null || target.IsValueType || target.IsInterface)continue;
+            if(ancestor.Predecessors.Count!=1 || ReferenceEquals(ancestor,depth) || ReferenceEquals(failure,depth) || ReferenceEquals(failure,ancestor)
+               || ancestor.Instructions.Any(i=>i.OpCode==OpCode.Phi) || failure.Instructions.Any(i=>i.OpCode==OpCode.Phi))continue;
+            // the hierarchy-slot kernel in A: h = [k + C8]; p = h + (dT << 3) (any order); slot = [p - 8]; z = slot == T
+            var depthLocal=second as LocalVariable;
+            Instruction? equality=null;
+            foreach(var i in ancestor.Instructions)
+            {
+                if(i is not {OpCode:OpCode.CheckEqual,Destination:LocalVariable,Operands:[_,LocalVariable slotValue,var expected]})continue;
+                if(!ReferenceEquals(ClassOf(expected) ?? ClassOf(Resolve(expected)),target))continue;
+                if(!defs.TryGetValue(slotValue,out var slotLoad) || slotLoad is not {OpCode:OpCode.Move,NativeReadSize:8,Operands:[_,MemoryOperand {Addend:-8,Index:null,Base:LocalVariable slotAddress}]}
+                   || !defs.TryGetValue(slotAddress,out var add) || add is not {OpCode:OpCode.Add,Operands:[_,LocalVariable addA,LocalVariable addB]})continue;
+                bool IsHierarchy(LocalVariable l)=>defs.TryGetValue(l,out var h) && h is {OpCode:OpCode.Move,NativeReadSize:8,Operands:[_,MemoryOperand {Addend:0xC8,Index:null,Base:LocalVariable hb}]}
+                    && ReferenceEquals(hb,klass);
+                bool IsScaledDepth(LocalVariable l)=>defs.TryGetValue(l,out var sh) && sh is {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable shifted,Immediate {Value:3}]}
+                    && (ReferenceEquals(shifted,depthLocal) || Resolve(shifted) is MemoryOperand {Addend:var a,Base:{ } b} && a==RuntimeMetadataLayout.HierarchyDepth
+                        && ReferenceEquals(ClassOf(b) ?? ClassOf(Resolve(b)),target));
+                if(!(IsHierarchy(addA) && IsScaledDepth(addB) || IsHierarchy(addB) && IsScaledDepth(addA)))continue;
+                equality=i;break;
+            }
+            if(equality==null){Trace(method,depth,"value test: no hierarchy compare in b"+ancestor.ID);continue;}
+            var flag=(LocalVariable)equality.Destination!;
+            // the kernel: the compare's backward slice inside A (only pure loads / arithmetic, used by nothing else)
+            var kernel=new HashSet<Instruction>{equality};var work=new Stack<Instruction>();work.Push(equality);
+            while(work.TryPop(out var k))
+                foreach(var o in k.Operands.Skip(1))
+                    foreach(var l in o switch {LocalVariable lv=>[lv],MemoryOperand {Base:var mb,Index:var mi}=>new[]{mb,mi}.OfType<LocalVariable>().ToArray(),_=>[]})
+                        if(defs.TryGetValue(l,out var def) && ancestor.Instructions.Contains(def) && kernel.Add(def))work.Push(def);
+            var kernelLocals=kernel.Select(i=>i.Destination).OfType<LocalVariable>().ToHashSet();
+            if(kernel.Any(i=>i.OpCode is not (OpCode.Move or OpCode.Add or OpCode.ShiftLeft or OpCode.CheckEqual or OpCode.NumericConvert)))continue;
+            static bool ReadsLocal(Instruction i,LocalVariable l)=>i.Operands.Where((o,n)=>!(n==0 && ReferenceEquals(o,i.Destination))).Any(o=>Contains(o,l));
+            if(cfg.Instructions.Where(i=>!kernel.Contains(i)).Any(i=>kernelLocals.Any(l=>!ReferenceEquals(l,flag) && ReadsLocal(i,l))))continue;
+            // the flag's uses: n = n - z / n = n + z / n = z + n in A only (identities at z = 0)
+            var updates=new HashSet<Instruction>();var bad=false;
+            foreach(var i in cfg.Instructions.Where(i=>!kernel.Contains(i) && ReadsLocal(i,flag)))
+            {
+                if(ancestor.Instructions.Contains(i) && i is {OpCode:OpCode.Subtract,Destination:LocalVariable sd,Operands:[_,LocalVariable sa,LocalVariable sz]}
+                   && ReferenceEquals(sd,sa) && ReferenceEquals(sz,flag)
+                   || ancestor.Instructions.Contains(i) && i is {OpCode:OpCode.Add,Destination:LocalVariable ad,Operands:[_,LocalVariable a1,LocalVariable a2]}
+                   && (ReferenceEquals(ad,a1) && ReferenceEquals(a2,flag) || ReferenceEquals(ad,a2) && ReferenceEquals(a1,flag)))
+                    updates.Add(i);
+                else {bad=true;break;}
+            }
+            if(bad || updates.Count==0){Trace(method,depth,"value test: flag used otherwise");continue;}
+            var rest=ancestor.Instructions.Where(i=>!kernel.Contains(i) && !updates.Contains(i) && i.OpCode!=OpCode.Nop).ToList();
+            var other=failure.Instructions.Where(i=>i.OpCode!=OpCode.Nop).ToList();
+            if(!SameTail(cfg,rest,ancestor,other,failure)){Trace(method,depth,$"value test: b{ancestor.ID} at z = 0 is not b{failure.ID}: [{string.Join("; ",rest)}] -> {string.Join(",",ancestor.Successors.Select(x=>x.ID))} vs [{string.Join("; ",other)}] -> {string.Join(",",failure.Successors.Select(x=>x.ID))}");continue;}
+            if(!DominatingReferenceGuardProof.NonNullAt(method,source,depth)){Trace(method,depth,"value test: source not proven non-null");continue;}
+            // rewrite: z' = (x isinst T) != null in D, D -> A always, the kernel goes
+            var result=new LocalVariable("isinst_v"+depth.ID,new(null,"isinst_v"+depth.ID),target);
+            var test=new LocalVariable("isinst_flag_"+depth.ID,new(null,"isinst_flag_"+depth.ID),method.AppContext.SystemTypes.SystemBooleanType);
+            method.Locals.Add(result);method.Locals.Add(test);
+            var jump=depth.Instructions.Last();var index=jump.Index;
+            depth.Instructions.RemoveAt(depth.Instructions.Count-1);
+            depth.Instructions.Add(new Instruction(index,OpCode.IsInst,result,target,source));
+            depth.Instructions.Add(new Instruction(index,OpCode.CheckNotEqual,test,result,new Immediate(0)));
+            depth.Instructions.Add(new Instruction(index,OpCode.Jump,ancestor));
+            cfg.RemoveEdge(depth,failure);
+            ancestor.Instructions.RemoveAll(i=>kernel.Contains(i));
+            foreach(var u in updates)
+                for(var n=1;n<u.Operands.Count;n++)
+                    if(ReferenceEquals(u.Operands[n],flag))u.SetOperand(n,test);
+            depth.CalculateBlockType();
+            count++;
+        }
+        if(count>0)DeadCodeEliminator.Run(cfg);
+        return count;
+    }
+
+    private static TypeAnalysisContext? ClassOf(IOperand value)=>value switch
+    {
+        LocalVariable {Type:RuntimeClassTypeAnalysisContext runtime}=>runtime.RepresentedType,
+        RuntimeClassTypeAnalysisContext runtime=>runtime.RepresentedType,
+        TypeAnalysisContext type when type is not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext)=>type,
+        _=>null
+    };
+
+    // two instruction runs that do the same: same opcodes and operands, a local written in one run and read nowhere outside
+    // its block matched to the other run's local at the same position; the closing branches the same (or one compare negated
+    // with the branch targets swapped); same successors
+    private static bool SameTail(ISILControlFlowGraph cfg,List<Instruction> a,Block aBlock,List<Instruction> b,Block bBlock)
+    {
+        if(a.Count!=b.Count || a.Count==0 || aBlock.Successors.Distinct().Count()!=bBlock.Successors.Distinct().Count()
+           || aBlock.Successors.Any(s=>!bBlock.Successors.Contains(s)))return false;
+        bool LocalTemp(LocalVariable l,Block home)=>cfg.Blocks.Where(x=>!ReferenceEquals(x,home)).SelectMany(x=>x.Instructions)
+            .All(i=>!ReferenceEquals(i.Destination,l) && !i.Operands.Any(o=>Contains(o,l)));
+        var map=new Dictionary<LocalVariable,LocalVariable>();var negated=new HashSet<LocalVariable>();
+        bool SameOperand(IOperand x,IOperand y)
+        {
+            switch(x,y)
+            {
+                case (LocalVariable lx,LocalVariable ly):
+                    return map.TryGetValue(lx,out var m)?ReferenceEquals(m,ly):ReferenceEquals(lx,ly);
+                case (Immediate ix,Immediate iy):return ix.Value==iy.Value;
+                case (MemoryOperand mx,MemoryOperand my):
+                    return mx.Addend==my.Addend && mx.Scale==my.Scale && (mx.Base==null)==(my.Base==null) && (mx.Index==null)==(my.Index==null)
+                        && (mx.Base==null || SameOperand(mx.Base,my.Base!)) && (mx.Index==null || SameOperand(mx.Index,my.Index!));
+                case (Block bx,Block by):return ReferenceEquals(bx,by);
+                default:return ReferenceEquals(x,y) || x is not (LocalVariable or MemoryOperand or FieldReference or ArrayAccess or ArrayLength or AddressOf) && Equals(x,y);
+            }
+        }
+        static OpCode? Negation(OpCode op)=>op switch
+        {
+            OpCode.CheckEqual=>OpCode.CheckNotEqual, OpCode.CheckNotEqual=>OpCode.CheckEqual,
+            OpCode.CheckLess=>OpCode.CheckGreaterOrEqual, OpCode.CheckGreaterOrEqual=>OpCode.CheckLess,
+            OpCode.CheckGreater=>OpCode.CheckLessOrEqual, OpCode.CheckLessOrEqual=>OpCode.CheckGreater, _=>null
+        };
+        for(var n=0;n<a.Count;n++)
+        {
+            var x=a[n];var y=b[n];
+            var last=n==a.Count-1;
+            if(last && x.OpCode==OpCode.ConditionalJump && y.OpCode==OpCode.ConditionalJump)
+            {
+                if(x.Operands is not [Block xt,LocalVariable xc] || y.Operands is not [Block yt,LocalVariable yc])return false;
+                var xf=aBlock.Successors.FirstOrDefault(s=>!ReferenceEquals(s,xt));var yf=bBlock.Successors.FirstOrDefault(s=>!ReferenceEquals(s,yt));
+                if(xf==null || yf==null)return false;
+                if(map.TryGetValue(xc,out var mc) && ReferenceEquals(mc,yc))
+                    return negated.Contains(xc)?ReferenceEquals(xt,yf) && ReferenceEquals(xf,yt):ReferenceEquals(xt,yt) && ReferenceEquals(xf,yf);
+                return ReferenceEquals(xc,yc) && ReferenceEquals(xt,yt) && ReferenceEquals(xf,yf);
+            }
+            var negate=false;
+            if(x.OpCode!=y.OpCode)
+            {
+                if(Negation(x.OpCode)!=y.OpCode || x.Destination is not LocalVariable)return false;
+                negate=true;
+            }
+            if(x.Operands.Count!=y.Operands.Count)return false;
+            var start=0;
+            if(x.Destination is LocalVariable dx && y.Destination is LocalVariable dy && x.Operands.Count>0 && ReferenceEquals(x.Operands[0],dx) && ReferenceEquals(y.Operands[0],dy))
+            {
+                start=1;
+                if(!ReferenceEquals(dx,dy))
+                {
+                    if(!LocalTemp(dx,aBlock) || !LocalTemp(dy,bBlock) || map.ContainsKey(dx))return false;
+                    map[dx]=dy;
+                    if(negate)negated.Add(dx);
+                }
+                else if(negate)return false;
+            }
+            else if(negate)return false;
+            for(var o=start;o<x.Operands.Count;o++)
+                if(!SameOperand(x.Operands[o],y.Operands[o]))return false;
+            // a negated flag may only feed the closing branch
+            if(negate && a.Skip(n+1).Take(a.Count-n-2).Any(i=>i.Operands.Any(op=>Contains(op,(LocalVariable)x.Destination!))))return false;
+            if(last)return x.OpCode is OpCode.Jump or OpCode.Return && true;
+        }
+        return a.Last().OpCode is not (OpCode.ConditionalJump);
     }
 
     // (gap-eh round 7) `if (x is T && y != null)`: clang puts the second test (y != null, no memory access) between the depth
