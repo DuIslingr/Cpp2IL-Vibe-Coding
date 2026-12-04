@@ -72,6 +72,15 @@ public static class NarrowFieldLoadRecovery
             };
             var other = isLoad ? target : source;
             var otherType = other switch { LocalVariable { Type: { } t } => t, Immediate => storage, _ => null };
+            // (gap-memory r18) a load into a still untyped register defined by this load alone takes the narrow value's own type
+            // (AssetManager.ProcessRequestItem: `ldr w24, [x8, #0x50]` of AssetBundleRecord.size (long) as BeginWrite's int count:
+            // the W load is the low 4 bytes zero-extended, (uint)size)
+            if (isLoad && otherType == null && narrowType != null && other is LocalVariable { Type: null } untypedTarget
+                && graph.Instructions.Count(i => ReferenceEquals(i.Destination, untypedTarget)) == 1)
+            {
+                untypedTarget.Type = narrowType;
+                otherType = narrowType;
+            }
             var fixable = unsignedStorage != null && narrowType != null && otherType != null
                 && (isLoad ? other is LocalVariable : other is LocalVariable or Immediate);
             if (log)

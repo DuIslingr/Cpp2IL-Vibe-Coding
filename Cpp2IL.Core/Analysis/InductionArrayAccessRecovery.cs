@@ -210,7 +210,7 @@ public static class InductionArrayAccessRecovery
                 // (BDSP fork) this runs after the type fixpoint: a loaded value's only definition takes the element/field type
                 if (returned == 0 && slot == 1 && access.Operands[0] is LocalVariable { Type: null } loaded
                     && defs.GetValueOrDefault(loaded)?.Count == 1 && !method.ParameterLocals.Contains(loaded))
-                    loaded.Type = nested?.Field.FieldType ?? structField?.FieldType ?? element;
+                { loaded.Type = nested?.Field.FieldType ?? structField?.FieldType ?? element; LateTyped(method, loaded); }
                 if (prefix.Count > 0)
                     foreach (var branch in graph.Instructions)
                     for (var s = 0; s < branch.Operands.Count; s++)
@@ -395,8 +395,21 @@ public static class InductionArrayAccessRecovery
                         if (!structLocal && fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
                         { structUses.Add((instruction, slot, only, sm.Addend + inner0 - inner)); continue; }
+                        // (gap-memory r18) a scalar field read or written together with the padding after it (`ldp x21, x25, [x27,
+                        // #-8]` over PreloadRequest's assetBundleName and its bool loadAllAssets + 7 padding bytes; AssetManager
+                        // .SetupOperation): no other leaf of the element in those bytes, so the access is that field alone
+                        if (!structLocal && fields is [var padded] && padded.FieldType.IsValueType
+                            && (padded.FieldType.IsEnumType ? padded.FieldType.EnumUnderlyingType! : padded.FieldType) is var paddedScalar
+                            && TypeSizes.IsScalarValueType(paddedScalar) && paddedScalar.FullName is not ("System.Single" or "System.Double")
+                            && TypeSizes.UnboxedSize(paddedScalar, 8) is var paddedSize && paddedSize < width && inner + width <= size
+                            && ConstantStoreLaneRecovery.LeafRanges(element) is { } elementLeaves
+                            && elementLeaves.Where(l => l.Offset < inner + width && l.Offset + l.Size > inner).ToList() is [var paddedLeaf]
+                            && paddedLeaf.Offset == inner && paddedLeaf.Size == paddedSize)
+                        { structUses.Add((instruction, slot, padded, sm.Addend + inner0 - inner)); continue; }
                         if (slot == 0 && inner == 0 && StructPrefixCopy(graph, defs, instruction, element, width) is { } copy)
                         { structUses.Add((instruction, slot, null, rel - inner)); copies[instruction] = copy; continue; }
+                        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INDUCTION") == method.UnderlyingPointer.ToString("X"))
+                            System.Console.Error.WriteLine($"induction pointer {pointer} refused struct use {instruction} width {width} inner {inner}");
                         ok = false; break;
                     }
                     if (isStruct && inner0 == 0 && ReferenceEquals(operand, pointer) && instruction.OpCode is OpCode.Call or OpCode.CallVoid
@@ -506,7 +519,7 @@ public static class InductionArrayAccessRecovery
                     // (a reference compared against 0 is a null test, not an int)
                     if (slot == 1 && instruction.Destination is LocalVariable { Type: null } loaded
                         && defs.TryGetValue(loaded, out var loadedDefs) && loadedDefs.Count == 1)
-                        loaded.Type = field.FieldType;
+                    { loaded.Type = field.FieldType; LateTyped(method, loaded); }
                 }
             }
             count++;
@@ -778,7 +791,8 @@ public static class InductionArrayAccessRecovery
             var real = NestedFieldAccess.FindInMemory(e.Element, elementRef, e.Fo, e.Width, method)!;
             e.Access.SetOperand(e.Slot, real);
             if (e.Slot == 0) e.Access.NativeWriteSize = 0; else e.Access.NativeReadSize = 0;
-            if (e.Slot == 1 && e.Access.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1) loaded.Type = real.Field.FieldType;
+            if (e.Slot == 1 && e.Access.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1)
+            { loaded.Type = real.Field.FieldType; LateTyped(method, loaded); }
             count++;
         }
         foreach (var load in leftovers.Where(l => l.Slot == 1))
@@ -830,6 +844,15 @@ public static class InductionArrayAccessRecovery
     // (gap-typetail r5) [e + off] through the class elements typed by the pointer inductions (e = arr[c], typed only after the
     // type fixpoint): the field of exactly that width (a reference: 8 bytes), and on through untyped single-definition locals
     // those loads define - only accesses rooted at those locals, nothing else is re-resolved here.
+    // (gap-memory r18) a reference typed only now by an induction rewrite (a class field read out of a struct element:
+    // _ranking[i]._pokemonIcon): ResolveThroughTypedElements resolves the fields read through it (_pokemonIcon._imageMonsIcon)
+    private static void LateTyped(MethodAnalysisContext method, LocalVariable loaded)
+    {
+        if (loaded.Type is { IsValueType: false } t && t is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+                or GenericParameterTypeAnalysisContext) && !t.HasAnyGenericParameters())
+            (method.LateTypedElements ??= []).Add(loaded);
+    }
+
     public static void ResolveThroughTypedElements(MethodAnalysisContext method)
     {
         if (method.LateTypedElements is not { Count: > 0 } roots || method.ControlFlowGraph is not { } graph) return;

@@ -15,16 +15,26 @@ public static class LateFieldLoadTyping
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
         var count = 0;
-        foreach (var group in graph.Instructions.Where(i => i.Destination is LocalVariable { Type: null })
+        // (gap-memory r18) a load through a local that is only ever the constant null - the `as` cast's fail edge, `(asset as
+        // AdventureNoteData).Data` reading [null + 0x18] (DataManager.<>c.<Load>b__34_0) - throws NullReferenceException before
+        // it assigns anything (a later pass makes it that throw): it is no definition of a value
+        var nullLocals = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1 && g.Single() is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }
+                && !method.ParameterLocals.Contains(g.Key) && !g.Key.IsThis)
+            .Select(g => g.Key).ToHashSet();
+        bool NullDeref(Instruction i) => i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable nullBase }] }
+            && nullLocals.Contains(nullBase);
+        foreach (var all in graph.Instructions.Where(i => i.Destination is LocalVariable { Type: null })
                      .GroupBy(i => (LocalVariable)i.Destination!))
         {
-            if (group.Count() != 1 || method.ParameterLocals.Contains(group.Key)) continue;
+            var group = all.Where(i => !NullDeref(i)).ToList();
+            if (group.Count != 1 || method.ParameterLocals.Contains(all.Key)) continue;
             if (group.Single() is not { OpCode: OpCode.Move, Operands: [_, FieldReference field] } load
                 || field.Field.FieldType is not { } type || type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()
                 || load.NativeReadSize != 0 && load.NativeReadSize != (type.IsValueType ? Utils.TypeSizes.UnboxedSize(type.IsEnumType ? type.EnumUnderlyingType! : type, 8) : 8)
-                || graph.Instructions.Any(i => i.ImplicitDefinition is { } d && d.Number == group.Key.Register.Number && d.Name == group.Key.Register.Name))
+                || graph.Instructions.Any(i => i.ImplicitDefinition is { } d && d.Number == all.Key.Register.Number && d.Name == all.Key.Register.Name))
                 continue;
-            group.Key.Type = type;
+            all.Key.Type = type;
             count++;
         }
         return count;

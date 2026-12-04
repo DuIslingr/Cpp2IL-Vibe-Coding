@@ -81,7 +81,18 @@ public static class HeapFieldStackCopy
                         && TypeSizes.UnboxedSize(referent, 8) == n;
                     var pairCopy = refCopy || n == 16 && group.Count() == 2 && group.Select(p => block.Instructions[p.Load].NativeAddress).Distinct().Count() == 1
                         && group.Select(p => block.Instructions[p.Index].NativeAddress).Distinct().Count() == 1
-                        && block.Instructions[group.First().Load].NativeAddress != 0 && EntryRegister(block, firstLoad, group.Key.Base) != "X0";
+                        && block.Instructions[group.First().Load].NativeAddress != 0 && EntryRegister(block, firstLoad, group.Key.Base) != "X0"
+                        // (gap-memory r18) the same walk over a struct array with a wider element, copied in more pieces (ldp x8, x9,
+                        // [x21]; ldr x10, [x21, #0x10]; stp/str into the receiver slot of SerializedMethod.Invoke: 24 bytes): every
+                        // piece inside the contiguous run, one 8-byte-aligned whole; resolved only when the pointer's element is
+                        // exactly that wide, else the read stays unmanaged (refused). Without it SSA dropped the later pieces as dead.
+                        // The base must be a walking pointer: somewhere it steps by exactly the copied size (`add x21, x21, #0x18`),
+                        // never an object's field (UILevelUp.OnUpdate copies panel+0x70 out the same way: no stride, left alone).
+                        || n > 16 && n <= 64 && n % 8 == 0 && group.All(p => p.Slot - start + p.Width <= n)
+                        && group.All(p => block.Instructions[p.Load].NativeAddress != 0)
+                        && EntryRegister(block, firstLoad, group.Key.Base) != "X0"
+                        && graph.Instructions.Any(x => x is { OpCode: OpCode.Add, Operands: [Register { Name: var stepped }, Register { Name: var from }, Immediate { Value: var by }] }
+                            && stepped == group.Key.Base && from == group.Key.Base && by == n);
                     // (gap-eh verify r3) or the whole value of a > 16-byte struct parameter: its register is the address of the
                     // caller's copy (AAPCS64 B.4), every byte of it copied into a slot a call receives (FieldEncount forwarding its
                     // ENC_FLD_SPA) - IndirectStructParameterRead makes the full-width read the parameter itself

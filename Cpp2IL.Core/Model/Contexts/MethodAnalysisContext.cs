@@ -745,12 +745,20 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (gap-misc r2) a struct copied through a frame buffer (memmove in, pieces out): whole n-byte moves for the induction pass
         FrameBufferPieceCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r18) split array accesses again, over arrays the class-test passes typed only now: `(asset as T).Data` walked
+        // as [arr + 0x20 + i*8] (DataManager.<>c.<Load>b__34_0; LateFieldLoadTyping runs inside InlineClassTestRecovery)
+        // (the address arithmetic a rewritten access no longer reads goes too: Lotto's (i - 1) << 3 chain)
+        if (ArrayRecovery.RecoverSplitAccesses(this)) DeadCodeEliminator.Run(this);
+        _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
             CovariantArrayStoreRecovery.Run(this);
             // (gap-typetail r5) class elements loaded into locals typed only now: the fields read through them (a chain)
             InductionArrayAccessRecovery.ResolveThroughTypedElements(this);
+            // (gap-memory r18) virtual calls on receivers those fields typed only now (_ranking[i]._pokemonIcon._imageMonsIcon.material = m)
+            MetadataResolver.ResolveLateFieldVirtualCalls(this);
+            LateReceiverVirtualCallRecovery.Run(this);
             // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
             ArrayRecovery.RecoverSplitAccesses(this);
         }
@@ -937,6 +945,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-memory r17) a raw store of a register packed from field-sized lanes (a frame struct copied out in one 8-byte piece):
         // the field stores (last: a lane's own type - a generic call's int result - settles only in the late typing passes)
         PackedLaneFieldStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r18) piece stores next to a whole struct copy that write the same bytes of the same field (a switch over
+        // struct fields returned through the hidden buffer: EmissionColorChanger.get_Item)
+        WholeCopyRedundantPieces.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();

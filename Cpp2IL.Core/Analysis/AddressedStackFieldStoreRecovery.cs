@@ -18,7 +18,7 @@ public static class AddressedStackFieldStoreRecovery
     public static int Run(MethodAnalysisContext method)
         =>method.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
             && method.AppContext.Binary.PointerSizeBytes==8
-            ? Recover(method.ControlFlowGraph!):0;
+            ? Recover(method.ControlFlowGraph!)+EscapedRootSlots(method.ControlFlowGraph!,ReceiverRoots(method)):0;
 
     // whether one of `targets` can run after an instruction that takes &root (forward over the CFG from each such instruction)
     private static bool ReachedFromEscape(ISILControlFlowGraph graph,Register root,HashSet<Instruction> targets)
@@ -40,6 +40,40 @@ public static class AddressedStackFieldStoreRecovery
             foreach(var successor in block.Successors)work.Push(successor);
         }
         return false;
+    }
+
+    // (gap-memory r17) frame structs whose address is the receiver of a direct call of an instance method of their value type
+    // (new ValueTuple<string, ValueID>(...) built in place: `x0 = &tmp; bl ValueTuple..ctor`): the callee writes them through it
+    private static (Register Slot,TypeAnalysisContext Type)[] ReceiverRoots(MethodAnalysisContext method)
+    {
+        var roots=new List<(Register Slot,TypeAnalysisContext Type)>();
+        foreach(var block in method.ControlFlowGraph!.Blocks)
+        for(var index=0;index<block.Instructions.Count;index++)
+        {
+            if(block.Instructions[index] is not {OpCode:OpCode.Move,Operands:[Register {Name:"X0"},AddressOf {Target:Register slot}]}
+                || !Offset(slot,out _))continue;
+            for(var next=index+1;next<block.Instructions.Count;next++)
+            {
+                var call=block.Instructions[next];
+                if(!call.IsCall)
+                {
+                    if(call.Destination is Register {Name:"X0"})break;
+                    continue;
+                }
+                if(call.Operands.Count>0 && call.Operands[0] is Immediate target
+                    && method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue,out var callees) && callees.Count>0
+                    && callees.All(c=>!c.IsStatic && c.DeclaringType is {IsValueType:true,IsEnumType:false})
+                    && callees.Select(c=>c.DeclaringType!).Distinct().ToArray() is [var owner, ..] owners
+                    && owners.All(o=>!o.HasAnyGenericParameters())
+                    // (a body shared by instantiations - ValueTuple<string, ValueID> and another enum's - only when every one of them
+                    // lays the bytes out the same: the slots are rewritten by layout only, no type is given)
+                    && Layout(owner) is { } first && owners.Skip(1).All(o=>Layout(o) is { } other && other.Size==first.Size
+                        && other.Leaves.SequenceEqual(first.Leaves)))
+                    roots.Add((slot,owner));
+                break;
+            }
+        }
+        return roots.GroupBy(r=>r.Slot.Name).Where(g=>g.Select(r=>Layout(r.Type)?.Size).Distinct().Count()==1).Select(g=>g.First()).ToArray();
     }
 
     // every field of a struct at any nesting depth (nested struct fields and their leaves) with its offset and size
@@ -67,8 +101,17 @@ public static class AddressedStackFieldStoreRecovery
         return spans;
     }
 
+    // a framework (System.*) struct with a non-public instance field (Nullable<T>.has_value): its leaves are private fields another
+    // runtime names differently, so nothing may name them; ValueTuple's Item1/Item2 are public and name the same everywhere
+    internal static bool PrivateFrameworkLayout(TypeAnalysisContext type)
+    {
+        var definition=type is GenericInstanceTypeAnalysisContext g ? g.GenericType : type;
+        return definition.Namespace is {} ns && (ns=="System" || ns.StartsWith("System.",StringComparison.Ordinal))
+            && definition.Fields.Any(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.FieldAccessMask)!=System.Reflection.FieldAttributes.Public);
+    }
+
     // every scalar / reference leaf of a struct (closed generics by their per-instantiation layout) and the struct's size
-    private static (List<(long Offset,long Size)> Leaves,long Size)? Layout(TypeAnalysisContext type,int depth=0)
+    internal static (List<(long Offset,long Size)> Leaves,long Size)? Layout(TypeAnalysisContext type,int depth=0)
     {
         if(depth>6)return null;
         if(type is GenericInstanceTypeAnalysisContext)
@@ -150,9 +193,9 @@ public static class AddressedStackFieldStoreRecovery
         foreach(var root in roots)
         {
             if(!Offset(root.Slot,out var basis))continue;
-            // never a framework struct (Nullable<T>: its leaves are private fields another runtime names differently)
-            var definition=root.Type is GenericInstanceTypeAnalysisContext g ? g.GenericType : root.Type;
-            if(definition.Namespace is {} ns && (ns=="System" || ns.StartsWith("System.",StringComparison.Ordinal)))continue;
+            // never a framework struct with private fields (Nullable<T>: its leaves are private fields another runtime names
+            // differently); one whose instance fields are all public (ValueTuple's Item1, Item2) names them the same everywhere
+            if(PrivateFrameworkLayout(root.Type))continue;
             if(Layout(root.Type) is not { } layout || layout.Size<=0 || layout.Size>256)continue;
             var (leaves,size)=layout;
             bool Inside(Register r,out int at)=>Offset(r,out at) && at>basis && at<basis+size;
