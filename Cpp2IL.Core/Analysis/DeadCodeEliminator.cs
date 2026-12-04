@@ -35,7 +35,13 @@ public static class DeadCodeEliminator
             {
                 foreach (var instruction in block.Instructions)
                 {
-                    if (!IsRemovable(instruction.OpCode))
+                    // (2026-12-04 gap-boot) MixedWidthStackLoadRecovery's own down-shift of a straddling frame read (mixed_down_N) is
+                    // as pure as its up-shift and or: dead, it went with them (GetLocationWork's dead frame-shuffle lanes kept their
+                    // heap loads alive). Other logical right shifts stay roots here: array recovery reads some of them
+                    // (BallDecoWork.CopyCapsuleData lost its element access when every dead one went)
+                    if (!IsRemovable(instruction.OpCode)
+                        && !(instruction is { OpCode: OpCode.ShiftRightUnsigned, Destination: LocalVariable { Register.Name: var shifted } }
+                             && shifted.StartsWith("mixed_down_", System.StringComparison.Ordinal)))
                         continue;
                     if (HasManagedReadOrArithmeticEffect(instruction))
                         continue;
@@ -281,7 +287,7 @@ public static class DeadCodeEliminator
         {
             OpCode.Move or OpCode.Phi
                 or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
-                or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned // (2026-12-04 gap-boot) the logical right shift is as pure as the others
+                or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 or OpCode.Not or OpCode.Negate or OpCode.Absolute
                 or OpCode.NumericConvert => true,
