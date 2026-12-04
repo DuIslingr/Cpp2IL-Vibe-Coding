@@ -69,6 +69,14 @@ public class StackAnalyzer
                         && analyzer._outGoingState.ContainsKey(p))   // (an indirect tail call - BR x3 after the epilogue - returns too)
             .Select(p => analyzer._outGoingState[p].Size).ToList();
         var exitState = analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta) ? outDelta.Size : 0;
+        // (gap-stack) a method whose EVERY exit is a no-return raise (`throw new NotSupportedException()` in a coroutine's
+        // IEnumerator.Reset, a NotImplementedException stub: `str x19, [sp, #-0x20]!` ... `bl il2cpp_codegen_raise_exception`, no
+        // ret) never releases its frame, so it has no balanced path to compare with (602 markers at bd159). The check is vacuous
+        // then; the stack tracking is still held to two proofs: every raise happens at the full frame (the deepest depth reached
+        // anywhere in the method - a tracking error that over- or under-shifts shows as a raise at another depth), and every join
+        // agrees on its depth
+        if (returning.Count > 0 && analyzer.AllExitsRaiseAtFullFrame(method, graph))
+            returning = [0];
         if (returning.Count > 0 ? returning.All(size => size != 0) : exitState != 0)
         {
             var size = returning.Count > 0 ? returning[0] : exitState;
@@ -90,6 +98,41 @@ public class StackAnalyzer
 
         graph.RemoveNops();
         graph.RemoveEmptyBlocks();
+    }
+
+    // (gap-stack) true when the method has exits, every one of them is a block holding only the Return the lifter appended after
+    // a direct call of a positively identified no-return raiser (il2cpp_codegen_raise_exception, vm::Exception::Raise, the
+    // key-function `raiser:` list), each such raise happens at the deepest stack depth the method reaches (its full frame, below
+    // zero), and every block's predecessors agree on its incoming depth
+    private bool AllExitsRaiseAtFullFrame(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        var raisers = new HashSet<ulong>(keys.KnownRaisers) { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise,
+            keys.il2cpp_codegen_raise_exception };
+        raisers.Remove(0);
+        if (raisers.Count == 0 || _instructionState.Count == 0) return false;
+
+        var frame = _instructionState.Values.Min(state => state.Size);
+        if (frame >= 0) return false;
+
+        var exits = graph.ExitBlock.Predecessors;
+        if (exits.Count == 0) return false;
+        foreach (var exit in exits)
+        {
+            if (exit.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList() is not [{ OpCode: OpCode.Return }]
+                || exit.Predecessors.Count == 0) return false;
+            foreach (var raising in exit.Predecessors)
+            {
+                if (raising.Instructions.LastOrDefault(i => i.OpCode != OpCode.Nop) is not { OpCode: OpCode.Call or OpCode.CallVoid } call
+                    || call.Operands.FirstOrDefault() is not Immediate { Value: var target } || !raisers.Contains((ulong)target)
+                    || !_instructionState.TryGetValue(call, out var atCall) || atCall.Size != frame
+                    || !_outGoingState.TryGetValue(raising, out var after) || after.Size != frame) return false;
+            }
+        }
+
+        return graph.Blocks.Where(block => block != graph.ExitBlock && _inComingState.ContainsKey(block)).All(block =>
+            block.Predecessors.All(predecessor => !_outGoingState.TryGetValue(predecessor, out var state)
+                                                  || state.Size == _inComingState[block].Size));
     }
 
     // consider mov [reg], [stack pointer]
