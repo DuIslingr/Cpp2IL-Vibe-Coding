@@ -150,6 +150,11 @@ public static class AddressedStackFieldStoreRecovery
             .Select(g=>g.First()).ToArray();
         var changed=0;
         var serial=graph.Instructions.Select(i=>i.Index).DefaultIfEmpty(0).Max()+1;
+        // (gap-verify r3) roots some of whose inner bytes are read through a slot of their own (what SiblingLoads rebinds): their
+        // zero stores may span padding (see Pieces)
+        var innerRead=roots.Where(r=>Offset(r.Slot,out var b) && TypeSizes.UnboxedSize(r.Type,8) is var sz and >0
+            && graph.Instructions.Any(i=>i is {OpCode:OpCode.Move,Operands:[Register,Register read],NativeReadSize:>0}
+                && Offset(read,out var at) && at>b && at<b+sz)).Select(r=>r.Slot.Name).ToHashSet();
         foreach(var block in graph.Blocks)
         for(var index=0;index<block.Instructions.Count;index++)
         {
@@ -159,7 +164,7 @@ public static class AddressedStackFieldStoreRecovery
                 || !Offset(slot,out var written))continue;
             var matches=new List<(Register Root,List<Piece> Pieces)>();
             foreach(var root in roots)
-                if(Pieces(block,index,root.Slot,root.Type) is { } pieces)matches.Add((root.Slot,pieces));
+                if(Pieces(block,index,root.Slot,root.Type,innerRead.Contains(root.Slot.Name)) is { } pieces)matches.Add((root.Slot,pieces));
             if(matches.Count!=1)continue;
             var match=matches[0];var first=match.Pieces[0];
             instruction.SetOperands(new MemoryOperand(match.Root,addend:first.Offset),first.Value);
@@ -277,7 +282,7 @@ public static class AddressedStackFieldStoreRecovery
     internal sealed record Piece(long Offset,int Width,IOperand Value);
 
     // the field pieces a store into the root's bytes writes (null: not exactly scalar leaves of the root's type)
-    internal static List<Piece>? Pieces(Block block,int index,Register rootSlot,TypeAnalysisContext rootType)
+    internal static List<Piece>? Pieces(Block block,int index,Register rootSlot,TypeAnalysisContext rootType,bool zeroPadding=false)
     {
         var instruction=block.Instructions[index];
         if(instruction is not {OpCode:OpCode.Move,Operands:[Register slot,var value],NativeWriteSize:1 or 2 or 4 or 8 or 16}
@@ -292,6 +297,7 @@ public static class AddressedStackFieldStoreRecovery
         var proof=new LocalVariable("layout-proof",root.Slot,root.Type);
         var resolved=ConstantAt(block,index,value);
         var pieces=new List<Piece>();var cursor=0;
+        var padding=new Lazy<(List<(long Offset,long Size)> Leaves,long Size)?>(()=>Layout(root.Type));
         while(cursor<instruction.NativeWriteSize)
         {
             Piece? piece=null;
@@ -317,10 +323,21 @@ public static class AddressedStackFieldStoreRecovery
                 }
                 if(part!=null){piece=new(delta+cursor,width,part);break;}
             }
+            // (gap-verify r3) a zero store's bytes over the root's padding write nothing anyone reads (FieldPlayerEntity.
+            // UpdateInputOperation: `stp xzr, xzr` over a display class's stickL and deltaTime+padding left `slot = 0` (8 bytes)
+            // as a slot of its own; the later deltaTime reads stayed on that slot, saw only the zero, and every `* deltaTime`
+            // became `* 0f`): skip them when no leaf of the root's type covers the byte and it lies inside the root - only for a
+            // root whose inner bytes are also read through slots of their own (see Recover), so nothing else changes form
+            if(piece==null && zeroPadding && resolved is Immediate {Value:0} && padding.Value is { } rootLayout && delta+cursor<rootLayout.Size
+                && !rootLayout.Leaves.Any(l=>l.Offset<=delta+cursor && delta+cursor<l.Offset+l.Size))
+            {
+                cursor++;
+                continue;
+            }
             if(piece==null)break;
             pieces.Add(piece);cursor+=piece.Width;
         }
-        return cursor==instruction.NativeWriteSize?pieces:null;
+        return cursor==instruction.NativeWriteSize && pieces.Count>0?pieces:null;
     }
 
 
