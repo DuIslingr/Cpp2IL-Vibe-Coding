@@ -25,6 +25,16 @@ public static class StructPieceFieldCopyRecovery
         for (var n = 0; n < block.Instructions.Count; n++)
         {
             var load = block.Instructions[n];
+            // a run of zero stores over every leaf of a struct local: local = default(T) (no private BCL leaf named)
+            if (WholeZeroRun(block, n) is { } run)
+            {
+                block.Instructions.RemoveRange(run.Start, run.Count - 1);
+                n = run.Start;
+                block.Instructions[n].SetOperands(run.Local, new DefaultStructValue(run.Local.Type!));
+                block.Instructions[n].NativeWriteSize = 0;
+                count++;
+                continue;
+            }
             if (ZeroPiece(method, load) is { } zeros)
             {
                 block.Instructions.RemoveAt(n);
@@ -79,6 +89,41 @@ public static class StructPieceFieldCopyRecovery
             count++;
         }
         return count;
+    }
+
+    // the contiguous zero stores around index n into one struct local's bytes ([local + k] = 0 of a native width, or a field
+    // chain on the local = 0 / 0f), when together they cover every leaf of its type and n's store is a raw memory one
+    private static (int Start, int Count, LocalVariable Local)? WholeZeroRun(Graphs.Block block, int n)
+    {
+        static (LocalVariable Root, long Offset, long Size)? Zero(Instruction i)
+        {
+            if (i is not { OpCode: OpCode.Move, Operands: [var to, var value] }
+                || value is not (Immediate { Value: 0 } or FloatLiteral { Value: 0 } or DoubleLiteral { Value: 0 })) return null;
+            if (to is MemoryOperand { Base: LocalVariable root, Index: null, Addend: >= 0 and var k } && i.NativeWriteSize > 0) return (root, k, i.NativeWriteSize);
+            if (to is not FieldReference field) return null;
+            long offset = 0; var link = field; var depth = 0;
+            for (; link.Parent != null && depth < 8; link = link.Parent, depth++) offset += link.Offset;
+            offset += link.Offset;
+            var leaf = field.Field.FieldType;
+            var size = !leaf.IsValueType ? 0 : TypeSizes.UnboxedSize(leaf.IsEnumType ? leaf.EnumUnderlyingType ?? leaf : leaf, 8);
+            return size > 0 && TypeSizes.IsScalarValueType(leaf.IsEnumType ? leaf.EnumUnderlyingType ?? leaf : leaf) ? (link.Local, offset, size) : null;
+        }
+        if (block.Instructions[n] is not { Operands: [MemoryOperand, _] } || Zero(block.Instructions[n]) is not { } here
+            || here.Root.Type is not { IsValueType: true, IsEnumType: false } type || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
+            || Leaves(type, 0, 0) is not { Count: > 0 } leaves) return null;
+        var start = n; var end = n;
+        while (start > 0 && Zero(block.Instructions[start - 1]) is { } a && ReferenceEquals(a.Root, here.Root)) start--;
+        while (end + 1 < block.Instructions.Count && Zero(block.Instructions[end + 1]) is { } b && ReferenceEquals(b.Root, here.Root)) end++;
+        var size = Size(type);
+        var covered = new bool[size];
+        for (var k = start; k <= end; k++)
+        {
+            var z = Zero(block.Instructions[k])!.Value;
+            if (z.Offset + z.Size > size) return null;
+            for (var b = z.Offset; b < z.Offset + z.Size; b++) covered[b] = true;
+        }
+        if (leaves.Any(l => Enumerable.Range((int)l.Offset, (int)l.Size).Any(b => b >= size || !covered[b]))) return null;
+        return (start, end - start + 1, here.Root);
     }
 
     // a zero store of w bytes at k into a struct local / ref of type T over whole scalar leaves and padding (the zeroing of a
