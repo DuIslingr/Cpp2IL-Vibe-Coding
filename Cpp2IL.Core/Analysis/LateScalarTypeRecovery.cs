@@ -142,11 +142,53 @@ public static class LateScalarTypeRecovery
         return count;
     }
 
+    // (gap-verify r4) il2cpp_value_box takes the value by address: a box of an untyped local that holds, through phis and copies, only
+    // addresses of locals of the boxed type (BattleStr.makeStringWaza: each switch case stores waza into a frame slot of its own and
+    // passes its address on to one shared box) is a T& - IlGenerator loads the value through it
+    private static int BoxedAddressWebs(Instruction[] instructions)
+    {
+        var count = 0;
+        foreach (var box in instructions)
+        {
+            if (box is not { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext { IsValueType: true } boxed, LocalVariable { Type: null } address] }
+                || boxed.HasAnyGenericParameters()) continue;
+            var seen = new HashSet<LocalVariable>();
+            var pending = new Stack<LocalVariable>(); pending.Push(address);
+            var ok = true; var pointees = 0;
+            while (ok && pending.TryPop(out var current))
+            {
+                if (!seen.Add(current)) continue;
+                if (seen.Count > 32) { ok = false; break; }
+                foreach (var def in instructions)
+                {
+                    if (!ReferenceEquals(def.Destination, current)) continue;
+                    switch (def)
+                    {
+                        case { OpCode: OpCode.Phi }:
+                            foreach (var input in def.Operands.Skip(1))
+                                if (input is LocalVariable li) pending.Push(li); else ok = false;
+                            break;
+                        case { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable { Type: var pointee } }] }
+                            when pointee != null && TrivialConstructorRecovery.SameType(pointee, boxed):
+                            pointees++;
+                            break;
+                        case { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: null } copied] }: pending.Push(copied); break;
+                        default: ok = false; break;
+                    }
+                }
+            }
+            if (!ok || pointees == 0) continue;
+            foreach (var local in seen) if (local.Type == null) local.Type = new ByRefTypeAnalysisContext(boxed);
+            count++;
+        }
+        return count;
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
         var instructions = graph.Instructions.ToArray();
-        var constantWebs = ConstantCompareWebs(method, instructions) + UniformCopyWebs(instructions);
+        var constantWebs = ConstantCompareWebs(method, instructions) + UniformCopyWebs(instructions) + BoxedAddressWebs(instructions);
         // (BDSP fork) a box's result is an object reference: an untyped one compared against 0 (the inlined covariant array
         // store's `if (boxed != null)` check) loaded the 0 as an int (compares O with I4)
         var boxed = 0;

@@ -111,6 +111,25 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
                 }
                 return;
             }
+            // (gap-verify r4) at call sites a closed generic 9..16-byte non-HFA struct (Nullable<Vector2>, ValueTuple<..>) is the
+            // first register taken as the whole value (as before), but it OCCUPIES both (AAPCS64): the parameters after it come
+            // from x[n+2].. (MsgWindow.SetupWindowLayout: SetupLayout(pos, sortingOrder, isNetwork) passed pos.HasValue (x2) as
+            // sortingOrder and sortingOrder (x3) as isNetwork)
+            if (par != null && !genericPairs && GenericCallSitePair(par.ParameterType))
+            {
+                if (integer + 2 <= IntegerRegisters.Length)
+                {
+                    args.Add(new Register(null, IntegerRegisters[integer]));
+                    integer += 2;
+                }
+                else
+                {
+                    integer = IntegerRegisters.Length;
+                    args.Add(new StackOffset(stack));
+                    stack += 16;
+                }
+                return;
+            }
             if (par != null && IsFloatingPoint(par))
             {
                 if (floating < FloatRegisters.Length)
@@ -139,6 +158,12 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
         return args.ToArray();
     }
+
+    // (gap-verify r4) a closed generic struct that AAPCS64 passes in two X registers: 9..16 bytes by its per-instantiation layout,
+    // not an HFA
+    private static bool GenericCallSitePair(TypeAnalysisContext type)
+        => type is GenericInstanceTypeAnalysisContext { IsValueType: true, IsEnumType: false } && !type.HasAnyGenericParameters()
+           && Arm64HfaLayout.Fields(type) == null && ClosedGenericValueLayout.TryGet(type, PtrSize) is { Size: >= 9 and <= 16 };
 
     // A struct passed in two X registers: not an HFA, a known non-generic size of 9..16 bytes; 0 otherwise.
     public static long PairSize(TypeAnalysisContext type, bool generic = false)

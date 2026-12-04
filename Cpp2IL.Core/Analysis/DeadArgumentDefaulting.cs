@@ -95,6 +95,34 @@ public static class DeadArgumentDefaulting
                 }
                 if (call.Operands[first + p] is not LocalVariable stale || abi.Length <= receiver + p
                     || abi[receiver + p] is not Register { Name: var registerName }) continue;
+                // (gap-verify r4) the argument register's value was set before ANOTHER call on the way here (x1..x7 are caller-saved:
+                // natively it holds whatever that call left - BattleStr.makeStringWaza passed the boxed waza, x1 of String.Format, as
+                // register_PokeNickname's msgFile). Only a callee that never reads it makes that code sound: then the default; else
+                // left as it is and reported (CPP2IL_STALE_REPORT=1)
+                if (registerName is "X1" or "X2" or "X3" or "X4" or "X5" or "X6" or "X7" && !stale.IsThis && !parameters.Contains(stale)
+                    // the value still in a caller-saved register of its own (not a callee-saved copy propagated into the call)
+                    && stale.Register.Name is { Length: >= 2 } own && own[0] == 'X' && int.TryParse(own.AsSpan(1), out var ownNumber) && ownNumber is >= 0 and <= 18
+                    && CrossesCall(graph, call, stale)
+                    && !(type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()))
+                {
+                    if (DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName))
+                    {
+                        if (type is ByRefTypeAnalysisContext { ElementType: { } crossedElement })
+                        {
+                            if (crossedElement is GenericParameterTypeAnalysisContext || crossedElement.HasAnyGenericParameters()) continue;
+                            var crossedName = "dead_ref_arg_" + method.Locals.Count;
+                            var crossedLocal = new LocalVariable(crossedName, new Register(null, crossedName), crossedElement);
+                            method.Locals.Add(crossedLocal);
+                            call.SetOperand(first + p, new AddressOf(crossedLocal));
+                        }
+                        else if (!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type)) call.SetOperand(first + p, new Immediate(0));
+                        else continue;
+                        count++;
+                        continue;
+                    }
+                    if (System.Environment.GetEnvironmentVariable("CPP2IL_STALE_REPORT") == "1")
+                        System.Console.Error.WriteLine($"STALE-ACROSS-CALL {method.DeclaringType?.FullName}::{method.Name} {method.UnderlyingPointer:X} arg {p} {registerName} of {target.DeclaringType?.Name}.{target.Name}");
+                }
                 // (gap-rejects r9) an unset register, or a leftover of another kind than the parameter (check_current_waza_hinsi(handle,
                 // (int)args[0]) with W1 still holding `args`; CreateClientObject(input, server, ..) with X1 holding an enum): invalid IL
                 // as it stands, and as dead as an unset one when the callee never reads the register (the same DeadOnEntry proof below)
@@ -189,6 +217,29 @@ public static class DeadArgumentDefaulting
                         break;
                     case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
                 }
+        }
+        return false;
+    }
+
+    // (gap-verify r4) the value of `local` reaching `call` was written before another call: back from the call through its block
+    // (and single predecessors) a call comes before the local's definition. Phi-defined or unknown: false
+    private static bool CrossesCall(ISILControlFlowGraph graph, Instruction call, LocalVariable local)
+    {
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
+        if (block == null) return false;
+        var at = block.Instructions.IndexOf(call);
+        var crossed = false;
+        for (var depth = 0; depth < 64; depth++)
+        {
+            for (var k = at - 1; k >= 0; k--)
+            {
+                var i = block.Instructions[k];
+                if (ReferenceEquals(i.Destination, local)) return crossed && i.OpCode != OpCode.Phi;
+                if (i.IsCall || i.OpCode == OpCode.IndirectCall) crossed = true;
+            }
+            if (block.Predecessors is not [var single] || single == graph.EntryBlock) return false;
+            block = single;
+            at = block.Instructions.Count;
         }
         return false;
     }

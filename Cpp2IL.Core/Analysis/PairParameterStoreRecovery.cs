@@ -204,7 +204,44 @@ public static class PairParameterStoreRecovery
                 if (candidate.IsCall || candidate.Destination is MemoryOperand || candidate.Destination is Register { Name: var w } && (w == low.Base || w.StartsWith("stack_", StringComparison.Ordinal)))
                     break;
             }
+        // (gap-verify r4) a frame slot whose high half the prologue stores early, paired with a callee-saved register save
+        // (`stp x2, x23, [sp, #0x18]` ... `str x1, [sp, #0x10]`: AkEventPlayable.CreatePlayable's PlayableGraph, its m_Version
+        // was lost and GetResolver(&graph) saw version 0): farther apart, when nothing between calls, touches the slot's bytes or
+        // writes a stored register (other frame stores, register copies and memory reads are fine)
+        if (low.Base == null)
+            for (var direction = -1; direction <= 1; direction += 2)
+                for (var j = i + direction; j >= 0 && j < block.Instructions.Count && Math.Abs(j - i) <= 32; j += direction)
+                {
+                    var candidate = block.Instructions[j];
+                    if (Store(candidate) is { Base: null } high && high.Offset == low.Offset + 8
+                        && (high.Width == rest || high.Width == 8 && rest is > 0 and < 8)
+                        && Arm64HfaRecovery.EntryCopyOfAt(block, j, high.Value) == "X" + (first + 1))
+                    {
+                        var from = Math.Min(i, j) + 1; var to = Math.Max(i, j);
+                        for (var k = from; k < to; k++)
+                        {
+                            var between = block.Instructions[k];
+                            if (between.IsCall || between.OpCode == OpCode.IndirectCall || between.Operands.Any(o => TouchesSlot(o, low.Offset, size))
+                                || between.Destination is Register { Name: var d } && (d == low.Value || d == high.Value))
+                                return -1;
+                        }
+                        return j;
+                    }
+                    if (candidate.IsCall || candidate.Operands.Any(o => TouchesSlot(o, low.Offset, size))) break;
+                }
         return -1;
+    }
+
+    private static bool TouchesSlot(IOperand operand, long start, long size)
+    {
+        static bool In(string name, long start, long size) => SlotOffset(name) is { } k && k < start + size && k + 8 > start;
+        return operand switch
+        {
+            Register r => In(r.Name, start, size),
+            AddressOf { Target: Register t } => In(t.Name, start, size),
+            MemoryOperand { Base: Register b } => In(b.Name, start, size),
+            _ => false,
+        };
     }
 
     // the method's pair parameters: (operand, type, first X register, size). A closed generic struct of 9..16 bytes that is no
