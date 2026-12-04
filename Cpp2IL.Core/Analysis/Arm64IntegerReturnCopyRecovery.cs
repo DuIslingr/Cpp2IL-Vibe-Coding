@@ -35,22 +35,78 @@ public static class Arm64IntegerReturnCopyRecovery
             {
                 if(block.Successors.Count!=1 || block.Successors[0].Predecessors.Count!=1)continue;
                 consumer=block.Successors[0];at=0;
+                // (gap-verify) Arm64HfaRecovery's projection block after the call (X1 = the returned struct's upper 8 bytes,
+                // packed from X0's fields): X1 at the copy is then exactly the high half of the same return
+                if(IsPairProjection(consumer))
+                {
+                    if(consumer.Successors.Count!=1 || consumer.Successors[0].Predecessors.Count!=1)continue;
+                    consumer=consumer.Successors[0];
+                }
             }
             if(at+1>=consumer.Instructions.Count)continue;
             var low=consumer.Instructions[at];var high=consumer.Instructions[at+1];
-            if(low is not {OpCode:OpCode.Move,NativeWriteSize:8,
-                    Operands:[MemoryOperand {Base:Register basis,Index:null,Scale:0} destination,Register lowValue]}
-                || lowValue.Name!="X0" || basis.Name is "X0" or "X1" || destination.Addend>long.MaxValue-8
-                || high is not {OpCode:OpCode.Move,Operands:[MemoryOperand {Base:Register highBase,Index:null,Scale:0} upper,Register highValue]}
+            // the low half's destination: [base + off], or (gap-verify) a frame slot StackAnalyzer named stack_N (the struct's start)
+            if(low is not {OpCode:OpCode.Move,NativeWriteSize:8,Operands:[var lowOperand,Register lowValue]})continue;
+            Register basis;long lowAddend;
+            if(lowOperand is MemoryOperand {Base:Register memoryBase,Index:null,Scale:0} destination){basis=memoryBase;lowAddend=destination.Addend;}
+            else if(lowOperand is Register {Version:-1} lowSlot && SlotOffset(lowSlot.Name,out _)){basis=lowSlot;lowAddend=0;}
+            else continue;
+            if(lowValue.Name!="X0" || basis.Name is "X0" or "X1" || lowAddend>long.MaxValue-8
+                || high is not {OpCode:OpCode.Move,Operands:[var upperOperand,Register highValue]}
                 || highValue.Name!="X1" || high.NativeWriteSize!=highWidth
-                || !basis.Equals(highBase) || upper.Addend!=destination.Addend+8
+                || !HighHalf(basis,lowAddend,upperOperand,lowOperand is Register)
                 || low.ImplicitDefinition!=null || high.ImplicitDefinition!=null
-                || !UnobservedAfter(method,consumer,at+2))continue;
+                || !UnobservedAfter(method,consumer,at+2)
+                || upperOperand is Register upperSlot && SlotRead(cfg,upperSlot.Name))continue;
             low.NativeWriteSize=checked((int)size);
             high.OpCode=OpCode.Nop;high.SetOperands();high.NativeWriteSize=0;high.NativeZeroSize=0;
             changed++;
         }
         return changed;
+    }
+
+    // the high half's destination: [base + off + 8] - or, when the low half went to [stack slot s + off] (an address-taken frame
+    // struct: `stp x0, x1, [sp]; mov x0, sp; bl AnimationClipPlayable.GetAnimationClip`), StackAnalyzer's own register for the
+    // frame slot 8 bytes above s + off (gap-verify: the X1 half of a 16-byte return copied into a frame struct was left a
+    // separate slot, the X0 store became `local.m_Handle.m_Handle = <whole struct>` - verify: V into an I field)
+    private static bool HighHalf(Register basis,long addend,IOperand upper,bool slotLow)
+    {
+        if(upper is MemoryOperand {Base:Register highBase,Index:null,Scale:0} memory)
+            return !slotLow && basis.Equals(highBase) && memory.Addend==addend+8;
+        return upper is Register {Version:-1} slot && basis.Version==-1
+            && SlotOffset(basis.Name,out var low) && SlotOffset(slot.Name,out var high) && high==low+addend+8;
+    }
+
+    // only the lane packing Arm64HfaRecovery.PackPair emits for a call's X1: writes of pair_* temporaries and finally X1
+    private static bool IsPairProjection(Block block)
+        => block.Instructions.Count>0 && block.Instructions[^1] is {OpCode:OpCode.Move,Operands:[Register {Name:"X1"},Register {Name:var last}]}
+           && last.StartsWith("pair_",System.StringComparison.Ordinal)
+           && block.Instructions.Take(block.Instructions.Count-1).All(i=>i.Destination is Register {Name:var d}
+               && d.StartsWith("pair_",System.StringComparison.Ordinal)
+               && i.OpCode is OpCode.Move or OpCode.NumericConvert or OpCode.ShiftLeft or OpCode.Or or OpCode.Call);
+
+    // the separate frame-slot register is read somewhere (directly, or as an address/base): its value is not only memory the
+    // widened low store now covers - keep the high store
+    private static bool SlotRead(ISILControlFlowGraph cfg,string name)
+    {
+        foreach(var instruction in cfg.Instructions)
+            for(var i=0;i<instruction.Operands.Count;i++)
+            {
+                var operand=instruction.Operands[i];
+                if(i==0 && operand is Register && instruction.Destination is Register d && d.Name==name)continue;
+                if(Uses(operand,name))return true;
+            }
+        return false;
+    }
+
+    private static bool SlotOffset(string name,out long offset)
+    {
+        offset=0;
+        if(!name.StartsWith("stack_",System.StringComparison.Ordinal))return false;
+        var text=name.Substring(6);var negative=text.StartsWith("-",System.StringComparison.Ordinal);
+        if(negative)text=text.Substring(1);
+        if(!long.TryParse(text,System.Globalization.NumberStyles.AllowHexSpecifier,System.Globalization.CultureInfo.InvariantCulture,out var value))return false;
+        offset=negative?-value:value;return true;
     }
 
     private static bool UnobservedAfter(MethodAnalysisContext method,Block start,int index)
