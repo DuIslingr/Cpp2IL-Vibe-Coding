@@ -46,14 +46,22 @@ public static class InlineUnboxCheckRecovery
         var call = unboxBlock.Instructions.FirstOrDefault(i => i.OpCode != OpCode.Nop);
         if (call is not { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_unbox" }, LocalVariable result,
                 LocalVariable boxed, var classOperand, ..] }
-            || ClassOf(classOperand) is not { IsValueType: true } type || type.IsEnumType && type.EnumUnderlyingType == null
-            || type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext || type.FullName.StartsWith("System.Nullable`1")
             || unboxBlock.Predecessors is not [var guard] || guard.Successors.Count != 2) return false;
         var instructions = guard.Instructions;
         if (instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, LocalVariable flag] } jump) return false;
         var flagAt = instructions.FindLastIndex(i => ReferenceEquals(i.Destination, flag));
         if (flagAt < 0 || instructions[flagAt] is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
                 Operands: [_, LocalVariable left, LocalVariable right] } test) return false;
+        var type = ClassOf(classOperand);
+        // (gap-misc r2) the helper's X1 is no class (Object::Unbox takes the object only: LoadBytes<SaveData> left the Type of
+        // PtrToStructure there): the class the guard tests against - a generic parameter of this method's own context that is one
+        // value type in every instantiation at this body (SharedGenericContext.ValueBinding); the CLI's `unbox T` then makes the
+        // same exact-type test for that instantiation
+        if (type is not { IsValueType: true })
+            type = new[] { left, right }.Select(side => GuardClass(instructions, flagAt, side))
+                .FirstOrDefault(t => t is GenericParameterTypeAnalysisContext && SharedGenericContext.ValueBinding(method, t) != null);
+        if (type == null || type is not GenericParameterTypeAnalysisContext && !type.IsValueType || type.IsEnumType && type.EnumUnderlyingType == null
+            || type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext || type.FullName.StartsWith("System.Nullable`1")) return false;
         // which side is the object's element class and which the target's (either order)
         if (!(ObjectElementClass(instructions, flagAt, left, boxed) && TargetElementClass(instructions, flagAt, right, classOperand, type)
               || ObjectElementClass(instructions, flagAt, right, boxed) && TargetElementClass(instructions, flagAt, left, classOperand, type)))
@@ -103,6 +111,15 @@ public static class InlineUnboxCheckRecovery
         var handleAt = instructions.FindLastIndex(at - 1, at, i => ReferenceEquals(i.Destination, handle));
         return handleAt >= 0 && instructions[handleAt] is { OpCode: OpCode.Move, Operands: [_, var loaded] }
                && ClassOf(loaded) is { } loadedType && TrivialConstructorRecovery.SameType(loadedType, type);
+    }
+
+    // the class whose element class `value` is: value = [K + 0x40] in the guard, K's class
+    private static TypeAnalysisContext? GuardClass(System.Collections.Generic.List<Instruction> instructions, int before, LocalVariable value)
+    {
+        if (before <= 0) return null;
+        var at = instructions.FindLastIndex(before - 1, before, i => ReferenceEquals(i.Destination, value));
+        return at >= 0 && instructions[at] is { OpCode: OpCode.Move, NativeReadSize: 8,
+            Operands: [_, MemoryOperand { Base: LocalVariable handle, Index: null, Addend: 0x40 }] } ? ClassOf(handle) : null;
     }
 
     private static bool PlainThrow(ISILControlFlowGraph cfg, Block block, string type)
