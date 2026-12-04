@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Analysis;
@@ -73,6 +74,7 @@ public static class CovariantArrayStoreRecovery
             }
         }
         if (lengths > 0) DeadCodeEliminator.Run(method);
+        SelectedElementStores(method);
         AnalysisProfiler.Here();
         var changes = 0;
         // (BDSP 2026-12-02) one index of the graph for all the guards, kept exact through each rewrite (quadratic before:
@@ -93,6 +95,66 @@ public static class CovariantArrayStoreRecovery
         return changes;
     }
 
+    // (gap-memory r20) one element store through an address chosen among elements (`if (t[0] == null) t[0] = x; else t[1] = x`
+    // as P = t + 0x20 / P = t + 0x28 on the two paths, then one `str x, [P]` - EvDataManager.TrainerEyeCheck): a local P whose every
+    // definition is `P = A + (0x20 + k * size)` (one SZArray local A of a reference or scalar element, A defined once and never
+    // after any P definition, k >= 0) and whose only uses are whole-element stores `[P] = v` / loads `v = [P]` becomes an index
+    // I (I = k at each definition) and the accesses A[I] - stelem / ldelem with their own bounds check, which the native code
+    // made before forming P (an index the explicit check let through is in range)
+    private static void SelectedElementStores(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } cfg) return;
+        var defs = DefinitionsByDestination(cfg);
+        var changed = false;
+        foreach (var (pointer, pointerDefs) in defs.ToList())
+        {
+            if (pointerDefs.Count < 2 || pointer.Type is { } pt && pt is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+                && pt.FullName is not ("System.Int64" or "System.UInt64" or "System.IntPtr")) continue;
+            LocalVariable? array = null; var ks = new List<long>(); var ok = true; long size = 0;
+            foreach (var d in pointerDefs)
+            {
+                if (d is not { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } element } } a, Immediate { Value: var c }] }
+                    || array != null && !ReferenceEquals(array, a)) { ok = false; break; }
+                array = a;
+                size = element.IsValueType ? (TypeSizes.IsScalarValueType(element) ? TypeSizes.UnboxedSize(element, 8) : 0) : 8;
+                if (size <= 0 || c < 0x20 || (c - 0x20) % size != 0 || (c - 0x20) / size > int.MaxValue) { ok = false; break; }
+                ks.Add((c - 0x20) / size);
+            }
+            if (!ok || array == null || !defs.TryGetValue(array, out var arrayDefs) && !method.ParameterLocals.Contains(array)) continue;
+            if (arrayDefs is { Count: > 1 }) continue;
+            // the array's one definition must not run after any P definition: it dominates them (or A is a parameter)
+            if (arrayDefs is [var arrayDef])
+            {
+                var home = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(arrayDef));
+                var dominance = new DominatorInfo(cfg);
+                if (home == null || pointerDefs.Any(d => cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(d)) is not { } db
+                        || !(ReferenceEquals(db, home) ? home.Instructions.IndexOf(arrayDef) < home.Instructions.IndexOf(d) : dominance.Dominates(home, db)))) continue;
+            }
+            // the uses: whole-element accesses [P] only
+            var uses = cfg.Instructions.Where(i => !pointerDefs.Contains(i) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, pointer)
+                || o is MemoryOperand m && (ReferenceEquals(m.Base, pointer) || ReferenceEquals(m.Index, pointer)))).ToList();
+            if (uses.Count == 0 || uses.Any(u => !(u is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable sb, Index: null, Addend: 0 }, var stored] }
+                    && ReferenceEquals(sb, pointer) && u.NativeWriteSize == size && stored is not MemoryOperand
+                || u is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable lb, Index: null, Addend: 0 }] }
+                    && ReferenceEquals(lb, pointer) && u.NativeReadSize == size))) continue;
+            var name = "selected_index_" + pointer.Name;
+            var index = new LocalVariable(name, new Register(null, name), method.AppContext.SystemTypes.SystemInt32Type);
+            method.Locals.Add(index);
+            for (var n = 0; n < pointerDefs.Count; n++)
+            {
+                pointerDefs[n].OpCode = OpCode.Move;
+                pointerDefs[n].SetOperands(index, new Immediate(ks[n]));
+            }
+            foreach (var u in uses)
+            {
+                var slot = u.Operands[0] is MemoryOperand ? 0 : 1;
+                u.SetOperand(slot, new ArrayAccess(array, index));
+            }
+            changed = true;
+        }
+        if (changed) DeadCodeEliminator.Run(method);
+    }
+
     // Structural proof is separate from the native profile gate for unit tests.
     public static bool TryRecover(MethodAnalysisContext method, Block guard)
     {
@@ -101,7 +163,7 @@ public static class CovariantArrayStoreRecovery
         // (BDSP 2026-12-02) the whole-graph definition map only for a block that holds the helper call (it was built for every
         // block: quadratic on 100 KB static constructors); the same refusal otherwise
         if (calls.Length != 1 || calls[0] is not { OpCode: OpCode.Call,
-            Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable, _, _, ..] }) return Fail(72);
+            Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, LocalVariable, _, _, ..] }) return calls.Length != 0 && Fail(71);
         var graphIndex = Active(cfg);
         IReadOnlyDictionary<LocalVariable, Instruction> defs = graphIndex != null ? graphIndex.Single : cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
@@ -222,6 +284,7 @@ public static class CovariantArrayStoreRecovery
             }
             else if (TryCompoundBounds(comparison,defs,array,cfg,current,out var compoundIndex,out var negated))
             { index=compoundIndex; passOnTarget=!invert!=negated; }
+            else if (boundsIndex == null && MultiPathStore(method, cfg, success, array, value, defs)) { found = true; break; }
             else return Fail(158);
             var pass = passOnTarget ? target : current.Successors.Single(b => !ReferenceEquals(b, target));
             var fail = current.Successors.Single(b => !ReferenceEquals(b, pass));
@@ -243,6 +306,47 @@ public static class CovariantArrayStoreRecovery
         for (var n = 0; n < phis.Length; n++) graphIndex?.Learn(phis[n], phiTimes[n]);
         graphIndex?.CheckReachability(failure);
         return true;
+    }
+
+    // (gap-memory r20) the store after a non-bounds branch (`if (t[0] == null) t[0] = x; else t[1] = x` with ONE hoisted covariance
+    // check - EvDataManager.TrainerEyeCheck): every path from the guard's success, through blocks of pure flags / length reads /
+    // element reads of the array / constant index moves / jumps, ends at a store `array[i] = value` (or leaves to a plain
+    // IndexOutOfRange throw). Each such store is a stelem.ref doing the same runtime covariance check, so the guard is redundant
+    // as in the single-path case.
+    private static bool MultiPathStore(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block success, LocalVariable array, IOperand value,
+        IReadOnlyDictionary<LocalVariable, Instruction> defs)
+    {
+        var seen = new HashSet<Block>(); var work = new Stack<Block>(); work.Push(success); var stores = 0;
+        while (work.TryPop(out var block))
+        {
+            if (!seen.Add(block)) continue;
+            if (seen.Count > 12) return false;
+            var stored = false;
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction.OpCode is OpCode.Nop or OpCode.Jump || PureFlag(instruction)) continue;
+                if (instruction is { OpCode: OpCode.Move, Operands: [ArrayAccess access, var v] })
+                {
+                    if (!ReferenceEquals(access.Array, array) || !SameReferenceValue(v, value)) return false;
+                    stored = true; stores++; break;
+                }
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, Immediate] }) continue;
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, ArrayLength length] } && ReferenceEquals(length.Array, array)) continue;
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable read, ArrayAccess { Array: var readArray }] } && ReferenceEquals(readArray, array)
+                    && !ReferenceEquals(read, array)) continue;
+                if (PureBoundsCalculation(instruction, array, cfg, block, defs)) continue;
+                return false;
+            }
+            if (stored) continue;
+            if (block.Successors.Count == 0) return false;
+            foreach (var next in block.Successors)
+            {
+                if (ReferenceEquals(next, success)) return false;   // a loop back
+                if (PlainThrow(cfg, next, "System.IndexOutOfRangeException")) continue;
+                work.Push(next);
+            }
+        }
+        return stores > 0;
     }
 
     [System.ThreadStatic] private static string? _traceMethod;
