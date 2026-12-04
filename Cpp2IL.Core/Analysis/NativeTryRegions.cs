@@ -554,11 +554,37 @@ public static class NativeTryRegions
                 }
                 if (seen) k = fp - delta;
             }
+            // (2026-12-04 gap-boot) the prologue's callee-saved register saves (sp offsets after the prologue): those slots hold
+            // the caller's registers for the whole body, so no frame object overlaps them - an object whose address is taken at
+            // b ends at the first save slot above b, which bounds the 0x100 guess (FieldConnector.SetupOperation: x28 spilled
+            // at x29-0x58 = sp+0x68, between the d8 save at sp+0x60 and x28's at sp+0x70, above &location = sp+0x48).
+            var saveSlots = new List<long>();
+            {
+                var prologueEnd = Enumerable.Range(0, Math.Min(24, insns.Count))
+                    .LastOrDefault(i => insns[i] is { Mnemonic: Arm64Mnemonic.ADD, Op0Reg: Arm64Register.X29, Op1Reg: Arm64Register.X31 }
+                                        or { Mnemonic: Arm64Mnemonic.SUB, Op0Reg: Arm64Register.X31, Op1Reg: Arm64Register.X31 }
+                                        || insns[i].MemIndexMode == Arm64MemoryIndexMode.PreIndex && insns[i].MemBase == Arm64Register.X31, -1);
+                static bool CalleeSavedSave(Arm64Register r) => r is >= Arm64Register.X19 and <= Arm64Register.X30
+                                                               || r is >= Arm64Register.D8 and <= Arm64Register.D15;
+                long delta = 0; var at = new List<long>();
+                for (var i = 0; i <= prologueEnd; i++)
+                {
+                    var n = insns[i];
+                    if (n.MemIndexMode == Arm64MemoryIndexMode.PreIndex && n.MemBase == Arm64Register.X31) delta += n.MemOffset;
+                    else if (n is { Mnemonic: Arm64Mnemonic.SUB, Op0Reg: Arm64Register.X31, Op1Reg: Arm64Register.X31, Op2Kind: Arm64OperandKind.Immediate }) delta -= n.Op2Imm;
+                    if (n.Mnemonic is Arm64Mnemonic.STR or Arm64Mnemonic.STP && n.MemBase == Arm64Register.X31
+                        && n.MemIndexMode is Arm64MemoryIndexMode.Offset or Arm64MemoryIndexMode.PreIndex
+                        && CalleeSavedSave(n.Op0Reg) && (n.Mnemonic == Arm64Mnemonic.STR || CalleeSavedSave(n.Op1Reg)))
+                        at.Add(delta + (n.MemIndexMode == Arm64MemoryIndexMode.PreIndex ? 0 : n.MemOffset));
+                }
+                saveSlots.AddRange(at.Select(a => a - delta));
+            }
             bool Escapes(Arm64Register frame, long offset)
             {
                 long? Sp(Arm64Register r, long o) => r == Arm64Register.X31 ? o : k is { } kk ? o + kk : null;
                 if (Sp(frame, offset) is not { } slot) return true;
-                return addressed.Any(a => Sp(a.Op1Reg, a.Offset) is not { } b || slot >= b && slot < b + a.Size);
+                long End(long b, long size) => saveSlots.Where(s => s > b).Select(s => (long?)s).Min() is { } s && s < b + size ? s : b + size;
+                return addressed.Any(a => Sp(a.Op1Reg, a.Offset) is not { } b || slot >= b && slot < End(b, a.Size));
             }
             // sp moves inside the body (a push for a stack argument: str xzr, [sp, #-0x10]! ... add sp, sp, #0x10): the lift's
             // stack depth (ShiftStack: sp-based pre/post-indexed accesses, add/sub sp, sp, #imm) at each instruction, by a scan in
@@ -1271,6 +1297,19 @@ public static class NativeTryRegions
                 marker.SetOperands(operands);
             }
         }
+    }
+
+    // (2026-12-04 gap-boot) a local of a shadow slot (ShadowFixUps' frame slots at -0x100000 and below)
+    public static bool IsShadowSlot(LocalVariable local) => ShadowSlotOffset(local.Register.Name) is <= -0x100000;
+
+    private static long? ShadowSlotOffset(string name)
+    {
+        if (!name.StartsWith("stack_", StringComparison.Ordinal)) return null;
+        var text = name[6..];
+        var negative = text.StartsWith('-');
+        if (negative) text = text[1..];
+        if (!long.TryParse(text, System.Globalization.NumberStyles.HexNumber, null, out var value)) return null;
+        return negative ? -value : value;
     }
 
     // after locals exist: the caught value is a managed exception (Il2CppExceptionWrapper.ex is Exception_t*)
