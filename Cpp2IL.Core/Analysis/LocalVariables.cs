@@ -814,6 +814,17 @@ public static class LocalVariables
             && move.NativeReadSize == TypeSizes.UnboxedSize(scalarType, pointerSize))
             return SetTypeIfUnknown(scalarDest, scalarType);
 
+        // (gap-verify r3) Move local, [byref S] reading all of a struct larger than 16 bytes at once: the whole S (a by-value argument
+        // copy assembled from the referent, ArgumentAggregateAssembly's `copy = [ref]` - NexPlugin's AsyncResultInt callbacks handed
+        // GetAsyncResult(*asyncResult) an untyped object local). No single field read is that wide; a field of the same size
+        // as the struct (a one-field wrapper) is excluded by the size floor
+        if (destination is LocalVariable { Type: null } wholeDest
+            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0,
+                Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } wholeType } } }
+            && !TypeSizes.IsScalarValueType(wholeType) && wholeType is not GenericInstanceTypeAnalysisContext && !wholeType.HasAnyGenericParameters()
+            && TypeSizes.UnboxedSize(wholeType, pointerSize) is > 16 and var wholeSize && move.NativeReadSize == wholeSize)
+            return SetTypeIfUnknown(wholeDest, wholeType);
+
         // Move local, [byref]: dereferencing a managed pointer to a reference type yields that referent
         // (a struct byref accesses fields directly with no deref, so this only fires for class referents).
         if (destination is LocalVariable { Type: null } derefDest
