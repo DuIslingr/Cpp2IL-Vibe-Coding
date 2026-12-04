@@ -752,11 +752,13 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             // its exact native value on every selected edge, even if it is live.
             // Scheduled scalar constants are observable on every selected edge.
             // The recognizer proves they cannot change selector/table registers.
+            // (2026-12-04 gap-boot) the index snapshot first: scheduled work after the load may reuse the index register
+            Arm64JumpTableRecovery.Snapshot(table, insns[i].Address, instructions, addresses);
             if(table.AddIndex>=0)
                 for(var scheduled=i+1;scheduled<table.BranchIndex;scheduled++)
                     if(scheduled!=table.AddIndex)
                         ConvertInstructionStatement(insns[scheduled],instructions,addresses,context);
-            Arm64JumpTableRecovery.Emit(table, insns[i].Address, instructions, addresses);
+            Arm64JumpTableRecovery.Emit(table, insns[i].Address, instructions, addresses, snapshotTaken: true);
             i = table.BranchIndex;
         }
 

@@ -13,7 +13,16 @@ public static class Arm64JumpTableRecovery
     public sealed record Table(int LoadIndex, int BranchIndex, Arm64Register Selector,
         Arm64Register Destination, ulong[] Targets, int AddIndex = -1, int GuardIndex = -1);
 
-    public static void Emit(Table table, ulong nativeAddress, List<Instruction> instructions, List<ulong> addresses)
+    // (2026-12-04 gap-boot) the index snapshot alone, taken before the scheduled work after the table load (which may reuse the
+    // index register); Emit with snapshotTaken then emits only the cases
+    public static void Snapshot(Table table, ulong nativeAddress, List<Instruction> instructions, List<ulong> addresses)
+    {
+        addresses.Add(nativeAddress);
+        instructions.Add(new(instructions.Count, OpCode.Move, new Register(null, "jump_table_selector_" + nativeAddress),
+            new Register(null, "X" + (table.Selector - Arm64Register.X0))));
+    }
+
+    public static void Emit(Table table, ulong nativeAddress, List<Instruction> instructions, List<ulong> addresses, bool snapshotTaken = false)
     {
         Register Reg(Arm64Register register) => new(null, "X" + (register - Arm64Register.X0));
         var selector = new Register(null, "jump_table_selector_" + nativeAddress);
@@ -22,7 +31,7 @@ public static class Arm64JumpTableRecovery
             addresses.Add(nativeAddress);
             instructions.Add(new(instructions.Count, op, operands));
         }
-        Add(OpCode.Move, selector, Reg(table.Selector));
+        if (!snapshotTaken) Add(OpCode.Move, selector, Reg(table.Selector));
         for (var entry = 0; entry < table.Targets.Length; entry++)
         {
             Add(OpCode.Move, Reg(table.Destination), new Immediate(unchecked((long)table.Targets[entry])));
@@ -293,15 +302,15 @@ public static class Arm64JumpTableRecovery
                 // (2026-12-04 gap-boot) the same mask taken again from the selector's own source (`and w9, w8, #0xff; cmp w9, #0x31;
                 // b.hi; and x8, x8, #0xff; ldrh w10, [x22, x8, lsl #1]` - BTL_SERVER.updateSeq): the index equals the zero-extended
                 // selector when the source is not written in between
-                if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.AND && start>=1
+                // (the mask may come a few straight-line instructions before the CMP: `and w9, w2, #0xff; cmp w9, #0x63; ...; b.hi;
+                // cmp w9, #0x47; b.hi; and x9, x2, #0xff` - ServerCommandQueue.put_core's second-level dispatch)
+                if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.AND
                     && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Kind==Arm64OperandKind.Register
                     && i.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op2Kind==Arm64OperandKind.Immediate
                     && i.Op3Kind!=Arm64OperandKind.Immediate && i.Op2Imm is > 0 and <= 0xFFFFFFFFL
-                    && body[start-1] is { Mnemonic: Arm64Mnemonic.AND, Op1Kind: Arm64OperandKind.Register, Op2Kind: Arm64OperandKind.Immediate } maskSeed
-                    && maskSeed.Address+4==cmp.Address && maskSeed.Op0Reg==cmp.Op0Reg && maskSeed.Op3Kind!=Arm64OperandKind.Immediate
-                    && maskSeed.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
+                    && MaskSeed(body,start,cmp.Op0Reg) is { } seedAt && body[seedAt] is var maskSeed
                     && X(maskSeed.Op1Reg)==i.Op1Reg && maskSeed.Op2Imm==i.Op2Imm
-                    && Enumerable.Range(start,at-start).All(n=>!Writes(body[n],i.Op1Reg)))
+                    && Enumerable.Range(seedAt+1,at-seedAt-1).All(n=>!Writes(body[n],i.Op1Reg)))
                 {copied=i.Op0Reg;copyIndex=at;maskCopySeed=maskSeed;continue;}
                 if(page==null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){page=i;continue;}
                 // (gap-calls) an earlier ADRP that got no ADD was a scheduled metadata load (adrp x21, page; ldr x21, [x21, #lo]),
@@ -382,7 +391,23 @@ public static class Arm64JumpTableRecovery
         var pageReg=page.Value.Op0Reg;var copyAt=copyIndex;var pageAt=page.Value.Address;var adrAt=baseAdr.Value.Address;
         ulong Definition(Arm64Register r)=>r==pageReg?pageAt:r==target?adrAt:r==entryReg?load.Address
             :copyAt>=0?body[copyAt].Address:cmp.Address;
-        if(scheduledMoves.Any(m=>registers.Contains(X(m.Op0Reg)) && m.Address>Definition(X(m.Op0Reg)) || X(m.Op0Reg)==selector))
+        // (2026-12-04 gap-boot) exactly while the dispatch still needs the register: the index from its definition to the
+        // table load (the lifter snapshots the index before the scheduled work after the load: NewArmV8InstructionSet), the
+        // compared selector up to its copy, the page up to the load, the entry up to the add, the target up to the branch
+        // (`mov w9, w8` over the index after the ldrb - WeatherWork.GetBtlWeatherID; `mov x27, x24` over the compared w27
+        // after its copy - BTL_POKEPARAM.doryoku_InitParam)
+        var loadAt=load.Address;var addAt=body[addIndex].Address;var brAt=body[branchIndex].Address;
+        bool Harmful(Arm64Instruction m)
+        {
+            var r=X(m.Op0Reg);var a=m.Address;
+            if(r==index && a>Definition(index) && a<=loadAt)return true;
+            if(r==selector && (copied==Arm64Register.INVALID ? a<=loadAt : a<=body[copyIndex].Address) && a>cmp.Address)return true;
+            if(r==pageReg && a>pageAt && a<=loadAt)return true;
+            if(r==entryReg && a>loadAt && a<=addAt)return true;
+            if(r==target && a>adrAt && a<=brAt)return true;
+            return false;
+        }
+        if(scheduledMoves.Any(Harmful))
         {if(trace)Console.Error.WriteLine(" scheduled move");return null;}
         var wideSelector=cmp.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30;
         if(copied==Arm64Register.INVALID && !wideSelector && !ZeroExtendedSeed(body,start,cmp.Op0Reg)){if(trace)Console.Error.WriteLine(" seed");return null;}
@@ -441,6 +466,37 @@ public static class Arm64JumpTableRecovery
     {
         static bool Fp(Arm64Register r)=>r is >= Arm64Register.S0 and <= Arm64Register.S31 or >= Arm64Register.D0 and <= Arm64Register.D31;
         return i.Mnemonic==Arm64Mnemonic.LDP && i.MemIndexMode==Arm64MemoryIndexMode.Offset && Fp(i.Op0Reg) && Fp(i.Op1Reg);
+    }
+
+    // (2026-12-04 gap-boot) the index of `and wSel, wS, #imm` defining the compared W register, up to 12 straight-line
+    // instructions before the CMP (nothing between writes wSel, nothing branches into the run after it); else null
+    private static int? MaskSeed(IReadOnlyList<Arm64Instruction> body,int start,Arm64Register compared)
+    {
+        if(compared is not (>= Arm64Register.W0 and <= Arm64Register.W30))return null;
+        var x=Arm64Register.X0+(compared-Arm64Register.W0);
+        for(var n=start-1;n>=0 && n>=start-12;n--)
+        {
+            var i=body[n];
+            if(body[n+1].Address!=i.Address+4)return null;
+            if(!Writes(i,x))continue;
+            if(i is not { Mnemonic: Arm64Mnemonic.AND, Op1Kind: Arm64OperandKind.Register, Op2Kind: Arm64OperandKind.Immediate }
+               || i.Op0Reg!=compared || i.Op3Kind==Arm64OperandKind.Immediate || i.Op1Reg is not (>= Arm64Register.W0 and <= Arm64Register.W30))return null;
+            // nothing may enter (n, start]
+            var from=i.Address;var to=body[start].Address;
+            foreach(var b in body)
+            {
+                ulong? t=b.Mnemonic switch
+                {
+                    Arm64Mnemonic.B or Arm64Mnemonic.BL=>b.BranchTarget,
+                    Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ=>unchecked((ulong)((long)b.Address+b.Op1Imm)),
+                    Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)b.Address+b.Op2Imm)),
+                    _=>null
+                };
+                if(b.Mnemonic!=Arm64Mnemonic.BL && t>from && t<=to)return null;
+            }
+            return n;
+        }
+        return null;
     }
 
     // (2026-12-04 gap-boot) whether an instruction writes the general register r (its X or W view, or a writeback base)
