@@ -174,6 +174,8 @@ public static class IlGenerator
 
         // (BDSP fork) copies into locals nothing reads (a coalesced register that only receives) are not emitted
         UnreadCopyRemoval.Run(context);
+        // (gap-verify r3) dead copies of a value of another kind into a coalesced local (see DeadMismatchedStoreRemoval)
+        Cpp2IL.Core.Analysis.DeadMismatchedStoreRemoval.Run(context);
 
         // Change branch targets to instructions
         foreach (var instruction in context.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))

@@ -129,7 +129,7 @@ public static class HiddenBufferReturnRecovery
     }
 
     // no path from just after (block, index) reads `local` before writing it again
-    private static bool DeadAfter(Cpp2IL.Core.Graphs.Block start, int index, LocalVariable local)
+    internal static bool DeadAfter(Cpp2IL.Core.Graphs.Block start, int index, LocalVariable local)
     {
         static bool Mentions(IOperand operand, LocalVariable local) => operand switch
         {
