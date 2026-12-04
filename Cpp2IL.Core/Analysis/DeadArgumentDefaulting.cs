@@ -201,9 +201,13 @@ public static class DeadArgumentDefaulting
         var proofs = Proofs.GetValue(app, _ => new());
         if (proofs.TryGetValue((entry, registerName), out var known)) return known;
         var result = DeadOnEntryWalk(nso, app, entry, registerName, depth);
+        if (!result && System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_DEADENTRY") != null)
+            Console.Error.WriteLine($"DEADENTRY {entry:X} {registerName} depth {depth}: read or unknown at {FailedAt:X}");
         proofs[(entry, registerName)] = result;
         return result;
     }
+
+    [ThreadStatic] private static ulong FailedAt;
 
     private static bool DeadOnEntryWalk(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName, int depth)
     {
@@ -228,6 +232,7 @@ public static class DeadArgumentDefaulting
         pending.Push(entry);
         while (pending.TryPop(out var address))
         {
+            FailedAt = address;
             if (!visited.Add(address)) continue;
             if (visited.Count > 1024 || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
             if (address != entry && app.MethodsByAddress.ContainsKey(address)) return false; // ran into another method
