@@ -167,8 +167,12 @@ public static class MixedValueLocalSplit
             // that edge then counts as a definition of 0 of its own (materialized as `local' = 0` before the test, when the web it
             // joins gets another local than the tested value and is dead on the test's other edges). Tried only when the plain
             // webs fail, so bodies split before keep their split.
-            var outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, false, trace);
-            if (outcome == null) outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, true, trace);
+            // (gap-verify r4) with the address used as a struct receiver, only webs of scalar values may move out (a spilled double):
+            // a web of another struct type there is not proven apart from the receiver's (GiftContentsPanel.SetReceiveDateText's
+            // DateTimeOffset local turned into DateTime reads of DateTimeOffset.m_dateTime)
+            var receiverAddressed = all.Any(i => i.Operands.Any(o => o is AddressOf a && Contains(a, local)) && ReceiverOnly(i, local));
+            var outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, false, trace, receiverAddressed);
+            if (outcome == null) outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, true, trace, receiverAddressed);
             if (outcome == true) split++;
         }
         if (split > 0) DeadCodeEliminator.Run(method);
@@ -195,7 +199,7 @@ public static class MixedValueLocalSplit
     // zero edges)
     private static bool? SplitWebs(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, List<Instruction> all, LocalVariable local,
         List<Instruction> defs, List<(Kind Kind, TypeAnalysisContext? Type)> realValues, (Kind Kind, TypeAnalysisContext? Type) own,
-        List<(Graphs.Block Handler, List<Graphs.Block> Try)> handlerFeeds, bool zeroEdges, bool trace)
+        List<(Graphs.Block Handler, List<Graphs.Block> Try)> handlerFeeds, bool zeroEdges, bool trace, bool scalarWebsOnly = false)
     {
         static int DestinationIndex(Instruction i) => i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
         var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
@@ -274,6 +278,8 @@ public static class MixedValueLocalSplit
             if (kinds[0].Kind == Kind.Integer && kinds.Any(v => v.Type != null && v.Type.FullName != type!.FullName)) type = null;
             replacement[web.Key] = new LocalVariable(local.Name + "_s" + ++n, local.Register, type);
         }
+        if (scalarWebsOnly && webs.Any(w => !ReferenceEquals(replacement[w.Key], local) && webKinds[w.Key].Any(v => v.Kind is not (Kind.Integer or Kind.Float))))
+        { if (trace) System.Console.Error.WriteLine(" receiver-addressed: a non-scalar web would move"); return false; }
         if (n == 0) { if (trace) System.Console.Error.WriteLine($" no web of another kind ({webs.Count} webs)"); return false; }
         // (zero edges) an untyped integer web read only by returns (the result of a bool method kept in the finally's register)
         // has the method's return type
