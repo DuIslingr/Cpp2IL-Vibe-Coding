@@ -95,8 +95,11 @@ public static class ClosedGenericValueLayout
             // (BDSP fork) IL2CPP lays out an auto-layout struct in declaration order too (libil2cpp FieldLayout::LayoutFields
             // walks the fields in order, aligning each; only explicit layout takes metadata offsets): ValueTuple`2 is
             // [StructLayout(Auto)], so List<(A, B)>.Enumerator.current.Item1 at +0x10 had no layout
+            // (gap-verify r2) a specified Pack on a NON-generic struct (LOCATION_WORK, Pack = 4, inside Nullable<LOCATION_WORK>) caps
+            // each field's alignment; its metadata offsets and size are checked below, so a wrong cap refuses
+            long pack = metadata == null ? 0 : metadata.SpecifiedPackingSize != 0 ? metadata.SpecifiedPackingSize : metadata.PackingSize;
             if (metadata == null || layoutKind != TypeAttributes.SequentialLayout && layoutKind != TypeAttributes.AutoLayout
-                || metadata.PackingSize != 0 || metadata.SpecifiedPackingSize != 0
+                || pack != 0 && (generic != null || pack is not (1 or 2 or 4 or 8 or 16))
                 || (generic != null && !metadata.ClassSizeIsDefault && metadata.Size is not (0 or -1))
                 || generic != null && generic.GenericArguments.Count != definition.GenericParameters.Count)
                 return null;
@@ -109,6 +112,7 @@ public static class ClosedGenericValueLayout
             {
                 var field = generic == null ? original : new ConcreteGenericFieldAnalysisContext(original, generic);
                 if (Layout(field.FieldType, pointerSize, active, referenceParameter) is not { } layout) return null;
+                if (pack != 0) layout = (layout.Size, Math.Min(layout.Alignment, pack), layout.HasNonFloatingLeaf);
                 var offset = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
                 if (offset > int.MaxValue - layout.Size || generic == null && field.Offset != offset) return null;
                 end = offset + layout.Size;
