@@ -47,6 +47,24 @@ public static class StructArrayFieldRecovery
                 && interiorDefinition is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } interiorArray, Immediate { Value: >= 0x20 and <= int.MaxValue } interiorOffset] }
                 && interiorOffset.Value + through.Addend >= 0x20)
                 access.SetOperand(slot, new MemoryOperand(interiorArray, addend: interiorOffset.Value + through.Addend));
+            // (gap-memory r21) or p = arr + (i << k) with 1 << k the element size (BattleUnmanagedMem.Free: m_Elems[i].pAddr of the
+            // inlined List<ELEM>.get_Item - `add x8, x8, x20, sxtw #4; ldr x8, [x8, #0x20]`): [p + d] is [arr + i*size + d]
+            else if (access.Operands[slot] is MemoryOperand { Base: LocalVariable scaledInterior, Index: null } scaledThrough && scaledInterior.Type is not SzArrayTypeAnalysisContext
+                && singleDefinitions.TryGetValue(scaledInterior, out var scaledDefinition)
+                && scaledDefinition is { OpCode: OpCode.Add, Operands: [_, var addLeft, var addRight] }
+                && (addLeft is LocalVariable { Type: SzArrayTypeAnalysisContext } ? (addLeft, addRight) : (addRight, addLeft))
+                    is (LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } elementOfScaled } } scaledArray, LocalVariable shifted)
+                && singleDefinitions.TryGetValue(shifted, out var shiftDefinition)
+                && shiftDefinition is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable { Type.FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64" } shiftedIndex, Immediate { Value: > 0 and < 16 } shiftAmount] }
+                && !TypeSizes.IsScalarValueType(elementOfScaled) && !elementOfScaled.HasAnyGenericParameters() && elementOfScaled is not GenericInstanceTypeAnalysisContext
+                && TypeSizes.UnboxedSize(elementOfScaled, 8) == 1L << (int)shiftAmount.Value && scaledThrough.Addend >= 0x20
+                // only a READ of exactly one scalar / reference field (the piecewise element copies stay with their own rules)
+                && slot == 1 && scaledThrough.Addend - 0x20 < (1L << (int)shiftAmount.Value)
+                && elementOfScaled.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
+                    && f.Offset == scaledThrough.Addend - 0x20).ToList() is [var scaledField]
+                && (scaledField.FieldType.IsValueType ? TypeSizes.IsScalarValueType(scaledField.FieldType.IsEnumType ? scaledField.FieldType.EnumUnderlyingType ?? scaledField.FieldType : scaledField.FieldType)
+                    && TypeSizes.UnboxedSize(scaledField.FieldType.IsEnumType ? scaledField.FieldType.EnumUnderlyingType ?? scaledField.FieldType : scaledField.FieldType, 8) == width : width == 8))
+                access.SetOperand(slot, new MemoryOperand(scaledArray, shiftedIndex, scaledThrough.Addend, (int)(1L << (int)shiftAmount.Value)));
             if (access.Operands[slot] is not MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array } memory) continue;
             var element = arrayType.ElementType;
             if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element)
@@ -124,6 +142,9 @@ public static class StructArrayFieldRecovery
             {
                 access.SetOperand(slot, fieldRef);
                 if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
+                // (gap-memory r21) this runs after the type fixpoint: an untyped single-definition destination is the field's type
+                if (slot == 1 && access.Operands[0] is LocalVariable { Type: null } loaded && singleDefinitions.ContainsKey(loaded)
+                    && !method.ParameterLocals.Contains(loaded)) loaded.Type = field.FieldType;
             }
             else
             {

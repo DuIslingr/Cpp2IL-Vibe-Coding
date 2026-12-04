@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
@@ -67,6 +68,7 @@ public static class WholeCopyRedundantPieces
         }
         count += SplitWholeValueStores(graph, defs);
         count += FieldCopyPieces(graph);
+        count += FrameSlotPieceCopies(method, graph);
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
     }
@@ -222,6 +224,95 @@ public static class WholeCopyRedundantPieces
         }
         return count;
     }
+
+    // (gap-memory r21, battle start: SequenceSystem.SetupEnvironmentParam) A struct built in a frame slot S (`new BTLV_ENVIRONMENT_PARAM(
+    // global)` through &S) and copied out to an object's struct field F of its type in raw 8-byte pieces (ldp/stp of the frame):
+    // `[O + off(F) + k] = slot(S + k)` - the value a frame-slot local at S's offset + k that nothing defines (S's bytes the ctor
+    // wrote), a local defined once as S whole (its first piece), or S.f with f at k. When the pieces cover every leaf byte of the
+    // type once, all stand in one block with no call, no other access to O and no write of S between the first and the last, the
+    // last becomes `O.F = S` and the others go.
+    private static int FrameSlotPieceCopies(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        static long? Frame(LocalVariable l) => l.Register.Name is { } n && n.StartsWith("stack_", System.StringComparison.Ordinal)
+            && long.TryParse(n.AsSpan(6).TrimStart('-'), System.Globalization.NumberStyles.HexNumber, null, out var m) ? (n[6] == '-' ? -m : m) : null;
+        static long ChainOffset(FieldReference f) { long total = 0; for (var link = f; link != null; link = link.Parent) total += link.Offset; return total; }
+        foreach (var block in graph.Blocks)
+        {
+            // candidate pieces: stores into an object, each with (owner, absolute offset, width, S, k)
+            var pieces = new List<(Instruction Store, LocalVariable Owner, long At, int Width, LocalVariable S, long K)>();
+            foreach (var store in block.Instructions)
+            {
+                if (store is not { OpCode: OpCode.Move, Operands: [var target, var storedValue] }) continue;
+                LocalVariable? owner = null; long at = -1; int width = 0;
+                if (target is MemoryOperand { Base: LocalVariable { Type: { IsValueType: false } } mb, Index: null } mt && store.NativeWriteSize > 0)
+                { owner = mb; at = mt.Addend; width = store.NativeWriteSize; }
+                else if (target is FieldReference tf && RootOf(tf) is { Type: { IsValueType: false } } fr)
+                { owner = fr; at = ChainOffset(tf); width = store.NativeWriteSize > 0 ? store.NativeWriteSize : Width(tf.Field.FieldType); }
+                if (owner == null || width <= 0) continue;
+                LocalVariable? s = null; long k = -1;
+                if (storedValue is FieldReference { Parent: null, Local: { Type: { IsValueType: true } } direct } directField && Frame(direct) != null)
+                { pieces.Add((store, owner, at, width, direct, directField.Offset)); continue; }
+                if (storedValue is not LocalVariable value) continue;
+                if (defs.GetValueOrDefault(value) is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { IsValueType: true } } whole] }]
+                    && Frame(whole) != null) { s = whole; k = 0; }
+                else if (defs.GetValueOrDefault(value) is [{ OpCode: OpCode.Move, Operands: [_, FieldReference { Parent: null, Local: { Type: { IsValueType: true } } fs } ff] }]
+                    && Frame(fs) != null) { s = fs; k = ff.Offset; }
+                else if (!defs.ContainsKey(value) && Frame(value) is { } slot) { s = value; k = slot; }   // resolved below against S
+                if (s == null) continue;
+                pieces.Add((store, owner, at, width, s, k));
+            }
+            // group by owner; S = the struct-typed frame local among them
+            foreach (var group in pieces.GroupBy(p => p.Owner))
+            {
+                var structs = group.Select(p => p.S).Where(l => l.Type is { IsValueType: true, IsEnumType: false } t && !TypeSizes.IsScalarValueType(t)).Distinct().ToList();
+                if (structs is not [var s] || Frame(s) is not { } frameS || s.Type is not { } type || type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext) continue;
+                var size = TypeSizes.UnboxedSize(type, 8);
+                var mine = new List<(Instruction Store, long At, int Width, long K)>();
+                foreach (var p in group)
+                {
+                    var k = ReferenceEquals(p.S, s) ? p.K : Frame(p.S) is { } slot && p.S.Type is not { IsValueType: true, IsEnumType: false } ? slot - frameS : -1;
+                    if (k < 0 || k + p.Width > size) continue;
+                    mine.Add((p.Store, p.At, p.Width, k));
+                }
+                if (mine.Count < 2) continue;
+                var bases = mine.Select(p => p.At - p.K).Distinct().ToList();
+                if (bases is not [var fieldAt]) continue;
+                FieldAnalysisContext? field = null;
+                for (var t = group.Key.Type; t != null && field == null; t = t.BaseType)
+                    field = t.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == fieldAt
+                        && TrivialConstructorRecovery.SameType(f.FieldType, type));
+                if (field == null || ConstantStoreLaneRecovery.LeafRanges(type) is not { Count: > 0 } leaves) continue;
+                var covered = new int[size];
+                foreach (var p in mine) for (var b = p.K; b < p.K + p.Width; b++) covered[b]++;
+                if (covered.Any(n => n > 1) || leaves.Any(l => Enumerable.Range((int)l.Offset, (int)l.Size).Any(b => b >= size || covered[b] == 0))) continue;
+                var positions = mine.Select(p => block.Instructions.IndexOf(p.Store)).ToList();
+                int first = positions.Min(), last = positions.Max();
+                var quiet = true;
+                for (var x = first; x <= last && quiet; x++)
+                {
+                    var i = block.Instructions[x];
+                    if (mine.Any(p => ReferenceEquals(p.Store, i))) continue;
+                    if (i.IsCall || i.OpCode is OpCode.IndirectCall or OpCode.Invalid or OpCode.NotImplemented
+                        || i.Operands.Any(o => Mentions(o, group.Key)) || i.Destination != null && Mentions(i.Destination, s)
+                        || i.Operands.Any(o => o is AddressOf a && Mentions(a.Target, s))) quiet = false;
+                }
+                // the frame-slot values: never defined (pure reads of S's bytes)
+                if (!quiet) continue;
+                var lastStore = block.Instructions[last];
+                foreach (var p in mine)
+                    if (!ReferenceEquals(p.Store, lastStore)) { p.Store.OpCode = OpCode.Nop; p.Store.SetOperands(); p.Store.NativeWriteSize = 0; p.Store.NativeReadSize = 0; }
+                lastStore.SetOperands(new FieldReference(field, group.Key, field.Offset), s);
+                lastStore.NativeWriteSize = 0; lastStore.NativeReadSize = 0;
+                count++;
+            }
+        }
+        if (count > 0) DeadCodeEliminator.Run(method);
+        return count;
+    }
+
+    private static LocalVariable RootOf(FieldReference f) { while (f.Parent != null) f = f.Parent; return f.Local; }
 
     // (gap-memory r18, e2e boot: AnimationPlayer.InitializePlayables) A struct returned in x0:x1 (AnimationLayerMixerPlayable.Create)
     // stored into a frame struct of its type with `stp x0, x1, [sp]`: the call's whole value W was named as the store of the slot's

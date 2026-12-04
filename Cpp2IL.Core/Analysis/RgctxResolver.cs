@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -23,6 +24,28 @@ public static class RgctxResolver
         var pointerSize = is32Bit ? 4 : 8;
 
         var changed = false;
+
+        // (gap-memory r21) a phi of the same method's MethodInfo on every way in (UIManager.GetPokemonAssetbundleName: inlined
+        // Array.Empty<object>() in a tail shared by two arms, each loading methodof(Array.Empty<object>) itself) is that MethodInfo
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var phi in method.ControlFlowGraph!.Instructions)
+            {
+                if (phi is not { OpCode: OpCode.Phi } || phi.Operands.Count < 3 || phi.Operands[0] is not LocalVariable { Type: null } merged) continue;
+                RuntimeMethodInfoAnalysisContext? common = null; var same = true;
+                foreach (var input in phi.Operands.Skip(1))
+                {
+                    if (input is LocalVariable l && ReferenceEquals(l, merged)) continue;
+                    if (input is not LocalVariable { Type: RuntimeMethodInfoAnalysisContext info }
+                        || common != null && !SameMethod(common.RepresentedMethod, info.RepresentedMethod)) { same = false; break; }
+                    common ??= info;
+                }
+                if (!same || common == null) continue;
+                merged.Type = common;
+                grew = changed = true;
+            }
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -73,6 +96,14 @@ public static class RgctxResolver
 
         return changed;
     }
+
+    // one method instantiation: the same context, or the same generic method over the same type arguments
+    private static bool SameMethod(MethodAnalysisContext a, MethodAnalysisContext b)
+        => ReferenceEquals(a, b) || a is ConcreteGenericMethodAnalysisContext ca && b is ConcreteGenericMethodAnalysisContext cb
+            && ReferenceEquals(ca.BaseMethodContext, cb.BaseMethodContext)
+            && ca.TypeGenericParameters.Count == cb.TypeGenericParameters.Count && ca.MethodGenericParameters.Count == cb.MethodGenericParameters.Count
+            && ca.TypeGenericParameters.Zip(cb.TypeGenericParameters).All(p => TrivialConstructorRecovery.SameType(p.First, p.Second))
+            && ca.MethodGenericParameters.Zip(cb.MethodGenericParameters).All(p => TrivialConstructorRecovery.SameType(p.First, p.Second));
 
     private static bool DescribesSameThing(TypeAnalysisContext? existing, TypeAnalysisContext candidate) =>
         (existing, candidate) switch
