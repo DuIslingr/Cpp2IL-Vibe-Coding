@@ -117,6 +117,23 @@ public static class MetadataSelectTailDuplication
                     || !FirstCallTakes(chain, name))) return false;
             return origins.Count >= 2;
         });
+        // (gap-verify r4) or a tiny returning load tail `ldr w0, [x0]; ret` that switch cases enter with the address of their own
+        // field in the base register (`add x0, x0, #k` before falling into it, or the entry value untouched): one shared address web
+        // would read a phi of field addresses of one struct, which the typing gives a single field (MotionTimingData.GetTiming:
+        // the case reading offset 0 and the case adding 0x40 share `ldr w0, [x0]; ret` - both read Buturi01). Each copy reads its own
+        selector ??= TinyLoadTail(chain, total, sharedFrom) ? readFirst.FirstOrDefault(name =>
+        {
+            if (!LoadsThroughBeforeWrite(chain, name)) return false;
+            var origins = new HashSet<string>();
+            foreach (var predecessor in head.Predecessors)
+            {
+                var origin = AddressOrigin(graph, predecessor, name);
+                if (tracing) System.Console.Error.WriteLine($"  {name} address from {predecessor.ID}: {origin}");
+                if (origin == null) return false;
+                origins.Add(origin);
+            }
+            return origins.Count >= 2;
+        }) : null;
         if (selector == null) return false;
         // every predecessor reaches the head by a plain jump, a conditional jump or falling through
         foreach (var predecessor in head.Predecessors)
@@ -204,6 +221,50 @@ public static class MetadataSelectTailDuplication
         added.Add(trampoline);
         trampoline.CalculateBlockType();
         return trampoline;
+    }
+
+    // (gap-verify r4) at most four instructions straight to a return, no call, no store, no merge carried along
+    private static bool TinyLoadTail(List<Block> chain, int total, int sharedFrom)
+    {
+        if (total > 4 || sharedFrom >= 0 || chain[^1].Instructions.LastOrDefault() is not { OpCode: OpCode.Return } ret) return false;
+        foreach (var instruction in chain.SelectMany(b => b.Instructions))
+            if (instruction != ret && (instruction.IsCall || instruction.Destination is MemoryOperand
+                    || instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Return or OpCode.IndirectJump))
+                return false;
+        return true;
+    }
+
+    // the tail reads memory through `name` (as the base) before it writes `name`
+    private static bool LoadsThroughBeforeWrite(List<Block> chain, string name)
+    {
+        foreach (var instruction in chain.SelectMany(b => b.Instructions))
+        {
+            if (instruction.Operands.Skip(instruction.Destination != null ? 1 : 0).Any(o => o is MemoryOperand { Base: Register b } && b.Name == name)) return true;
+            if (instruction.Destination is Register written && written.Name == name) return false;
+        }
+        return false;
+    }
+
+    // (gap-verify r4) how `name` reaching the end of `block` was last set, back through single-predecessor blocks: "add:S:k" for
+    // `name = S + k` (k an immediate), "entry" when nothing writes it up to the method entry; null for anything else or a call that
+    // may clobber it
+    private static string? AddressOrigin(ISILControlFlowGraph graph, Block block, string name)
+    {
+        for (var depth = 0; depth < 1024; depth++)
+        {
+            for (var k = block.Instructions.Count - 1; k >= 0; k--)
+            {
+                var instruction = block.Instructions[k];
+                if (instruction.IsCall && name is not ("X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28"))
+                    return null;
+                if (instruction.Destination is not Register destination || destination.Name != name) continue;
+                return instruction is { OpCode: OpCode.Add, Operands: [_, Register source, Immediate offset] } ? $"add:{source.Name}:{offset.Value}" : null;
+            }
+            if (block == graph.EntryBlock) return "entry";
+            if (block.Predecessors is not [var single]) return null;
+            block = single;
+        }
+        return null;
     }
 
     private static Instruction? FirstCall(List<Block> chain) => chain.SelectMany(b => b.Instructions).FirstOrDefault(i => i.IsCall);
