@@ -118,7 +118,11 @@ public static class SingleFieldStructIntegerRecovery
             if (size <= 0 || leafSize != size) return null;
         }
         var leafType = only.FieldType;
-        if (leafType.HasAnyGenericParameters()) return null;
+        // a BCL struct's private field (DateTime.dateData) differs between runtimes (CoreCLR: _dateData): never name it
+        if (leafType.HasAnyGenericParameters()
+            || (only.Attributes & System.Reflection.FieldAttributes.FieldAccessMask) != System.Reflection.FieldAttributes.Public
+                && (holder is GenericInstanceTypeAnalysisContext g ? g.GenericType : holder).FullName.StartsWith("System.", System.StringComparison.Ordinal))
+            return null;
         if (!leafType.IsValueType) return !value.IsValueType && value is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext) ? only : null;
         return TrivialConstructorRecovery.SameType(leafType, value) || leafType.FullName == value.FullName ? only : null;
     }
