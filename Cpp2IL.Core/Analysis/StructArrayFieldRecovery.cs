@@ -133,6 +133,14 @@ public static class StructArrayFieldRecovery
                 else
                 {
                     var low = Temp("structArrayLow", fieldType);
+                    // (gap-memory r22) an untyped value whose every definition is a read of one field type (phi copies of
+                    // v.sealCnt in two arms, made after the type fixpoint) is that type
+                    if (access.Operands[1] is LocalVariable { Type: null } untyped && !method.ParameterLocals.Contains(untyped)
+                        && graph.Instructions.Where(i => i.Destination is LocalVariable d && ReferenceEquals(d, untyped)).ToList() is { Count: > 0 } valueDefinitions
+                        && valueDefinitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, FieldReference { Field.FieldType: { } } ] })
+                        && valueDefinitions.Select(d => ((FieldReference)d.Operands[1]).Field.FieldType).Distinct().ToList() is [{ IsValueType: true } readType]
+                        && TypeSizes.IsScalarValueType(readType))
+                        untyped.Type = readType;
                     var from = ((LocalVariable)access.Operands[1]).Type ?? system.SystemInt64Type;
                     prefix.Add(new Instruction(nextIndex++, OpCode.NumericConvert, low, fieldType, from, access.Operands[1]));
                     access.SetOperand(1, low);
@@ -212,6 +220,7 @@ public static class StructArrayFieldRecovery
             if (negative) text = text.Substring(1);
             return int.TryParse(text, System.Globalization.NumberStyles.AllowHexSpecifier, null, out var v) ? (negative ? -v : v) : null;
         }
+        var joined = new List<(Block Block, Instruction Store, LocalVariable Array, long Element, long Inner, int Width, LocalVariable Value)>();
         foreach (var block in graph.Blocks)
         {
             var groups = new Dictionary<(LocalVariable Array, long Element), List<(Instruction Store, long Inner, int Width, int Source)>>();
@@ -237,6 +246,20 @@ public static class StructArrayFieldRecovery
                 int? source = namedSource ?? SlotOffset(value.Register.Name);
                 if (source == null && namedSource == null && singleDefinitions.TryGetValue(value, out var load) && load is { OpCode: OpCode.Move, Operands: [_, LocalVariable loaded] }
                     && (load.NativeReadSize == store.NativeWriteSize || load.NativeReadSize == 0)) source = SlotOffset(loaded.Register.Name);
+                // (gap-memory r22) a value joined from several arms, each a whole copy of a stack slot of the element type read from
+                // its start (BattleViewSystem.StartSetup: m_effectBallInfo[3] = GetBallInfo(..) in a tail shared by two arms - the
+                // 8-byte prefix of the element stored from a phi of two struct locals): the value IS a copy of the element type,
+                // so the piece is the fields it holds, read from the value
+                if (source == null && namedSource == null && !singleDefinitions.ContainsKey(value)
+                    && (value.Type == null || TrivialConstructorRecovery.SameType(value.Type, element)))
+                {
+                    var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable d && ReferenceEquals(d, value)).ToList();
+                    if (definitions.Count >= 2 && definitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } slotType } whole] }
+                            && SlotOffset(whole.Register.Name) != null && TrivialConstructorRecovery.SameType(slotType, element)
+                            && (d.NativeReadSize == store.NativeWriteSize || d.NativeReadSize == 0)))
+                        joined.Add((block, store, array, (target.Addend - 0x20) / size, (target.Addend - 0x20) % size, store.NativeWriteSize, value));
+                    continue;
+                }
                 if (source == null) continue;
                 var key = (array, (target.Addend - 0x20) / size);
                 if (!groups.TryGetValue(key, out var list)) groups[key] = list = [];
@@ -289,6 +312,30 @@ public static class StructArrayFieldRecovery
                 foreach (var other in pieces.Skip(1)) { other.Store.OpCode = OpCode.Nop; other.Store.SetOperands(); other.Store.NativeWriteSize = 0; }
                 count++;
             }
+        }
+        foreach (var (block, store, array, k, inner, width, value) in joined)
+        {
+            var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+            var inside = element.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.Offset >= 0)
+                .Select(f => (Field: f, Size: (int)(f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8)))
+                .Where(f => f.Field.Offset < inner + width && inner < f.Field.Offset + f.Size).ToList();
+            if (inside.Count == 0 || inside.Any(f => f.Field.Offset < inner || f.Field.Offset + f.Size > inner + width)) continue;
+            var at = block.Instructions.IndexOf(store);
+            if (at < 0) continue;
+            value.Type ??= element;
+            var elementName = "structArrayPieceElement" + store.Index;
+            var elementRef = new LocalVariable(elementName, new Register(null, elementName), new ByRefTypeAnalysisContext(element));
+            var moves = new List<Instruction> { new(store.Index, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, new Immediate(k)))) };
+            foreach (var (field, _) in inside)
+            {
+                var name = "structArrayPieceField" + store.Index + "_" + field.Offset;
+                var piece = new LocalVariable(name, new Register(null, name), field.FieldType);
+                moves.Add(new Instruction(store.Index, OpCode.Move, piece, new FieldReference(field, value, field.Offset)));
+                moves.Add(new Instruction(store.Index, OpCode.Move, new FieldReference(field, elementRef, field.Offset), piece));
+            }
+            block.Instructions.RemoveAt(at);
+            block.Instructions.InsertRange(at, moves);
+            count++;
         }
         return count;
     }
