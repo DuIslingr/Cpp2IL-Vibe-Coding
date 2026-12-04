@@ -123,6 +123,82 @@ public static class HeapFieldStackCopy
                 pieces.Clear();
             }
         }
+        count += ParameterHeapCopies(method);
+        return count;
+    }
+
+    // (gap-memory r19, e2e boot: PlayerWork.set_transitionLocation) a by-value struct parameter over 16 bytes (its register is the
+    // address of the caller's copy, AAPCS64 B.4) copied whole into heap memory in pieces (`ldp x10, x8, [x19, #8]; ldr x9, [x19];
+    // str x9, [x0, #0x7d8]; str x10, [x0, #0x7e0]; str x8, [x0, #0x7e8]` - instance._transitionLocation = value): when, in one
+    // block, loads of every byte [0, sizeof(T)) of the parameter's referent are stored at the same relative offsets through one
+    // other register D, with no call, no other memory write and no write of D between the first piece and the last, the copy is
+    // one full-width read of the parameter (IndirectStructParameterRead makes it the parameter) stored full-width at D + off
+    // (MetadataResolver binds the field of exactly that size, or leaves an unmanaged store - refused).
+    private static int ParameterHeapCopies(MethodAnalysisContext method)
+    {
+        var graph = method.ControlFlowGraph!;
+        var count = 0;
+        var serial = 0;
+        foreach (var block in graph.Blocks)
+        {
+            var loads = new Dictionary<string, (string Base, long Offset, int Width, int Load)>();
+            var pieces = new List<(string Dest, long At, string Base, long Offset, int Width, int Store, int Load)>();
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                var i = block.Instructions[index];
+                if (i.IsCall) { loads.Clear(); continue; }
+                if (i is { OpCode: OpCode.Move, Operands: [Register to, MemoryOperand { Base: Register b, Index: null } m] } && i.NativeReadSize is 8 or 4
+                    && !b.Name.StartsWith("stack_", StringComparison.Ordinal) && b.Name is not ("X31" or "SP" or "X29"))
+                { loads[to.Name] = (b.Name, m.Addend, i.NativeReadSize, index); continue; }
+                if (i is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: Register d, Index: null } target, Register value] }
+                    && !d.Name.StartsWith("stack_", StringComparison.Ordinal) && d.Name is not ("X31" or "SP" or "X29")
+                    && loads.TryGetValue(value.Name, out var load) && i.NativeWriteSize == load.Width && d.Name != load.Base)
+                { pieces.Add((d.Name, target.Addend, load.Base, load.Offset, load.Width, index, load.Load)); continue; }
+                if (i.Destination is Register { Name: var written }) loads.Remove(written);
+            }
+            foreach (var group in pieces.GroupBy(p => (p.Dest, p.Base, Delta: p.At - p.Offset)).ToList())
+            {
+                var list = group.ToList();
+                var covered = new HashSet<long>();
+                var overlap = false;
+                foreach (var p in list) for (var k = 0; k < p.Width; k++) if (!covered.Add(p.Offset + k)) overlap = true;
+                if (overlap || covered.Min() != 0) continue;
+                long n = 0; while (covered.Contains(n)) n++;
+                if (n != covered.Count) continue;
+                int firstLoad = list.Min(p => p.Load), lastLoad = list.Max(p => p.Load), firstStore = list.Min(p => p.Store), lastStore = list.Max(p => p.Store);
+                if (firstStore < lastLoad) continue;   // every piece read before any is written
+                // the base: the entry register of a by-value struct parameter of exactly n bytes passed by address
+                if (EntryRegister(block, firstLoad, group.Key.Base) is not { } entry) continue;
+                var parameter = method.Parameters.Select((q, k) => (q, k)).FirstOrDefault(x =>
+                    method.ParameterOperands.Count > x.k + (method.IsStatic ? 0 : 1)
+                    && method.ParameterOperands[x.k + (method.IsStatic ? 0 : 1)] is Register { Name: var pn } && pn == entry
+                    && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(x.q.ParameterType) && TypeSizes.UnboxedSize(x.q.ParameterType, 8) == n).q;
+                if (parameter == null) continue;
+                // nothing between: no call, no other memory write, the base unchanged over the loads, D unchanged over the stores
+                var ok = true;
+                for (var k = firstLoad; k <= lastStore && ok; k++)
+                {
+                    var x = block.Instructions[k];
+                    if (list.Any(p => p.Store == k || p.Load == k)) continue;
+                    if (x.IsCall || x.Destination is MemoryOperand) ok = false;
+                    if (x.Destination is Register { Name: var w } && (w == group.Key.Base && k < lastLoad || w == group.Key.Dest && k > firstStore && k < lastStore)) ok = false;
+                }
+                // D holds the same value at every store (not rewritten between the first and the last)
+                if (!ok) continue;
+                var temp = new Register(null, "param_heap_copy_" + serial++);
+                var read = new Instruction(-1, OpCode.Move, temp, new MemoryOperand(new Register(null, group.Key.Base), addend: 0)) { NativeReadSize = (int)n };
+                var write = new Instruction(-1, OpCode.Move, new MemoryOperand(new Register(null, group.Key.Dest), addend: group.Key.Delta), temp) { NativeWriteSize = (int)n };
+                foreach (var p in list)
+                {
+                    var piece = block.Instructions[p.Store];
+                    piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0;
+                }
+                block.Instructions.Insert(lastStore + 1, write);
+                block.Instructions.Insert(lastLoad + 1, read);
+                count++;
+                break;   // indices moved: one copy per block per run
+            }
+        }
         return count;
     }
 

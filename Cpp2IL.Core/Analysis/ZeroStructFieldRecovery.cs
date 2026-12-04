@@ -119,9 +119,11 @@ public static class ZeroStructFieldRecovery
         {
             if (field.IsStatic || (field.Attributes & System.Reflection.FieldAttributes.Literal) != 0) continue;
             var fieldType = field.FieldType;
-            if (!fieldType.IsValueType || fieldType.IsEnumType || TypeSizes.IsScalarValueType(fieldType)
-                || fieldType.HasAnyGenericParameters() || fieldType is GenericInstanceTypeAnalysisContext) continue;
-            long start = field.Offset, size = TypeSizes.UnboxedSize(fieldType, 8);
+            // (gap-memory r19, e2e boot: PlayerWork.SetWarp `transitionLocation = null`) a closed generic struct field too (Nullable<
+            // LOCATION_WORK>, by its per-instantiation layout), when no constant value store lands inside it
+            var closedGeneric = fieldType is GenericInstanceTypeAnalysisContext;
+            if (!fieldType.IsValueType || fieldType.IsEnumType || TypeSizes.IsScalarValueType(fieldType) || fieldType.HasAnyGenericParameters()) continue;
+            long start = field.Offset, size = closedGeneric ? ClosedGenericValueLayout.TryGet(fieldType, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(fieldType, 8);
             if (size <= 0) continue;
             var inside = stores.Where(s => s.Start < start + size && s.Start + s.Width > start).ToList();
             if (inside.Count < 2 || inside.Any(s => s.Start < start || s.Start + s.Width > start + size)) continue;
@@ -129,7 +131,7 @@ public static class ZeroStructFieldRecovery
             // (BDSP fork) value stores inside the field cover their bytes too: the default goes before the earliest of all of
             // them, and they re-apply their values after it (a value store sticking out of the field blocks the fold)
             var valuesInside = values.Where(v => v.Start < start + size && v.Start + v.Width > start).ToList();
-            if (valuesInside.Any(v => v.Start < start || v.Start + v.Width > start + size)) continue;
+            if (valuesInside.Any(v => v.Start < start || v.Start + v.Width > start + size) || closedGeneric && valuesInside.Count > 0) continue;
             var covered = new bool[size];
             foreach (var s in inside.Concat(valuesInside))
                 for (var b = s.Start; b < s.Start + s.Width; b++) covered[b - start] = true;
