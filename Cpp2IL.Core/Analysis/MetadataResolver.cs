@@ -483,7 +483,7 @@ public static class MetadataResolver
         return changed;
     }
 
-    private static FieldReference? StaticStructInterior(TypeAnalysisContext owner, LocalVariable storage, long offset, int width, MethodAnalysisContext method)
+    internal static FieldReference? StaticStructInterior(TypeAnalysisContext owner, LocalVariable storage, long offset, int width, MethodAnalysisContext method)
     {
         var containing = owner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.BackingData != null
             && f.FieldType.IsValueType && !f.FieldType.IsEnumType && !TypeSizes.IsScalarValueType(f.FieldType)
