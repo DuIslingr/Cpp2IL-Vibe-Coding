@@ -745,6 +745,32 @@ public static class IlGenerator
                     break;
                 }
 
+                // (gap-verify r3) a value that is not the struct, stored into a struct local / struct field at its start: the native
+                // store wrote the struct's head bytes, its offset-0 field (the stack slot of a struct's first field IS the struct's
+                // root slot, so `str x0, [sp, #s]` came out as `S = x0`: CheckGridEventMoveEntity's display class `V = entity`,
+                // createServerCommandExecutor's `SetupParam = m_pMainModule`). Only when the field takes exactly the stored value:
+                // the same reference type (or a base), or an integer / float field as wide as the native store.
+                if (instruction.Operands[0] is LocalVariable or FieldReference
+                    && DestinationType(instruction.Operands[0]) is { IsValueType: true, IsEnumType: false } headHolder
+                    && HeadFieldStored(headHolder, instruction.Operands[1], instruction.NativeWriteSize, context.AppContext.Binary.PointerSizeBytes) is { } storedHead
+                    && (instruction.Operands[0] is not LocalVariable headLocal
+                        || !headLocal.IsThis && ParameterFor(headLocal, method) == null && locals.ContainsKey(headLocal)))
+                {
+                    if (instruction.Operands[0] is FieldReference outer)
+                    {
+                        if (outer.Field.IsStatic) instructions.Add(CilOpCodes.Ldsflda, outer.Field.ToFieldDescriptor());
+                        else
+                        {
+                            LoadFieldReceiver(outer, method, locals);
+                            instructions.Add(CilOpCodes.Ldflda, outer.Field.ToFieldDescriptor());
+                        }
+                    }
+                    else instructions.Add(CilOpCodes.Ldloca, locals[(LocalVariable)instruction.Operands[0]]);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, storedHead.FieldType);
+                    instructions.Add(CilOpCodes.Stfld, storedHead.ToFieldDescriptor());
+                    break;
+                }
+
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, DestinationType(instruction.Operands[0]));
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
@@ -2311,6 +2337,48 @@ public static class IlGenerator
 
     private static bool IsZeroConstant(IOperand operand) => operand is Immediate { Value: 0 };
     
+    // (gap-verify r3) the offset-0 field of a struct that a store of a non-struct value into the struct fills (see OpCode.Move):
+    // a reference of the field's type (or a type deriving from it), or an integer / float exactly as wide as the field and the
+    // native store; null for anything else (a packed store of several fields, a value of another kind, an unknown width)
+    private static FieldAnalysisContext? HeadFieldStored(TypeAnalysisContext holder, IOperand value, int nativeWriteSize, int pointerSize)
+    {
+        if (TypeSizes.IsScalarValueType(holder) || holder is GenericInstanceTypeAnalysisContext || holder.HasAnyGenericParameters())
+            return null;
+        if (holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0)
+                .OrderBy(f => f.Offset).FirstOrDefault() is not { Offset: 0 } head)
+            return null;
+        var fieldType = head.FieldType;
+        if (fieldType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+            return null;
+        var storage = fieldType.IsEnumType ? fieldType.EnumUnderlyingType : fieldType;
+        if (storage == null) return null;
+        var isFloat = storage.FullName is "System.Single" or "System.Double";
+        var isInteger = TypeSizes.IsScalarValueType(storage) && !isFloat && storage.FullName is not ("System.IntPtr" or "System.UIntPtr");
+        var fieldSize = fieldType.IsValueType ? TypeSizes.UnboxedSize(storage, pointerSize) : pointerSize;
+        switch (value)
+        {
+            case LocalVariable { Type: { } valueType } when !fieldType.IsValueType:
+                if (valueType.IsValueType || valueType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext
+                        or ByRefTypeAnalysisContext || nativeWriteSize != 0 && nativeWriteSize != pointerSize)
+                    return null;
+                return Cpp2IL.Core.Extensions.AccessibilityExtensions.IsAssignableTo(valueType, fieldType) ? head : null;
+            case LocalVariable { Type: { IsValueType: true } valueType } when isInteger || isFloat:
+                var valueStorage = valueType.IsEnumType ? valueType.EnumUnderlyingType : valueType;
+                if (valueStorage == null || !TypeSizes.IsScalarValueType(valueStorage) || nativeWriteSize != fieldSize) return null;
+                var valueFloat = valueStorage.FullName is "System.Single" or "System.Double";
+                var valueSize = TypeSizes.UnboxedSize(valueStorage, pointerSize);
+                if (isFloat) return valueFloat && valueSize == fieldSize ? head : null;
+                return !valueFloat && valueStorage.FullName is not ("System.IntPtr" or "System.UIntPtr")
+                       && valueSize >= fieldSize && (valueSize <= 4) == (fieldSize <= 4) ? head : null;
+            case Immediate { Value: var constant } when (isInteger || storage.FullName == "System.Single") && nativeWriteSize == fieldSize:
+                if (fieldSize >= 8) return head;
+                var high = constant >> (int)(8 * fieldSize);
+                return high == 0 || high == -1 && constant < 0 ? head : null;
+            default:
+                return null;
+        }
+    }
+
     private static TypeAnalysisContext? DestinationType(IOperand destination) =>
         destination switch
         {
