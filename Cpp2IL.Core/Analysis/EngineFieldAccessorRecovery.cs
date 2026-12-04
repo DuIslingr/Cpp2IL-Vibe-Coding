@@ -213,7 +213,7 @@ public static class EngineFieldAccessorRecovery
         if (Disabled || method.ControlFlowGraph is not { } graph) return 0;
         var catalog = Get(method.AppContext);
         if (catalog.Getters.Count == 0 && catalog.Setters.Count == 0 && catalog.Sole.Count == 0 && catalog.StringConstructors.Count == 0) return 0;
-        var count = DeadPieceStores(method, catalog, graph);
+        var count = DeadPieceStores(method, catalog, graph) + EmptyEnumerableReads(method, graph);
         foreach (var block in graph.Blocks)
         {
             for (var index = 0; index < block.Instructions.Count; index++)
@@ -380,6 +380,40 @@ public static class EngineFieldAccessorRecovery
             foreach (var p in b.Predecessors) work.Push(p);
         }
         return true;
+    }
+
+    // (r2) Mono's System.Core `Enumerable.Empty<T>() { return EmptyEnumerable<T>.Instance; }` inlined: the read of the internal
+    // EmptyEnumerable<T>.Instance (a cached T[0]; CoreCLR has no such type - MissingFieldException / TypeLoad) is the public
+    // Enumerable.Empty<T>() the source called (the player's returns Array.Empty<T>(), a cached T[0] as well, so `(byte[])
+    // Enumerable.Empty<byte>()` in PiaPluginSession.CreateSessionSetting..ctor still casts)
+    private static int EmptyEnumerableReads(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        MethodAnalysisContext? empty = null;
+        var casts = new List<(Instruction Call, Instruction Cast)>();
+        foreach (var instruction in graph.Instructions.ToList())
+        {
+            if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable target, FieldReference { Field: { IsStatic: true, Name: "Instance" } field }] }
+                || field.DeclaringType is not GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Linq.EmptyEnumerable`1", GenericArguments: [var element] }
+                || target.Type is not SzArrayTypeAnalysisContext { ElementType: var targetElement } || !TrivialConstructorRecovery.SameType(targetElement, element)) continue;
+            empty ??= method.AppContext.AllTypes.FirstOrDefault(t => t.FullName == "System.Linq.Enumerable")?.Methods
+                .FirstOrDefault(m => m is { Name: "Empty", IsStatic: true } && m.GenericParameters.Count == 1 && m.Parameters.Count == 0);
+            if (empty == null) return count;
+            // `(T[])Enumerable.Empty<T>()`: the call returns IEnumerable<T>, the local is the array
+            var call = new ConcreteGenericMethodAnalysisContext(empty, [], [element]);
+            var name = "empty_enumerable_" + method.Locals.Count;
+            var result = new LocalVariable(name, new Register(null, name), call.ReturnType);
+            method.Locals.Add(result);
+            casts.Add((instruction, new Instruction(instruction.Index, OpCode.CastClass, target, target.Type, result)));
+            instruction.OpCode = OpCode.Call;
+            instruction.SetOperands(call, result);
+            instruction.NativeReadSize = 0;
+            count++;
+        }
+        foreach (var (call, cast) in casts)
+            foreach (var block in graph.Blocks)
+                if (block.Instructions.IndexOf(call) is var at and >= 0) { block.Instructions.Insert(at + 1, cast); break; }
+        return count;
     }
 
     // removes the instruction (true), or - the block's last one - makes it a Nop (false): an emptied block lost its branch target
