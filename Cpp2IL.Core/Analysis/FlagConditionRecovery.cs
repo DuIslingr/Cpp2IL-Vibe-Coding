@@ -98,6 +98,8 @@ public static class FlagConditionRecovery
             if (instruction is not { OpCode: OpCode.Not or OpCode.CheckEqual or OpCode.And or OpCode.Or, Destination: LocalVariable value }
                 || ambiguous.Contains(value) || !ReferenceEquals(Def(value, defOf), instruction)) continue;
             if (instruction.OpCode == OpCode.Not && Def(AsLocal(instruction.Operands[1]), defOf) is { OpCode: OpCode.CheckLess }) continue;
+            // (gap-verify F3) mvn is a bitwise complement: ~cond is -1 / -2, not the negated condition
+            if (instruction.NativeBitwiseNot) continue;
             if (!TryClassify(value, defOf, out var relop, out var op0, out var op1, 0, negations: true) || op0 == null || op1 == null) continue;
             if (relop is OpCode.CheckLess or OpCode.CheckGreaterOrEqual && IsSignFlag(value, defOf, out _, out _)) continue;
             // ... or both 32-bit under an X compare (the subtract is 64-bit, the overflow xor mixes it with an I4 operand)
@@ -195,6 +197,7 @@ public static class FlagConditionRecovery
         switch (definition.OpCode)
         {
             case OpCode.Not:
+                if (definition.NativeBitwiseNot) return false;   // (gap-verify F3) ~x, not !x
                 var inner = AsLocal(definition.Operands[1]);
                 if (IsZeroFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckNotEqual; return true; }          // !ZF        => !=  (jne)
                 if (IsSignFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckGreaterOrEqual; return true; }    // !SF        => >=  (jns)
@@ -283,7 +286,7 @@ public static class FlagConditionRecovery
     {
         op0 = op1 = null;
         var def = Def(local, defOf);
-        if (def is not { OpCode: OpCode.Not })
+        if (def is not { OpCode: OpCode.Not, NativeBitwiseNot: false })
             return false;
         return IsSignEqualsOverflow(AsLocal(def.Operands[1]), defOf, out op0, out op1);
     }
@@ -292,7 +295,7 @@ public static class FlagConditionRecovery
     private static bool IsNotZeroFlag(LocalVariable? local, Dictionary<LocalVariable, Instruction> defOf)
     {
         var def = Def(local, defOf);
-        return def is { OpCode: OpCode.Not } && IsZeroFlag(AsLocal(def.Operands[1]), defOf, out _, out _);
+        return def is { OpCode: OpCode.Not, NativeBitwiseNot: false } && IsZeroFlag(AsLocal(def.Operands[1]), defOf, out _, out _);
     }
 
     // And((SF==OF), !ZF), in either operand order

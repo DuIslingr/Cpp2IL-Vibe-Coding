@@ -101,6 +101,8 @@ public class Instruction : IOperand
     public int NativeArithmeticSize;
     // (gap-dispatch r4) the native register width (4: W, 8: X) of a lifted AND / ORR / EOR, read by IL generation only
     public int NativeLogicalSize;
+    // (gap-verify F3) a native bitwise complement (ARM mvn): ~x whatever x's type - never the logical !x of a 0/1 flag
+    public bool NativeBitwiseNot;
     // Original multiply input width/sign, retained without hiding affine
     // address expressions behind scalar casts before array/field recovery.
     public int NativeMultiplyInputSize;

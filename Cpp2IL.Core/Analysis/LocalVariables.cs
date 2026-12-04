@@ -624,6 +624,10 @@ public static class LocalVariables
         static bool Boolean(IOperand operand) => operand is LocalVariable { Type.FullName: "System.Boolean" };
         static bool BooleanConstant(IOperand operand) => operand is Immediate { Value: 0 or 1 };
 
+        // (gap-verify F3) ~flag is -1 / -2: an integer of the native width, not a bool
+        if (instruction is { OpCode: OpCode.Not, NativeBitwiseNot: true })
+            return Boolean(instruction.Operands[1]) && SetTypeIfUnknown(destination, instruction.NativeLogicalSize == 8
+                ? method.AppContext.SystemTypes.SystemInt64Type : method.AppContext.SystemTypes.SystemInt32Type);
         var isBoolean = instruction.OpCode == OpCode.Not && Boolean(instruction.Operands[1]);
         if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3)
             isBoolean = Boolean(instruction.Operands[1]) && (Boolean(instruction.Operands[2]) || BooleanConstant(instruction.Operands[2]))

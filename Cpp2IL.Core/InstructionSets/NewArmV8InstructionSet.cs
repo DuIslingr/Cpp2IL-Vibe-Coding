@@ -1432,8 +1432,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     break;
                 }
             case Arm64Mnemonic.MVN:
-                Add(address, OpCode.Not, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
-                break;
+                {
+                    // (gap-verify F3) bitwise: mvn of a cset 0/1 is -1/-2 (UnionWork.GetLangId: cset w8, hi; mvn w8, w8; add w8, w8, w0)
+                    var complement = Add(address, OpCode.Not, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                    complement.NativeBitwiseNot = true;
+                    complement.NativeLogicalSize = instruction.Op0Reg switch
+                    {
+                        >= Arm64Register.X0 and <= Arm64Register.X30 => 8,
+                        >= Arm64Register.W0 and <= Arm64Register.W30 => 4,
+                        _ => 0,
+                    };
+                    break;
+                }
             case Arm64Mnemonic.ADR:
                 Add(address, OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 break;
@@ -1809,7 +1819,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         break;
                     }
                     var temp = new Register(null, "TEMP");
-                    Add(address, OpCode.Not, temp, ConvertOperand(instruction, 2));
+                    Add(address, OpCode.Not, temp, ConvertOperand(instruction, 2)).NativeBitwiseNot = true;
                     var opCode = instruction.Mnemonic switch
                     {
                         Arm64Mnemonic.ORN => OpCode.Or,
