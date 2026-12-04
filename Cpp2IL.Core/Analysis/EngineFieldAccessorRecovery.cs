@@ -213,7 +213,7 @@ public static class EngineFieldAccessorRecovery
         if (Disabled || method.ControlFlowGraph is not { } graph) return 0;
         var catalog = Get(method.AppContext);
         if (catalog.Getters.Count == 0 && catalog.Setters.Count == 0 && catalog.Sole.Count == 0 && catalog.StringConstructors.Count == 0) return 0;
-        var count = 0;
+        var count = DeadPieceStores(method, catalog, graph);
         foreach (var block in graph.Blocks)
         {
             for (var index = 0; index < block.Instructions.Count; index++)
@@ -264,6 +264,77 @@ public static class EngineFieldAccessorRecovery
             or OpCode.CastClass or OpCode.Unbox or OpCode.UnboxAny or OpCode.NumericConvert or OpCode.LoadVirtualFunction
             or OpCode.NewVirtualDelegate => instruction.Operands.Count >= 1 ? 0 : -1,
         _ => -1
+    };
+
+    // a store into a struct LOCAL through another assembly's non-public field that nothing can map (Nullable<T>.value has no setter:
+    // `t.value.posX = 0` ahead of `t = new Nullable<LOCATION_WORK>(w)`, the zeroing of the temp IL2CPP kept from `new T {..}`) that
+    // is dead: in its block, before anything else reads or addresses the local, the local is wholly re-initialised (a constructor
+    // of its own type called on it, or a whole assignment). Removed; any other use keeps it.
+    private static int DeadPieceStores(MethodAnalysisContext method, Catalog catalog, ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        var setters = catalog.Setters.Values.ToHashSet();
+        // a store of part of local L: `L.chain = v`, or an exact setter called on &L.chain (ForeignFieldReadRecovery made
+        // `n.value.m_X = 0` into Vector2Int.set_x(&n.value, 0)); v / the other arguments not reading L
+        FieldReference? PieceStore(Instruction instruction)
+        {
+            if (instruction is { OpCode: OpCode.Move, Operands: [FieldReference store, var value] } && !Mentions(value, store.Local)) return store;
+            if (instruction.OpCode == OpCode.CallVoid && instruction.Operands.Count >= 2 && instruction.Operands[0] is MethodAnalysisContext setter
+                && instruction.Operands[1] is AddressOf { Target: FieldReference target }
+                && setters.Contains(setter is ConcreteGenericMethodAnalysisContext c ? c.BaseMethodContext : setter)
+                && !instruction.Operands.Skip(2).Any(o => Mentions(o, target.Local))) return target;
+            return null;
+        }
+        foreach (var block in graph.Blocks)
+        {
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                if (PieceStore(block.Instructions[index]) is not { } store
+                    || store.Local is not { IsThis: false, ParameterIndex: < 0, Type: { IsValueType: true } localType } local || store.RequiresReceiver == false
+                    || Chain(store) is not { } chain || !chain.Any(link => Foreign(method, link.Field) && !Writable(catalog, link.Field))) continue;
+                var dead = false;
+                for (var next = index + 1; next < block.Instructions.Count; next++)
+                {
+                    var later = block.Instructions[next];
+                    if (!later.Operands.Any(o => Mentions(o, local))) continue;
+                    // another piece store of the same local (its value not reading it): look further
+                    if (PieceStore(later) is { } other && ReferenceEquals(other.Local, local)) continue;
+                    if (later is { OpCode: OpCode.Move, Operands: [LocalVariable whole, var w] } && ReferenceEquals(whole, local) && !Mentions(w, local)) dead = true;
+                    else if (later.OpCode == OpCode.CallVoid && later.Operands.Count >= 2 && later.Operands[0] is MethodAnalysisContext { Name: ".ctor", IsStatic: false } ctor
+                             && later.Operands[1] is AddressOf { Target: LocalVariable receiver } && ReferenceEquals(receiver, local)
+                             && !later.Operands.Skip(2).Any(o => Mentions(o, local)) && ctor.DeclaringType is { } ctorOwner
+                             && (TrivialConstructorRecovery.SameType(ctorOwner, localType)
+                                 || localType is GenericInstanceTypeAnalysisContext g && TrivialConstructorRecovery.SameType(ctorOwner is GenericInstanceTypeAnalysisContext c ? c.GenericType : ctorOwner, g.GenericType)))
+                        dead = true;
+                    break;
+                }
+                if (!dead) continue;
+                block.Instructions.RemoveAt(index);
+                index--;
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // a link a store can go through as it is (public) or through an exact setter (get/modify/set when it is not the leaf)
+    private static bool Writable(Catalog catalog, FieldAnalysisContext field)
+    {
+        var declared = Declared(field);
+        return (declared.Attributes & FieldAttributes.FieldAccessMask) == FieldAttributes.Public || catalog.Setters.ContainsKey(declared);
+    }
+
+    private static bool Mentions(IOperand? operand, LocalVariable local) => operand switch
+    {
+        null => false,
+        LocalVariable l => ReferenceEquals(l, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+        AddressOf a => Mentions(a.Target, local),
+        MemoryOperand m => m.Base != null && Mentions(m.Base, local) || m.Index != null && Mentions(m.Index, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || Mentions(a.Index, local),
+        ArrayLength a => ReferenceEquals(a.Array, local),
+        PointerAccess p => ReferenceEquals(p.Base, local) || Mentions(p.Index, local),
+        _ => false
     };
 
     // `a.F = b.F` where F is the only instance field of its struct S (player and dump; DateTime.dateData, Playable.m_Handle) and both
