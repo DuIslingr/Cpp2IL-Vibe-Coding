@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
@@ -67,8 +68,129 @@ public static class Arm64IntegerReturnCopyRecovery
             if(!ok || calls==0 || type==null)continue;
             if(TryWiden(method,cfg,join,0,TypeSizes.UnboxedSize(type,8),type))changed++;
         }
+        changed+=SavedPairStores(method,cfg);
         return changed;
     }
+
+    // (gap-memory r20) the returned halves saved in callee-saved registers right after the call (`bl GetSaveTime; mov x21, x0;
+    // ...; mov x20, x1`) and stored adjacently much later, after other calls (PlayerWork.DataSave: `systemData.SaveTime =
+    // saveTime` as `add x9, x0, #0x3ac; str x21, [x9]; str w20, [x0, #0x3b4]`): when the copies are the only writes of their
+    // registers on every path from them to the stores, and the copy block dominates the stores, the low store is the whole
+    // struct (widened, its base folded to the high store's when it is that base plus a constant) and the high store goes
+    private static int SavedPairStores(MethodAnalysisContext method,ISILControlFlowGraph cfg)
+    {
+        var changed=0;DominatorInfo? dominance=null;
+        foreach(var block in cfg.Blocks.ToArray())
+        for(var c=0;c<block.Instructions.Count;c++)
+        {
+            var call=block.Instructions[c];
+            if(EligibleReturn(method,call) is not {} type)continue;
+            var size=TypeSizes.UnboxedSize(type,8);var highWidth=size-8;
+            // the copies: in the call's block after it, or in its only successor when the call ends the block
+            var copyBlock=block;var at=c+1;
+            if(at==block.Instructions.Count)
+            {
+                if(block.Successors.Count!=1 || block.Successors[0].Predecessors.Count!=1)continue;
+                copyBlock=block.Successors[0];at=0;
+            }
+            string? lowSave=null,highSave=null;Instruction? lowCopy=null,highCopy=null;bool x0Live=true,x1Live=true;
+            for(var i=at;i<copyBlock.Instructions.Count && i<at+8 && (x0Live || x1Live);i++)
+            {
+                var instruction=copyBlock.Instructions[i];
+                if(instruction.IsCall || instruction.OpCode is OpCode.IndirectCall || instruction.ImplicitDefinition!=null)break;
+                if(instruction is {OpCode:OpCode.Move,Operands:[Register {Name:var to},Register {Name:var from}]} && to is not ("X0" or "X1")
+                   && to.StartsWith("X",System.StringComparison.Ordinal))
+                {
+                    if(from=="X0" && x0Live && lowSave==null){lowSave=to;lowCopy=instruction;continue;}
+                    if(from=="X1" && x1Live && highSave==null){highSave=to;highCopy=instruction;continue;}
+                }
+                if(instruction.Destination is Register {Name:var written})
+                {
+                    if(written=="X0")x0Live=false;
+                    if(written=="X1")x1Live=false;
+                    if(written==lowSave || written==highSave){lowSave=highSave=null;break;}
+                }
+            }
+            if(lowSave==null || highSave==null || lowSave==highSave)continue;
+            var copiesAt=Math.Max(copyBlock.Instructions.IndexOf(lowCopy!),copyBlock.Instructions.IndexOf(highCopy!));
+            // the adjacent store pair of the two saved registers
+            foreach(var storeBlock in cfg.Blocks)
+            for(var k=0;k+1<storeBlock.Instructions.Count;k++)
+            {
+                var low=storeBlock.Instructions[k];
+                if(low is not {OpCode:OpCode.Move,NativeWriteSize:8,Operands:[MemoryOperand {Base:Register lowBase,Index:null,Scale:0} lowMemory,Register {Name:var lowValue}]}
+                   || lowValue!=lowSave || low.ImplicitDefinition!=null)continue;
+                Instruction? high=null;var highAt=-1;
+                for(var h=k+1;h<storeBlock.Instructions.Count && h<=k+4;h++)
+                {
+                    var candidate=storeBlock.Instructions[h];
+                    if(candidate is {OpCode:OpCode.Move,Operands:[MemoryOperand,Register {Name:var hv}]} && hv==highSave){high=candidate;highAt=h;break;}
+                    if(candidate.IsCall || candidate.ImplicitDefinition!=null || candidate.Destination is not Register {Name:var w}
+                       || w==lowSave || w==highSave || w==lowBase.Name || candidate.Operands.Skip(1).Any(o=>o is MemoryOperand))break;
+                }
+                if(high is not {NativeWriteSize:var hw,Operands:[MemoryOperand {Base:Register highBase,Index:null,Scale:0} highMemory,_]} || hw!=highWidth
+                   || high.ImplicitDefinition!=null)continue;
+                // the low address: the high store's base + a constant, directly or through `Add base', base, imm` earlier in this block
+                long lowAddend;
+                if(lowBase.Name==highBase.Name)lowAddend=lowMemory.Addend;
+                else
+                {
+                    var add=-1;
+                    for(var a=k-1;a>=0;a--)
+                        if(storeBlock.Instructions[a].Destination is Register {Name:var dn} && (dn==lowBase.Name || dn==highBase.Name)){add=a;break;}
+                    if(add<0 || storeBlock.Instructions[add] is not {OpCode:OpCode.Add,Operands:[Register {Name:var sum},Register {Name:var from},Immediate {Value:var offset}]}
+                       || sum!=lowBase.Name || from!=highBase.Name)continue;
+                    var redefined=false;
+                    for(var a=add+1;a<highAt;a++)
+                        if(storeBlock.Instructions[a].Destination is Register {Name:var dn} && dn==highBase.Name || storeBlock.Instructions[a].IsCall)redefined=true;
+                    if(redefined)continue;
+                    lowAddend=offset+lowMemory.Addend;
+                }
+                if(highMemory.Addend!=lowAddend+8)continue;
+                // the copies dominate the stores and nothing else writes the saved registers between
+                dominance??=new DominatorInfo(cfg);
+                if(ReferenceEquals(storeBlock,copyBlock) ? k<copiesAt : !dominance.Dominates(copyBlock,storeBlock))continue;
+                if(WrittenBetween(cfg,copyBlock,copiesAt,storeBlock,highAt,[lowSave,highSave]))continue;
+                if(lowBase.Name!=highBase.Name)low.SetOperand(0,new MemoryOperand(highBase,null,lowAddend,0));
+                low.NativeWriteSize=checked((int)size);
+                high.OpCode=OpCode.Nop;high.SetOperands();high.NativeWriteSize=0;high.NativeZeroSize=0;
+                changed++;
+            }
+        }
+        return changed;
+    }
+
+    // a write of one of the registers on some path from (from, after index fromAt) to (to, before index toAt)
+    private static bool WrittenBetween(ISILControlFlowGraph cfg,Block from,int fromAt,Block to,int toAt,string[] registers)
+    {
+        bool Writes(Instruction i)=>i.Destination is Register {Name:var n} && registers.Contains(n) || i.ImplicitDefinition is {Name:var m} && registers.Contains(m);
+        if(ReferenceEquals(from,to) && fromAt<toAt)
+        {
+            for(var i=fromAt+1;i<toAt;i++)if(Writes(to.Instructions[i]))return true;
+            // the store block may also be re-entered around a loop: checked below only when it can reach itself
+        }
+        // blocks that can reach `to` (backwards)
+        var reachesTo=new HashSet<Block>();var back=new Stack<Block>();back.Push(to);
+        while(back.TryPop(out var b)){foreach(var p in b.Predecessors)if(reachesTo.Add(p))back.Push(p);}
+        if(ReferenceEquals(from,to) && fromAt<toAt && !reachesTo.Contains(to))return false;
+        for(var i=fromAt+1;i<from.Instructions.Count;i++)if(Writes(from.Instructions[i]))return true;
+        var seen=new HashSet<Block>();var work=new Stack<Block>(from.Successors);
+        while(work.TryPop(out var b))
+        {
+            if(!seen.Add(b))continue;
+            if(ReferenceEquals(b,to))
+            {
+                for(var i=0;i<toAt;i++)if(Writes(b.Instructions[i]))return true;
+                if(!reachesTo.Contains(b))continue;
+                if(b.Instructions.Any(Writes))return true;   // around a loop back to the stores
+            }
+            else if(!reachesTo.Contains(b))continue;
+            else if(b.Instructions.Any(Writes))return true;
+            foreach(var n in b.Successors)work.Push(n);
+        }
+        return false;
+    }
+
 
     private static bool TryWiden(MethodAnalysisContext method,ISILControlFlowGraph cfg,Block consumer,int at,long size,TypeAnalysisContext type)
     {
