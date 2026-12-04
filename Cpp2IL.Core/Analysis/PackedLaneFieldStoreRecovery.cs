@@ -1,0 +1,138 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+
+namespace Cpp2IL.Core.Analysis;
+
+// (gap-memory r17, e2e boot: NexInitParam.GetNexInitParam) Fields built in a frame slot with field-sized stores and copied out in
+// one register-sized piece: `str w0, [sp,#0x30]; strb w9, [sp,#0x34]; strb w9, [sp,#0x35]; ldp x8, x9, [sp,#0x28];
+// stp x8, x9, [x19,#0x20]` - MixedWidthStackLoadRecovery composes the 8-byte read as v | (b1 << 32) | (b2 << 40) and the copy
+// stays a raw store `[buffer + 0x28] = that` (its or-tree typed by its first operand, Int32, although shifted by 32 and 40).
+// When a raw store of w bytes at [R + o] (R a struct value / ref / object local whose layout names the bytes) stores an or-tree
+// (intermediates used only inside it) of lanes - a local x, or x << 8k - where each lane's scalar type is exactly as wide as
+// the field starting at o + k (integral, bool or enum, never float), the lanes do not overlap, and every byte of [o, o + w) no
+// lane covers is padding or a whole scalar field (written 0, as the native bytes are), the store is those field stores.
+// Anything else (a mask, a constant lane, a lane cutting a field, a wider or narrower lane) is left as it was.
+public static class PackedLaneFieldStoreRecovery
+{
+    public static int Run(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.Count() == 1 ? g.Single() : null);
+        var uses = new Dictionary<LocalVariable, int>();
+        foreach (var i in graph.Instructions)
+            for (var k = 0; k < i.Operands.Count; k++)
+                if (!(k == 0 && i.Destination != null && ReferenceEquals(i.Operands[0], i.Destination)))
+                    foreach (var l in Locals(i.Operands[k])) uses[l] = uses.GetValueOrDefault(l) + 1;
+        var count = 0;
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_PACKEDLANE") == method.UnderlyingPointer.ToString("X");
+        foreach (var block in graph.Blocks)
+        for (var n = 0; n < block.Instructions.Count; n++)
+        {
+            var store = block.Instructions[n];
+            var width = store.NativeWriteSize;
+            if (trace && store.Operands is [MemoryOperand, LocalVariable tv])
+                System.Console.Error.WriteLine($"PACKEDLANE {store} w={width} def={definitions.GetValueOrDefault(tv)}");
+            if (width is not (2 or 4 or 8) || store is not { OpCode: OpCode.Move,
+                    Operands: [MemoryOperand { Base: LocalVariable root, Index: null, Addend: >= 0 and var o }, LocalVariable value] }
+                || Owner(root) is not { } owner || definitions.GetValueOrDefault(value) is not { OpCode: OpCode.Or }) continue;
+            // the lanes: (byte offset in the stored value, lane local)
+            var lanes = new List<(long K, LocalVariable X)>();
+            bool Collect(LocalVariable v, bool top, int depth)
+            {
+                if (depth > 12 || !top && uses.GetValueOrDefault(v) != 1) return false;
+                switch (definitions.GetValueOrDefault(v))
+                {
+                    case { OpCode: OpCode.Or, Operands: [_, LocalVariable a, LocalVariable b] }:
+                        return Part(a, depth + 1) && Part(b, depth + 1);
+                    default:
+                        return false;
+                }
+            }
+            bool Part(LocalVariable v, int depth)
+            {
+                if (definitions.GetValueOrDefault(v) is { OpCode: OpCode.Or }) return Collect(v, false, depth);
+                if (definitions.GetValueOrDefault(v) is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable x, Immediate { Value: var s }] }
+                    && uses.GetValueOrDefault(v) == 1 && s is > 0 and < 64 && s % 8 == 0)
+                {
+                    lanes.Add((s / 8, x));
+                    return true;
+                }
+                lanes.Add((0, v));
+                return true;
+            }
+            if (!Collect(value, true, 0) || lanes.Count < 2) { if (trace) System.Console.Error.WriteLine($"PACKEDLANE lanes {lanes.Count}"); continue; }
+            if (ConstantStoreLaneRecovery.LeafRanges(owner) is not { } leaves) continue;
+            var covered = new bool[width];
+            var zeros = new Dictionary<FieldReference, IOperand>(ReferenceEqualityComparer.Instance);
+            var plan = new List<(FieldReference Field, LocalVariable X)>();
+            var ok = true;
+            foreach (var (k, x) in lanes)
+            {
+                var type = x.Type is { IsEnumType: true } e ? e.EnumUnderlyingType : x.Type;
+                if (type == null || !TypeSizes.IsScalarValueType(type) || type.FullName is "System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr")
+                { ok = false; break; }
+                var size = TypeSizes.UnboxedSize(type, 8);
+                if (size <= 0 || k + size > width || leaves.Where(l => l.Offset == o + k).ToList() is not [var leaf] || leaf.Size != size
+                    || NestedFieldAccess.FindInMemory(owner, root, o + k, (int)size, method) is not { } field
+                    || FieldStorage(field.Field.FieldType) is not { } fieldType || TypeSizes.UnboxedSize(fieldType, 8) != size
+                    || fieldType.FullName is "System.Single" or "System.Double")
+                { ok = false; break; }
+                for (var b = k; b < k + size; b++) { if (covered[b]) ok = false; covered[b] = true; }
+                plan.Add((field, x));
+            }
+            if (!ok) { if (trace) System.Console.Error.WriteLine($"PACKEDLANE lane refused {string.Join(",", lanes)}"); continue; }
+            // the bytes no lane names: padding, or whole scalar leaves (zero); a leaf sticking out of the store refuses
+            foreach (var leaf in leaves)
+            {
+                if (leaf.Offset + leaf.Size <= o || leaf.Offset >= o + width) continue;
+                if (leaf.Offset < o || leaf.Offset + leaf.Size > o + width) { ok = false; break; }
+                var first = leaf.Offset - o;
+                var any = Enumerable.Range((int)first, (int)leaf.Size).Select(b => covered[b]).ToList();
+                if (any.All(c => c)) continue;
+                if (any.Any(c => c)) { ok = false; break; }
+                if (NestedFieldAccess.FindInMemory(owner, root, leaf.Offset, (int)leaf.Size, method) is not { } zeroField
+                    || FieldStorage(zeroField.Field.FieldType) is not { } zeroType || !TypeSizes.IsScalarValueType(zeroType)
+                    || zeroType.FullName is "System.IntPtr" or "System.UIntPtr") { ok = false; break; }
+                IOperand zero = zeroType.FullName switch { "System.Single" => new FloatLiteral(0), "System.Double" => new DoubleLiteral(0), _ => new Immediate(0) };
+                plan.Add((zeroField, null!));
+                zeros[zeroField] = zero;
+            }
+            if (!ok) { if (trace) System.Console.Error.WriteLine("PACKEDLANE gap refused"); continue; }
+            var replacement = plan.Select(p => new Instruction(store.Index, OpCode.Move, p.Field, p.X != null ? p.X : zeros[p.Field])
+                { NativeAddress = store.NativeAddress, NativeWriteSize = (int)TypeSizes.UnboxedSize(FieldStorage(p.Field.Field.FieldType)!, 8) }).ToList();
+            block.Instructions.RemoveAt(n);
+            block.Instructions.InsertRange(n, replacement);
+            n += replacement.Count - 1;
+            count++;
+        }
+        if (count > 0) DeadCodeEliminator.Run(graph);
+        return count;
+    }
+
+    private static TypeAnalysisContext? FieldStorage(TypeAnalysisContext type)
+        => type.IsEnumType ? type.EnumUnderlyingType : type.IsValueType ? type : null;
+
+    // the type whose layout the root's bytes are: a struct value / ref, or an object (not arrays, statics, pointers)
+    private static TypeAnalysisContext? Owner(LocalVariable root) => root.Type switch
+    {
+        ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } e } when !TypeSizes.IsScalarValueType(e) && !e.HasAnyGenericParameters() => e,
+        { IsValueType: true, IsEnumType: false } v when !TypeSizes.IsScalarValueType(v) && !v.HasAnyGenericParameters() && v is not GenericInstanceTypeAnalysisContext => v,
+        { IsValueType: false } c when c is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            or RuntimeClassTypeAnalysisContext or GenericInstanceTypeAnalysisContext) && !c.HasAnyGenericParameters() => c,
+        _ => null
+    };
+
+    private static IEnumerable<LocalVariable> Locals(IOperand operand) => operand switch
+    {
+        LocalVariable l => [l],
+        AddressOf a => Locals(a.Target),
+        MemoryOperand m => (m.Base != null ? Locals(m.Base) : []).Concat(m.Index != null ? Locals(m.Index) : []),
+        FieldReference f => f.Parent != null ? Locals(f.Parent).Append(f.Local) : [f.Local],
+        ArrayAccess a => Locals(a.Array).Concat(Locals(a.Index)),
+        _ => []
+    };
+}

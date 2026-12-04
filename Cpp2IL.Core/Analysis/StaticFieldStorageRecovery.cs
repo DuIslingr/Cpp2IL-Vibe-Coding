@@ -398,11 +398,16 @@ public static class StaticFieldStorageRecovery
         var instructions = block.Instructions;
         for (var n = 0; n < instructions.Count; n++)
         {
-            if (Target(instructions[n]) is not { } head || head.K != 0) continue;
+            // (gap-memory r17) the run may start with any piece (NexAssets.Common.Awake: s_NexInitParam = GetNexInitParam() stored
+            // through x0 = storage + 0x18 pre-indexed - the bytes at 8 and 0x10 go first, then the piece at 0)
+            if (Target(instructions[n]) is not { } head) continue;
             var type = head.Field.FieldType;
             if (!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()) continue;
             var size = TypeSizes.UnboxedSize(type, 8);
             if (size <= instructions[n].NativeWriteSize || size > 64) continue;
+            // a run starting later than its field's first piece is that piece's run (refused there or taken whole)
+            if (head.K != 0 && n > 0 && Enumerable.Range(0, n).Any(q => Target(instructions[q]) is { } earlier
+                    && ReferenceEquals(earlier.Storage, head.Storage) && earlier.FieldStart == head.FieldStart)) continue;
             LocalVariable? whole = null;
             var firstRead = int.MaxValue;
             var covered = new bool[size];
@@ -415,14 +420,29 @@ public static class StaticFieldStorageRecovery
                 if (Target(store) is not { } piece)
                 {
                     if (whole != null && ReferenceEquals(store.Destination, whole)) ok = false;
+                    // (r17) nothing between the pieces reads or writes the storage or other memory (the copy lands at the first piece)
+                    if (store.Operands.Any(o => Mentions(o, head.Storage)) || store.NativeWriteSize > 0 || store.NativeReadSize > 0
+                        && store.Operands.Skip(1).Any(o => o is MemoryOperand or FieldReference { Local.Type.IsValueType: false })) ok = false;
                     continue;
                 }
-                if (!ReferenceEquals(piece.Storage, head.Storage) || piece.FieldStart != head.FieldStart
-                    || store.Operands[1] is not LocalVariable value || Source(instructions, m, value, store.NativeWriteSize) is not { } source)
+                if (!ReferenceEquals(piece.Storage, head.Storage) || piece.FieldStart != head.FieldStart || store.NativeWriteSize >= size
+                    || (store.Operands[1] switch
+                    {
+                        LocalVariable value => Source(instructions, m, value, store.NativeWriteSize),
+                        // (r17) a piece read inline from a field chain of the stack struct (the load coalesced into the store:
+                        // [storage + 0x38] = v.dispatchFlag, 8 bytes over dispatchFlag, autoLogin, autoLogout and padding)
+                        FieldReference inline when Root(inline).Local is { Type.IsValueType: true } inlineRoot
+                            && inlineRoot.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)
+                            && (whole == null || ReferenceEquals(inlineRoot, whole))
+                            && (store.NativeReadSize is 0 || store.NativeReadSize == store.NativeWriteSize) => (inlineRoot, ChainOffset(inline), m),
+                        _ => null
+                    }) is not { } source)
                 { ok = false; break; }
                 var (z, offset, readAt) = source;
                 if (whole == null)
                 {
+                    // (r17) a bare slot piece names the whole value only at byte 0
+                    if (offset == long.MinValue && piece.K != 0) { ok = false; break; }
                     whole = z;
                     if (!TrivialConstructorRecovery.SameType(z.Type, type)) { ok = false; break; }
                 }
@@ -449,6 +469,16 @@ public static class StaticFieldStorageRecovery
         }
         return changes;
     }
+
+    private static bool Mentions(IOperand? operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => Mentions(m.Base, local) || Mentions(m.Index, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || Mentions(a.Index, local),
+        AddressOf a => Mentions(a.Target, local),
+        _ => false
+    };
 
     private sealed record StoreTarget(LocalVariable Storage, FieldAnalysisContext Field, long FieldStart, long K);
 
