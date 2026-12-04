@@ -1890,7 +1890,9 @@ public static class IlGenerator
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
         // (BDSP) an unmanaged pointer's null is the native integer 0, not an object reference
-        if (expectedType is PointerTypeAnalysisContext && IsZeroConstant(operand))
+        // (gap-verify r3) a null managed pointer (a `ref` local that is 0 on some path, IL2CPP's `T* p = NULL`) is the same native
+        // zero: `ldc.i4.0; conv.u` (what Unsafe.NullRef<T>() is) - ldnull is an object reference, never valid in a byref slot
+        if (expectedType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext && IsZeroConstant(operand))
         {
             instructions.Add(CilOpCodes.Ldc_I4_0);
             instructions.Add(CilOpCodes.Conv_U);
