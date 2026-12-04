@@ -65,7 +65,80 @@ public static class WholeCopyRedundantPieces
                 count++;
             }
         }
+        count += SplitWholeValueStores(graph, defs);
         if (count > 0) DeadCodeEliminator.Run(method);
+        return count;
+    }
+
+    // (gap-memory r18, e2e boot: AnimationPlayer.InitializePlayables) A struct returned in x0:x1 (AnimationLayerMixerPlayable.Create)
+    // stored into a frame struct of its type with `stp x0, x1, [sp]`: the call's whole value W was named as the store of the slot's
+    // first leaf (`D.m_Handle.m_Handle = W` - a 16-byte struct into an IntPtr) and the second register as (ulong)W.m_Handle.m_Version
+    // into [D + 8]. When the first store writes W (typed exactly D's struct type) at D's offset 0 and every other byte of D is written,
+    // in the same block, by pieces whose values are W's own fields at the same offsets (zero-extended: a leaf plus its padding), the
+    // stores are `D = W`.
+    private static int SplitWholeValueStores(ISILControlFlowGraph graph, Dictionary<LocalVariable, List<Instruction>> defs)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var first in block.Instructions.ToArray())
+        {
+            if (first is not { OpCode: OpCode.Move, Operands: [FieldReference head, LocalVariable { Type: { IsValueType: true, IsEnumType: false } wholeType } whole] }
+                || TypeSizes.IsScalarValueType(wholeType) || first.NativeWriteSize is not (4 or 8)) continue;
+            // the struct the stores fill: a struct LOCAL of W's type (the chain's root local, the chain starting at its offset 0), or
+            // a field of W's type directly on an object (this._layerClipPlayable - the chain starting at that field's offset 0)
+            if (TrivialConstructorRecovery.SameType(head.Field.FieldType, wholeType)) continue;
+            IOperand? destinationOperand = null; LocalVariable? pieceBase = null; long baseOffset = 0;
+            long inside = 0;   // the head's offset inside the links walked so far
+            for (var link = head; link != null; link = link.Parent)
+            {
+                if (!ReferenceEquals(link, head) && TrivialConstructorRecovery.SameType(link.Field.FieldType, wholeType))
+                {
+                    if (inside == 0 && link.Parent == null && !link.Field.IsStatic && link.Local.Type is { IsValueType: false })
+                    { destinationOperand = link; pieceBase = link.Local; baseOffset = link.Offset; }
+                    break;
+                }
+                inside += link.Offset;
+                if (link.Parent == null && inside == 0 && link.Local.Type is { } dType && TrivialConstructorRecovery.SameType(dType, wholeType))
+                { destinationOperand = link.Local; pieceBase = link.Local; baseOffset = 0; }
+            }
+            if (destinationOperand == null || pieceBase == null) continue;
+            var destination = pieceBase;
+            var size = wholeType is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.TryGet(wholeType, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(wholeType, 8);
+            if (size <= first.NativeWriteSize || size > 32) continue;
+            var covered = new bool[size];
+            for (var b = 0; b < first.NativeWriteSize; b++) covered[b] = true;
+            var pieces = new List<Instruction>();
+            foreach (var piece in block.Instructions)
+            {
+                if (ReferenceEquals(piece, first) || piece is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable b, Index: null } m, LocalVariable value] }
+                    || !ReferenceEquals(b, destination) || piece.NativeWriteSize is not (1 or 2 or 4 or 8) || m.Addend - baseOffset < first.NativeWriteSize
+                    || m.Addend - baseOffset + piece.NativeWriteSize > size) continue;
+                // the value: W's field at that offset, possibly zero-extended (through NumericConverts of single definitions)
+                var v = value; var hops = 0;
+                Instruction? d = null;
+                while (hops++ < 4 && defs.TryGetValue(v, out var vd) && vd is [var only])
+                {
+                    d = only;
+                    if (only is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.UInt32" or "System.UInt16" }, _, LocalVariable inner] })
+                    { v = inner; continue; }
+                    break;
+                }
+                if (d is not { OpCode: OpCode.Move, Operands: [_, FieldReference leaf] }) continue;
+                var leafRoot = leaf; long leafAt = 0;
+                while (leafRoot.Parent != null) { leafAt += leafRoot.Offset; leafRoot = leafRoot.Parent; }
+                leafAt += leafRoot.Offset;
+                if (!ReferenceEquals(leafRoot.Local, whole) || leafAt != m.Addend - baseOffset) continue;
+                for (var k = m.Addend - baseOffset; k < m.Addend - baseOffset + piece.NativeWriteSize; k++) covered[k] = true;
+                pieces.Add(piece);
+            }
+            // every byte that holds a field (padding may stay uncovered)
+            if (AddressedStackFieldStoreRecovery.Layout(wholeType) is not { } layout
+                || layout.Leaves.Any(l => Enumerable.Range((int)l.Offset, (int)l.Size).Any(k => k >= size || !covered[k]))) continue;
+            first.SetOperands(destinationOperand, whole);
+            first.NativeWriteSize = 0;
+            foreach (var piece in pieces) { piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0; }
+            count++;
+        }
         return count;
     }
 
