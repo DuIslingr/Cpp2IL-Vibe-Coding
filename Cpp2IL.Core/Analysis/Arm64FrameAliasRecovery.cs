@@ -55,6 +55,12 @@ public static class Arm64FrameAliasRecovery
             if (immediate.Value is >= int.MinValue and <= int.MaxValue)
                 value = (long)address + (instruction.OpCode == OpCode.Add ? immediate.Value : -immediate.Value);
         }
+        // (gap-memory r21) `orr x22, x12, #4` on a frame address whose low bits the constant does not touch (sp is 16-byte
+        // aligned, so a slot's offset gives its low four bits): the same as an add (BUIBallPlate.Initialize: &v.y of a Vector3)
+        else if (instruction.OpCode is OpCode.Or && instruction.NativeLogicalSize is 0 or 8
+            && instruction.Operands is [_, Register orBase, Immediate { Value: > 0 and < 16 } orImmediate]
+            && aliases.TryGetValue(orBase.Name, out var orAddress) && (orAddress & orImmediate.Value) == 0)
+            value = (long)orAddress + orImmediate.Value;
         return value is >= int.MinValue and <= int.MaxValue ? (int)value.Value : null;
     }
 
@@ -117,7 +123,7 @@ public static class Arm64FrameAliasRecovery
                     if (relative is >= int.MinValue and <= int.MaxValue)
                         rewrites.Add((instruction, operand, new StackOffset((int)relative)));
                 }
-                if (address is { } absolute && instruction.OpCode is OpCode.Add or OpCode.Subtract)
+                if (address is { } absolute && instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Or)
                 {
                     var relative = (long)absolute - size;
                     if (relative is >= int.MinValue and <= int.MaxValue)

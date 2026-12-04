@@ -27,7 +27,9 @@ public static class PointerAccessRecovery
             foreach (var arithmetic in graph.Instructions)
                 if (arithmetic is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [LocalVariable { Type: null } sumDest, var x, var y] }
                     && (x is LocalVariable { Type: PointerTypeAnalysisContext } ? x : y is LocalVariable { Type: PointerTypeAnalysisContext } && arithmetic.OpCode == OpCode.Add ? y : null) is LocalVariable { Type: { } pointerType } pointerOperand
-                    && (ReferenceEquals(pointerOperand, x) ? y : x) is Immediate or LocalVariable { Type.FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64" })
+                    // (gap-memory r21) a byte / short index too (ServerRequestGenerator.calcSendData: requestPos[i] with a byte i)
+                    && (ReferenceEquals(pointerOperand, x) ? y : x) is Immediate or LocalVariable { Type.FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
+                        or "System.Byte" or "System.UInt16" })
                 { sumDest.Type = pointerType; grew = true; }
         }
         // ... and a 64-bit integer operand of such a sum is converted to native int first (native int + int64 is no CIL)
@@ -70,13 +72,13 @@ public static class PointerAccessRecovery
             else if (memory.Base is LocalVariable sum && memory.Index == null
                 && graph.Instructions.Where(i => ReferenceEquals(i.Destination, sum)).ToList() is [{ OpCode: OpCode.Add,
                     Operands: [_, LocalVariable { Type: PointerTypeAnalysisContext } summedPointer,
-                        LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" } summedIndex] }])
+                        LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" or "System.Byte" or "System.UInt16" } summedIndex] }])
             { pointer = summedPointer; index = summedIndex; scale = 1; }
             else if (memory.Base is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" } n
                 && memory.Index is LocalVariable { Type: PointerTypeAnalysisContext } p && memory.Scale is 0 or 1)
             { pointer = p; index = n; scale = 1; }
             if (pointer == null) continue;
-            if (index != null && index is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" }) continue;
+            if (index != null && index is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" or "System.Byte" or "System.UInt16" }) continue;
             if (index != null && scale == 0) scale = 1;
             var other = instruction.Operands[1 - slot];
             TypeAnalysisContext? element = null;
