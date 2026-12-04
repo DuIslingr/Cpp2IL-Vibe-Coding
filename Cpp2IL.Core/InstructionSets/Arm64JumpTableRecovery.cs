@@ -64,7 +64,15 @@ public static class Arm64JumpTableRecovery
             {
                 if(table.GuardIndex<=other.BranchIndex && other.GuardIndex<=table.BranchIndex)return [];
                 var from=body[other.GuardIndex].Address;var through=body[other.BranchIndex].Address;
-                if(table.Targets.Any(target=>target>=from && target<=through))return [];
+                // (2026-12-04 gap-boot) a case entering the other dispatch AT its CMP runs that whole guarded dispatch (a nested
+                // switch: BTL_SERVER.seq_EXIT_SWITCH's first table jumps to the second's `cmp w21, #7`) - when that dispatch's
+                // index needs no proof from the instruction before its CMP: a zero-extending copy of the selector, or a 64-bit
+                // selector bounded whole
+                var otherCmp=body[other.GuardIndex];
+                var selfContained=otherCmp.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30
+                    || otherCmp.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
+                       && other.Selector!=Arm64Register.X0+(otherCmp.Op0Reg-Arm64Register.W0);
+                if(table.Targets.Any(target=>(selfContained ? target>from : target>=from) && target<=through))return [];
             }
         return tables;
     }
