@@ -104,7 +104,12 @@ public static class DeadArgumentDefaulting
                 // first pass and &m_seqStep after another step: "stores O into a M local"): a ref is never null, so the value is a
                 // leftover - dead when the callee never reads the register (the same proof)
                 var mayBeNullRef = type is ByRefTypeAnalysisContext && MayHoldZero(graph, stale);
-                if (!unset && !mayBeNullRef && !(Kind(stale.Type) is { } held && Kind(type) is { } wanted && held != wanted)) continue;
+                // (gap-verify r4) a register web whose values through phis and copies include one of another kind than the parameter
+                // (BattleStr.registerWords: x3 holds `args` (int[]) at the loop entry and byte arguments of other calls later; the
+                // stale w3 of register_TrainerTypeAndTrainerName is that loop phi - "stores O into a I4 local"): a leftover, as dead
+                // as an unset one when the callee never reads the register (the same proof)
+                var mixedWeb = !unset && !mayBeNullRef && Kind(type) is { } wantedKind && WebHoldsOtherKind(graph, stale, wantedKind);
+                if (!unset && !mayBeNullRef && !mixedWeb && !(Kind(stale.Type) is { } held && Kind(type) is { } wanted && held != wanted)) continue;
                 if (type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) continue;
                 IOperand? value;
                 if (type is ByRefTypeAnalysisContext { ElementType: { } element })
@@ -161,6 +166,31 @@ public static class DeadArgumentDefaulting
                 }
         }
         return true;
+    }
+
+    // (gap-verify r4) some local reaching `local` through phis and plain copies (not itself) has a known kind other than `wanted`
+    private static bool WebHoldsOtherKind(ISILControlFlowGraph graph, LocalVariable local, char wanted)
+    {
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var i in graph.Instructions)
+            if (i.Destination is LocalVariable d) (definitions.TryGetValue(d, out var l) ? l : definitions[d] = []).Add(i);
+        var seen = new HashSet<LocalVariable>();
+        var pending = new Stack<LocalVariable>(); pending.Push(local);
+        while (pending.TryPop(out var current))
+        {
+            if (!seen.Add(current) || seen.Count > 64) continue;
+            if (!ReferenceEquals(current, local) && Kind(current.Type) is { } held && held != wanted) return true;
+            if (!definitions.TryGetValue(current, out var defs)) continue;
+            foreach (var def in defs)
+                switch (def)
+                {
+                    case { OpCode: OpCode.Phi }:
+                        foreach (var input in def.Operands.Skip(1)) if (input is LocalVariable li) pending.Push(li);
+                        break;
+                    case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                }
+        }
+        return false;
     }
 
     // (gap-boot r3) some definition reaching the local through phis and copies is the constant 0

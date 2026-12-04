@@ -103,13 +103,21 @@ public static class StackSlotCopyChainRecovery
             if (WholeRoot(app, graph, root, size, type, loads!, constants) is { } plan) { (wholeRootDrop, wholeRootApply) = plan; break; }
             constants.Clear();
             Block? home = null; var bytes = new bool[size]; var ok = true; Instruction? first = null;
+            // (gap-verify r4) or a root built across blocks: one block (home) whose stores cover every byte (the `stp xzr` zeroing of
+            // `var p = new TrainerSimpleParam()`), dominating every other block storing to it - exact leaf stores there (fields set in
+            // branches and after) - and the chain's loads; stores in blocks home does not dominate only constants (a prologue zero)
+            var spread = MultiBlockRoot(graph, root, size, loads!, hops[^1].Block);
             foreach (var b in graph.Blocks)
             foreach (var i in b.Instructions)
             {
                 if (!i.Operands.Any(o => Touches(o, root, size))) continue;
                 if (loads.Contains(i)) continue;
+                // (gap-verify r4) an address inside it only GC write barriers use (in a root built across blocks)
+                if (spread != null && i is { OpCode: OpCode.Move, Operands: [Register { Name: var addressRegister }, AddressOf { Target: Register }] }
+                    && !addressRegister.StartsWith("stack_", StringComparison.Ordinal) && BarrierOnly(graph, b, b.Instructions.IndexOf(i), addressRegister)) continue;
                 if (i is { OpCode: OpCode.Move, Operands: [Register { Name: var n } r, _] } && Offset(r, out var k) && i.NativeWriteSize is 1 or 2 or 4 or 8
-                    && k >= root && k + i.NativeWriteSize <= root + size && !i.Operands.Skip(1).Any(o => Touches(o, root, size)) && (home == null || ReferenceEquals(home, b))
+                    && k >= root && k + i.NativeWriteSize <= root + size && !i.Operands.Skip(1).Any(o => Touches(o, root, size))
+                    && (spread is { } sp ? sp.Allowed(b, i) : home == null || ReferenceEquals(home, b))
                     // each store exactly one leaf field (a packed pair would stay an unresolvable [slot + k]) - or whole leaves and
                     // padding when its value is a known constant (the lane passes split it later): a copy of a slot written once,
                     // with a constant
@@ -118,7 +126,10 @@ public static class StackSlotCopyChainRecovery
                            && constants.TryAdd(i, constantValue)))
                 {
                     // a value loaded from heap memory makes this a heap-to-frame copy (HeapFieldStackCopy's): not ours
-                    if (i.Operands[1] is Register { Name: var vn } && HeapLoadOf(b, b.Instructions.IndexOf(i), vn)) { ok = false; continue; }
+                    // (gap-verify r4) - in a root built across blocks an exact leaf store of a heap field's value is a field assignment
+                    // (HeapFieldStackCopy, which turns heap struct copies into whole moves, ran before)
+                    if (i.Operands[1] is Register { Name: var vn } && HeapLoadOf(b, b.Instructions.IndexOf(i), vn)
+                        && !(spread != null && SlotLeaf.Exact(type, k - root, i.NativeWriteSize))) { ok = false; continue; }
                     // ... and a value loaded from a frame struct whose address is taken (a struct a call filled by ref): a copy of
                     // that struct, which the existing copy passes model whole
                     if (i.Operands[1] is Register { Name: var fn } && LoadOf(b, b.Instructions.IndexOf(i), fn) is { Operands: [_, Register fromSlot] }
@@ -127,7 +138,7 @@ public static class StackSlotCopyChainRecovery
                             // ... or from a slot that itself holds a copied value (loaded from memory or another slot): the root is then
                             // a copy of some struct, not one built in place
                             || !PrimarySlot(graph, fromSlot.Name))) { ok = false; continue; }
-                    home = b; first ??= i;
+                    home = spread?.Home ?? b; first ??= i;
                     for (var x = 0; x < i.NativeWriteSize; x++) bytes[k - root + x] = true;
                     continue;
                 }
@@ -150,13 +161,14 @@ public static class StackSlotCopyChainRecovery
         foreach (var dropped in wholeRootDrop ?? []) { dropped.OpCode = OpCode.Nop; dropped.SetOperands(); dropped.NativeReadSize = dropped.NativeWriteSize = 0; }
         var rootRegion = hops[^1].Source;
         Instruction? firstStore = null;
+        var rootHome = wholeRootDrop == null ? MultiBlockRoot(graph, rootRegion, size, null, hops[^1].Block)?.Home : null;
         foreach (var instruction in graph.Instructions)
             for (var slot = 0; slot < instruction.Operands.Count; slot++)
             {
                 if (instruction.Operands[slot] is not Register r || !Offset(r, out var k) || k < rootRegion || k >= rootRegion + size) continue;
                 var width = slot == 0 && instruction.Destination != null ? instruction.NativeWriteSize : instruction.NativeReadSize;
                 if (width <= 0 || k + width > rootRegion + size) continue;
-                if (slot == 0) firstStore ??= instruction;
+                if (slot == 0 && (rootHome == null || rootHome.Instructions.Contains(instruction))) firstStore ??= instruction;
                 instruction.SetOperand(slot, new MemoryOperand(new Register(null, SlotName(rootRegion)), addend: k - rootRegion));
             }
         // the type for the typing passes: a dead `stack_R = default(T)` before the stores (they write every byte of it); a root
@@ -363,7 +375,7 @@ public static class StackSlotCopyChainRecovery
 
     // every use of the address in `name` (from position `at` of `block` until it is written again) is by a GC write barrier: the
     // barrier call itself, or `mov x0, name` whose next call in the block is the barrier
-    private static bool BarrierOnly(ISILControlFlowGraph graph, Block block, int at, string name)
+    private static bool BarrierOnly(ISILControlFlowGraph graph, Block block, int at, string name, int depth = 0)
     {
         var callerSaved = name.StartsWith("X", StringComparison.Ordinal) && int.TryParse(name.AsSpan(1), out var number) && number <= 18;
         var seen = new HashSet<Block>();
@@ -382,7 +394,11 @@ public static class StackSlotCopyChainRecovery
                 if (reads)
                 {
                     if (isCall && !IsBarrierLike(i)) return false;
-                    if (!isCall)
+                    // (gap-verify r4) spilled to a frame slot of its own (`str x8, [sp, #0x18]` before a loop, `ldr x0, [sp, #0x18]`
+                    // before each barrier: StartLoadAllCharacter's &simpleParam.modelID): every reload of that slot is barrier-only
+                    if (!isCall && i is { OpCode: OpCode.Move, Operands: [Register { Name: var spill } spillSlot, Register] } && Offset(spillSlot, out var spillAt)
+                        && i.NativeWriteSize == 8 && depth < 2 && SpillBarrierOnly(graph, i, spill, spillAt, depth)) { }
+                    else if (!isCall)
                     {
                         if (i is not { OpCode: OpCode.Move, Operands: [Register { Name: "X0" }, Register] }) return false;
                         var next = b.Instructions.Skip(k + 1).FirstOrDefault(x => x.IsCall || x.OpCode == OpCode.IndirectCall || x.Destination is Register { Name: "X0" });
@@ -393,6 +409,23 @@ public static class StackSlotCopyChainRecovery
             }
             if (killed) continue;
             foreach (var next in b.Successors) if (seen.Add(next)) work.Push((next, 0));
+        }
+        return true;
+    }
+
+    // (gap-verify r4) the slot `spill` written only by `write` (8 bytes, no other access of its bytes but whole 8-byte reloads, its
+    // address never taken), each reload's register used only by GC write barriers
+    private static bool SpillBarrierOnly(ISILControlFlowGraph graph, Instruction write, string spill, int spillAt, int depth)
+    {
+        if (AddressTaken(graph, spillAt, 8)) return false;
+        foreach (var b in graph.Blocks)
+        for (var n = 0; n < b.Instructions.Count; n++)
+        {
+            var i = b.Instructions[n];
+            if (ReferenceEquals(i, write) || !i.Operands.Any(o => Touches(o, spillAt - 7, 15))) continue;
+            if (i is { OpCode: OpCode.Move, Operands: [Register { Name: var into }, Register { Name: var from }] } && from == spill && i.NativeReadSize == 8
+                && !into.StartsWith("stack_", StringComparison.Ordinal) && BarrierOnly(graph, b, n, into, depth + 1)) continue;
+            return false;
         }
         return true;
     }
@@ -410,7 +443,10 @@ public static class StackSlotCopyChainRecovery
             for (var n = before - 1; n >= 0 && !bad && !covered.All(x => x); n--)
             {
                 var store = block.Instructions[n];
-                if (store.IsCall) break;
+                // (gap-verify r4) a call cannot write frame bytes whose address is never taken (BattleCharacterSystem
+                // .StartLoadAllCharacter: the TrainerSimpleParam copy is spilled to sp slots around the Tuple`3 allocation, then
+                // reloaded into the argument area): scanned past; else the copy ends here
+                if (store.IsCall) { if (AddressTaken(graph, destination, size)) break; continue; }
                 // an address computed into a register (the argument pointer itself) touches no slot
                 if (store is { OpCode: OpCode.Move, Operands: [Register { Name: var addressTo }, AddressOf] } && !addressTo.StartsWith("stack_", StringComparison.Ordinal)) continue;
                 if (store is not { OpCode: OpCode.Move, Operands: [Register { Name: var to } d, var value] } || !Offset(d, out var k) || k < destination || k >= destination + size)
@@ -562,6 +598,61 @@ public static class StackSlotCopyChainRecovery
             foreach (var p in b.Predecessors) if (seen.Add(p)) work.Push((p, p.Instructions.Count));
         }
         return found;
+    }
+
+    // (gap-verify r4) an address of a byte of [start, start + size) anywhere in the method
+    private static bool AddressTaken(ISILControlFlowGraph graph, int start, long size)
+        => graph.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: Register t } && Offset(t, out var k) && k >= start && k < start + size));
+
+    private sealed record Spread(Block Home, DominatorInfo Dominance)
+    {
+        public bool Allowed(Block block, Instruction store)
+            => ReferenceEquals(block, Home) || Dominance.Dominates(Home, block)
+               || store.Operands[1] is Immediate || store.Operands[1] is Register { Name: var v } && ConstantRegister(block, block.Instructions.IndexOf(store), v);
+    }
+
+    private static bool ConstantRegister(Block block, int at, string name)
+    {
+        for (var n = at - 1; n >= 0; n--)
+        {
+            var i = block.Instructions[n];
+            if (i.IsCall) return false;
+            if (i.Destination is Register { Name: var w } && w == name) return i is { OpCode: OpCode.Move, Operands: [_, Immediate] };
+        }
+        return false;
+    }
+
+    // (gap-verify r4) the root's stores spread over several blocks: the one block whose plain slot stores alone cover all its bytes
+    // and that dominates the chain's load block and every other block with a non-constant store to it; null when there is none or
+    // the root is stored to in one block only (the plain rule)
+    private static Spread? MultiBlockRoot(ISILControlFlowGraph graph, int root, long size, HashSet<Instruction?>? loads, Block loadBlock)
+    {
+        var storeBlocks = new List<Block>();
+        var covering = new List<Block>();
+        foreach (var b in graph.Blocks)
+        {
+            var covered = new bool[size]; var any = false;
+            foreach (var i in b.Instructions)
+            {
+                if (i is not { OpCode: OpCode.Move, Operands: [Register r, _] } || !Offset(r, out var k) || k < root || k >= root + size) continue;
+                any = true;
+                if (i.NativeWriteSize is 1 or 2 or 4 or 8 && k + i.NativeWriteSize <= root + size)
+                    for (var x = 0; x < i.NativeWriteSize; x++) covered[k - root + x] = true;
+            }
+            if (!any) continue;
+            storeBlocks.Add(b);
+            if (covered.All(x => x)) covering.Add(b);
+        }
+        var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1";
+        if (trace) Console.Error.WriteLine($"  spread root {root}: covering {string.Join(",", covering.Select(b => b.ID))} store blocks {string.Join(",", storeBlocks.Select(b => b.ID))} load block {loadBlock.ID}");
+        if (covering.Count == 0 || storeBlocks.Count < 2) return null;
+        var dominance = new DominatorInfo(graph);
+        // the covering block nearest the loads: it dominates them and every other covering block that does dominates it (a frame
+        // zeroing in the prologue, then `new T()` again in the loop)
+        var candidates = covering.Where(c => ReferenceEquals(c, loadBlock) || dominance.Dominates(c, loadBlock)).ToList();
+        var home = candidates.FirstOrDefault(c => candidates.All(o => ReferenceEquals(o, c) || dominance.Dominates(o, c)));
+        if (home == null) { if (trace) Console.Error.WriteLine("  spread: no covering block dominating the loads"); return null; }
+        return new Spread(home, dominance);
     }
 
     private static bool Touches(IOperand operand, int start, long size) => operand switch
