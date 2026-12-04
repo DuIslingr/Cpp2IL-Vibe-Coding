@@ -62,6 +62,18 @@ public static class SubFieldLoadRecovery
                 container = field; containerOffset = offset;
             }
             if (ambiguous || container == null) continue;
+            // (gap-memory r17, e2e boot: NexAssets.Common.LateUpdate) the field is a STRUCT: the integral leaf inside it that holds
+            // the bytes (`ldrb w9, [storage, #0x30]; tst w9, #2` = (s_NexInitParam.callDispatch & LATEUPDATE), a 4-byte enum
+            // at 0x30 read one byte wide); a byte at the leaf's own start too (no field of the OWNER starts there)
+            FieldReference? leafAccess = null;
+            if (container.FieldType is { IsValueType: true, IsEnumType: false } structField && !TypeSizes.IsScalarValueType(structField))
+            {
+                if (LeafAt(structField, memory.Addend - containerOffset, width, 0) is not { } found) continue;
+                var (leaf, leafStart, chain) = found;
+                leafAccess = new FieldReference(container, root, (int)containerOffset);
+                foreach (var (link, linkOffset) in chain) leafAccess = new FieldReference(link, root, (int)linkOffset) { Parent = leafAccess };
+                container = leaf; containerOffset += leafStart;
+            }
             var storageType = container.FieldType.IsEnumType ? container.FieldType.EnumUnderlyingType : container.FieldType;
             TypeAnalysisContext? unsignedType = storageType?.FullName switch
             {
@@ -72,7 +84,7 @@ public static class SubFieldLoadRecovery
             };
             TypeAnalysisContext? narrowType = width switch { 1 => system.SystemByteType, 2 => system.SystemUInt16Type, _ => system.SystemUInt32Type };
             var delta = memory.Addend - containerOffset;
-            if (unsignedType == null || storageType == null || delta <= 0
+            if (unsignedType == null || storageType == null || delta < 0 || delta == 0 && leafAccess == null
                 || delta + width > TypeSizes.UnboxedSize(unsignedType, 8)) continue;
             if (destination?.Type != null && destination.Type.FullName is not ("System.Byte" or "System.UInt16" or "System.UInt32"
                     or "System.Int32" or "System.Int64" or "System.UInt64" or "System.SByte" or "System.Int16" or "System.Boolean")) continue;
@@ -85,7 +97,7 @@ public static class SubFieldLoadRecovery
             }
             var prefixes = new List<Instruction>();
             var whole = Temp("subFieldWhole", storageType);
-            prefixes.Add(new Instruction(nextIndex++, OpCode.Move, whole, new FieldReference(container, root, (int)containerOffset)));
+            prefixes.Add(new Instruction(nextIndex++, OpCode.Move, whole, leafAccess ?? new FieldReference(container, root, (int)containerOffset)));
             var bits = Temp("subFieldBits", unsignedType);
             prefixes.Add(new Instruction(nextIndex++, OpCode.NumericConvert, bits, unsignedType, storageType, whole));
             var shifted = Temp("subFieldShifted", unsignedType);
@@ -114,6 +126,30 @@ public static class SubFieldLoadRecovery
         }
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // the scalar leaf of a (non-generic) struct holding [offset, offset + width): the leaf, its start in the struct and the field
+    // chain to it (each link with its offset in its own struct); null when the bytes cut leaves, padding or a generic layout
+    private static (FieldAnalysisContext Leaf, long Start, List<(FieldAnalysisContext, long)> Chain)? LeafAt(TypeAnalysisContext type, long offset, int width, int depth)
+    {
+        if (depth > 6 || type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext) return null;
+        foreach (var field in type.Fields)
+        {
+            if (field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0) continue;
+            var start = (long)field.Offset;
+            var fieldType = field.FieldType;
+            var size = !fieldType.IsValueType ? 8 : TypeSizes.UnboxedSize(fieldType.IsEnumType ? fieldType.EnumUnderlyingType ?? fieldType : fieldType, 8);
+            if (size <= 0 || offset < start || offset + width > start + size) continue;
+            if (fieldType.IsValueType && !fieldType.IsEnumType && !TypeSizes.IsScalarValueType(fieldType))
+            {
+                if (LeafAt(fieldType, offset - start, width, depth + 1) is not { } nested) return null;
+                var (leaf, inner, chain) = nested;
+                chain.Insert(0, (field, start));
+                return (leaf, start + inner, chain);
+            }
+            return (field, start, [(field, start)]);
+        }
+        return null;
     }
 
     private static bool UnsignedLoad(ApplicationAnalysisContext app, ulong address)
