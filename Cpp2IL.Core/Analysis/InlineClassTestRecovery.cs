@@ -22,13 +22,100 @@ public static class InlineClassTestRecovery
     {
         var total=0;
         SwapHoistedGuards(method);
+        UnifyDepthFailures(method);
         for(var round=0;round<4;round++)
         {
             var count=Recover(method)+ValueTests(method);
             total+=count;
             if(count==0)break;
         }
+        if(total>0 && NarrowAsResults(method)>0)
+            // a field read through the retyped result types its own destination, whose field reads resolve next
+            for(var level=0;level<3;level++)
+            {
+                MetadataResolver.ResolveFieldOffsets(method);
+                LateFieldLoadTyping.Run(method);
+            }
         return total;
+    }
+
+    // (gap-memory r20) an `as T` result joined with null (`c = x as T` merged into one local with the `x == null` exit and the
+    // mismatch arm's null) keeps the type its other copies gave it (UnityEngine.Object), so its field reads stay raw. (1) A copy
+    // `L = x` made in a block that ends by branching on `x == null`, with L dead on the non-null successor (written before any
+    // read there), copies null: it becomes `L = null`. (2) A reference local whose every definition is null or a copy of an
+    // isinst result / a local of one class T (at least one isinst), T strictly derived from the local's type, is typed T.
+    private static int NarrowAsResults(MethodAnalysisContext method)
+    {
+        if(method.ControlFlowGraph is not { } cfg)return 0;
+        var changed=0;
+        foreach(var block in cfg.Blocks)
+        {
+            if(block.Successors.Count!=2 || block.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump,Operands:[Block target,LocalVariable flag]})continue;
+            var test=block.Instructions.LastOrDefault(i=>ReferenceEquals(i.Destination,flag));
+            if(test is not {OpCode:OpCode.CheckEqual,Operands:[_,LocalVariable tested,Immediate {Value:0}]} || tested.Type is not {IsValueType:false})continue;
+            var testAt=block.Instructions.IndexOf(test);
+            var nonNull=block.Successors.First(b=>!ReferenceEquals(b,target));
+            for(var k=testAt+1;k<block.Instructions.Count-1;k++)
+            {
+                var copy=block.Instructions[k];
+                if(copy is not {OpCode:OpCode.Move,Operands:[LocalVariable copyTo,LocalVariable copyFrom]} || !ReferenceEquals(copyFrom,tested)
+                   || ReferenceEquals(copyTo,tested) || block.Instructions.Skip(k+1).Any(i=>i.Operands.Any(o=>Contains(o,copyTo)))
+                   || !DeadAtEntry(cfg,nonNull,copyTo))continue;
+                copy.SetOperand(1,new Immediate(0));
+                changed++;
+            }
+        }
+        var defs=cfg.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!).ToDictionary(g=>g.Key,g=>g.ToList());
+        // locals holding only isinst results (all definitions IsInst, or null / copies of such locals)
+        var asLocals=defs.Where(kv=>kv.Value.All(d=>d.OpCode==OpCode.IsInst)).Select(kv=>kv.Key).ToHashSet();
+        for(var pass=0;pass<4;pass++)
+        {
+            var narrowed=0;
+            foreach(var (local,localDefs) in defs)
+            {
+                if(asLocals.Contains(local))continue;
+                if(local.Type is not {IsValueType:false} declared || local.Type is RuntimeClassTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)continue;
+                TypeAnalysisContext? common=null;var fromTest=false;var ok=true;
+                foreach(var d in localDefs)
+                {
+                    if(d is {OpCode:OpCode.Move,Operands:[_,Immediate {Value:0}]})continue;
+                    if(d is not {OpCode:OpCode.Move,Operands:[_,LocalVariable source]} || source.Type is not {IsValueType:false} sourceType){ok=false;break;}
+                    if(!asLocals.Contains(source)){ok=false;break;}
+                    fromTest=true;
+                    if(common==null)common=sourceType;
+                    else if(!ReferenceEquals(common,sourceType)){ok=false;break;}
+                }
+                if(!ok || !fromTest || common==null || ReferenceEquals(common,declared) || !StrictlyDerives(common,declared))continue;
+                local.Type=common;asLocals.Add(local);narrowed++;
+            }
+            changed+=narrowed;
+            if(narrowed==0)break;
+        }
+        return changed;
+    }
+
+    private static bool StrictlyDerives(TypeAnalysisContext type,TypeAnalysisContext ancestor)
+    {
+        for(var t=type.BaseType;t!=null;t=t.BaseType)if(ReferenceEquals(t,ancestor))return true;
+        return false;
+    }
+
+    // every path from the block's start writes `local` before reading it (or never reads it)
+    private static bool DeadAtEntry(ISILControlFlowGraph cfg,Block start,LocalVariable local)
+    {
+        var seen=new HashSet<Block>();var work=new Stack<Block>();work.Push(start);
+        while(work.TryPop(out var block))
+        {
+            if(!seen.Add(block))continue;
+            var written=false;
+            foreach(var i in block.Instructions)
+            {
+                if(i.Operands.Where((o,n)=>!(n==0 && ReferenceEquals(o,i.Destination))).Any(o=>Contains(o,local)))return false;
+                if(ReferenceEquals(i.Destination,local)){written=true;break;}
+            }
+            if(!written)foreach(var next in block.Successors)work.Push(next);
+        }
+        return true;
     }
 
     public static int Recover(MethodAnalysisContext method)
@@ -139,6 +226,93 @@ public static class InlineClassTestRecovery
             DeadCodeEliminator.Run(cfg);
         }
         return count;
+    }
+
+    // (gap-memory r20) `x as T` whose depth failure clang gave its own copy of the null arm's tail (EvDataManager.ScriptStartCheck:
+    // depth: if (k.depth < T.depth) goto F; ancestor: csel R = slot == T ? x : null (arms S / N joining J); F: R = null and the
+    // copies J makes, on to J's successor). When F's path and N's path - blocks of plain local/constant moves, one successor each -
+    // end at the same block with every local they write holding the same value, F is N: the depth failure goes to N (the
+    // kernel then has both "not an instance" edges on one block)
+    private static void UnifyDepthFailures(MethodAnalysisContext method)
+    {
+        if(method.ControlFlowGraph is not { } cfg)return;
+        foreach(var depth in cfg.Blocks.ToArray())
+        {
+            if(depth.Successors.Count!=2 || depth.Successors.Distinct().Count()!=2
+               || depth.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump,Operands:[Block jumpTarget,LocalVariable condition]})continue;
+            var defs=depth.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!).ToDictionary(g=>g.Key,g=>g.Last());
+            var inverted=false;IOperand current=condition;Instruction? compare=null;
+            for(var n=0;n<8 && current is LocalVariable c && defs.TryGetValue(c,out var d);n++)
+            {
+                if(d is {OpCode:OpCode.Not,Operands:[_,LocalVariable inner]}){inverted=!inverted;current=inner;continue;}
+                compare=d;break;
+            }
+            if(compare is not {OpCode:OpCode.CheckLess or OpCode.CheckGreaterOrEqual,Operands:[_,LocalVariable first,LocalVariable second]}
+               || !defs.TryGetValue(first,out var firstLoad) || !defs.TryGetValue(second,out var secondLoad)
+               || firstLoad is not {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a1}]} || a1!=RuntimeMetadataLayout.HierarchyDepth
+               || secondLoad is not {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a2}]} || a2!=RuntimeMetadataLayout.HierarchyDepth)continue;
+            var failure=(compare.OpCode==OpCode.CheckLess)!=inverted?jumpTarget:depth.Successors.Single(b=>!ReferenceEquals(b,jumpTarget));
+            var ancestor=depth.Successors.Single(b=>!ReferenceEquals(b,failure));
+            if(ancestor.Predecessors.Count!=1 || ancestor.Successors.Count!=2 || ancestor.Successors.Contains(failure)
+               || ancestor.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump,Operands:[Block ancestorTarget,LocalVariable ancestorCondition]})continue;
+            // the ancestor's mismatch arm: slot != T jumps there, slot == T falls elsewhere (through Nots)
+            var adefs=ancestor.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!).ToDictionary(g=>g.Key,g=>g.Last());
+            var ainverted=false;current=ancestorCondition;Instruction? equality=null;
+            for(var n=0;n<8 && current is LocalVariable c && adefs.TryGetValue(c,out var d);n++)
+            {
+                if(d is {OpCode:OpCode.Not,Operands:[_,LocalVariable inner]}){ainverted=!ainverted;current=inner;continue;}
+                equality=d;break;
+            }
+            if(equality is not {OpCode:OpCode.CheckEqual or OpCode.CheckNotEqual,Operands:[_,LocalVariable slot,_]}
+               || !adefs.TryGetValue(slot,out var slotLoad) || slotLoad is not {OpCode:OpCode.Move,Operands:[_,MemoryOperand {Addend:-8}]})continue;
+            var mismatch=(equality.OpCode==OpCode.CheckNotEqual)!=ainverted?ancestorTarget:ancestor.Successors.Single(b=>!ReferenceEquals(b,ancestorTarget));
+            if(ReferenceEquals(mismatch,failure) || !SamePlainPath(failure,mismatch,depth))continue;
+            // redirect the failure edge (in place: the successor's position is the fall-through's)
+            var at=depth.Successors.IndexOf(failure);
+            depth.Successors[at]=mismatch;
+            failure.Predecessors.Remove(depth);mismatch.Predecessors.Add(depth);
+            if(ReferenceEquals(jumpTarget,failure))depth.Instructions[^1].SetOperand(0,mismatch);
+            Trace(method,depth,$"depth failure b{failure.ID} unified with the mismatch arm b{mismatch.ID}");
+        }
+        cfg.RemoveUnreachableBlocks();
+    }
+
+    // the two paths of plain moves (local <- local / constant; a block with one successor each) end at the same block, every
+    // local written on either holding the same value (a constant, or a local's value from before both paths); neither path may
+    // pass through `avoid`
+    private static bool SamePlainPath(Block a,Block b,Block avoid)
+    {
+        static (Block End,Dictionary<LocalVariable,IOperand> Env)? Run(Block start,Block avoid)
+        {
+            var env=new Dictionary<LocalVariable,IOperand>();var block=start;var seen=new HashSet<Block>();
+            while(true)
+            {
+                if(!seen.Add(block) || ReferenceEquals(block,avoid))return null;
+                var plain=block.Successors.Count==1 && block.Instructions.All(i=>i.OpCode is OpCode.Nop or OpCode.Jump
+                    || i is {OpCode:OpCode.Move,Operands:[LocalVariable,LocalVariable or Immediate]});
+                if(!plain)return (block,env);
+                foreach(var i in block.Instructions.Where(i=>i.OpCode==OpCode.Move))
+                {
+                    var to=(LocalVariable)i.Operands[0];
+                    var value=i.Operands[1] is LocalVariable from && env.TryGetValue(from,out var known)?known:i.Operands[1];
+                    env[to]=value;
+                }
+                block=block.Successors[0];
+            }
+        }
+        if(Run(a,avoid) is not var (endA,envA) || Run(b,avoid) is not var (endB,envB) || !ReferenceEquals(endA,endB))return false;
+        static bool Same(IOperand x,IOperand y)=>x switch
+        {
+            Immediate ix=>y is Immediate iy && ix.Value==iy.Value,
+            _=>ReferenceEquals(x,y),
+        };
+        foreach(var local in envA.Keys.Concat(envB.Keys).Distinct())
+        {
+            var va=envA.TryGetValue(local,out var x)?x:local;
+            var vb=envB.TryGetValue(local,out var y)?y:local;
+            if(!Same(va,vb))return false;
+        }
+        return true;
     }
 
     // (gap-memory r20) `n -= x is T ? 1 : 0` (UIManager.IsFieldOpenMenu: `if (w is A || w is B) count--`, the B test lowered to a
