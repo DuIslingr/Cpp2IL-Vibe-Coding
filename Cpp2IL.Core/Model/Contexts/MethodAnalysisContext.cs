@@ -913,7 +913,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         RefPieceCopyRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a switch lowered to a .rodata lookup table, its index range proven: a local array of the entries
         ConstantTableLookupRecovery.Run(this); _prof?.Mark();
-        HiddenBufferReturnRecovery.Run(this); _prof?.Mark();
+        // (gap-verify r3) a stale X0 the return no longer carries gets its own (call) type back there; values computed from it
+        // (`b & 1` of op_Equality's bool, typed as the struct return until now) were left untyped - object locals compared with
+        // ldnull (StartupSettings.get_preloadMethod): the late scalar typing again
+        if (HiddenBufferReturnRecovery.Run(this) > 0) LateScalarTypeRecovery.Run(this);
+        _prof?.Mark();
         // (BDSP fork) a local typed more derived than what it is assigned, then class-tested: retyped or refused
         UncheckedDowncastLocalRecovery.Run(this); _prof?.Mark();
         // (gap-eh verify) a read/write at a constant address in the null page: the folded null-object field access, which throws
