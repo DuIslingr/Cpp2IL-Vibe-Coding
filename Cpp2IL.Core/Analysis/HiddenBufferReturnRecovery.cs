@@ -51,6 +51,15 @@ public static class HiddenBufferReturnRecovery
         }
         foreach (var ret in graph.Instructions.Where(i => i.OpCode == OpCode.Return))
         {
+            // (gap-verify r3) a constant left in X0 at the RET (TransitionParams.Factory: `mov w0, #0`-style leftovers, "returns I4
+            // from a V method"): never the struct - the buffer, which the method writes, is the result
+            if (ret.Operands is [Immediate])
+            {
+                ret.SetOperands(buffer);
+                buffer.IsReturn = true;
+                count++;
+                continue;
+            }
             if (ret.Operands is not [LocalVariable value] || IsBuffer(value)) continue;
             // a value of another type, or one typed only by this return: the result of a call that returns something else
             var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToArray();
