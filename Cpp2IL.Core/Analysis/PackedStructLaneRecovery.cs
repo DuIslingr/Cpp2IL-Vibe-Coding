@@ -88,19 +88,26 @@ public static class PackedStructLaneRecovery
         // (arr[i], i the shifted index) into the integer local, typed as the struct - the lane rules below then read its fields
         foreach (var definition in definitions.Values.ToList())
         {
-            if (definition is not { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { } elementHeld } elementHolder,
+            // (gap-memory r21) the holder may be untyped (TrainerWork.GetBattleSearcher: `ldrh w8, [x8, #0x20]` of a
+            // TR_BATTLE_DATA {bool IsWin; bool IsBattleSearcher}, only compared), and the index a 64-bit widening of a 32-bit one
+            if (definition is not { OpCode: OpCode.Move, Operands: [LocalVariable elementHolder,
                     MemoryOperand { Base: LocalVariable address, Index: null, Addend: 0x20 }] }
-                || !TypeSizes.IsScalarValueType(elementHeld) || !Integral(elementHeld)
+                || elementHolder.Type is { } elementHeld && (!TypeSizes.IsScalarValueType(elementHeld) || !Integral(elementHeld))
                 || !definitions.TryGetValue(address, out var addressDef)
                 || addressDef is not { OpCode: OpCode.Add, Operands: [_, var left, var right] }) continue;
             foreach (var (arrayOperand, offsetOperand) in new[] { (left, right), (right, left) })
             {
                 if (arrayOperand is not LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } element } } array
                     || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters() || Size(element) is not (> 0 and <= 8) || Size(element) != definition.NativeReadSize
-                    || TypeSizes.UnboxedSize(elementHeld, 8) != Size(element) || AllLanes(element, Size(element)) is not { Count: >= 2 }
+                    || elementHolder.Type is { } heldType && TypeSizes.UnboxedSize(heldType, 8) != Size(element) || AllLanes(element, Size(element)) is not { Count: >= 2 }
                     || offsetOperand is not LocalVariable offset || !definitions.TryGetValue(offset, out var offsetDef)
                     || offsetDef is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: var shift }] }
-                    || (1L << (int)shift) != Size(element) || index.Type is not { } indexType || !Integral(indexType) || TypeSizes.UnboxedSize(indexType, 8) > 4) continue;
+                    || (1L << (int)shift) != Size(element)) continue;
+                // sxtw / uxtw of a 32-bit index (add x8, x0, w19, sxtw #1): the 32-bit index itself
+                if (index.Type is { } wideIndex && TypeSizes.UnboxedSize(wideIndex, 8) == 8 && definitions.TryGetValue(index, out var widening)
+                    && widening is { OpCode: OpCode.NumericConvert, Operands: [_, _, _, LocalVariable { Type: { } narrowIndex } narrowed] }
+                    && Integral(narrowIndex) && TypeSizes.UnboxedSize(narrowIndex, 8) <= 4) index = narrowed;
+                if (index.Type is not { } indexType || !Integral(indexType) || TypeSizes.UnboxedSize(indexType, 8) > 4) continue;
                 definition.SetOperand(1, new ArrayAccess(array, index));
                 definition.NativeReadSize = 0;
                 elementHolder.Type = element;
@@ -145,6 +152,28 @@ public static class PackedStructLaneRecovery
                     instruction.SetOperand(slot, Read(lane.Field, value, lane.Storage));
                     count++;
                     firstLane = true;
+                }
+                // (gap-memory r21) a 32-bit compare / subtract of a struct of at most 3 bytes, every byte a field's, read whole from
+                // memory (ldrh / ldrb zero-extend it: no unknown bits above it), against a non-negative 32-bit constant: the
+                // struct's packed integer rebuilt from its fields, compared as the native code does (TR_BATTLE_DATA element
+                // `> 0xff`: IsWin | IsBattleSearcher << 8 > 255)
+                if (!firstLane && instruction.OpCode is not (OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Add))
+                {
+                    for (var slot = 1; slot <= 2; slot++)
+                    {
+                        if (StructOf(instruction.Operands[slot]) is not { Type: { } smallType } small || Size(smallType) is not (> 0 and < 4)
+                            || Constant(instruction.Operands[3 - slot]) is not { Value: >= 0 and <= int.MaxValue } smallConstant
+                            || !definitions.TryGetValue(small, out var smallDef)
+                            || smallDef is not { OpCode: OpCode.Move, Operands: [_, ArrayAccess or FieldReference] }
+                            // (two fields at least: a one-field struct's integer is its field - SingleFieldStructIntegerRecovery)
+                            || FullLanes(smallType) is not { Count: >= 2 } smallFields || smallFields.Any(f => !Accessible(f.Field, method))) continue;
+                        instruction.SetOperand(slot, Packed(smallFields, small));
+                        instruction.SetOperand(3 - slot, smallConstant);
+                        count++;
+                        firstLane = true;
+                        break;
+                    }
+                    if (firstLane) continue;
                 }
                 // (2026-12-04 gap-boot) a 32-bit and of a struct with a mask no 4-byte lane takes goes on to the mask rule below
                 // (and w9, w8, #0xffff of PLAYTIME {ushort hour; byte minute; byte second}: hour)

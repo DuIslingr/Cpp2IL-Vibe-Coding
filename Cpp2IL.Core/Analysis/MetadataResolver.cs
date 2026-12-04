@@ -354,6 +354,27 @@ public static class MetadataResolver
                 {
                     instruction.SetOperand(i,padded);changed=true;continue;
                 }
+                // (gap-memory r21) a STORE of a scalar zero-extended to the access width (the X1 half of a pair argument: a
+                // TOPMENU_WORK's selectType + 4 padding bytes, its lane read then widened to ulong - PlayerWork.set_topMenu): the
+                // narrow value before the widening, at the padded leaf
+                // (heap objects only: a frame struct's pair halves are rebuilt whole by the pair rules later - AnimationLayer.OnUpdate)
+                if(i==0 && instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner==null && instruction.Operands.Count==2
+                    && !owner.IsValueType && local.Type is { IsValueType: false } && instruction.Operands[1] is LocalVariable widened)
+                {
+                    definitions ??= method.ControlFlowGraph!.Instructions.Where(x => x.Destination is LocalVariable)
+                        .GroupBy(x => (LocalVariable)x.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+                    // not when the value is a lane of a struct local W that is itself stored into the same object (the other half
+                    // of a whole copy `O.F = W` the pair rules rebuild: AnimationLayer.Initialzie's _animationMixer)
+                    if(TypeTailRecovery.UnwidenedValue(widened,definitions) is { } narrowValue
+                        && !(definitions.GetValueOrDefault(narrowValue) is [{ OpCode: OpCode.Move, Operands: [_, FieldReference laneRead] }]
+                            && RootLocal(laneRead) is { } laneOwner && method.ControlFlowGraph!.Instructions.Any(x => x.OpCode==OpCode.Move && x.Operands.Count==2
+                                && ReferenceEquals(x.Operands[1], laneOwner) && (x.Operands[0] is MemoryOperand { Base: LocalVariable sb } && ReferenceEquals(sb, local)
+                                    || x.Operands[0] is FieldReference sf && ReferenceEquals(RootLocal(sf), local))))
+                        && TypeTailRecovery.PaddedLeaf(owner,local,memory.Addend,nativeWidth,narrowValue,method,storageMatch:true) is { } paddedStore)
+                    {
+                        instruction.SetOperands(paddedStore,narrowValue);instruction.NativeWriteSize=0;changed=true;continue;
+                    }
+                }
                 // (gap-classmeta) a static field of a generic instance (shared generic code: the class came from the RGCTX);
                 // the metadata offsets of a generic definition are all 0, so the instantiation's static storage is recomputed
                 if (staticOwner is GenericInstanceTypeAnalysisContext genericStatic && GenericStaticFieldLayout.Fields(genericStatic) != null)
@@ -1660,4 +1681,6 @@ public static class MetadataResolver
         var exact = other is LocalVariable { Type: { } valueType } ? matching.FirstOrDefault(f => TrivialConstructorRecovery.SameType(f.FieldType, valueType)) : null;
         return exact ?? matching[0];
     }
+    // (gap-memory r21) the local a field path starts from
+    private static LocalVariable? RootLocal(FieldReference f) { for (var hop = 0; hop < 16 && f.Parent != null; hop++) f = f.Parent; return f.Local; }
 }

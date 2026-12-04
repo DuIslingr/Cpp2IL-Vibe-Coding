@@ -318,7 +318,7 @@ public static class TypeTailRecovery
     // following bytes up to W are padding (no leaf there): the leaf (a struct copy's 8-byte piece over a 4-byte enum and its
     // padding, this.npadState.attributes = p.attributes in StatueVibration.UpdateState). The padding bytes are no value.
     public static FieldReference? PaddedLeaf(TypeAnalysisContext owner, LocalVariable root, long offset, int width, IOperand other,
-        MethodAnalysisContext method)
+        MethodAnalysisContext method, bool storageMatch = false)
     {
         // (gap-memory r18) a zero stored over one leaf and the padding after it (`str xzr, [sp, #0x48]` of a ValueTuple's
         // Item2 enum + 4 padding bytes, the second half of the stp that zeroes the tuple before its constructor): the leaf = 0
@@ -329,10 +329,36 @@ public static class TypeTailRecovery
         var size = TypeSizes.UnboxedSize(storage, 8);
         if (size <= 0 || size >= width) return null;
         if (NestedFieldAccess.Find(owner, root, offset, (int)size, method) is not { } leaf
-            || !TrivialConstructorRecovery.SameType(leaf.Field.FieldType, valueType)) return null;
+            || !(TrivialConstructorRecovery.SameType(leaf.Field.FieldType, valueType) || storageMatch && leaf.Field.FieldType.IsEnumType
+                && leaf.Field.FieldType.EnumUnderlyingType is { } underlying && TrivialConstructorRecovery.SameType(underlying, storage))) return null;
+        // (gap-memory r21) inside a class (PlayerWork._saveData.topMenuData.selectType): the padding is checked in the innermost
+        // struct holding the leaf, at the offset relative to it
+        // (each link's offset is its field's offset inside its own container)
+        if (storageMatch && !owner.IsValueType && leaf.Parent is { Field.FieldType: { IsValueType: true } container })
+        {
+            owner = container; offset = leaf.Offset;
+        }
         if (ConstantStoreLaneRecovery.LeafRanges(owner) is not { } ranges
             || ranges.Any(r => r.Offset < offset + width && offset + size < r.Offset + r.Size && !(r.Offset == offset && r.Size == size))) return null;
         return leaf;
+    }
+
+    // (gap-memory r21) v = zero-extension chain of a narrower integral N (NumericConvert to an unsigned wider / same-size type, each
+    // link defined once): N, the first link narrower than v; null when v is no such chain
+    public static LocalVariable? UnwidenedValue(LocalVariable value, Dictionary<LocalVariable, List<Instruction>> definitions)
+    {
+        var current = value; LocalVariable? narrowest = null;
+        for (var depth = 0; depth < 4; depth++)
+        {
+            if (!definitions.TryGetValue(current, out var defs) || defs is not [{ OpCode: OpCode.NumericConvert,
+                    Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, LocalVariable { Type: { } inner } source] }]
+                || to.FullName is not ("System.UInt64" or "System.UInt32" or "System.UInt16")
+                || !TypeSizes.IsScalarValueType(inner) || inner.FullName is "System.Single" or "System.Double"
+                || TypeSizes.UnboxedSize(from, 8) > TypeSizes.UnboxedSize(to, 8) || TypeSizes.UnboxedSize(inner, 8) != TypeSizes.UnboxedSize(from, 8)) break;
+            current = source;
+            if (current.Type is { } t && TypeSizes.UnboxedSize(t, 8) < TypeSizes.UnboxedSize(value.Type ?? to, 8)) narrowest = current;
+        }
+        return narrowest != null && TypeSizes.UnboxedSize(current.Type!, 8) == TypeSizes.UnboxedSize(narrowest.Type!, 8) ? current : narrowest;
     }
 
     // the one integral/enum leaf at `offset` of a value type when everything else in [offset, offset + width) is padding

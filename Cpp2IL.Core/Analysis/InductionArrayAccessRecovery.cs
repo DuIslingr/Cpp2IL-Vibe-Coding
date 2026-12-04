@@ -123,6 +123,19 @@ public static class InductionArrayAccessRecovery
                         && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(ft, 8) : 8) == width
                         && (returned == 0 || only.FieldType.IsValueType == method.ReturnType.IsValueType))
                         structField = only;
+                    // (gap-memory r21) a scalar field written / read together with the padding after it (BattleObjectEntity
+                    // .InitializeRendererInfos: `str x8, [x0, #8]` of RendererInfo's MaterialCount + 4 padding bytes, the second
+                    // half of an ldp copy of a frame RendererInfo): no other leaf of the element in those bytes - the field alone
+                    // (the same rule as the r18 pointer-walk one)
+                    else if (returned == 0 && candidates is [var padded] && ft != null && padded.FieldType.IsValueType && TypeSizes.IsScalarValueType(ft)
+                        && ft.FullName is not ("System.Single" or "System.Double") && TypeSizes.UnboxedSize(ft, 8) is var paddedSize
+                        && paddedSize < width && fieldOffset + width <= size && !genericElement
+                        && ConstantStoreLaneRecovery.LeafRanges(element) is { } elementLeaves
+                        && elementLeaves.Where(l => l.Offset < fieldOffset + width && l.Offset + l.Size > fieldOffset).ToList() is [var paddedLeaf]
+                        && paddedLeaf.Offset == fieldOffset && paddedLeaf.Size == paddedSize
+                        && (slot == 1 ? access.Operands[0] is LocalVariable { Type: { } paddedRead } && TrivialConstructorRecovery.SameType(paddedRead, ft)
+                            : access.Operands[1] is Immediate { Value: 0 } || access.Operands[1] is LocalVariable { Type: { } paddedValue } && (TrivialConstructorRecovery.SameType(paddedValue, ft) || TrivialConstructorRecovery.SameType(paddedValue, padded.FieldType))))
+                        structField = padded;
                     else if (returned == 0 && NestedLeaf(method, element, fieldOffset, width, ref nextIndex) is var (leafRef, leaf))
                     { nestedRef = leafRef; nested = leaf; }
                     else if (whole == null) { }
