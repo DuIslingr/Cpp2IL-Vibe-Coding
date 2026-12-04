@@ -162,6 +162,53 @@ public static class WholeCopyRedundantPieces
                 // another instruction that touches O or writes W ends the run of pieces
                 if (piece.Operands.Any(o => Mentions(o, owner)) || WritesW(piece, source)) break;
             }
+            // (gap-memory r20) the same pieces just AFTER the whole copy (BattleViewSystem.InitializeMember: `m_wazaParam =
+            // BTLV_WAZA_EFF_PARAM.Factory()` then [this + A8] = w.m_damageAbout, [this + B0] = w.m_frame, ... - the copy's
+            // own bytes stored again): each piece's value read from W directly at the same offset, nothing before it since the
+            // whole copy calling, writing W or touching O but other such pieces
+            for (var p = block.Instructions.IndexOf(whole) + 1; p < block.Instructions.Count; p++)
+            {
+                var piece = block.Instructions[p];
+                if (piece.OpCode == OpCode.Nop) continue;
+                if (piece.IsCall || WritesW(piece, source)) break;
+                long at = -1; int width = 0;
+                if (piece is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null } pm, _] } && ReferenceEquals(mb, owner) && piece.NativeWriteSize > 0)
+                { at = pm.Addend - field.Offset; width = piece.NativeWriteSize; }
+                else if (piece is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: not null } pf, _] } && Path(pf) is var (top, below)
+                    && ReferenceEquals(top.Local, owner) && ReferenceEquals(top.Field, field.Field))
+                { at = below; width = piece.NativeWriteSize > 0 ? piece.NativeWriteSize : Width(pf.Field.FieldType); }
+                if (at < 0 || width <= 0 || piece.Operands.Count < 2)
+                {
+                    if (piece.Operands.Any(o => Mentions(o, owner))) break;
+                    continue;
+                }
+                // the value: W.f itself, or (the pair projection of a 9..16-byte return) a chain of single-definition integer
+                // widenings of a local read once from W.f - then the bytes past f in the piece must be W's padding
+                var pieceValue = piece.Operands[1];
+                for (var hop = 0; hop < 4 && pieceValue is LocalVariable chained && defs.GetValueOrDefault(chained) is [var chainDef]; hop++)
+                {
+                    if (chainDef is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext toType, TypeAnalysisContext fromType, var narrower] }
+                        && TypeSizes.IsScalarValueType(toType) && TypeSizes.IsScalarValueType(fromType)
+                        && toType.FullName is not ("System.Single" or "System.Double") && fromType.FullName is not ("System.Single" or "System.Double")
+                        && fromType.FullName is "System.Byte" or "System.UInt16" or "System.UInt32" or "System.Boolean" or "System.Char"
+                        && TypeSizes.UnboxedSize(toType, 8) >= TypeSizes.UnboxedSize(fromType, 8)) { pieceValue = narrower; continue; }
+                    if (chainDef is { OpCode: OpCode.Move, Operands: [_, var moved] } && moved is LocalVariable or FieldReference) { pieceValue = moved; continue; }
+                    break;
+                }
+                // (a direct W.f read stands for the native load of W's own bytes at that offset: no padding condition)
+                var paddingOk = pieceValue is FieldReference pv && Width(pv.Field.FieldType) is var pw && pw > 0
+                    && (ReferenceEquals(pieceValue, piece.Operands[1]) || pw >= width || ConstantStoreLaneRecovery.LeafRanges(field.Field.FieldType) is { } wLeaves
+                        && !wLeaves.Any(l => l.Offset < at + width && at + pw < l.Offset + l.Size));
+                if (at < 0 || width <= 0 || at + width > size || !paddingOk
+                    || pieceValue is not FieldReference vf || Path(vf) is not var (vtop, vbelow) || !ReferenceEquals(vtop.Local, source)
+                    || vbelow + vtop.Offset != at || Width(vf.Field.FieldType) is var vw && vw > width)
+                {
+                    if (piece.Operands.Any(o => Mentions(o, owner))) break;
+                    continue;
+                }
+                piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0; piece.NativeReadSize = 0;
+                count++;
+            }
         }
         return count;
     }

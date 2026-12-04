@@ -79,6 +79,7 @@ public static class CovariantArrayStoreRecovery
         var changes = 0;
         // (BDSP 2026-12-02) one index of the graph for all the guards, kept exact through each rewrite (quadratic before:
         // every guard's proof scanned the whole graph a dozen times, and a 100 KB table constructor has a thousand guards)
+        MergeGuardTails(method.ControlFlowGraph!);
         _index = new GraphIndex(method.ControlFlowGraph!);
         try
         {
@@ -93,6 +94,31 @@ public static class CovariantArrayStoreRecovery
             DeadCodeEliminator.Run(method);
         }
         return changes;
+    }
+
+    // (gap-memory r20) the helper call ended its block and the null test sits alone in the only successor (BattleCameraSystem
+    // ..ctor): the two are one straight line - join them so the guard holds its own test
+    private static void MergeGuardTails(ISILControlFlowGraph cfg)
+    {
+        var merged = false;
+        foreach (var guard in cfg.Blocks.ToArray())
+        {
+            if (guard.Instructions.LastOrDefault(i => i.OpCode != OpCode.Nop) is not { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, ..] }
+                || guard.Successors is not [var tail] || tail.Predecessors is not [var only] || !ReferenceEquals(only, guard) || ReferenceEquals(tail, guard)
+                || tail.Successors.Count != 2 || !tail.Instructions.All(i => i.OpCode is OpCode.Nop || PureFlag(i))) continue;
+            guard.Instructions.AddRange(tail.Instructions);
+            tail.Instructions = [];
+            guard.Successors.Clear();
+            foreach (var next in tail.Successors.ToArray())
+            {
+                guard.Successors.Add(next);
+                next.Predecessors[next.Predecessors.IndexOf(tail)] = guard;
+            }
+            tail.Successors.Clear(); tail.Predecessors.Clear();
+            guard.CalculateBlockType();
+            merged = true;
+        }
+        if (merged) cfg.RemoveUnreachableBlocks();
     }
 
     // (gap-memory r20) one element store through an address chosen among elements (`if (t[0] == null) t[0] = x; else t[1] = x`
@@ -159,7 +185,11 @@ public static class CovariantArrayStoreRecovery
     public static bool TryRecover(MethodAnalysisContext method, Block guard)
     {
         var cfg = method.ControlFlowGraph!;
+
         var calls = guard.Instructions.Where(i => i.IsCall).ToArray();
+        // (gap-memory r20) other calls BEFORE the helper in the guard block run either way (BattleCameraSystem..ctor:
+        // SetListenerRotation, then Cameras[type] = camera's check): only the last call is the guard's
+        if (calls.Length > 1 && calls[^1] is { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, ..] }) calls = [calls[^1]];
         // (BDSP 2026-12-02) the whole-graph definition map only for a block that holds the helper call (it was built for every
         // block: quadratic on 100 KB static constructors); the same refusal otherwise
         if (calls.Length != 1 || calls[0] is not { OpCode: OpCode.Call,
@@ -200,7 +230,7 @@ public static class CovariantArrayStoreRecovery
             && !(i.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual && i.Operands is [_, var left, var right]
                 && ((ReferenceEquals(left, result) && right is Immediate { Value: 0 })
                     || (ReferenceEquals(right, result) && left is Immediate { Value: 0 }))))) return Fail(85);
-        if (guard.Instructions.Any(i => !ReferenceEquals(i, call) && i.OpCode != OpCode.Nop
+        if (guard.Instructions.Skip(guard.Instructions.IndexOf(call) + 1).Any(i => i.OpCode != OpCode.Nop
             && !PureFlag(i) && !(i.OpCode == OpCode.Move && i.Destination is LocalVariable))) return Fail(87);
         var dependent = new HashSet<LocalVariable> { result };
         bool grew;
