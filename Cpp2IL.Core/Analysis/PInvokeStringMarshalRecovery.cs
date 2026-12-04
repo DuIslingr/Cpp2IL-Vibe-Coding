@@ -70,8 +70,12 @@ public static class PInvokeStringMarshalRecovery
             list.Add(wrapper);
         }
         foreach (var (target, wrappers) in byTarget)
+        {
             if (wrappers.Count == 1)
                 result[target] = wrappers[0];
+            else if (Environment.GetEnvironmentVariable("CPP2IL_PINVOKE_DEBUG") is { Length: > 0 })
+                Console.Error.WriteLine($"PINVOKE_AMBIGUOUS 0x{target:X}: {string.Join(", ", wrappers.Select(w => w.Method.DeclaringType?.FullName + "::" + w.Method.Name))}");
+        }
         Logging.Logger.InfoNewline($"P/Invoke string-marshalling wrappers: {result.Count} native functions named", "PInvoke");
         return result;
     }
@@ -446,6 +450,11 @@ public static class PInvokeStringMarshalRecovery
                     foreach (var instruction in instructions)
                         if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable from] } && copies.Contains(from) && copies.Add(to))
                             grown = true;
+                        // (2026-12-04 gap-boot) a phi of nothing but copies (the register still holding the pointer across a class-init
+                        // guard's join: PlayReportManager.SaveRecordDataEvent) is a copy too
+                        else if (instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable phiTo, _, ..] } && !copies.Contains(phiTo)
+                                 && instruction.Operands.Skip(1).All(o => o is LocalVariable l && copies.Contains(l)) && copies.Add(phiTo))
+                            grown = true;
                 }
                 if (!copies.Contains(pointer)) continue;
                 // every use of the copy: this call, a free, or a copy of it
@@ -458,6 +467,11 @@ public static class PInvokeStringMarshalRecovery
                         || x.o is MemoryOperand mem && (mem.Base is LocalVariable b && copies.Contains(b) || mem.Index is LocalVariable ix && copies.Contains(ix))).ToList();
                     if (uses.Count == 0) continue;
                     if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable _] } && copies.Contains(to)) continue;
+                    // (2026-12-04 gap-boot) a phi that is a copy, or whose result nothing reads (a stale register merged at a join)
+                    if (instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable merged, ..] }
+                        && (copies.Contains(merged) || !instructions.Any(i => !ReferenceEquals(i, instruction) && i.Operands.Skip(i.Destination != null ? 1 : 0)
+                            .Any(o => ReferenceEquals(o, merged) || o is MemoryOperand mo && (ReferenceEquals(mo.Base, merged) || ReferenceEquals(mo.Index, merged))))))
+                        continue;
                     if (ReferenceEquals(instruction, call) && uses.All(u => u.k == first + parameter.ParameterIndex)) continue;
                     // runtime helpers that take one argument (X0): the lifted call keeps every argument register, and X1.. may still
                     // hold a copy, which is no use

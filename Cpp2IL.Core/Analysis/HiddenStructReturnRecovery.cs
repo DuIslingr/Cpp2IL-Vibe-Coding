@@ -82,6 +82,17 @@ public static class HiddenStructReturnRecovery
     public static Register? ResolveStackAddress(Block block,int before,Register pointer)
         => Resolve(block,before,pointer,new HashSet<Block>(),128);
 
+    // (2026-12-04 gap-boot) as ResolveStackAddress, also through joins (allowJoins); viaJoin: the address came from the
+    // predecessors of a join. Only WholeStructInitializationRecovery's by-value copies ask for joins.
+    public static Register? ResolveStackAddress(Block block,int before,Register pointer,bool allowJoins,out bool viaJoin)
+    {
+        joined=false;joins=allowJoins;
+        try{return Resolve(block,before,pointer,new HashSet<Block>(),128);}
+        finally{viaJoin=joined;joins=false;}
+    }
+
+    [System.ThreadStatic] private static bool joined,joins;
+
     private static Register? Resolve(Block block,int before,Register pointer,HashSet<Block> seen,int remaining)
     {
         if(remaining<=0 || !seen.Add(block)) return null;
@@ -101,9 +112,23 @@ public static class HiddenStructReturnRecovery
             if(instruction.OpCode is OpCode.NotImplemented or OpCode.Invalid or OpCode.Interrupt) return null;
             if((instruction.IsCall || instruction.OpCode==OpCode.IndirectCall) && Volatile(pointer)) return null;
         }
+        // (2026-12-04 gap-boot) at a join: the one slot every predecessor leaves in the register (FieldManager.SetBgmEvent: `mov x20,
+        // sp` on both paths into the tail-merged SystemData copy, then `mov x0, x20; bl set_SystemData`)
+        if(joins && block.Predecessors.Count is >= 2 and <= 8)
+        {
+            Register? common=null;
+            foreach(var predecessor in block.Predecessors)
+            {
+                if(Resolve(predecessor,predecessor.Instructions.Count,pointer,new HashSet<Block>(seen),remaining-1) is not { } slot
+                    || common is { } other && other.Name!=slot.Name) return null;
+                common=slot;
+            }
+            joined=true;
+            return common;
+        }
         if(block.Predecessors.Count!=1) return null;
-        var predecessor=block.Predecessors[0];
-        return Resolve(predecessor,predecessor.Instructions.Count,pointer,seen,remaining-1);
+        var single=block.Predecessors[0];
+        return Resolve(single,single.Instructions.Count,pointer,seen,remaining-1);
     }
 
     private static bool Volatile(Register register)

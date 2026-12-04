@@ -77,11 +77,33 @@ public static class PackedStructLaneRecovery
             return null;
         }
         var count = 0;
+        // (2026-12-04 gap-boot) a whole read of a small packed struct field into a local typed as the integer of its size (ldr w8,
+        // [x0, #0x70] of PLAYER_DATA.playtime, typed by its integer uses): the local holds the struct - IL cannot store the struct
+        // into the integer local anyway (verify refuses it), so typing it as the struct only lets the lane rules below read fields.
+        // A one-field struct only when the local just moves it whole into locals of that type (GameManager._nowTime into the
+        // DateTime receiver of get_Day, `ldr x8, [x8, #0x10]; str x8, [sp, #8]`): otherwise its integer is its field (SingleField
+        // StructIntegerRecovery reads the leaf: ANetData<JoinDigPermission>.data.isOK)
+        foreach (var definition in definitions.Values)
+        {
+            if (definition is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { } held } holder, FieldReference { Field.FieldType: { IsValueType: true, IsEnumType: false } fieldType }] }
+                && TypeSizes.IsScalarValueType(held) && Integral(held) && !TypeSizes.IsScalarValueType(fieldType) && !fieldType.HasAnyGenericParameters()
+                && Size(fieldType) is > 0 and <= 8 && TypeSizes.UnboxedSize(held, 8) == Size(fieldType) && AllLanes(fieldType, Size(fieldType)) is { } holderLanes
+                && (holderLanes.Count >= 2 || uses.TryGetValue(holder, out var holderUses) && holderUses.All(u => WholeStoreOf(u, holder, fieldType) != null)))
+            {
+                holder.Type = fieldType;
+                // the one-field struct's moves: `dest.onlyField = holder` is the whole struct again
+                if (holderLanes.Count == 1)
+                    foreach (var store in uses[holder])
+                        if (WholeStoreOf(store, holder, fieldType) is LocalVariable whole && store.Operands[0] is FieldReference)
+                            store.SetOperands(whole, holder);
+            }
+        }
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
         {
             // cmp wS, #imm on the struct: the 4-byte field at offset 0
             // (and the subs / adds / logical op of a 32-bit flag test - sub w8, w1, #1 - on the struct)
+            var firstLane = false;
             if ((instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckGreater
                     or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual && instruction.NativeComparisonSize == 4
                     || instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or or OpCode.Xor
@@ -97,8 +119,12 @@ public static class PackedStructLaneRecovery
                         || Lane(value.Type, 0, 4) is not { } lane) continue;
                     instruction.SetOperand(slot, Read(lane.Field, value, lane.Storage));
                     count++;
+                    firstLane = true;
                 }
-                continue;
+                // (2026-12-04 gap-boot) a 32-bit and of a struct with a mask no 4-byte lane takes goes on to the mask rule below
+                // (and w9, w8, #0xffff of PLAYTIME {ushort hour; byte minute; byte second}: hour)
+                if (firstLane || instruction.OpCode != OpCode.And
+                    || !instruction.Operands.Skip(1).Any(o => StructOf(o) is { Type: { } t } && AllLanes(t, Size(t)) is { Count: >= 2 })) continue;
             }
             // (gap-calls r4) a 64-bit compare / subtract of a fully packed 8-byte struct against a constant that does not fit 32 bits
             // (CancelModel {reason, fromStationIndex}: cmp x20, #0xFFFFFFFEFFFFFFFF; b.ls - fromStationIndex != -1): the struct's
@@ -121,10 +147,14 @@ public static class PackedStructLaneRecovery
             // (gap-dispatch r6) a bitfield extract of the struct register: ((ulong)s >> 8k) & (2^8w - 1) (ubfx x8, x1, #32, #8 -
             // StartSessionResult / ValidateCheckResult's bool at offset 4 under padding) whose bytes [k, k + w) lie in one field
             // starting at k: that field, zero-extended (the shift becomes a copy, the mask stays)
-            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable extractInput, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, _, LocalVariable extracted] }
+            // (2026-12-04 gap-boot) also the 32-bit view of a struct of at most 4 bytes (ubfx w11, w8, #16, #8 of a PLAYTIME
+            // {ushort hour; byte minute; byte second} loaded by ldr w8: the minute)
+            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable extractInput, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" or "System.UInt32" or "System.Int32" } extractView, _, LocalVariable extracted] }
                 && StructOf(extracted) is { Type: { } extractedType } extractedStruct
+                && (extractView.FullName is "System.UInt64" or "System.Int64" || Size(extractedType) is > 0 and <= 4)
                 && uses.TryGetValue(extractInput, out var extractUses) && extractUses is [{ OpCode: OpCode.ShiftRightUnsigned,
                     Operands: [LocalVariable extractShifted, LocalVariable shiftSource, Immediate { Value: > 0 and < 64 } extractAmount] } extractShift]
+                && (extractView.FullName is "System.UInt64" or "System.Int64" || extractAmount.Value < 32)
                 && ReferenceEquals(shiftSource, extractInput) && extractAmount.Value % 8 == 0
                 && uses.TryGetValue(extractShifted, out var shiftedUses) && shiftedUses is [{ OpCode: OpCode.And, Operands: [_, var andLeft, var andRight] }]
                 && (ReferenceEquals(andLeft, extractShifted) ? Constant(andRight) : ReferenceEquals(andRight, extractShifted) ? Constant(andLeft) : null) is { Value: > 0 } fieldMask
@@ -144,8 +174,11 @@ public static class PackedStructLaneRecovery
             // (gap-dispatch r5, one path with gap-rejects r10's) a constant mask on the struct - or on its (ulong) view - whose set
             // bits all lie in one field: that field, zero-extended and moved to its offset (the other bits the mask clears)
             // never an and whose result is the struct again (and x0, x8, #0xffff zero-extending a returned 2-byte struct)
+            // (2026-12-04 gap-boot) except a 32-bit and of a struct of at most 4 bytes whose mask is one field strictly inside it
+            // (and w9, w8, #0xffff of a PLAYTIME: hour): the result typed as the struct by propagation is that field's (uint) value
+            var structResult = instruction.Destination is LocalVariable { Type: { IsValueType: true, IsEnumType: false } andType } && !TypeSizes.IsScalarValueType(andType);
             if (instruction is { OpCode: OpCode.And, Operands.Count: 3 }
-                && !(instruction.Destination is LocalVariable { Type: { IsValueType: true, IsEnumType: false } andType } && !TypeSizes.IsScalarValueType(andType)))
+                && (!structResult || instruction.NativeLogicalSize == 4))
             {
                 for (var slot = 1; slot <= 2; slot++)
                 {
@@ -153,9 +186,11 @@ public static class PackedStructLaneRecovery
                         || MaskLane(masked.Type, mask.Value) is not { } maskLane || !Accessible(maskLane.Field, method)
                         // a mask over the whole struct is the struct itself, not one field of it
                         || (ulong)mask.Value >= (Size(masked.Type!) >= 8 ? ulong.MaxValue : (1UL << (int)(8 * Size(masked.Type!))) - 1)) continue;
+                    if (structResult && (Size(masked.Type!) > 4 || !ReferenceEquals(((LocalVariable)instruction.Destination!).Type, masked.Type))) continue;
                     var unsignedStorage = Unsigned(maskLane.Storage);
                     if (unsignedStorage == null) continue;
-                    var u64 = method.AppContext.SystemTypes.SystemUInt64Type;
+                    var u64 = structResult ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemUInt64Type;
+                    if (structResult) ((LocalVariable)instruction.Destination!).Type = u64;
                     var lane = Read(maskLane.Field, masked, maskLane.Storage);
                     var wide = Temp(u64);
                     Insert(new Instruction(nextIndex++, OpCode.NumericConvert, wide, u64, unsignedStorage, lane));
@@ -168,7 +203,7 @@ public static class PackedStructLaneRecovery
                         && viewDefinition.OpCode == OpCode.NumericConvert && !graph.Instructions.Any(i => i.Sources.Any(o => ReferenceEquals(o, view))))
                     { viewDefinition.OpCode = OpCode.Nop; viewDefinition.SetOperands(); }
                     // the 64-bit mask applies to the 64-bit lane value
-                    if (instruction.NativeLogicalSize == 0 && instruction.NativeArithmeticSize == 0) instruction.NativeLogicalSize = 8;
+                    if (instruction.NativeLogicalSize == 0 && instruction.NativeArithmeticSize == 0) instruction.NativeLogicalSize = structResult ? 4 : 8;
                     count++;
                     break;
                 }
@@ -188,16 +223,18 @@ public static class PackedStructLaneRecovery
                 continue;
             }
             // (ulong)s >> 8*offset: the field ending the struct, zero-extended
-            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable converted, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, _, LocalVariable copyOrStruct] }
+            // (2026-12-04 gap-boot) or (uint)s >> 8*offset of a 4-byte struct (add w8, w20, w8, lsr #24: PLAYTIME.second)
+            if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable converted, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" or "System.UInt32" or "System.Int32" } topView, _, LocalVariable copyOrStruct] }
                 && StructOf(copyOrStruct) is { } structValue
                 && uses.TryGetValue(converted, out var convertedUses) && convertedUses.Count == 1
                 && convertedUses[0] is { OpCode: OpCode.ShiftRightUnsigned or OpCode.ShiftLeft, Operands: [LocalVariable shifted, LocalVariable shiftInput, Immediate { Value: > 0 and < 64 } amount] } shift
                 && ReferenceEquals(shiftInput, converted) && amount.Value % 8 == 0
-                && structValue.Type is { } type && Size(type) >= 8
+                && (topView.FullName is "System.UInt64" or "System.Int64" ? 8 : 4) is var bytes && amount.Value < 8 * bytes
+                && structValue.Type is { } type && (bytes == 8 ? Size(type) >= 8 : Size(type) == 4)
                 // lsr #k: the field filling bytes k/8..7 of the register; lsl #k: the field filling bytes 0..(64-k)/8-1, whose
                 // upper bits the shift discards
-                && (shift.OpCode == OpCode.ShiftRightUnsigned ? Lane(type, amount.Value / 8, 8 - amount.Value / 8)
-                    : Lane(type, 0, (64 - amount.Value) / 8)) is { } top)
+                && (shift.OpCode == OpCode.ShiftRightUnsigned ? Lane(type, amount.Value / 8, bytes - amount.Value / 8)
+                    : Lane(type, 0, (8 * bytes - amount.Value) / 8)) is { } top)
             {
                 if (shift.OpCode == OpCode.ShiftLeft)
                 {
@@ -269,6 +306,18 @@ public static class PackedStructLaneRecovery
             }
         }
         return count;
+    }
+
+    // (2026-12-04 gap-boot) a move of the holder into a local of the struct type, or into that local's only field (the store the
+    // typing made of `str x8, [sp, #8]`: v48.dateData = holder): that local; else null
+    private static LocalVariable? WholeStoreOf(Instruction use, LocalVariable holder, TypeAnalysisContext type)
+    {
+        if (use is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [var target, LocalVariable moved] } || !ReferenceEquals(moved, holder)) return null;
+        if (target is LocalVariable { Type: { } t } local && !ReferenceEquals(local, holder) && TrivialConstructorRecovery.SameType(t, type)) return local;
+        if (target is FieldReference { Parent: null, Local: { Type: { } owner } ownerLocal, Field: var field } && !ReferenceEquals(ownerLocal, holder)
+            && TrivialConstructorRecovery.SameType(owner, type) && field.Offset == 0
+            && type.Fields.Count(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0) == 1) return ownerLocal;
+        return null;
     }
 
     // a field the generated assembly may read: public, or of the method's own assembly; or one NullableFieldReadRecovery turns

@@ -1351,7 +1351,7 @@ public static class InterfaceDispatchRecovery
                 };
 
                 if (!harmless)
-                    return false;
+                { DbgRegion?.Invoke($"effect {block.ID}: {instruction}"); return false; }
             }
         }
 
@@ -1364,7 +1364,11 @@ public static class InterfaceDispatchRecovery
         var regionDefs = new HashSet<LocalVariable>();
         foreach (var block in region)
             foreach (var instruction in block.Instructions)
-                if (instruction.Destination is LocalVariable destination)
+                // (2026-12-04 gap-boot) not an EH shadow slot (NativeTryRegions.ShadowFixUps): only the handler reads one (its
+                // copy-back, and the try marker's address of it), and only as stored before the protected call that threw - the
+                // region's store is the shadow of its slow-path call, which goes with the region; every protected call left
+                // stores its own shadow first (FieldConnector.SetupOperation: the inlined IDisposable lookup of `using (sw)`)
+                if (instruction.Destination is LocalVariable destination && !NativeTryRegions.IsShadowSlot(destination))
                     regionDefs.Add(destination);
 
         foreach (var block in cfg.Blocks)
@@ -1378,7 +1382,7 @@ public static class InterfaceDispatchRecovery
                     continue;
 
                 if (Uses(instruction, regionDefs))
-                    return true;
+                { DbgRegion?.Invoke($"escape {block.ID}: {instruction}"); return true; }
             }
         }
 

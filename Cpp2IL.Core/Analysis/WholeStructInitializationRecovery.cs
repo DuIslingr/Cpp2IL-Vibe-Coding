@@ -57,6 +57,7 @@ public static class WholeStructInitializationRecovery
             {
                 if(!type.IsValueType) return;
                 IOperand? operand=null;
+                var viaJoin=false;
                 if(raw)
                 {
                     // Raw layouts have independent integer/floating registers;
@@ -68,9 +69,13 @@ public static class WholeStructInitializationRecovery
                 var storage=operand switch
                 {
                     AddressOf {Target:Register direct}=>direct,
-                    Register pointer=>HiddenStructReturnRecovery.ResolveStackAddress(block,block.Instructions.IndexOf(call),pointer),
+                    Register pointer=>HiddenStructReturnRecovery.ResolveStackAddress(block,block.Instructions.IndexOf(call),pointer,value,out viaJoin),
                     _=>(Register?)null
                 };
+                // (2026-12-04 gap-boot) an address every predecessor of a join left (through a copy into the argument register):
+                // named again right before the call, like the joined addresses below, so the argument passes see the slot
+                if(storage is { } joinedStorage && viaJoin && operand is Register viaPointer && Offset(joinedStorage,out _))
+                    joinedAddresses.Add((block,call,viaPointer,joinedStorage));
                 // (gap-typetail r8) the same frame address left in the register by every predecessor (tail-merged calls)
                 if(storage==null && operand is Register joined && !type.IsEnumType && !TypeSizes.IsScalarValueType(type)
                     && FrameSlotOccupancy.SameSlotAtJoin(block,call,joined) is { } joinedSlot)
