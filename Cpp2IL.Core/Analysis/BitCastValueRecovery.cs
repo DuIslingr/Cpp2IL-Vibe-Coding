@@ -173,6 +173,14 @@ public static class BitCastValueRecovery
                         if (n >= first && n - first < callee.Parameters.Count && IntegerParameter(callee.Parameters[n - first].ParameterType))
                         { reads++; continue; }
                     }
+                    // (gap-verify F8) an integer conversion of the register (the unpacking of a struct passed in X1 whose float
+                    // field is these bits: UnionWork.SetPenartyTime's `scvtf s0, w8; fmov w1, s0` into UnionSaveData) reads the
+                    // BITS; the plain copy let copy propagation turn it into a numeric conversion of the float (2117f -> 2.967E-42f)
+                    if (instruction is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext, TypeAnalysisContext from, LocalVariable converted] }
+                        && n == 3 && ReferenceEquals(converted, target)
+                        && (from.IsEnumType ? from.EnumUnderlyingType : from)?.FullName is "System.Byte" or "System.SByte" or "System.Int16"
+                            or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+                    { reads++; continue; }
                     ok = false;
                 }
                 if (!ok) break;
