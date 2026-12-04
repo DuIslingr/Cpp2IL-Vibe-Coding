@@ -521,7 +521,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // return lanes are recorded and copy propagation renames them (UIManager.Awake: three _blurBg.get_color() feeding
         // new Color(r, g, b, 0f) - resolved only after SsaSimplifier, their returned lanes were the stale entry V0/V2)
         if (SsaFieldAddressRecovery.Run(this, receiversOnly: true) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
-        TraceAnalysis("typed"); _prof?.Mark();
+        TraceAnalysis("typed");
+        UndefinedReadTrace.Run(this, "typed"); _prof?.Mark();
         // (gap-dispatch r5) flag conditions whose arithmetic IL cannot hold (mixed widths, references), folded now types are known
         FlagConditionRecovery.RunTyped(this); _prof?.Mark();
         // (gap-eh round 5) float argument lanes an earlier virtual call returned (Color/Vector3 HFA, float): its result lanes
@@ -840,6 +841,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SingleFieldStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
+        TraceAnalysis("pre-struct-copy");
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
         // (gap-e2e) memset over whole struct fields of an object; a register-pair struct stored into a field in pieces
         HeapFieldAggregateRecovery.Run(this); _prof?.Mark();
@@ -921,6 +923,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
         TraceAnalysis("final");
+        UndefinedReadTrace.Run(this, "final");
         _prof?.Finish();
     }
 

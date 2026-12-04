@@ -50,6 +50,8 @@ public static class StackMemcpyAggregateRecovery
             known[at] = (returned, size);
         }
         foreach (var bad in known.Where(k => k.Value.Size < 0).Select(k => k.Key).ToList()) known.Remove(bad);
+        if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1")
+            Console.Error.WriteLine($"memcpy known {method.FullName}: {string.Join(", ", known.Select(k => $"{k.Key}={k.Value.Type?.FullName}/{k.Value.Size}"))}");
         if (known.Count == 0) return 0;
 
         // the libc calls with their constant arguments
@@ -61,6 +63,8 @@ public static class StackMemcpyAggregateRecovery
             var copy = copies.Contains(target.UnsignedValue);
             if (!copy && !sets.Contains(target.UnsignedValue)) continue;
             var index = block.Instructions.IndexOf(call);
+            if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1")
+                Console.Error.WriteLine($"memcpy site {method.FullName} {call}: X0 {Last(block, index, "X0")} X1 {Last(block, index, "X1")} X2 {Last(block, index, "X2")} dead {ResultDead(graph, block, index)}");
             if (Last(block, index, "X0") is not { Operands: [_, AddressOf { Target: Register dst }] } || !Offset(dst, out var d)
                 || Last(block, index, "X2") is not { Operands: [_, Immediate { Value: > 16 and <= 4096 } n] }) continue;
             int? s = null;

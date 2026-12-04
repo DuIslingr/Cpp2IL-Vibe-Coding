@@ -53,6 +53,46 @@ public static class AddressedStackFieldStoreRecovery
             block.Instructions.InsertRange(index+1,more);index+=more.Length;
             changed++;
         }
+        changed+=SiblingLoads(graph,roots);
+        return changed;
+    }
+
+    // (gap-misc) A plain load of a frame slot that lies inside a root's bytes reads the root's field, the same way the stores
+    // above write it (FieldGridCollision.CheckGridEventMoveEntity: `stp w9, w8, [sp, #0x28]` into a Vector2Int's longIndex/
+    // shortIndex went to [root+8]/[root+C], the later `ldr w1, [sp, #0x28]` stayed a slot of its own that nothing defines -
+    // diffscan "unassigned"). Only when nothing else touches those bytes under the slot's own name: no remaining direct write
+    // overlapping them, no address taken inside the root other than the root's own, and the load is exactly one scalar leaf.
+    private static int SiblingLoads(ISILControlFlowGraph graph,(Register Slot,TypeAnalysisContext Type)[] roots)
+    {
+        var changed=0;
+        foreach(var root in roots)
+        {
+            if(!Offset(root.Slot,out var basis))continue;
+            var size=TypeSizes.UnboxedSize(root.Type,8);
+            if(size<=0)continue;
+            bool Overlaps(int start,int width)=>start<basis+size && basis<start+width;
+            // the root's bytes must be named only through the root: no other slot's address inside it, no direct writes into it
+            // other than at the root's own slot (and those not past the bytes they own as the root)
+            var refused=false;
+            foreach(var instruction in graph.Instructions)
+            {
+                foreach(var operand in instruction.Operands)
+                    if(operand is AddressOf {Target:Register a} && Offset(a,out var k) && k!=basis && Overlaps(k,1)){refused=true;break;}
+                if(refused)break;
+                if(instruction.Destination is Register {} written && Offset(written,out var w) && w!=basis
+                    && Overlaps(w,Math.Max(1,instruction.NativeWriteSize))){refused=true;break;}
+            }
+            if(refused)continue;
+            foreach(var block in graph.Blocks)
+            foreach(var instruction in block.Instructions)
+            {
+                if(instruction is not {OpCode:OpCode.Move,Operands:[Register,Register slot],NativeReadSize:1 or 2 or 4 or 8}
+                    || !Offset(slot,out var read) || read==basis || read<basis || read+instruction.NativeReadSize>basis+size
+                    || !SlotLeaf.Exact(root.Type,read-basis,instruction.NativeReadSize))continue;
+                instruction.SetOperand(1,new MemoryOperand(root.Slot,addend:read-basis));
+                changed++;
+            }
+        }
         return changed;
     }
 

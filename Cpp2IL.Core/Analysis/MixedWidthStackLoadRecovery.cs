@@ -5,6 +5,7 @@ using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -41,7 +42,9 @@ public static class MixedWidthStackLoadRecovery
         // escape anywhere but into the GC write barrier (which only marks) poison everything above them
         var stores = new List<Store>();
         var unknown = new List<int>();
-        var escaped = new List<int>();
+        // (gap-misc) an escape is the bytes a callee may write through the address: everything above it, or only the receiver's
+        // bytes from its call on (Site: the call - loads no path from that call reaches are not affected)
+        var escaped = new List<(int Start, int End, Block? Site, int SiteIndex)>();
         foreach (var block in graph.Blocks)
             for (var index = 0; index < block.Instructions.Count; index++)
             {
@@ -50,8 +53,10 @@ public static class MixedWidthStackLoadRecovery
                     if (operand is AddressOf { Target: Register target } && Offset(target, out var taken)
                         && (instruction is not { OpCode: OpCode.Move, Operands: [Register address, AddressOf] }
                             || !Harmless(block, index + 1, address.Name, barrier, [], 0)))
-                        escaped.Add(taken);
-                    else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mtaken)) escaped.Add(mtaken);
+                        escaped.Add(instruction is { OpCode: OpCode.Move, Operands: [Register receiver, AddressOf] }
+                            && ReceiverExtent(method, block, index + 1, receiver.Name) is var (extent, site)
+                            ? (taken, taken + extent, block, site) : (taken, int.MaxValue, null, 0));
+                    else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mtaken)) escaped.Add((mtaken, int.MaxValue, null, 0));
                 if (CopyIntoSlot(block, index) is var (copyStart, copySize) && copySize > 0)
                     stores.Add(new Store(instruction, copyStart, copySize));
                 if (instruction.Destination is not Register destination || !Offset(destination, out var offset)) continue;
@@ -60,6 +65,7 @@ public static class MixedWidthStackLoadRecovery
                 else unknown.Add(offset);
             }
         if (stores.Count == 0) return false;
+        var reach = new Dictionary<Block, HashSet<Block>>();
 
         var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         foreach (var block in graph.Blocks.ToArray())
@@ -96,7 +102,7 @@ public static class MixedWidthStackLoadRecovery
                     && stores.Any(s => s.Offset == start && s.Width > width))
                 {
                     failed.Add(load);
-                    if (unknown.Any(u => u > start - 16 && u < start + width) || escaped.Any(a => a < start + width)) continue;
+                    if (unknown.Any(u => u > start - 16 && u < start + width) || escaped.Any(a => a.Start < start + width && start < a.End && Precedes(a.Site, a.SiteIndex, block, index, reach))) continue;
                     if (ReachingStores(graph, block, index, start, width, stores) is not { } narrowReach
                         || !narrowReach.SelectMany(r => r).Any(r => r.Width > width)
                         || !ZeroExtendingLoad(method, load)) continue;
@@ -114,9 +120,15 @@ public static class MixedWidthStackLoadRecovery
                 // only loads some store of another start offset reaches into
                 if (!stores.Any(s => s.Offset != start && s.Offset < start + width && s.Offset + s.Width > start)) continue;
                 failed.Add(load);
-                if (unknown.Any(u => u > start - 16 && u < start + width) || escaped.Any(a => a < start + width)) continue;
+                var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1";
+                if (unknown.Any(u => u > start - 16 && u < start + width) || escaped.Any(a => a.Start < start + width && start < a.End && Precedes(a.Site, a.SiteIndex, block, index, reach)))
+                {
+                    if (trace) Console.Error.WriteLine($"MIXEDWIDTH {method.FullName} {load}: unknown [{string.Join(",", unknown.Where(u => u > start - 16 && u < start + width))}] escaped [{string.Join(",", escaped.Where(a => a.Start < start + width && start < a.End && Precedes(a.Site, a.SiteIndex, block, index, reach)).Select(a => a.Start + ".." + a.End))}]");
+                    continue;
+                }
                 var reaching = ReachingStores(graph, block, index, start, width, stores);
-                if (reaching == null) continue;
+                if (reaching == null) { if (trace) Console.Error.WriteLine($"MIXEDWIDTH {method.FullName} {load}: no reaching"); continue; }
+                if (trace) Console.Error.WriteLine($"MIXEDWIDTH {method.FullName} {load}: reaching {string.Join(" | ", reaching.Select(r => string.Join(";", r.Select(x => x.Instruction.Index + "@" + x.Offset + "/" + x.Width))))}");
                 if (Constant(reaching, start, 0, width, out var whole))
                 {
                     load.SetOperands(target, new Immediate(width == 8 ? (long)whole : (long)(uint)whole));
@@ -204,6 +216,67 @@ public static class MixedWidthStackLoadRecovery
         load.SetOperands(target, accumulated);
         load.NativeReadSize = 0;
         return true;
+    }
+
+    // (gap-misc) the address in `name` (X0) from `from` on is only the receiver of the next call, a direct call of an instance method
+    // of a non-generic value type T (a struct method called on a frame local: Nullable<T>.get_Value, Vector3's constructor): the
+    // callee reaches [address, address + sizeof(T)) through it and nothing else - managed code writes inside its receiver. X0 dies
+    // at that call (caller-saved). Null: any other use, an unknown callee, or candidates that disagree.
+    private static (int Size, int Site)? ReceiverExtent(MethodAnalysisContext method, Block block, int from, string name)
+    {
+        if (name != "X0") return null;
+        for (var i = from; i < block.Instructions.Count; i++)
+        {
+            var instruction = block.Instructions[i];
+            if (instruction.IsCall)
+            {
+                var first = instruction.OpCode == OpCode.Call ? 2 : 1;
+                if (instruction.Operands.Count <= first || instruction.Operands[first] is not Register { Name: "X0" }
+                    || instruction.Operands.Skip(first + 1).Any(o => o is Register { Name: var other } && other == name)
+                    || instruction.Operands[0] is not Immediate target
+                    || !method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var callees) || callees.Count == 0)
+                {
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1") Console.Error.WriteLine($"MIXEDWIDTH receiver {method.FullName} {instruction}: not a known receiver call");
+                    return null;
+                }
+                int? size = null;
+                foreach (var callee in callees)
+                {
+                    if (callee.IsStatic || callee.DeclaringType is not { IsValueType: true } owner || owner.IsEnumType
+                        || owner.HasAnyGenericParameters()) return null;
+                    // (a closed generic struct - Nullable<LOCATION_WORK>.get_Value - by its instantiated layout)
+                    var n = owner is GenericInstanceTypeAnalysisContext ? (int)(ClosedGenericValueLayout.TryGet(owner, 8)?.Size ?? 0)
+                        : (int)TypeSizes.UnboxedSize(owner, 8);
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1") Console.Error.WriteLine($"MIXEDWIDTH receiver {method.FullName} {instruction}: {callee.FullName} {owner.FullName} {n}");
+                    if (n <= 0 || size != null && size != n) return null;
+                    size = n;
+                }
+                return size is { } known ? (known, i) : null;
+            }
+            if (Reads(instruction, name) || Writes(instruction, name)) return null;
+            if (instruction.OpCode is OpCode.Return or OpCode.IndirectJump or OpCode.IndirectCall) return null;
+        }
+        return null;
+    }
+
+    // whether the escaping call (null: an unbounded escape, always) can run before the load at (block, index)
+    private static bool Precedes(Block? site, int siteIndex, Block block, int index, Dictionary<Block, HashSet<Block>> reach)
+    {
+        if (site == null) return true;
+        if (ReferenceEquals(site, block) && siteIndex < index) return true;
+        if (!reach.TryGetValue(site, out var reached))
+        {
+            reached = new HashSet<Block>();
+            var work = new Stack<Block>(site.Successors);
+            while (work.Count > 0)
+            {
+                var next = work.Pop();
+                if (!reached.Add(next)) continue;
+                foreach (var successor in next.Successors) work.Push(successor);
+            }
+            reach[site] = reached;
+        }
+        return reached.Contains(block);
     }
 
     // the address in `name` from `from` on only reaches the GC write barrier's first argument (or copies of itself / offsets
