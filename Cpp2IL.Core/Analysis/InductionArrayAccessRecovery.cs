@@ -97,6 +97,7 @@ public static class InductionArrayAccessRecovery
                 // (gap-typetail) a leaf inside a NESTED struct (FromToPair<Vector3>[i].from.y), closed generic elements included
                 // (laid out for memory addressing even when all-float): the full field path from the element's address
                 LocalVariable? nestedRef = null; FieldReference? nested = null;
+                List<FieldAnalysisContext>? prefixFields = null;
                 var genericElement = element is GenericInstanceTypeAnalysisContext;
                 long size;
                 if (scalar != null && element.IsValueType && !element.IsEnumType && !TypeSizes.IsScalarValueType(scalar)
@@ -114,6 +115,12 @@ public static class InductionArrayAccessRecovery
                     // The other side must BE an element: the stored value of the element's type, or a load into an untyped local or
                     // one of that type - a one-field struct's whole width is also its field's (RECORD { uint[] record }: the 8-byte
                     // store of the array is `.record = a`, not the element); an untyped load only when no single field takes it
+                    // (gap-memory r22) a padded store whose value is an untyped raw read of the same leaf + padding of another value of
+                    // the element type (the static BtlvBallInfo.Default's sealCnt + padding read as `ldr x9, [storage, #0x10]` and stored
+                    // at element + 0x10: BattleViewSystem.SetComTargetReset's m_effectBallInfo[i] = BtlvBallInfo.Default): that read is
+                    // the leaf itself (typed here, so the padded-field rule below takes the store)
+                    if (returned == 0 && slot == 0 && candidates is [var copiedLeaf] && !genericElement)
+                        PaddedLeafCopy(method, defs, access, element, copiedLeaf, fieldOffset, width, size);
                     bool? whole = false;
                     if (returned == 0 && fieldOffset == 0 && width == size && !genericElement
                         && access.Operands[1 - slot] is LocalVariable { Type: var otherType })
@@ -138,6 +145,12 @@ public static class InductionArrayAccessRecovery
                         structField = padded;
                     else if (returned == 0 && NestedLeaf(method, element, fieldOffset, width, ref nextIndex) is var (leafRef, leaf))
                     { nestedRef = leafRef; nested = leaf; }
+                    // (gap-memory r22) the first W bytes of a value of the element type stored at the element's start, crossing
+                    // several fields (`str x10, [x0]` of BtlvBallInfo.Default's ballId / hasCapsule / isStrangeBall + padding,
+                    // BattleViewSystem.SetComTargetReset): one copy per field wholly inside those bytes, read from the value
+                    else if (returned == 0 && slot == 0 && fieldOffset == 0 && width < size && !genericElement
+                        && PrefixFields(defs, access, element, width) is { } prefixLeaves)
+                        prefixFields = prefixLeaves;
                     else if (whole == null) { }
                     else if (returned == 0 && !genericElement && slot == 0 && access.Operands[1] is Immediate && fieldOffset + width <= size) laneStore = true;
                     else continue;
@@ -153,8 +166,8 @@ public static class InductionArrayAccessRecovery
                 // (gap-e2e) a reference / scalar element BEFORE the induction's own (arr[i - 44] with i the loop counter the offset
                 // steps with: [arr + off - 0x160]): the index is still (off - I0)/S + bias/size; the original indexed array access
                 // is bounds-checked before the native read, so the element the address names is the one the source read
-                if (bias % size != 0 || bias < 0 && (structField != null || laneStore || nested != null)) continue;
-                if (readAt != null && (structField != null || laneStore || nested != null)) continue;
+                if (bias % size != 0 || bias < 0 && (structField != null || laneStore || nested != null || prefixFields != null)) continue;
+                if (readAt != null && (structField != null || laneStore || nested != null || prefixFields != null)) continue;
                 var prefix = new List<Instruction>();
                 LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + nextIndex; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
                 if (offset.Type == null) offset.Type = system.SystemInt64Type;
@@ -190,12 +203,24 @@ public static class InductionArrayAccessRecovery
                 }
                 IOperand replacement = new ArrayAccess(array, final);
                 var atAccess = new List<Instruction>();
-                if (structField != null || laneStore || nested != null)
+                if (structField != null || laneStore || nested != null || prefixFields != null)
                 {
                     var elementRef = nestedRef ?? Temp(new ByRefTypeAnalysisContext(element));
                     atAccess.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(array, final))));
                     replacement = nested != null ? nested : laneStore ? new MemoryOperand(elementRef, null, fieldOffset, 0)
+                        : prefixFields != null ? new FieldReference(prefixFields[^1], elementRef, prefixFields[^1].Offset)
                         : new FieldReference(structField!, elementRef, (int)fieldOffset);
+                    if (prefixFields != null)
+                    {
+                        var source = (LocalVariable)access.Operands[1];
+                        foreach (var prefixField in prefixFields)
+                        {
+                            var piece = Temp(prefixField.FieldType);
+                            atAccess.Add(new Instruction(nextIndex++, OpCode.Move, piece, new FieldReference(prefixField, source, prefixField.Offset)));
+                            if (ReferenceEquals(prefixField, prefixFields[^1])) access.SetOperand(1, piece);
+                            else atAccess.Add(new Instruction(nextIndex++, OpCode.Move, new FieldReference(prefixField, elementRef, prefixField.Offset), piece));
+                        }
+                    }
                 }
                 if (addressDefinition != null)
                 {
@@ -347,6 +372,61 @@ public static class InductionArrayAccessRecovery
         if (value is LocalVariable copy && defs.GetValueOrDefault(copy) is [{ OpCode: OpCode.Move, Operands: [_, var from] } definition]
             && Direct(from, element) is var (viaSource, viaInner)) return (viaSource, viaInner, definition);
         return null;
+    }
+
+    // (gap-memory r22) store [P] = v (width W < the element's size), v a local of the element type every definition of which copies
+    // a whole value of that type (a local or a field of the element type) read from its start: the element's fields wholly inside
+    // [0, W) (none may cross W; the rest is padding), in offset order
+    private static List<FieldAnalysisContext>? PrefixFields(Dictionary<LocalVariable, List<Instruction>> defs, Instruction store,
+        TypeAnalysisContext element, int width)
+    {
+        if (store.Operands is not [_, LocalVariable { Type: { } valueType } value] || !TrivialConstructorRecovery.SameType(valueType, element)
+            || !defs.TryGetValue(value, out var valueDefs) || valueDefs.Count == 0
+            || !valueDefs.All(d => d.OpCode == OpCode.Move && d.Operands.Count == 2 && (d.NativeReadSize == width || d.NativeReadSize == 0)
+                && d.Operands[1] switch
+                {
+                    LocalVariable { Type: { } t } => TrivialConstructorRecovery.SameType(t, element),
+                    FieldReference f => TrivialConstructorRecovery.SameType(f.Field.FieldType, element),
+                    _ => false,
+                })) return null;
+        var fields = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset >= 0)
+            .Select(f => (Field: f, Size: f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8))
+            .Where(f => f.Field.Offset < width).OrderBy(f => f.Field.Offset).ToList();
+        if (fields.Count == 0 || fields.Any(f => f.Size <= 0 || f.Field.Offset + f.Size > width)) return null;
+        return fields.Select(f => f.Field).ToList();
+    }
+
+    // (gap-memory r22) store [P + c] = v (width W) over the element's scalar leaf L at c and padding up to c + W; v untyped, defined
+    // once by a raw W-byte read [R + d] and used only by this store; [R + d] is the same leaf L of another value of the element
+    // type (R static storage: inside a static struct field; R a ref / class: nested fields): that read becomes the leaf, v its type
+    private static void PaddedLeafCopy(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs, Instruction store,
+        TypeAnalysisContext element, FieldAnalysisContext leaf, long inner, int width, long size)
+    {
+        if (store.Operands is not [_, LocalVariable { Type: null } value] || method.ParameterLocals.Contains(value)
+            || !defs.TryGetValue(value, out var valueDefs) || valueDefs is not [{ OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable root, Index: null } read] } definition]
+            || definition.NativeReadSize != width || root.Type == null) return;
+        var leafType = leaf.FieldType.IsEnumType ? leaf.FieldType.EnumUnderlyingType : leaf.FieldType;
+        if (leafType == null || !leaf.FieldType.IsValueType || !TypeSizes.IsScalarValueType(leafType) || leafType.FullName is "System.Single" or "System.Double") return;
+        var leafSize = TypeSizes.UnboxedSize(leafType, 8);
+        if (leafSize <= 0 || leafSize >= width || inner + width > size
+            || ConstantStoreLaneRecovery.LeafRanges(element) is not { } leaves
+            || leaves.Where(l => l.Offset < inner + width && l.Offset + l.Size > inner).ToList() is not [var only]
+            || only.Offset != inner || only.Size != leafSize) return;
+        if (method.ControlFlowGraph!.Instructions.Count(i => i.Operands.Any(o => Mentions(o, value))) != 2) return;
+        FieldReference? found = root.Type switch
+        {
+            StaticFieldStorageTypeAnalysisContext { OwnerType: { } owner } when owner.GenericParameters.Count == 0
+                => MetadataResolver.StaticStructInterior(owner, root, read.Addend, (int)leafSize, method),
+            ByRefTypeAnalysisContext { ElementType: { IsValueType: true } referent } => NestedFieldAccess.FindInMemory(referent, root, read.Addend, (int)leafSize, method),
+            { IsValueType: false } and not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext) => NestedFieldAccess.FindInMemory(root.Type, root, read.Addend, (int)leafSize, method),
+            _ => null,
+        };
+        // the same leaf of a value of the element type: its padding is the element's
+        if (found is not { Parent.Field.FieldType: { } container } || !ReferenceEquals(found.Field, leaf) || found.Offset != inner
+            || !TrivialConstructorRecovery.SameType(container, element)) return;
+        definition.SetOperand(1, found);
+        definition.NativeReadSize = 0;
+        value.Type = leaf.FieldType;
     }
 
     // writes S (as a whole, a field of it, memory based on it) or hands its address on
@@ -1016,7 +1096,7 @@ public static class InductionArrayAccessRecovery
     // those loads define - only accesses rooted at those locals, nothing else is re-resolved here.
     // (gap-memory r18) a reference typed only now by an induction rewrite (a class field read out of a struct element:
     // _ranking[i]._pokemonIcon): ResolveThroughTypedElements resolves the fields read through it (_pokemonIcon._imageMonsIcon)
-    private static void LateTyped(MethodAnalysisContext method, LocalVariable loaded)
+    internal static void LateTyped(MethodAnalysisContext method, LocalVariable loaded)
     {
         if (loaded.Type is { IsValueType: false } t && t is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
                 or GenericParameterTypeAnalysisContext) && !t.HasAnyGenericParameters())
