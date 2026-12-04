@@ -105,6 +105,20 @@ public static class ClassInitGuardFolder
             return operand is MemoryOperand { Index: null, Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext } } memory && memory.Addend == offset;
         }
 
+        // (gap-memory r19) the value under same-width / widening conversions (the tst + cset lowering: TEST_FLAGS_RESULT =
+        // (uint)(TEST_FLAGS_LEFT & TEST_FLAGS_RIGHT), LEFT = (uint)load, RIGHT = (uint)2)
+        IOperand Unconverted(IOperand operand)
+        {
+            for (var hop = 0; hop < 4 && SingleDefinition(operand) is { OpCode: OpCode.NumericConvert, Operands: [_, _, _, var inner] }; hop++)
+                operand = inner;
+            return operand;
+        }
+        long? Constant(IOperand operand) => Unconverted(operand) switch
+        {
+            Immediate immediate => immediate.Value,
+            var other => SingleDefinition(other) is { OpCode: OpCode.Move, Operands: [_, Immediate moved] } ? moved.Value : null,
+        };
+
         // which flag a value tests: (bitflags & 2), (initialized byte & 1), or cctor_finished itself
         Flag Tested(IOperand operand)
         {
@@ -116,6 +130,16 @@ public static class ClassInitGuardFolder
                 if (mask == HasCctorMask && IsFlagLoad(value, BitflagsOffset))
                     return Flag.HasCctor;
                 if (mask == InitializedMask && IsFlagLoad(value, InitializedOffset))
+                    return Flag.Initialized;
+            }
+            // (gap-memory r19) through the tst + cset lowering's conversions
+            if (SingleDefinition(Unconverted(operand)) is { OpCode: OpCode.And, Operands: [_, var left, var right] }
+                && Constant(right) is { } convertedMask)
+            {
+                var loaded = Unconverted(left);
+                if (convertedMask == HasCctorMask && IsFlagLoad(loaded, BitflagsOffset))
+                    return Flag.HasCctor;
+                if (convertedMask == InitializedMask && IsFlagLoad(loaded, InitializedOffset))
                     return Flag.Initialized;
             }
 
@@ -131,6 +155,20 @@ public static class ClassInitGuardFolder
 
             // the condition: flag == 0 or flag != 0, defined in this block
             var test = block.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, condition));
+            // (gap-memory r19) or a chain of logical nots of such a test defined once anywhere (the class flag hoisted out of a loop:
+            // `ldrb w8, [x0, #0x12f]; tst w8, #2; cset w8, eq` before the loop, `tbnz w8, ...` in it - FieldManager.<EffectLoad>d__115):
+            // has_cctor is fixed per class, so the test reads the same wherever it was made
+            var inverted = false;
+            if (test is { OpCode: OpCode.Not, Operands: [_, LocalVariable] })
+            {
+                var current = test;
+                for (var hop = 0; hop < 4 && current is { OpCode: OpCode.Not, Operands: [_, LocalVariable notted] }; hop++)
+                {
+                    inverted = !inverted;
+                    current = SingleDefinition(notted);
+                }
+                test = current;
+            }
             if (test is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var left, var right] })
                 continue;
             var tested = right is Immediate { Value: 0 } ? left : left is Immediate { Value: 0 } ? right : null;
@@ -142,7 +180,7 @@ public static class ClassInitGuardFolder
                 continue;
 
             // the jump is taken when the test holds; is that the side where the class needs nothing?
-            var setWhenTaken = test.OpCode == OpCode.CheckNotEqual;
+            var setWhenTaken = (test.OpCode == OpCode.CheckNotEqual) != inverted;
             var skipWhenTaken = flag == Flag.HasCctor ? !setWhenTaken : setWhenTaken;
 
             var taken = target switch

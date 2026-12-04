@@ -21,7 +21,7 @@ public static class SubFieldLoadRecovery
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
         var system = method.AppContext.SystemTypes;
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
-        var count = 0;
+        var count = WideLoadExtracts(method, ref nextIndex);
         foreach (var block in graph.Blocks)
         foreach (var load in block.Instructions.ToArray())
         {
@@ -122,6 +122,65 @@ public static class SubFieldLoadRecovery
             foreach (var branch in graph.Instructions)
             for (var slot = 0; slot < branch.Operands.Count; slot++)
                 if (ReferenceEquals(branch.Operands[slot], load)) branch.SetOperand(slot, prefixes[0]);
+            count++;
+        }
+        if (count > 0) DeadCodeEliminator.Run(method);
+        return count;
+    }
+
+    // (gap-memory r19, e2e boot: PlayerWork.SetWarp) an 8-byte raw read of an object's memory used only to extract one leaf from
+    // it: `ldr x10, [x0, #0x7e8]; ubfx x8, x10, #32, #8` - (byte)(piece >> 32) is _transitionLocation.has_value (a Nullable's tail
+    // dir / has_value / padding read as one piece of a whole-struct copy). The load L, read by a chain of single-use same-width
+    // conversions, at most one constant unsigned shift right by whole bytes s and an And with 0xFF / 0xFFFF / 0xFFFFFFFF, is
+    // exactly the scalar leaf of that width at [obj + a + s/8] (a field path through nested structs; the bytes must be the whole
+    // leaf): L becomes that leaf's read and the And its widening. NullableFieldReadRecovery then makes a Nullable field read public.
+    private static int WideLoadExtracts(MethodAnalysisContext method, ref int nextIndex)
+    {
+        var graph = method.ControlFlowGraph!;
+        var count = 0;
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        var uses = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var instruction in graph.Instructions)
+        for (var k = instruction.Destination != null ? 1 : 0; k < instruction.Operands.Count; k++)
+            if (instruction.Operands[k] is LocalVariable used) { if (!uses.TryGetValue(used, out var list)) uses[used] = list = []; list.Add(instruction); }
+        foreach (var load in graph.Instructions.ToList())
+        {
+            if (load is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [LocalVariable loaded,
+                    MemoryOperand { Index: null, Scale: 0, Base: LocalVariable { Type: { IsValueType: false } owner } root, Addend: > 0 and <= int.MaxValue } memory] }
+                || owner is SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext || owner.HasAnyGenericParameters() || owner is GenericInstanceTypeAnalysisContext
+                || defs.GetValueOrDefault(loaded)?.Count != 1) continue;
+            // the single-use chain from the load to the And
+            var current = loaded; long shift = 0; Instruction? and = null;
+            var chain = new List<Instruction>();
+            for (var hop = 0; hop < 6 && and == null; hop++)
+            {
+                if (uses.GetValueOrDefault(current) is not [var next] || next.Destination is not LocalVariable produced || defs.GetValueOrDefault(produced)?.Count != 1) break;
+                if (next is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, _, LocalVariable] }
+                    && to.FullName is "System.UInt64" or "System.Int64") { current = produced; chain.Add(next); continue; }
+                if (next is { OpCode: OpCode.ShiftRightUnsigned, Operands: [_, LocalVariable, Immediate { Value: > 0 and < 64 } by] } && shift == 0 && by.Value % 8 == 0)
+                { shift = by.Value; current = produced; chain.Add(next); continue; }
+                if (next is { OpCode: OpCode.And, Operands: [_, LocalVariable, Immediate { Value: 0xFF or 0xFFFF or 0xFFFFFFFF }] }) { and = next; break; }
+                break;
+            }
+            if (and == null) continue;
+            var width = ((Immediate)and.Operands[2]).Value switch { 0xFF => 1, 0xFFFF => 2, _ => 4 };
+            if (shift / 8 + width > 8) continue;
+            if (NestedFieldAccess.Find(owner, root, memory.Addend + shift / 8, width, method) is not { } leaf) continue;
+            var leafType = leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType : leaf.Field.FieldType;
+            if (leafType == null || !leaf.Field.FieldType.IsValueType || !TypeSizes.IsScalarValueType(leafType) || TypeSizes.UnboxedSize(leafType, 8) != width
+                || leafType.FullName is "System.Single" or "System.Double") continue;
+            var name = "wide_leaf_" + nextIndex++;
+            var part = new LocalVariable(name, new Register(null, name), leaf.Field.FieldType);
+            method.Locals.Add(part);
+            load.SetOperands(part, leaf);
+            load.NativeReadSize = 0;
+            var target = (LocalVariable)and.Destination!;
+            var targetType = target.Type ?? method.AppContext.SystemTypes.SystemUInt64Type;
+            and.OpCode = OpCode.NumericConvert;
+            and.SetOperands(target, targetType, leafType, part);
+            // the chain between read only the old piece (single uses): it goes with it
+            foreach (var link in chain) { link.OpCode = OpCode.Nop; link.SetOperands(); }
             count++;
         }
         if (count > 0) DeadCodeEliminator.Run(method);

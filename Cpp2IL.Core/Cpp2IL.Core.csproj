@@ -28,6 +28,11 @@
         <IsTrimmable>true</IsTrimmable>
     </PropertyGroup>
 
+    <ItemGroup>
+        <!-- (gap-enginefields) public accessors exactly equal to non-public engine/BCL field accesses, built by efmap from the player's assemblies -->
+        <EmbeddedResource Include="Analysis/EngineFieldAccessors.tsv" LogicalName="Cpp2IL.Core.Analysis.EngineFieldAccessors.tsv" />
+    </ItemGroup>
+
     <ItemGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net7.0'))">
         <EmbeddedResource Include="TrimmerRoots.xml">
             <LogicalName>ILLink.Descriptors.xml</LogicalName>

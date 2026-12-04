@@ -22,14 +22,20 @@ public static class MethodInitFlagRecovery
             || method.ControlFlowGraph is not { } cfg) return 0;
         // The flag store's address is a constant, or (BDSP) a register holding the flag's page plus an offset
         // (adrp x21, page; ...; strb w8, [x21, #off]) - the register defined once, by that constant.
+        // (gap-memory r19) several definitions are fine when every one sets the same page (MessageFormatter.FormatMessage: x26 =
+        // the flag page re-set on each path that reaches the inlined guard, typed Int32 by its other uses)
+        static long? PageValue(Instruction i) => i switch
+        {
+            { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 } page] } => page.Value,
+            // (gap-e2e) or page + offset left as an add of two immediates (adrp x8, page; add x8, x8, #0x654; strb w21, [x8]:
+            // SessionConnector.GetAllSessionProperty)
+            { OpCode: OpCode.Add, Operands: [_, Immediate { Value: > 0 } a, Immediate { Value: >= 0 and < 0x1000 } b] } => a.Value + b.Value,
+            _ => null,
+        };
         var constants = cfg.Instructions.Where(i => i.Destination is LocalVariable)
-            .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
-            .Select(g => g.Single()).Where(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: > 0 }] }
-                // (gap-e2e) or page + offset left as an add of two immediates (adrp x8, page; add x8, x8, #0x654; strb w21, [x8]:
-                // SessionConnector.GetAllSessionProperty)
-                or { OpCode: OpCode.Add, Operands: [_, Immediate { Value: > 0 }, Immediate { Value: >= 0 and < 0x1000 }] })
-            .ToDictionary(i => (LocalVariable)i.Destination!, i => i.OpCode == OpCode.Add
-                ? ((Immediate)i.Operands[1]).Value + ((Immediate)i.Operands[2]).Value : ((Immediate)i.Operands[1]).Value);
+            .GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.All(i => PageValue(i) != null) && g.Select(PageValue).Distinct().Count() == 1)
+            .ToDictionary(g => g.Key, g => PageValue(g.First())!.Value);
         // (BDSP) ...or the flag's address loaded from a GOT slot (ldr x20, [got]; ldrb w8, [x20]; ...; strb w8, [x20]):
         // keyed as the negated slot address - every load of that slot yields the same flag.
         // (several definitions are fine when every one loads the SAME slot: clang's two copies of the guard merged)

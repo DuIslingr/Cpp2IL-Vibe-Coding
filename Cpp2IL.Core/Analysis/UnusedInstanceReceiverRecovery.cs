@@ -157,7 +157,9 @@ public static class UnusedInstanceReceiverRecovery
             count++;
         }
         // the leftover the receiver slot kept alive (a coalesced copy of other values) is dead now
-        if(deadReceivers>0)DeadCodeEliminator.Run(caller);
+        // (gap-memory r19) also when `this` replaced it: FieldManager.update's X0 merge of the waza action, Invoke's bool and the X0
+        // a barrier call left undefined was read only as IsDemoReqestStop's receiver (diffscan: unassigned local)
+        if(deadReceivers>0 || count>0)DeadCodeEliminator.Run(caller);
         return count;
     }
 }

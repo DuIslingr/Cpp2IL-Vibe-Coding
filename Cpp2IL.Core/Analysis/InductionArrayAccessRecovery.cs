@@ -498,6 +498,7 @@ public static class InductionArrayAccessRecovery
             // Vector3; str x8, [p, #-8] = x and y, the z stored on its own): one field copy per leaf in those bytes
             var copies = new Dictionary<Instruction, (LocalVariable Source, List<(long Offset, long Size)> Leaves)>();
             var throughField = new HashSet<Instruction>();
+            var nestedLeaves = new Dictionary<Instruction, (long Inner, int Width)>();
             foreach (var instruction in graph.Instructions)
             {
                 if (list.Contains(instruction) || steppers.Contains(instruction)) continue;
@@ -548,6 +549,13 @@ public static class InductionArrayAccessRecovery
                         { structUses.Add((instruction, slot, padded, sm.Addend + inner0 - inner)); continue; }
                         if (slot == 0 && inner == 0 && StructPrefixCopy(graph, defs, instruction, element, width) is { } copy)
                         { structUses.Add((instruction, slot, null, rel - inner)); copies[instruction] = copy; continue; }
+                        // (gap-memory r19) a scalar leaf of a NESTED struct field (MaskColor[i].color.r: `ldp s8, s9, [x24, #-0xc]`
+                        // over Color's lanes; ColorVariation.Property.Update), as the main loop's NestedLeaf: the full field path
+                        if (!structLocal && NestedFieldAccess.FindInMemory(element, new LocalVariable("nested-proof", new Register(null, "nested-proof"),
+                                new ByRefTypeAnalysisContext(element)), inner, width, method) is { Parent: not null } nestedProof
+                            && (nestedProof.Field.FieldType.IsEnumType ? nestedProof.Field.FieldType.EnumUnderlyingType : nestedProof.Field.FieldType) is { } nestedStorage
+                            && (!nestedStorage.IsValueType || TypeSizes.IsScalarValueType(nestedStorage)))
+                        { structUses.Add((instruction, slot, null, sm.Addend + inner0 - inner)); nestedLeaves[instruction] = (inner, width); continue; }
                         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INDUCTION") == method.UnderlyingPointer.ToString("X"))
                             System.Console.Error.WriteLine($"induction pointer {pointer} refused struct use {instruction} width {width} inner {inner}");
                         ok = false; break;
@@ -650,6 +658,15 @@ public static class InductionArrayAccessRecovery
                 }
                 else if (throughField.Contains(instruction))
                     instruction.SetOperand(slot, InlineClassCastRecovery.Replace(instruction.Operands[slot], pointer, elementRef));
+                else if (nestedLeaves.TryGetValue(instruction, out var nestedAt)
+                    && NestedFieldAccess.FindInMemory(element, elementRef, nestedAt.Inner, nestedAt.Width, method) is { } nestedLeaf)
+                {
+                    instruction.SetOperand(slot, nestedLeaf);
+                    if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+                    if (slot == 1 && instruction.Destination is LocalVariable { Type: null } nestedLoaded
+                        && defs.TryGetValue(nestedLoaded, out var nestedDefs) && nestedDefs.Count == 1)
+                    { nestedLoaded.Type = nestedLeaf.Field.FieldType; LateTyped(method, nestedLoaded); }
+                }
                 else if (field == null) instruction.SetOperand(slot, elementRef);
                 else
                 {
@@ -1016,12 +1033,28 @@ public static class InductionArrayAccessRecovery
                     for (var candidate = owner; candidate != null && match == null; candidate = candidate.BaseType)
                         match = candidate.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
                             && f.BackingData?.FieldOffset == memory.Addend);
-                    if (match == null || match.FieldType.HasAnyGenericParameters()) continue;
-                    var field = new FieldReference(match, root, (int)memory.Addend);
-                    var fieldType = match.FieldType;
-                    var size = !fieldType.IsValueType || fieldType is PointerTypeAnalysisContext ? 8
-                        : TypeSizes.UnboxedSize(fieldType.IsEnumType ? fieldType.EnumUnderlyingType ?? fieldType : fieldType, 8);
-                    if (size != width) continue;
+                    FieldReference field;
+                    TypeAnalysisContext fieldType;
+                    var size = 0L;
+                    if (match != null && !match.FieldType.HasAnyGenericParameters())
+                    {
+                        field = new FieldReference(match, root, (int)memory.Addend);
+                        fieldType = match.FieldType;
+                        size = !fieldType.IsValueType || fieldType is PointerTypeAnalysisContext ? 8
+                            : TypeSizes.UnboxedSize(fieldType.IsEnumType ? fieldType.EnumUnderlyingType ?? fieldType : fieldType, 8);
+                    }
+                    else { field = null!; fieldType = null!; }
+                    if (size != width)
+                    {
+                        // (gap-memory r19) a scalar leaf inside a struct field (FieldPokemonEntity.worldPosition read as its x, y, z
+                        // lanes: TairyouHasseiPokeManager.ForceStopObject's objects[i].Pokemon.worldPosition) - the full field path
+                        if (NestedFieldAccess.Find(owner, root, memory.Addend, width, method) is not { Parent: not null } nestedLeaf
+                            || nestedLeaf.Field.FieldType.HasAnyGenericParameters()
+                            || (nestedLeaf.Field.FieldType.IsEnumType ? nestedLeaf.Field.FieldType.EnumUnderlyingType : nestedLeaf.Field.FieldType) is not { } leafStorage
+                            || leafStorage.IsValueType && !TypeSizes.IsScalarValueType(leafStorage)) continue;
+                        field = nestedLeaf;
+                        fieldType = nestedLeaf.Field.FieldType;
+                    }
                     instruction.SetOperand(slot, field);
                     if (slot == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
                     if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: null } loaded && defCounts.GetValueOrDefault(loaded) == 1

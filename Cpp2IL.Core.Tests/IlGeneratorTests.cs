@@ -253,6 +253,101 @@ public class IlGeneratorTests
         if (withReference) Assert.That(runtime.GetField("Text")!.GetValue(value), Is.Null);
     }
 
+    // (gap-enginefields r2) a struct-typed field as a value - returned (instance, nested, static), stored into a local / another
+    // struct's field / a static - loads the field itself (ldfld / ldsfld), never default(T): run the emitted IL and read the values
+    [TestCase("return-field")]
+    [TestCase("return-nested")]
+    [TestCase("return-static")]
+    [TestCase("store-local")]
+    [TestCase("store-field")]
+    [TestCase("return-referent")]
+    public void StructFieldValueLoadsTheFieldNotDefault(string shape)
+    {
+        var app = Cpp2IlApi.CurrentAppContext!;
+        var assembly = app.SystemTypes.SystemObjectType.DeclaringAssembly;
+        const System.Reflection.TypeAttributes valueType = System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.SequentialLayout;
+        var data = new InjectedTypeAnalysisContext(assembly, "Test", "FieldData", app.SystemTypes.SystemValueTypeType, valueType);
+        var wrap = new InjectedTypeAnalysisContext(assembly, "Test", "FieldWrap", app.SystemTypes.SystemValueTypeType, valueType);
+        var outer = new InjectedTypeAnalysisContext(assembly, "Test", "FieldOuter", app.SystemTypes.SystemValueTypeType, valueType);
+        var a = data.InjectFieldContext("A", app.SystemTypes.SystemInt64Type, System.Reflection.FieldAttributes.Public);
+        var b = data.InjectFieldContext("B", app.SystemTypes.SystemInt64Type, System.Reflection.FieldAttributes.Public);
+        var d = wrap.InjectFieldContext("D", data, System.Reflection.FieldAttributes.Public);
+        var s = wrap.InjectFieldContext("S", data, System.Reflection.FieldAttributes.Public | System.Reflection.FieldAttributes.Static);
+        var w = outer.InjectFieldContext("W", wrap, System.Reflection.FieldAttributes.Public);
+        var local = new LocalVariable("w", new Register(null, "stack_-40"), wrap);
+        var other = new LocalVariable("w2", new Register(null, "stack_-60"), wrap);
+        var nest = new LocalVariable("o", new Register(null, "stack_-80"), outer);
+        var result = new LocalVariable("r", new Register(null, "stack_-a0"), data);
+        var reference = new LocalVariable("p", new Register(null, "X19"), new ByRefTypeAnalysisContext(wrap));
+        FieldReference D(LocalVariable on) => new(d, on, 0);
+        FieldReference Leaf(FieldAnalysisContext f, FieldReference parent) => new(f, parent.Local, parent.Offset + (f == b ? 8 : 0)) { Parent = parent };
+        var body = new List<Instruction>
+        {
+            new(0, OpCode.Move, local, new DefaultStructValue(wrap)),
+            new(1, OpCode.Move, Leaf(a, D(local)), new Immediate(7)),
+            new(2, OpCode.Move, Leaf(b, D(local)), new Immediate(9)),
+        };
+        switch (shape)
+        {
+            case "return-field": body.Add(new(3, OpCode.Return, D(local))); break;
+            case "return-nested":
+                body.Add(new(3, OpCode.Move, nest, new DefaultStructValue(outer)));
+                body.Add(new(4, OpCode.Move, new FieldReference(w, nest, 0), local));
+                body.Add(new(5, OpCode.Return, new FieldReference(d, nest, 0) { Parent = new FieldReference(w, nest, 0) }));
+                break;
+            case "return-static":
+                body.Add(new(3, OpCode.Move, new FieldReference(s, local, 0), D(local)));
+                body.Add(new(4, OpCode.Return, new FieldReference(s, local, 0)));
+                break;
+            case "store-local":
+                body.Add(new(3, OpCode.Move, result, D(local)));
+                body.Add(new(4, OpCode.Return, result));
+                break;
+            case "store-field":
+                body.Add(new(3, OpCode.Move, other, new DefaultStructValue(wrap)));
+                body.Add(new(4, OpCode.Move, D(other), D(local)));
+                body.Add(new(5, OpCode.Return, D(other)));
+                break;
+            case "return-referent":   // a ref to the container, returned by value (ForeignFieldReadRecovery's ref receiver)
+                body.Add(new(3, OpCode.Move, reference, new AddressOf(local)));
+                body.Add(new(4, OpCode.Return, new MemoryOperand(reference)));
+                break;
+        }
+        var caller = new InjectedMethodAnalysisContext(wrap, "Read", shape == "return-referent" ? wrap : data, ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, [])
+        { ControlFlowGraph = new(body), Locals = [local, other, nest, result, reference], ParameterLocals = [], AnalysisWarnings = [] };
+        var module = new ModuleDefinition("FieldValue.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var assemblyDefinition = new AssemblyDefinition("FieldValue" + Guid.NewGuid().ToString("N"), new Version(1, 0));
+        assemblyDefinition.Modules.Add(module);
+        TypeDefinition Struct(string name, InjectedTypeAnalysisContext context)
+        {
+            var definition = new TypeDefinition("Test", name, TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout,
+                new TypeReference(module, module.CorLibTypeFactory.CorLibScope, "System", "ValueType"));
+            module.TopLevelTypes.Add(definition); context.PutExtraData("AsmResolverType", definition);
+            return definition;
+        }
+        var dataDef = Struct("FieldData", data); var wrapDef = Struct("FieldWrap", wrap); var outerDef = Struct("FieldOuter", outer);
+        void Field(TypeDefinition owner, FieldAnalysisContext f, TypeSignature type, FieldAttributes attributes = FieldAttributes.Public)
+        {
+            var definition = new FieldDefinition(f.Name, attributes, new FieldSignature(type));
+            owner.Fields.Add(definition); f.PutExtraData("AsmResolverField", definition);
+        }
+        Field(dataDef, a, module.CorLibTypeFactory.Int64); Field(dataDef, b, module.CorLibTypeFactory.Int64);
+        Field(wrapDef, d, dataDef.ToTypeSignature(true)); Field(wrapDef, s, dataDef.ToTypeSignature(true), FieldAttributes.Public | FieldAttributes.Static);
+        Field(outerDef, w, wrapDef.ToTypeSignature(true));
+        var method = new MethodDefinition("Read", MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic((shape == "return-referent" ? wrapDef : dataDef).ToTypeSignature(true)));
+        wrapDef.Methods.Add(method); IlGenerator.GenerateIl(caller, method);
+        var listing = string.Join("\n", method.CilMethodBody!.Instructions);
+        Assert.That(method.CilMethodBody.Instructions.Any(i => i.OpCode == CilOpCodes.Initobj && i.Operand is ITypeDefOrRef { Name.Value: "FieldData" }), Is.False, listing);
+        using var stream = new System.IO.MemoryStream(); module.Write(stream);
+        var generated = System.Reflection.Assembly.Load(stream.ToArray());
+        var value = generated.GetType("Test.FieldWrap")!.GetMethod("Read")!.Invoke(null, null)!;
+        if (shape == "return-referent") value = generated.GetType("Test.FieldWrap")!.GetField("D")!.GetValue(value)!;
+        var runtime = generated.GetType("Test.FieldData")!;
+        Assert.That(runtime.GetField("A")!.GetValue(value), Is.EqualTo(7L), listing);
+        Assert.That(runtime.GetField("B")!.GetValue(value), Is.EqualTo(9L), listing);
+    }
+
     [Test]
     public void NestedStructStoreAddressesParentFieldBeforeStoringScalar()
     {
