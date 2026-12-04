@@ -111,14 +111,21 @@ public static class InductionArrayAccessRecovery
                     var ft = candidates is [var only0] ? only0.FieldType.IsEnumType ? only0.FieldType.EnumUnderlyingType : only0.FieldType : null;
                     // (gap-misc r2) the WHOLE element, one access of exactly its size (FrameBufferPieceCopyRecovery's `tmp = [P]` /
                     // `[P] = tmp` of a struct element copied through the frame): arr[i] itself
+                    // The other side must BE an element: the stored value of the element's type, or a load into an untyped local or
+                    // one of that type - a one-field struct's whole width is also its field's (RECORD { uint[] record }: the 8-byte
+                    // store of the array is `.record = a`, not the element); an untyped load only when no single field takes it
+                    bool? whole = false;
                     if (returned == 0 && fieldOffset == 0 && width == size && !genericElement
-                        && access.Operands[1 - slot] is LocalVariable) { }
+                        && access.Operands[1 - slot] is LocalVariable { Type: var otherType })
+                        whole = otherType == null ? slot == 1 ? null : false : TrivialConstructorRecovery.SameType(otherType, element);
+                    if (whole == true) { }
                     else if (candidates is [var only] && ft != null && (TypeSizes.IsScalarValueType(ft) || !only.FieldType.IsValueType)
                         && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(ft, 8) : 8) == width
                         && (returned == 0 || only.FieldType.IsValueType == method.ReturnType.IsValueType))
                         structField = only;
                     else if (returned == 0 && NestedLeaf(method, element, fieldOffset, width, ref nextIndex) is var (leafRef, leaf))
                     { nestedRef = leafRef; nested = leaf; }
+                    else if (whole == null) { }
                     else if (returned == 0 && !genericElement && slot == 0 && access.Operands[1] is Immediate && fieldOffset + width <= size) laneStore = true;
                     else continue;
                 }
