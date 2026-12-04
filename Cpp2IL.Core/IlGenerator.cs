@@ -2474,10 +2474,23 @@ public static class IlGenerator
     // a gap-boot intermediate dropped the field stores after it and still passed verify + diffscan). One line per copy:
     // method rva, native address, struct, native read / write width, struct size. Report only; no behaviour change.
     private static readonly object PartialCopyReportLock = new();
-    private static void ReportPartialWholeCopy(MethodAnalysisContext context, Instruction instruction)
+    // the report file: CPP2IL_PARTIAL_COPY_REPORT, else beside a full run's address map (<run>-addresses.tsv ->
+    // <run>-partial_copies.tsv, what prepare.sh's warning list reads); emptied when the process starts
+    private static readonly string? PartialCopyReportPath = ResolvePartialCopyReportPath();
+    private static string? ResolvePartialCopyReportPath()
     {
         var path = System.Environment.GetEnvironmentVariable("CPP2IL_PARTIAL_COPY_REPORT");
-        if (string.IsNullOrEmpty(path) || instruction.Operands is not [var destination, var source]) return;
+        if (string.IsNullOrEmpty(path) && System.Environment.GetEnvironmentVariable("CPP2IL_ADDRESS_MAP") is { Length: > 0 } map
+            && map.EndsWith("-addresses.tsv", System.StringComparison.Ordinal))
+            path = map.Substring(0, map.Length - "-addresses.tsv".Length) + "-partial_copies.tsv";
+        if (string.IsNullOrEmpty(path)) return null;
+        try { System.IO.File.WriteAllText(path, ""); } catch { return null; }
+        return path;
+    }
+    private static void ReportPartialWholeCopy(MethodAnalysisContext context, Instruction instruction)
+    {
+        var path = PartialCopyReportPath;
+        if (path == null || instruction.Operands is not [var destination, var source]) return;
         if (DestinationType(destination) is not { IsValueType: true, IsEnumType: false } type || TypeSizes.IsScalarValueType(type)
             || type.HasAnyGenericParameters()) return;
         var sourceType = source switch
