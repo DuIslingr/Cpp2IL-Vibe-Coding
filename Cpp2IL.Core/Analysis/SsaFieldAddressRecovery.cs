@@ -104,7 +104,12 @@ public static class SsaFieldAddressRecovery
         // (gap-dispatch r5) a step may be a SUBTRACT of a constant, and an intermediate base may carry a struct value type
         // (`p = this + 0x70` typed SixAxisSensorState, then `p - 0x50` passed to Vector3.Set: SensorState.Update) - a struct
         // made by 64-bit pointer arithmetic on a reference is that struct's address, the chain goes on to the reference root
-        if (Step(address) is not ({ } inner, var outer) || inner.Type != null && !AddressTypedAsStruct(inner, definitions))
+        // (gap-memory r13, F6) an intermediate typed as a managed address (Byte&) made by such a step is an address too: a
+        // pre-indexed store's writeback (`strb w8, [x19, #0x13]!` = &this.body_type) then `add x0, x19, #1` = &this.hat
+        // (MYSTATUS_COMM.SetupFromPlayerWork passed this + 19 + 1 as raw pointer arithmetic)
+        bool Intermediate(LocalVariable local) => local.Type == null || AddressTypedAsStruct(local, definitions)
+            || local.Type is ByRefTypeAnalysisContext && definitions.TryGetValue(local, out var made) && Step(made).Inner != null;
+        if (Step(address) is not ({ } inner, var outer) || !Intermediate(inner))
             return address;
         long total = outer;
         var current = inner;
@@ -114,7 +119,7 @@ public static class SsaFieldAddressRecovery
                 || Step(definition) is not ({ } next, var step)
                 || total > int.MaxValue - step) return address;
             total += step;
-            if (next.Type != null && !AddressTypedAsStruct(next, definitions))
+            if (!Intermediate(next))
                 return total < 0 ? address
                     : new Instruction(address.Index, OpCode.Add, address.Operands[0], next, new Immediate(total)) { NativeArithmeticSize = 8 };
             current = next;
