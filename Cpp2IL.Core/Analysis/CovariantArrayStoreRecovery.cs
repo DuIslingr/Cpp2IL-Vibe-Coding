@@ -179,6 +179,68 @@ public static class CovariantArrayStoreRecovery
             changed = true;
         }
         if (changed) DeadCodeEliminator.Run(method);
+        SelectedReferences(method);
+    }
+
+    // (gap-memory r20) one access through an address that is an array element on one path and an object's field on another
+    // (BattleObjectEntity.GetJoint: `return ok ? _locators[j] : transform` with the cached transform getter inlined - P = arr +
+    // (j << 3) + 0x20 or P = this + 0x50, then one `ldr x0, [P]`): a local P whose every definition is such an address of ONE
+    // element type T (reference or scalar; the field exactly of type T at its offset, the element index an int widened and
+    // scaled by T's size) and whose only uses are whole accesses [P] becomes a `ref T` local (&arr[j] / &obj.field): the access
+    // reads or writes the location at the time it runs, as the native one does
+    private static void SelectedReferences(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } cfg) return;
+        var defs = DefinitionsByDestination(cfg);
+        var changed = false;
+        foreach (var (pointer, pointerDefs) in defs.ToList())
+        {
+            if (pointerDefs.Count < 2 || pointer.Type != null && pointer.Type.FullName is not ("System.Int64" or "System.UInt64" or "System.IntPtr")) continue;
+            TypeAnalysisContext? common = null; var targets = new List<IOperand>(); var ok = true;
+            foreach (var d in pointerDefs)
+            {
+                if (d is not { OpCode: OpCode.Add, Operands: [_, LocalVariable basis, Immediate { Value: var offset }] }) { ok = false; break; }
+                TypeAnalysisContext? type = null; IOperand? target = null;
+                if (offset == 0x20 && defs.TryGetValue(basis, out var basisDefs) && basisDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } element } } array, LocalVariable scaled] }]
+                    && defs.TryGetValue(scaled, out var scaledDefs) && scaledDefs is [{ OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable widened, Immediate { Value: var shift }] }]
+                    && (element.IsValueType ? (TypeSizes.IsScalarValueType(element) ? TypeSizes.UnboxedSize(element, 8) : 0) : 8) is var size and > 0 && (1L << (int)shift) == size)
+                {
+                    IOperand index = widened;
+                    for (var hop = 0; hop < 3 && index is LocalVariable w && defs.TryGetValue(w, out var wd) && wd is [{ OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, var inner] }]
+                         && TypeSizes.IsScalarValueType(to) && (from.IsEnumType || TypeSizes.IsScalarValueType(from)) && from.FullName is not ("System.Single" or "System.Double")
+                         && TypeSizes.UnboxedSize(to, 8) >= TypeSizes.UnboxedSize(from.IsEnumType ? from.EnumUnderlyingType ?? from : from, 8); hop++) index = inner;
+                    type = element; target = new AddressOf(new ArrayAccess(array, index));
+                }
+                else if (basis.Type is { IsValueType: false } owner && owner is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or PointerTypeAnalysisContext
+                             or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext)
+                         && !owner.HasAnyGenericParameters() && owner is not GenericInstanceTypeAnalysisContext
+                         && NestedFieldAccess.FindAddress(owner, basis, offset, 8, method) is { Parent: null } field && field.Offset == field.Field.Offset)
+                { type = field.Field.FieldType; target = new AddressOf(field); }
+                if (type == null || target == null || common != null && !TrivialConstructorRecovery.SameType(common, type))
+                {
+                    if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_COVARIANT") != null) System.Console.Error.WriteLine($"selected reference {pointer}: def {d} type {type?.FullName} common {common?.FullName}");
+                    ok = false; break;
+                }
+                common = type; targets.Add(target);
+            }
+            if (!ok || common == null || common.IsValueType && !TypeSizes.IsScalarValueType(common)) continue;
+            var width = common.IsValueType ? TypeSizes.UnboxedSize(common, 8) : 8;
+            var uses = cfg.Instructions.Where(i => !pointerDefs.Contains(i) && i.Operands.Any(o => o is LocalVariable l && ReferenceEquals(l, pointer)
+                || o is MemoryOperand m && (ReferenceEquals(m.Base, pointer) || ReferenceEquals(m.Index, pointer)))).ToList();
+            if (uses.Count == 0 || uses.Any(u => !(u is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable sb, Index: null, Addend: 0 }, var stored] }
+                    && ReferenceEquals(sb, pointer) && (u.NativeWriteSize is 0 || u.NativeWriteSize == width) && stored is not MemoryOperand
+                || u is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable lb, Index: null, Addend: 0 }] }
+                    && ReferenceEquals(lb, pointer) && (u.NativeReadSize is 0 || u.NativeReadSize == width)))) continue;
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_COVARIANT") != null) System.Console.Error.WriteLine($"selected reference {pointer} -> ref {common.FullName}");
+            pointer.Type = new ByRefTypeAnalysisContext(common);
+            for (var n = 0; n < pointerDefs.Count; n++)
+            {
+                pointerDefs[n].OpCode = OpCode.Move;
+                pointerDefs[n].SetOperands(pointer, targets[n]);
+            }
+            changed = true;
+        }
+        if (changed) DeadCodeEliminator.Run(method);
     }
 
     // Structural proof is separate from the native profile gate for unit tests.
