@@ -190,7 +190,15 @@ public static class StructReturnSlotSplit
                     if (!(k == destination && use.Operands[k] is LocalVariable or AddressOf) && k != wholeUse && Contains(use.Operands[k], local))
                         use.SetOperand(k, InlineClassCastRecovery.Replace(use.Operands[k], local, target));
             }
-            if (!method.Locals.Contains(local)) { }
+            // (gap-classmeta r8) a field of the slot resolved, before the split, against ANOTHER web's struct type: stack_-B0 is first
+            // HashSet<T>.Enumerator, then a PokeVoiceParameter written by GetPokeVoiceParams' hidden buffer, and its +0x10 read
+            // (SwitchName) was named Enumerator._current (Sound3DPlayPokeVoice: ldfld of an Enumerator field on a PokeVoiceParameter).
+            // Every field path rooted at a web of another struct type is resolved again by its offset and width in the web's own
+            // type; where that type has no such field it becomes an unresolved memory access (a marker), never a field of the other
+            var webLocals = replacement.Values.Where(t => t.Type is { } wt && Struct(wt)).ToHashSet();
+            foreach (var (use, _) in uses)
+                for (var k = 0; k < use.Operands.Count; k++)
+                    if (RebindForeignField(use.Operands[k], webLocals, method) is { } rebound) use.SetOperand(k, rebound);
             foreach (var target in replacement.Values.Distinct())
             {
                 if (!method.Locals.Contains(target)) method.Locals.Add(target);
@@ -247,6 +255,39 @@ public static class StructReturnSlotSplit
     }
 
     private static bool Struct(TypeAnalysisContext t) => t.IsValueType && !t.IsEnumType && !Utils.TypeSizes.IsScalarValueType(t);
+
+    // (gap-classmeta r8) see the split: null = unchanged
+    private static IOperand? RebindForeignField(IOperand operand, HashSet<LocalVariable> webs, MethodAnalysisContext method)
+    {
+        switch (operand)
+        {
+            case AddressOf address:
+                return RebindForeignField(address.Target, webs, method) is { } target ? new AddressOf(target) : null;
+            case MemoryOperand memory:
+            {
+                var b = memory.Base == null ? null : RebindForeignField(memory.Base, webs, method);
+                var x = memory.Index == null ? null : RebindForeignField(memory.Index, webs, method);
+                return b == null && x == null ? null : new MemoryOperand(b ?? memory.Base, x ?? memory.Index, memory.Addend, memory.Scale);
+            }
+            case FieldReference leaf:
+            {
+                var top = leaf; long offset = 0;
+                var seen = new HashSet<FieldReference>();
+                for (var link = leaf; link != null && seen.Add(link); link = link.Parent) { top = link; offset += link.Offset; }
+                if (top.Parent != null || !webs.Contains(top.Local) || top.Local.Type is not { } webType || top.Field.DeclaringType is not { } owner) return null;
+                static TypeAnalysisContext Definition(TypeAnalysisContext t) => t is GenericInstanceTypeAnalysisContext g ? g.GenericType : t;
+                if (ReferenceEquals(Definition(owner), Definition(webType))) return null;
+                var leafType = leaf.Field.FieldType;
+                var width = leafType.IsValueType ? Utils.TypeSizes.UnboxedSize(leafType, 8) : 8;
+                if (width > 0 && NestedFieldAccess.Find(webType, top.Local, offset, (int)width, method) is { } found
+                    && (found.Field.FieldType.IsValueType ? found.Field.FieldType.FullName == leafType.FullName : !leafType.IsValueType))
+                    return found;
+                return new MemoryOperand(top.Local, null, offset, 0);
+            }
+            default:
+                return null;
+        }
+    }
 
     private static bool Contains(IOperand operand, LocalVariable local) => operand switch
     {
