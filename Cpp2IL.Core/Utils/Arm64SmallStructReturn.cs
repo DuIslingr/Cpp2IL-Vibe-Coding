@@ -12,7 +12,9 @@ public static class Arm64SmallStructReturn
 {
     public sealed record Leaf(FieldAnalysisContext[] Path, long Offset, int Size, TypeAnalysisContext Type);
 
-    public static List<Leaf>? Leaves(MethodAnalysisContext method)
+    // (gap-verify r3) wholeRegisterReferences: a reference field filling all of X0 (offset 0) or X1 (offset 8) is a leaf too - the
+    // register IS that reference (TopMenuWork.Create returns TOPMENU_WORK { items, selectType } as `ldp x0, x1, [sp]`)
+    public static List<Leaf>? Leaves(MethodAnalysisContext method, bool wholeRegisterReferences = false)
     {
         if (method.IsVoid || method.AppContext.Binary.PointerSizeBytes != 8
             || method.AppContext.InstructionSet.CallingConventionResolver is not Arm64CallingConventionResolver resolver)
@@ -41,7 +43,13 @@ public static class Arm64SmallStructReturn
                     continue;
                 }
                 // integer leaves only: a reference or a float in an X register has no IL rebuild from bits here
-                if (!fieldType.IsValueType) return false;
+                if (!fieldType.IsValueType)
+                {
+                    if (!wholeRegisterReferences || at is not (0 or 8) || fieldType is GenericParameterTypeAnalysisContext
+                        || fieldType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext) return false;
+                    leaves.Add(new Leaf(next, at, 8, fieldType));
+                    continue;
+                }
                 var leafSize = (int)TypeSizes.UnboxedSize(fieldType, 8);
                 // (gap-dispatch r11) a float sharing its bytes with an integer field of the same offset and size (an explicit-
                 // layout union, FloatBits { float fp; int bits; uint ubits } at offset 0): writing the integer writes its bytes
