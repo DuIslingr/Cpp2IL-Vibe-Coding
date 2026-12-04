@@ -1088,6 +1088,17 @@ public static class IlGenerator
                         && (!copiedType.IsValueType || parameterType.IsValueType && !TrivialConstructorRecovery.SameType(copiedType, parameterType)))
                         throw new ByValueCopyException($"By-value argument {i} of {targetMethod.Name} is the address of a {copiedType.Name} copy, not a {parameterType.Name} (call at 0x{instruction.NativeAddress:X})",
                             instruction.NativeAddress, targetMethod);
+                    // (2026-12-04 gap-boot r2) the same for a copy whose local got no type at all (its pieces were dropped as dead
+                    // frame stores, the head slot's value left untyped: an `object` local handed by address where a TrainerSimpleParam
+                    // is wanted) - a struct of more than 16 bytes the callee receives by address: refused here, which sends the method
+                    // through the by-value retry with this call's target known, so the argument copy is assembled byte by byte
+                    // Only on the first attempt: when the retry cannot assemble the copy either, the body stays as it was (the verify
+                    // gate refuses the object local), so nothing that planned before turns into a marker
+                    if (i < availableArgs && instruction.Operands[callParamIndex + i] is AddressOf { Target: LocalVariable { Type: null } }
+                        && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(parameterType) && instruction.NativeAddress != 0
+                        && context.ByValueCallHints?.ContainsKey(instruction.NativeAddress) != true)
+                        throw new ByValueCopyException($"By-value argument {i} of {targetMethod.Name} is the address of an untyped copy, not a {parameterType.Name} (call at 0x{instruction.NativeAddress:X})",
+                            instruction.NativeAddress, targetMethod);
 
                     // (gap-calls r15) a `ref F` argument that is the address of a struct local whose first field (offset 0) is an F:
                     // the same address is that field's (UgNetworkManager.SetPlayerNameData: CheckNGTrainerName(ref name.nickName, ..)

@@ -896,6 +896,11 @@ public static class LocalVariables
             read.Clear();
             for (var k = 0; k < instruction.Operands.Count; k++)
             {
+                // (2026-12-04 gap-boot r2) an unresolved indirect call lists every argument register (X0-X7, V0-V7): only its
+                // target is known to be read. A register reused across a loop (BattleViewUISystem.Apply: X2 the BtlvPos counter
+                // for one virtual call, a BTL_POKEPARAM for the next) otherwise kept its loop-head phi live, which typed the
+                // counter BTL_POKEPARAM before the virtual call was resolved
+                if (instruction.OpCode == OpCode.IndirectCall && k > 0) continue;
                 var operand = instruction.Operands[k];
                 if (k == 0 && instruction.Destination != null && ReferenceEquals(operand, instruction.Destination)) continue;
                 Locals(operand, read);

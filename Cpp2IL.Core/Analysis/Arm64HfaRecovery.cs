@@ -201,6 +201,11 @@ public static class Arm64HfaRecovery
                     { prefix.Add(new Instruction(-1,OpCode.Move,storage,parameter)); return true; }   // the method's own pair parameter, passed on
                     // (gap-classmeta) X0:X1 arriving from several predecessors, each an earlier call's struct result or a zeroed
                     // pair (`currentPlayable` inlined: op_Explicit(GetInput(..)) or default): the argument is set at the end of each
+                    // (2026-12-04 gap-boot r2) both halves set to zero in the call's block (`mov x2, xzr; mov x3, xzr`): the default
+                    // value (BattleSequenceSystem.OnComplete: camera.SetRotationFreeze(false) - its Nullable<Vector3> rot = default; a
+                    // laned pair keeps its zeroed lanes, the same value)
+                    if(!laned && ZeroPair(block,index,first) && PairType(target,arguments,storage) is { IsValueType: true, IsEnumType: false } zeroType)
+                    { prefix.Add(Move(storage,new DefaultStructValue(zeroType))); return true; }
                     if(first==0 && PairFromPredecessors(method,block,index,storage) is { } perPredecessor)
                     {
                         foreach(var (predecessor,value) in perPredecessor)
@@ -222,6 +227,21 @@ public static class Arm64HfaRecovery
                 // (BDSP fork) a pair whose fields are not all scalars (Playable { PlayableHandle }) has no lanes to unpack
                 foreach(var (storage,first) in UnlanedPairs(target,arguments).ToList())
                     WholePair(storage,first,false);
+                // (2026-12-04 gap-boot r2) a closed generic struct of 9..16 bytes, the LAST parameter, that the call sites' resolution
+                // leaves as its two X registers (Nullable<Vector3>: no pair projection for generic instances there; the IL took the
+                // first register as the whole value): both set to zero in the call's block is its default value
+                // (BattleSequenceSystem.OnComplete: SetRotationFreeze(false) - `mov x2, xzr; mov x3, xzr`)
+                if(target.Parameters.Count>0 && target.Parameters[^1].ParameterType is GenericInstanceTypeAnalysisContext { IsValueType: true, IsEnumType: false } lastGeneric
+                    && !lastGeneric.HasAnyGenericParameters() && ClosedGenericValueLayout.LayoutFields(lastGeneric,8) is { Size: >= 9 and <= 16 }
+                    && arguments.Length==target.Parameters.Count+(target.IsStatic?0:1)+1
+                    && arguments[^2] is Register { Name: var lowName } && arguments[^1] is Register { Name: var highName }
+                    && lowName.Length>=2 && lowName[0]=='X' && int.TryParse(lowName.AsSpan(1),out var lowRegister) && lowRegister<7
+                    && highName=="X"+(lowRegister+1) && ZeroPair(block,index,lowRegister))
+                {
+                    var zeroed=new Register(null,"pair_zero_"+serial++);
+                    prefix.Add(Move(zeroed,new DefaultStructValue(lastGeneric)));
+                    arguments=arguments.Take(arguments.Length-2).Append(zeroed).ToArray();
+                }
                 if(prefix.Count>0 || renamed)
                 {
                     block.Instructions.InsertRange(index,prefix);index+=prefix.Count;
@@ -921,6 +941,23 @@ public static class Arm64HfaRecovery
         for (var k = copyAt + 1; k < callIndex; k++)
             if (block.Instructions[k].Destination is Register { Name: var w } && SlotOffset(w, out var wo) && wo > at - 16 && wo < at + 16) return null;
         return new Register(null, slot.Value.Name);
+    }
+
+    // (gap-boot r2) the last writes of X<first> and X<first+1> before the call, in its block with no call between, are both `= 0`
+    private static bool ZeroPair(Block block, int callIndex, int first)
+    {
+        var pending = new HashSet<string> { "X" + first, "X" + (first + 1) };
+        for (var k = callIndex - 1; k >= 0 && pending.Count > 0; k--)
+        {
+            var instruction = block.Instructions[k];
+            if (instruction.IsCall) return false;
+            if (instruction.Destination is Register { Name: var written } && pending.Contains(written))
+            {
+                if (instruction is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) return false;
+                pending.Remove(written);
+            }
+        }
+        return pending.Count == 0;
     }
 
     private static MemoryOperand? AdjacentPairLoad(Block block, int callIndex, int first) => AdjacentPairLoad(block, callIndex, first, out _);
