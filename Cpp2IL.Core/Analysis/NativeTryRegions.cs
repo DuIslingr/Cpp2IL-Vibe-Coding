@@ -1246,7 +1246,20 @@ public static class NativeTryRegions
                             { before.OpCode = OpCode.Nop; before.SetOperands(); }
                             if (i.Operands[0] is Register { Name: var t3 } && t3 == temp && k + 1 < block.Instructions.Count
                                 && block.Instructions[k + 1] is { OpCode: OpCode.Move, Operands: [_, Register { Name: var t4 }] } next && t4 == temp)
-                            { next.OpCode = OpCode.Nop; next.SetOperands(); }
+                            {
+                                if (next.Operands[0] is Register { Name: var copyTarget } && copyTarget != temp) next.SetOperands(next.Operands[0], new Immediate(0));
+                                else { next.OpCode = OpCode.Nop; next.SetOperands(); }
+                            }
+                            // (gap-memory r20) the copy-back into a register: the handler path never reads it on a feasible path, but
+                            // without a write there the span's ENTRY value flows on, along the infeasible "caught exception is null"
+                            // exit of the shared finally code, into whatever the continuation reads (PokemonMaskController.Register:
+                            // x21 held a GOT slot's address before the foreach, the continuation's int index phi took it). A 0 there
+                            // is unobservable on every feasible path and ends that flow
+                            // (any register the pad restores, redefined in the span or not: x22 held a class slot's address at the
+                            // span's entry and the pad reloads the BaseEntity saved in the frame)
+                            if (i.Operands[0] is Register { Name: var location } && location != temp
+                                && i.Operands.Count == 2 && i.Operands[1] is StackOffset)
+                            { i.SetOperands(i.Operands[0], new Immediate(0)); changed = true; continue; }
                             i.OpCode = OpCode.Nop; i.SetOperands();
                             changed = true;
                         }

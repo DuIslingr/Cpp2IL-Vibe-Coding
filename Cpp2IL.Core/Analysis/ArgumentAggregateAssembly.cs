@@ -294,6 +294,23 @@ public static class ArgumentAggregateAssembly
                 return entry;
             }
             if (depth >= 64 || current.Predecessors.Count is 0 or > 4) return Empty();
+            // (2026-12-04 gap-boot r4) a loop head whose loop only reads (the inlined interface lookup's scan of interface_offsets:
+            // loads and compares, no store, no call): the state on entry from outside holds on every iteration but for the
+            // registers the loop writes (CheckAttackMotionTimming: wazaParam's bytes in callee-saved registers across three
+            // interface lookups)
+            var backEdges = current.Predecessors.Where(p => ReadOnlyLoop(current, p) is not null).ToList();
+            if (backEdges.Count > 0 && backEdges.Count < current.Predecessors.Count)
+            {
+                var entering = current.Predecessors.Except(backEdges).Select(p => EndState(p, depth + 1)).ToList();
+                var state = entering.Count == 1 ? entering[0].Copy() : Merge(entering);
+                foreach (var name in backEdges.SelectMany(b => ReadOnlyLoop(current, b)!).Distinct())
+                { state.Registers.Remove(name); state.Addresses.Remove(name); }
+                // parameter holders are not carried through a loop (as before, when a loop's state was empty): a parameter copy's
+                // reads stay plain memory reads there (CameraCommander.Initialize: cameraData's lanes read through x21, the wide
+                // heap rule explains a shifted lane, the parameter rule does not)
+                state.Holders.Clear();
+                return state;
+            }
             var states = current.Predecessors.Select(p => EndState(p, depth + 1)).ToList();
             return states.Count == 1 ? states[0].Copy() : Merge(states);
         }
@@ -356,7 +373,10 @@ public static class ArgumentAggregateAssembly
                 var instruction = current.Instructions[index];
                 if (instruction.OpCode is OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump) continue;
                 Uses(instruction);
-                if (instruction.IsCall)
+                // (2026-12-04 gap-boot r4) an interface / virtual call an earlier attempt resolved is simulated as that call (its
+                // hidden return buffer a region: CheckAttackMotionTimming's `wazaParam = pViewSystem.GetWazaParam()`)
+                if (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall && instruction.NativeAddress != 0
+                    && method.ByValueCallHints is { } indirectHints && indirectHints.ContainsKey(instruction.NativeAddress))
                 {
                     // (gap-calls r11) memcpy/memmove into the frame from a heap address in X1 (a register no frame address or
                     // parameter holder, in the call's block): afterwards the destination holds that heap region's bytes - a copy of
@@ -1079,13 +1099,45 @@ public static class ArgumentAggregateAssembly
             newRegion(new Register(null, SlotName(receiverAddress)), receiverAddress, receiverType, (int)receiverSize);
             explained.Add(receiver);
         }
-        // a struct returned into a stack slot
-        if (call.Destination is Register returned && Offset(returned, out var at)
+        // a struct returned into a stack slot (an indirect call's: the X8 buffer HiddenStructReturnRecovery recorded)
+        if ((call.OpCode == OpCode.IndirectCall && hinted != null && call.NativeIndirectHiddenBufferSlot is { } hiddenSlot
+                && resolver.ReturnsViaHiddenBuffer(callee) && resolver.HiddenReturnBufferRegister(callee)?.Name == "X8"
+                ? new Register(null, hiddenSlot) : call.Destination) is Register returned && Offset(returned, out var at)
             && (call.NativeReturnStorageSize > 0 ? call.NativeReturnStorageSize : resolver.ReturnStorageSize(callee)) is var bytes and > 0 and <= 4096
             && callee.ReturnType is { IsValueType: true } returnType)
             newRegion(returned, at, returnType, (int)bytes);
         // any other stack address handed over may be written through
         return !managed.OfType<Register>().Any(r => !explained.Contains(r.Name) && stackAddress(r) != null);
+    }
+
+    // (2026-12-04 gap-boot r4) `latch` -> `head` closes a loop (latch reachable from head) whose blocks (those on a path head ->
+    // latch, at most 8) make no call, no store and no return: the registers they write; null otherwise
+    private static HashSet<string>? ReadOnlyLoop(Block head, Block latch)
+    {
+        var forward = new HashSet<Block> { head };
+        var work = new Stack<Block>(); work.Push(head);
+        while (work.Count > 0 && forward.Count <= 64)
+            foreach (var next in work.Pop().Successors) if (forward.Add(next)) work.Push(next);
+        if (!forward.Contains(latch) || forward.Count > 64) return null;
+        var body = new HashSet<Block> { latch, head };
+        work.Push(latch);
+        while (work.Count > 0)
+            foreach (var previous in work.Pop().Predecessors)
+                if (forward.Contains(previous) && body.Add(previous)) { if (body.Count > 8) return null; work.Push(previous); }
+        var written = new HashSet<string>();
+        foreach (var instruction in body.SelectMany(b => b.Instructions))
+        {
+            if (instruction.IsCall || instruction.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Return) return null;
+            if (instruction.OpCode is OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump) continue;
+            switch (instruction.Destination)
+            {
+                case null when instruction.Operands.Count > 0 && instruction.Operands[0] is MemoryOperand: return null;
+                case null: continue;
+                case Register { Name: var name } when !name.StartsWith("stack_", StringComparison.Ordinal): written.Add(name); continue;
+                default: return null;
+            }
+        }
+        return written;
     }
 
     // (2026-12-04 gap-boot r2) the bytes a struct occupies in memory: a closed generic struct of floats only (FromToPair<Vector2>,

@@ -99,7 +99,12 @@ public static class DeadArgumentDefaulting
                 // (int)args[0]) with W1 still holding `args`; CreateClientObject(input, server, ..) with X1 holding an enum): invalid IL
                 // as it stands, and as dead as an unset one when the callee never reads the register (the same DeadOnEntry proof below)
                 var unset = !written.Contains(stale) && !(parameters.Contains(stale) && !stale.IsMethodInfo) && !stale.IsThis;
-                if (!unset && !(Kind(stale.Type) is { } held && Kind(type) is { } wanted && held != wanted)) continue;
+                // (gap-boot r3) a `ref` argument whose register may still hold a zero on this call (a register web seeded with 0 and
+                // carried round a loop; BTL_SERVER.updateSeq calls the seq_*_SWITCH steps without setting x1, which holds 0 on the
+                // first pass and &m_seqStep after another step: "stores O into a M local"): a ref is never null, so the value is a
+                // leftover - dead when the callee never reads the register (the same proof)
+                var mayBeNullRef = type is ByRefTypeAnalysisContext && MayHoldZero(graph, stale);
+                if (!unset && !mayBeNullRef && !(Kind(stale.Type) is { } held && Kind(type) is { } wanted && held != wanted)) continue;
                 if (type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()) continue;
                 IOperand? value;
                 if (type is ByRefTypeAnalysisContext { ElementType: { } element })
@@ -158,6 +163,32 @@ public static class DeadArgumentDefaulting
         return true;
     }
 
+    // (gap-boot r3) some definition reaching the local through phis and copies is the constant 0
+    private static bool MayHoldZero(ISILControlFlowGraph graph, LocalVariable local)
+    {
+        var seen = new HashSet<LocalVariable>();
+        var pending = new Stack<LocalVariable>(); pending.Push(local);
+        while (pending.TryPop(out var current))
+        {
+            if (!seen.Add(current) || seen.Count > 64) continue;
+            foreach (var def in graph.Instructions)
+            {
+                if (!ReferenceEquals(def.Destination, current)) continue;
+                switch (def)
+                {
+                    case { OpCode: OpCode.Phi }:
+                        foreach (var input in def.Operands.Skip(1))
+                            if (input is LocalVariable li) pending.Push(li);
+                            else if (input is Immediate { Value: 0 }) return true;
+                        break;
+                    case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: pending.Push(copied); break;
+                    case { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }: return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static char? Kind(TypeAnalysisContext? type)
     {
         if (type == null || type is GenericParameterTypeAnalysisContext) return null;
@@ -189,6 +220,27 @@ public static class DeadArgumentDefaulting
         };
     }
 
+    // (gap-boot r2) the case targets of a recognised jump table whose BR is at `branch`, recognised the way the lifter does on the
+    // whole function from `entry` to the next method's start (cached per function); null when its tables are not a closed set
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, IReadOnlyList<InstructionSets.Arm64JumpTableRecovery.Table>> FunctionTables = new();
+    private static ulong[]? JumpTableTargets(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, ulong branch)
+    {
+        var tables = FunctionTables.GetOrAdd(entry, _ =>
+        {
+            var body = new List<Arm64Instruction>();
+            for (var at = entry; body.Count < 16384; at += 4)
+            {
+                if (at != entry && app.MethodsByAddress.ContainsKey(at)) break;
+                if (nso.ReadOnlyMappedData(at, 4) is not { } bytes) break;
+                try { body.Add(Disassembler.Disassemble(bytes, at, new Disassembler.Options(true, true, false)).Single()); }
+                catch (Exception) { return []; }
+            }
+            return InstructionSets.Arm64JumpTableRecovery.RecognizeAll(body, (address, length) => nso.ReadOnlyMappedData(address, length));
+        });
+        return tables.Count == 0 ? null : tables.FirstOrDefault(t => t.Targets.Length > 0 && TableBranch(t, entry) == branch)?.Targets;
+    }
+    private static ulong TableBranch(InstructionSets.Arm64JumpTableRecovery.Table table, ulong entry) => entry + (ulong)(4 * table.BranchIndex);
+
     // On every native path from `entry` the register is written before it is read (or the function returns)
     // (gap-classmeta r6) per (function, register): the proofs of direct callees, reused across call sites
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<(ulong, string), bool>> Proofs = new();
@@ -196,14 +248,27 @@ public static class DeadArgumentDefaulting
     internal static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName)
         => DeadOnEntry(nso, app, entry, registerName, 0);
 
+    // (gap-boot r3) callees are followed to any depth (memoised per function and register), not 3 levels: a proof cut short - by
+    // the depth guard or by a call cycle back into a function still being walked - is "read" for this walk only and is not
+    // remembered, so a later query from elsewhere walks it again (a depth-3 cut-off used to be cached as that function's answer)
+    private const int MaxCallDepth = 24;
+    [ThreadStatic] private static HashSet<(ulong, string)>? InProgress;
+    [ThreadStatic] private static int CutShort;
+
     private static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName, int depth)
     {
         var proofs = Proofs.GetValue(app, _ => new());
         if (proofs.TryGetValue((entry, registerName), out var known)) return known;
-        var result = DeadOnEntryWalk(nso, app, entry, registerName, depth);
+        InProgress ??= [];
+        if (depth > MaxCallDepth || !InProgress.Add((entry, registerName))) { CutShort++; return false; }
+        var before = CutShort;
+        bool result;
+        try { result = DeadOnEntryWalk(nso, app, entry, registerName, depth); }
+        finally { InProgress.Remove((entry, registerName)); }
         if (!result && System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_DEADENTRY") != null)
             Console.Error.WriteLine($"DEADENTRY {entry:X} {registerName} depth {depth}: read or unknown at {FailedAt:X}");
-        proofs[(entry, registerName)] = result;
+        // a "dead" answer never rests on a cut-short callee (that answer is "read", which ends the walk)
+        if (result || CutShort == before) proofs[(entry, registerName)] = result;
         return result;
     }
 
@@ -222,9 +287,11 @@ public static class DeadArgumentDefaulting
         Helper(keys.il2cpp_codegen_object_new, 1); Helper(keys.il2cpp_vm_object_new, 1); Helper(keys.il2cpp_object_new, 1);
         Helper(keys.il2cpp_codegen_write_barrier, 2); Helper(keys.SzArrayNew, 2); Helper(keys.il2cpp_vm_array_new_specific, 2);
         // (gap-classmeta r6) the exception factories of injected checks (IndexOutOfRange, ArrayTypeMismatch, Overflow: their own
-        // constants only; InvalidCast(obj, klass) reads two) - counted as reading x0, x1 - and the raisers, which read x0, x1
-        // (exception, method) and never return: past a raise the register is dead (storeBestScoredActions' bounds-check throw)
-        foreach (var factory in keys.ExceptionHelperOverrides.Keys) Helper(factory, 2);
+        // constants only; InvalidCast(obj, klass) reads two) read at most x0, x1; and the raisers, which read x0, x1
+        // (exception, method) and never return: past a raise the register is dead (storeBestScoredActions' bounds-check throw).
+        // (gap-boot r3) for x0 / x1 a factory is walked like any callee (IndexOutOfRange's `b FromNameMsg` thunk sets x0..x3 from
+        // its own constants before its call - seq_NEW_STARTUP_SWITCH's bounds-check throw left x1 "read")
+        var factories = new HashSet<ulong>(keys.ExceptionHelperOverrides.Keys);
         var raisers = new HashSet<ulong>(keys.KnownRaisers) { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise, keys.il2cpp_codegen_raise_exception };
         raisers.Remove(0);
         var visited = new HashSet<ulong>();
@@ -234,7 +301,8 @@ public static class DeadArgumentDefaulting
         {
             FailedAt = address;
             if (!visited.Add(address)) continue;
-            if (visited.Count > 1024 || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
+            // (gap-boot r2) 16384, was 1024: put_core (every argument format) walks ~5000 instructions
+            if (visited.Count > 16384 || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
             if (address != entry && app.MethodsByAddress.ContainsKey(address)) return false; // ran into another method
             Arm64Instruction n;
             try { n = Disassembler.Disassemble(word, address, new Disassembler.Options(true, true, false)).Single(); }
@@ -247,20 +315,30 @@ public static class DeadArgumentDefaulting
                 if (!wanted.Float && wanted.Number < 2) return false;
                 continue;   // never returns: no successor
             }
+            if (n.Mnemonic == Arm64Mnemonic.BL && factories.Contains(n.BranchTarget) && (wanted.Float || wanted.Number >= 2)) continue;
             if (n.Mnemonic == Arm64Mnemonic.BL && helpers.TryGetValue(n.BranchTarget, out var helperArguments))
             {
                 if (!wanted.Float && wanted.Number < helperArguments) return false;
                 continue;
             }
             // (gap-classmeta r6) a direct call of a managed method (CheckMapBgmState -> get_ZoneData with x0 still the entry value):
-            // the register is read only if that callee reads it on entry (the same walk, a few levels deep); past the call it is
-            // clobbered (an argument register is caller-saved)
-            if (n.Mnemonic == Arm64Mnemonic.BL && depth < 3 && app.MethodsByAddress.ContainsKey(n.BranchTarget))
+            // the register is read only if that callee reads it on entry (the same walk); past the call it is clobbered (an argument
+            // register is caller-saved). (gap-boot r3) any depth, and a call of native runtime code too (the same walk on its code: an
+            // import thunk's BR, an unknown form, reads)
+            if (n.Mnemonic == Arm64Mnemonic.BL)
             {
                 if (!DeadOnEntry(nso, app, n.BranchTarget, registerName, depth + 1)) return false;
                 continue;
             }
-            if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK)
+            // (2026-12-04 gap-boot r2) a switch's jump table (the lifter's own recognition, on the whole function): its cases are the
+            // successors; the table's load and arithmetic were walked above like any instruction (ServerCommandQueue
+            // .Put_ToReservedPos -> put_reserved_pos_core -> put_core: x4 is never set by the caller - LTO - and never read)
+            if (n.Mnemonic == Arm64Mnemonic.BR && JumpTableTargets(nso, app, entry, address) is { } cases)
+            {
+                foreach (var caseTarget in cases) pending.Push(caseTarget);
+                continue;
+            }
+            if (n.Mnemonic is Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK)
                 return false; // passes arguments on / unknown
             if (n.Mnemonic == Arm64Mnemonic.RET) continue;
             var registers = new List<(Arm64Register Register, bool Destination)>();
@@ -297,7 +375,7 @@ public static class DeadArgumentDefaulting
                 // tail call into another method: the register is read if that method reads it on entry
                 if (app.MethodsByAddress.ContainsKey(t))
                 {
-                    if (depth >= 3 || !DeadOnEntry(nso, app, t, registerName, depth + 1)) return false;
+                    if (!DeadOnEntry(nso, app, t, registerName, depth + 1)) return false;
                     if (n.Mnemonic == Arm64Mnemonic.B && n.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL) continue;
                     pending.Push(address + 4);
                     continue;

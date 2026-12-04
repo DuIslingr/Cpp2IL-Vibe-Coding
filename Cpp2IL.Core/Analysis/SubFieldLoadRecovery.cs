@@ -161,10 +161,15 @@ public static class SubFieldLoadRecovery
                 if (next is { OpCode: OpCode.ShiftRightUnsigned, Operands: [_, LocalVariable, Immediate { Value: > 0 and < 64 } by] } && shift == 0 && by.Value % 8 == 0)
                 { shift = by.Value; current = produced; chain.Add(next); continue; }
                 if (next is { OpCode: OpCode.And, Operands: [_, LocalVariable, Immediate { Value: 0xFF or 0xFFFF or 0xFFFFFFFF }] }) { and = next; break; }
+                // (gap-memory r20) a truncation to a 1/2/4-byte integer keeps the low bytes as the And does (the X1 half of a
+                // PlayableGraph pair argument read as `ldp x0, x1, [this + 0x30]`: (uint)x1 = this._graph.m_Version)
+                if (next is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext narrow, TypeAnalysisContext, LocalVariable] }
+                    && narrow.FullName is "System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.UInt32" or "System.Int32") { and = next; break; }
                 break;
             }
             if (and == null) continue;
-            var width = ((Immediate)and.Operands[2]).Value switch { 0xFF => 1, 0xFFFF => 2, _ => 4 };
+            var width = and.OpCode == OpCode.NumericConvert ? (int)TypeSizes.UnboxedSize((TypeAnalysisContext)and.Operands[1], 8)
+                : ((Immediate)and.Operands[2]).Value switch { 0xFF => 1, 0xFFFF => 2, _ => 4 };
             if (shift / 8 + width > 8) continue;
             if (NestedFieldAccess.Find(owner, root, memory.Addend + shift / 8, width, method) is not { } leaf) continue;
             var leafType = leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType : leaf.Field.FieldType;

@@ -83,6 +83,31 @@ public static class PackedStructLaneRecovery
         // A one-field struct only when the local just moves it whole into locals of that type (GameManager._nowTime into the
         // DateTime receiver of get_Day, `ldr x8, [x8, #0x10]; str x8, [sp, #8]`): otherwise its integer is its field (SingleField
         // StructIntegerRecovery reads the leaf: ANetData<JoinDigPermission>.data.isOK)
+        // (gap-memory r20) the same whole read out of an ARRAY of such structs (LogicalInput.Remap: `ldr x24, [maps + (i << 3) +
+        // 0x20]` of a ValueTuple<int, Condition>, then `cbz w24` = Item1 and `lsr x, x24, #32` = Item2): the element read whole
+        // (arr[i], i the shifted index) into the integer local, typed as the struct - the lane rules below then read its fields
+        foreach (var definition in definitions.Values.ToList())
+        {
+            if (definition is not { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { } elementHeld } elementHolder,
+                    MemoryOperand { Base: LocalVariable address, Index: null, Addend: 0x20 }] }
+                || !TypeSizes.IsScalarValueType(elementHeld) || !Integral(elementHeld)
+                || !definitions.TryGetValue(address, out var addressDef)
+                || addressDef is not { OpCode: OpCode.Add, Operands: [_, var left, var right] }) continue;
+            foreach (var (arrayOperand, offsetOperand) in new[] { (left, right), (right, left) })
+            {
+                if (arrayOperand is not LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } element } } array
+                    || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters() || Size(element) is not (> 0 and <= 8) || Size(element) != definition.NativeReadSize
+                    || TypeSizes.UnboxedSize(elementHeld, 8) != Size(element) || AllLanes(element, Size(element)) is not { Count: >= 2 }
+                    || offsetOperand is not LocalVariable offset || !definitions.TryGetValue(offset, out var offsetDef)
+                    || offsetDef is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: var shift }] }
+                    || (1L << (int)shift) != Size(element) || index.Type is not { } indexType || !Integral(indexType) || TypeSizes.UnboxedSize(indexType, 8) > 4) continue;
+                definition.SetOperand(1, new ArrayAccess(array, index));
+                definition.NativeReadSize = 0;
+                elementHolder.Type = element;
+                count++;
+                break;
+            }
+        }
         foreach (var definition in definitions.Values)
         {
             if (definition is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { } held } holder, FieldReference { Field.FieldType: { IsValueType: true, IsEnumType: false } fieldType }] }

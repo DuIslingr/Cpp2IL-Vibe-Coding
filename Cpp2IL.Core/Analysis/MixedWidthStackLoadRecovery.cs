@@ -144,7 +144,7 @@ public static class MixedWidthStackLoadRecovery
                     load.NativeReadSize = 0;
                     return true;
                 }
-                if (width == 8 && SplitCopy(block, index, target, start, reaching, ref serial)) return true;
+                if (width == 8 && SplitCopy(graph, block, index, target, start, reaching, ref serial)) return true;
                 if (Composed(block, index, target, start, width, reaching, failed, ref serial)) return true;
             }
         return false;
@@ -535,7 +535,7 @@ public static class MixedWidthStackLoadRecovery
         return true;
     }
 
-    private static bool SplitCopy(Block block, int index, Register target, int start,
+    private static bool SplitCopy(ISILControlFlowGraph graph, Block block, int index, Register target, int start,
         HashSet<Store>[] reaching, ref int serial)
     {
         // the copy: one 8-byte store of the loaded register to memory later in the block; nothing else reads it before
@@ -562,11 +562,19 @@ public static class MixedWidthStackLoadRecovery
         var destination = copy.Operands[0];
         var pieces = new IOperand[2];
         var loads = new List<Instruction>();
+        var zeroAliases = new List<(Instruction Zero, int Half)>();
         for (var h = 0; h < 2; h++)
         {
             if (Constant(reaching, start, 4 * h, 4, out var constant)) { pieces[h] = new Immediate((long)(uint)constant); continue; }
             // every byte of the half written by 4-byte stores of exactly that half only
-            if (Enumerable.Range(4 * h, 4).Any(b => reaching[b].Any(s => s.Offset != start + 4 * h || s.Width != 4 || s.Instruction.IsCall))) return false;
+            // (2026-12-04 gap-boot r2) or, on some paths, by a wider constant-zero store covering the whole half (`stp xzr, xzr` of
+            // a default(T) frame struct before the branch that fills its fields: TradeSelectPokeModel.SettingBoxPokeData's
+            // teamIndex = TrayIndex / 0): that store gets a 4-byte zero alias of the half's own slot right after it - the same bytes
+            bool ZeroCover(Store s, int half) => s.Instruction is { OpCode: OpCode.Move, Operands: [Register, Immediate { Value: 0 }] }
+                && s.Offset <= start + 4 * half && s.Offset + s.Width >= start + 4 * half + 4 && !(s.Offset == start + 4 * half && s.Width == 4);
+            if (Enumerable.Range(4 * h, 4).Any(b => reaching[b].Any(s => (s.Offset != start + 4 * h || s.Width != 4 || s.Instruction.IsCall) && !ZeroCover(s, h)))) return false;
+            foreach (var zero in Enumerable.Range(4 * h, 4).SelectMany(b => reaching[b]).Where(s => ZeroCover(s, h)).Select(s => s.Instruction).Distinct())
+                zeroAliases.Add((zero, start + 4 * h));
             var piece = new Register(null, "mixed_piece_" + serial.ToString(CultureInfo.InvariantCulture));
             loads.Add(new Instruction(serial++, OpCode.Move, piece, new Register(null, SlotName(start + 4 * h)))
                 { NativeReadSize = 4, NativeAddress = block.Instructions[index].NativeAddress });
@@ -586,6 +594,14 @@ public static class MixedWidthStackLoadRecovery
         var load = block.Instructions[index];
         load.OpCode = OpCode.Nop; load.SetOperands(); load.NativeReadSize = 0;
         block.Instructions.InsertRange(index + 1, loads);
+        foreach (var (zero, half) in zeroAliases)
+            foreach (var holder in graph.Blocks)
+                if (holder.Instructions.IndexOf(zero) is var at and >= 0)
+                {
+                    holder.Instructions.Insert(at + 1, new Instruction(serial++, OpCode.Move, new Register(null, SlotName(half)), new Immediate(0))
+                        { NativeWriteSize = 4, NativeAddress = zero.NativeAddress });
+                    break;
+                }
         return true;
     }
 

@@ -37,9 +37,16 @@ public static class HiddenBufferReturnRecovery
             var copies = graph.Instructions.Where(i => ReferenceEquals(i.Destination, joined)).ToArray();
             if (copies.Length < 2 || copies.Any(c => c is not { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: not null }] })) continue;
             bool Struct(LocalVariable l) => IsBuffer(l) || TrivialConstructorRecovery.SameType(l.Type!, returned) || l.Type!.FullName == returned.FullName;
-            var stale = copies.Where(c => !Struct((LocalVariable)c.Operands[1])
+            // (2026-12-04 gap-boot r2) or of a local nothing defines (X0 after the GC write barrier, which is gone as a key function:
+            // TradeSelectPokeModel.SettingBoxPokeData - typed the return type only by this join)
+            bool Undefined(LocalVariable l) => !IsBuffer(l) && !l.IsThis && !method.ParameterLocals.Contains(l)
+                && !graph.Instructions.Any(i => ReferenceEquals(i.Destination, l));
+            var stale = copies.Where(c => Undefined((LocalVariable)c.Operands[1]) || !Struct((LocalVariable)c.Operands[1])
                 && ((LocalVariable)c.Operands[1]).Type is { IsValueType: false } or ByRefTypeAnalysisContext or PointerTypeAnalysisContext).ToList();
-            if (stale.Count == 0 || stale.Count == copies.Length || copies.Any(c => !stale.Contains(c) && !Struct((LocalVariable)c.Operands[1]))) continue;
+            if (stale.Count == 0 || copies.Any(c => !stale.Contains(c) && !Struct((LocalVariable)c.Operands[1]))) continue;
+            // (gap-boot r2) every copy stale: the return is the buffer itself, as it is at the return (the method returns through X8,
+            // written above, never through X0; a copy of the buffer at the copies' places would snapshot it before its fields are set)
+            if (stale.Count == copies.Length) { ret.SetOperand(0, buffer); count++; continue; }
             foreach (var copy in stale) { copy.SetOperand(1, buffer); count++; }
         }
         foreach (var ret in graph.Instructions.Where(i => i.OpCode == OpCode.Return))

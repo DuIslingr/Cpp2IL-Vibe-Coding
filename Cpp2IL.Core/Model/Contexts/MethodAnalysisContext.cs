@@ -676,6 +676,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r20) elements and bounds lengths of multi-dimensional arrays: A.Get(i, j) / A.Set(i, j, v) / A.GetLength(k)
+        MultiDimArrayAccessRecovery.Run(this); _prof?.Mark();
 
         LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
         LocalVariables.TypeStringLiteralLocals(this); _prof?.Mark();
@@ -753,6 +755,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // as [arr + 0x20 + i*8] (DataManager.<>c.<Load>b__34_0; LateFieldLoadTyping runs inside InlineClassTestRecovery)
         // (the address arithmetic a rewritten access no longer reads goes too: Lotto's (i - 1) << 3 chain)
         if (ArrayRecovery.RecoverSplitAccesses(this)) DeadCodeEliminator.Run(this);
+        _prof?.Mark();
+        // (gap-boot r3) a struct-element array walked with a stepping element pointer beside the counter: &arr[i] at each use,
+        // and a whole element written from a `ref` in raw pieces as *E = *R (Setup.player_balldeco)
+        if (ElementPointerInductionRecovery.Run(this) > 0) DeadCodeEliminator.Run(this);
         _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0)

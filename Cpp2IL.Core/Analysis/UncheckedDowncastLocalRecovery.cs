@@ -29,6 +29,7 @@ public static class UncheckedDowncastLocalRecovery
             }
 
         var count = 0;
+        count += Substitute(method, graph, definitions);
         foreach (var (local, defs) in definitions)
         {
             if (local.Type is not { IsValueType: false } narrow || method.ParameterLocals.Contains(local) || local.IsThis
@@ -62,6 +63,142 @@ public static class UncheckedDowncastLocalRecovery
         return count;
     }
 
+    // (gap-memory r20) a class-tested local whose declared class T is narrower than what its definitions supply (an Object[] element
+    // stored into a GameObject local, then `isinst GameObject` on it - FieldConnector.<SetupOperation>d__19 and 20 spliced bodies
+    // in bd203: the JIT may trust T and fold the test): the local takes back the widest source type W, and every use that needs T
+    // reads the isinst result instead - each such use must lie where the test's success edge dominates it (the result is that
+    // same object as T there), with no other definition of the local in that region. Anything else: unchanged.
+    private static int Substitute(MethodAnalysisContext method, ISILControlFlowGraph graph, Dictionary<LocalVariable, List<Instruction>> definitions)
+    {
+        var count = 0;
+        DominatorInfo? dominance = null;
+        var homes = new Dictionary<Instruction, Block>();
+        foreach (var block in graph.Blocks) foreach (var i in block.Instructions) homes[i] = block;
+        static bool Copy(Instruction i) => i is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [LocalVariable, LocalVariable] };
+        bool Candidate(LocalVariable l) => l.Type is { IsValueType: false } t && !method.ParameterLocals.Contains(l) && !l.IsThis
+            && !t.IsInterface && !t.HasAnyGenericParameters() && t is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext
+                or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext or GenericParameterTypeAnalysisContext);
+        var done = new HashSet<LocalVariable>();
+        foreach (var start in definitions.Keys.ToList())
+        {
+            if (done.Contains(start) || !Candidate(start)) continue;
+            var narrow = start.Type!;
+            // the web: locals of the same declared class joined by plain copies
+            var web = new HashSet<LocalVariable> { start }; var work = new Stack<LocalVariable>(); work.Push(start);
+            while (work.TryPop(out var member))
+            {
+                foreach (var i in graph.Instructions.Where(Copy))
+                {
+                    var to = (LocalVariable)i.Operands[0]; var from = (LocalVariable)i.Operands[1];
+                    var other = ReferenceEquals(to, member) ? from : ReferenceEquals(from, member) ? to : null;
+                    if (other == null || web.Contains(other) || !Candidate(other) || !TrivialConstructorRecovery.SameType(other.Type!, narrow)) continue;
+                    web.Add(other); work.Push(other);
+                }
+            }
+            foreach (var m in web) done.Add(m);
+            var defs = web.SelectMany(m => definitions.GetValueOrDefault(m) ?? []).Where(d => !(Copy(d) && web.Contains((LocalVariable)d.Operands[1]))).ToList();
+            var nonNull = defs.Where(d => !(d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] })).Select(WideSource).ToList();
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_DOWNCAST") is { } filter && method.FullName.Contains(filter))
+                System.Console.Error.WriteLine($"downcast web {string.Join(",", web)} narrow {narrow.FullName} defs [{string.Join(" | ", defs)}] sources [{string.Join(",", nonNull.Select(t => t?.FullName ?? "?"))}]");
+            if (nonNull.Count == 0 || nonNull.Any(t => t == null || t.IsValueType || t.HasAnyGenericParameters())) continue;
+            if (!nonNull.Any(t => Wider(narrow, t!))) continue;
+            var wide = nonNull.FirstOrDefault(w => nonNull.All(o => SameOrDerives(o!, w!) || ImplementsOrSame(o!, w!)));
+            if (wide == null) continue;
+            var tests = graph.Instructions.Where(i => i is { OpCode: OpCode.IsInst or OpCode.CastClass, Operands: [LocalVariable, TypeAnalysisContext target, LocalVariable tested] }
+                && web.Contains(tested) && (SameOrDerives(narrow, target) || ImplementsOrSame(narrow, target) || SameOrDerives(target, wide!))).ToList();
+            if (tests.Count == 0) continue;
+            dominance ??= new DominatorInfo(graph);
+            var plan = new List<(Instruction Use, LocalVariable Local, LocalVariable Result)>();
+            var ok = true;
+            foreach (var member in web)
+            foreach (var use in Uses(graph, member))
+            {
+                if (Neutral(use, member) || Copy(use) && web.Contains((LocalVariable)use.Operands[0]) && ReferenceEquals(use.Operands[1], member)) continue;
+                // a definition naming the local only as its destination (a call's result operand) does not read it
+                if (ReferenceEquals(use.Destination, member) && use.Operands.Count(o => Mentions(o, member)) == 1) continue;
+                if (!homes.TryGetValue(use, out var useBlock)) { ok = false; break; }
+                LocalVariable? chosen = null;
+                foreach (var test in tests)
+                {
+                    if (!homes.TryGetValue(test, out var testBlock)) continue;
+                    // castclass: everything after it in its block and what that block dominates (a failed cast throws)
+                    if (test.OpCode == OpCode.CastClass)
+                    {
+                        var after = ReferenceEquals(testBlock, useBlock) ? testBlock.Instructions.IndexOf(test) < testBlock.Instructions.IndexOf(use)
+                            : dominance.Dominates(testBlock, useBlock);
+                        if (!after || !ReferenceEquals(test.Operands[2], member)
+                            || (definitions.GetValueOrDefault(member) ?? []).Any(d => homes.TryGetValue(d, out var cdb) && !ReferenceEquals(d, test)
+                                && (ReferenceEquals(cdb, testBlock) ? testBlock.Instructions.IndexOf(test) < testBlock.Instructions.IndexOf(d) : dominance.Dominates(testBlock, cdb)))) continue;
+                        chosen = (LocalVariable)test.Operands[0];
+                        break;
+                    }
+                    if (SuccessEdge(testBlock, (LocalVariable)test.Operands[0]) is not { } success
+                        || success.Predecessors.Count != 1 || !dominance.Dominates(success, useBlock)) continue;
+                    // the tested local is the used one's value there: the same local, defined nowhere the success edge leads
+                    if (!ReferenceEquals(test.Operands[2], member)
+                        || (definitions.GetValueOrDefault(member) ?? []).Any(d => homes.TryGetValue(d, out var db) && dominance.Dominates(success, db))) continue;
+                    chosen = (LocalVariable)test.Operands[0];
+                    break;
+                }
+                if (chosen == null) { ok = false; break; }
+                plan.Add((use, member, chosen));
+            }
+            if (!ok) continue;
+            foreach (var m in web) m.Type = wide;
+            foreach (var (use, member, result) in plan)
+                for (var n = 0; n < use.Operands.Count; n++)
+                    if (!ReferenceEquals(use.Operands[n], use.Destination) && Mentions(use.Operands[n], member)) use.SetOperand(n, Replace(use.Operands[n], member, result));
+            count++;
+        }
+        return count;
+    }
+
+    // the successor taken when the isinst result is non-null: the block's last branch on (result == 0) / (result != 0), through Nots
+    private static Block? SuccessEdge(Block block, LocalVariable result)
+    {
+        if (block.Successors.Count != 2 || block.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block target, LocalVariable flag] }) return null;
+        var inverted = false; var current = flag;
+        for (var hop = 0; hop < 6; hop++)
+        {
+            var d = block.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, current));
+            if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) { inverted = !inverted; current = inner; continue; }
+            if (d is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable tested, Immediate { Value: 0 }] } && ReferenceEquals(tested, result))
+            {
+                // jump taken when (result == 0) != inverted for CheckEqual
+                var jumpOnNull = (d.OpCode == OpCode.CheckEqual) != inverted;
+                return jumpOnNull ? block.Successors.First(b => !ReferenceEquals(b, target)) : target;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private static IOperand Replace(IOperand operand, LocalVariable from, LocalVariable to) => operand switch
+    {
+        LocalVariable l when ReferenceEquals(l, from) => to,
+        MemoryOperand m => new MemoryOperand(m.Base == null ? null : Replace(m.Base, from, to), m.Index == null ? null : Replace(m.Index, from, to), m.Addend, m.Scale),
+        FieldReference f => new FieldReference(f.Field, ReferenceEquals(f.Local, from) ? to : f.Local, f.Offset) { Parent = f.Parent == null ? null : (FieldReference)Replace(f.Parent, from, to) },
+        ArrayAccess a => new ArrayAccess(ReferenceEquals(a.Array, from) ? to : a.Array, Replace(a.Index, from, to)),
+        ArrayLength length => new ArrayLength(ReferenceEquals(length.Array, from) ? to : length.Array),
+        AddressOf a => new AddressOf(Replace(a.Target, from, to)),
+        _ => operand,
+    };
+
+    // T is strictly narrower than S: derives from it, or implements it when S is an interface
+    private static bool Wider(TypeAnalysisContext narrow, TypeAnalysisContext source)
+        => StrictlyDerives(narrow, source) || source.IsInterface && Implements(narrow, source);
+
+    private static bool ImplementsOrSame(TypeAnalysisContext type, TypeAnalysisContext other)
+        => TrivialConstructorRecovery.SameType(type, other) || other.IsInterface && Implements(type, other);
+
+    private static bool Implements(TypeAnalysisContext type, TypeAnalysisContext iface)
+    {
+        var seen = new HashSet<TypeAnalysisContext>();
+        for (var current = type; current != null && seen.Add(current) && seen.Count <= 64; current = current.BaseType)
+            if (current.InterfaceContexts.Any(i => TrivialConstructorRecovery.SameType(i, iface) || i.FullName == iface.FullName)) return true;
+        return false;
+    }
+
     private static bool Plain(TypeAnalysisContext type) => !type.IsInterface && !type.HasAnyGenericParameters()
         && type is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
             or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
@@ -73,6 +210,15 @@ public static class UncheckedDowncastLocalRecovery
         { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable { Type: { } t }] } => t,
         { OpCode: OpCode.Call, Operands: [_, MethodAnalysisContext { ReturnType: { } returned }, ..] } => returned,
         _ => null,
+    };
+
+    // (gap-memory r20) the sources the 12-02 rule missed: a call's result (its target is operand 0), an array element (ldelem
+    // of the array's element type), a field / call of an INTERFACE type
+    private static TypeAnalysisContext? WideSource(Instruction definition) => definition switch
+    {
+        { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { ReturnType: { } returned }, ..] } => returned,
+        { OpCode: OpCode.Move, Operands: [_, ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: { } element } }] } => element,
+        _ => Source(definition),
     };
 
     private static IEnumerable<Instruction> Uses(ISILControlFlowGraph graph, LocalVariable local)

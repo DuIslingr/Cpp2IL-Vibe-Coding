@@ -31,10 +31,14 @@ public static class ArrayRecovery
     // (gap-memory r18) 64-bit registers that are loop counters (every definition a small constant start or the register plus a
     // small constant): their low half is the int index they count (FindSpriteAtlasIndex's i inlined into _spriteAtlasParams[i])
     [ThreadStatic] private static HashSet<LocalVariable>? _laneCounters;
+    // (gap-memory r20) upper-lane inductions L (L = S << 32, L += 1 << 32) running in step with a counter C (C = S, C += 1): L's
+    // upper lane is C's low half wherever L is read (FieldObjectRoute.SearchCore's inlined GetBestScoreOpenNode: nodes[x14 asr 29])
+    [ThreadStatic] private static Dictionary<LocalVariable,LocalVariable>? _parallelLanes;
 
     public static bool RecoverSplitAccesses(MethodAnalysisContext method)
     {
-        var outerSnapshots=_laneSnapshots;var outerCounters=_laneCounters;
+        var outerSnapshots=_laneSnapshots;var outerCounters=_laneCounters;var outerParallel=_parallelLanes;
+        _parallelLanes=ParallelLanes(method.ControlFlowGraph!);
         _laneSnapshots=new Dictionary<Instruction,Instruction>();
         _laneCounters=method.ControlFlowGraph!.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!)
             .Where(g=>g.Key.Type?.FullName is "System.Int64" or "System.UInt64" && g.Count()>=2
@@ -43,8 +47,70 @@ public static class ArrayRecovery
                 && g.Any(d=>d.OpCode is OpCode.Add or OpCode.Subtract))
             .Select(g=>g.Key).ToHashSet();
         try { return RecoverSplitAccessesCore(method); }
-        finally { _laneSnapshots=outerSnapshots;_laneCounters=outerCounters; }
+        finally { _laneSnapshots=outerSnapshots;_laneCounters=outerCounters;_parallelLanes=outerParallel; }
     }
+
+    // L's definitions: one start `L = S << 32` (through same-width conversions of single-definition temporaries) and steps
+    // `L = L + (1 << 32)`; C's: one start `C = S` (the same S) and steps `C = C + 1`. Each block holding a definition of either
+    // holds one of each of the same kind; between the two of a block nothing reads L or C (or writes S, for the starts). Then
+    // wherever L is read, L >> 32 (arithmetic) is (int)C
+    private static Dictionary<LocalVariable,LocalVariable> ParallelLanes(Cpp2IL.Core.Graphs.ISILControlFlowGraph cfg)
+    {
+        var result=new Dictionary<LocalVariable,LocalVariable>();
+        var defs=new Dictionary<LocalVariable,List<(Block Block,Instruction Instruction)>>();
+        foreach(var block in cfg.Blocks)
+            foreach(var instruction in block.Instructions)
+                if(instruction.Destination is LocalVariable d)(defs.TryGetValue(d,out var l)?l:defs[d]=[]).Add((block,instruction));
+        Instruction? Single(LocalVariable l)=>defs.TryGetValue(l,out var d) && d.Count==1 ? d[0].Instruction : null;
+        // S of `L = S << 32` through same-width conversions
+        LocalVariable? Shifted(Instruction start)
+        {
+            IOperand value=start.Operands.Count>1 ? start.Operands[^1] : null!;
+            if(start is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},LocalVariable inner]}
+               && Single(inner) is {} innerDefinition)start=innerDefinition;
+            if(start is not {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable shifted,Immediate {Value:32}]})return null;
+            if(Single(shifted) is {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},LocalVariable source]})
+                return source;
+            return shifted;
+        }
+        foreach(var (lane,laneDefs) in defs)
+        {
+            if(lane.Type?.FullName is not ("System.Int64" or "System.UInt64") || laneDefs.Count<2)continue;
+            var starts=laneDefs.Where(d=>!(d.Instruction is {OpCode:OpCode.Add,Operands:[_,LocalVariable self,Immediate {Value:0x100000000}]} && ReferenceEquals(self,lane))).ToList();
+            if(starts.Count!=1 || Shifted(starts[0].Instruction) is not {} source)continue;
+            foreach(var (counter,counterDefs) in defs)
+            {
+                if(ReferenceEquals(counter,lane) || counterDefs.Count!=laneDefs.Count)continue;
+                var counterStarts=counterDefs.Where(d=>!(d.Instruction is {OpCode:OpCode.Add,Operands:[_,LocalVariable self,Immediate {Value:1}]} && ReferenceEquals(self,counter))).ToList();
+                if(counterStarts.Count!=1 || counterStarts[0].Instruction is not {OpCode:OpCode.Move,Operands:[_,LocalVariable copied]} || !ReferenceEquals(copied,source))continue;
+                var ok=true;
+                foreach(var block in laneDefs.Select(d=>d.Block).Concat(counterDefs.Select(d=>d.Block)).Distinct())
+                {
+                    var l=laneDefs.Where(d=>ReferenceEquals(d.Block,block)).Select(d=>d.Instruction).ToList();
+                    var c=counterDefs.Where(d=>ReferenceEquals(d.Block,block)).Select(d=>d.Instruction).ToList();
+                    if(l.Count!=1 || c.Count!=1 || ReferenceEquals(l[0],starts[0].Instruction)!=ReferenceEquals(c[0],counterStarts[0].Instruction)){ok=false;break;}
+                    var a=block.Instructions.IndexOf(l[0]);var b=block.Instructions.IndexOf(c[0]);
+                    // the start's own conversion temporaries sit before it; between the pair: no read of L or C, no write of S
+                    for(var k=Math.Min(a,b)+1;k<Math.Max(a,b) && ok;k++)
+                    {
+                        var between=block.Instructions[k];
+                        if(between.Operands.Where((o,n)=>!(n==0 && ReferenceEquals(o,between.Destination))).Any(o=>Mentions(o,lane) || Mentions(o,counter))
+                           || ReferenceEquals(between.Destination,source))ok=false;
+                    }
+                    if(!ok)break;
+                }
+                if(ok){result[lane]=counter;break;}
+            }
+        }
+        return result;
+    }
+
+    private static bool Mentions(IOperand operand,LocalVariable local)=>operand switch
+    {
+        LocalVariable l=>ReferenceEquals(l,local),
+        MemoryOperand m=>m.Base!=null && Mentions(m.Base,local) || m.Index!=null && Mentions(m.Index,local),
+        _=>false
+    };
 
     private static bool RecoverSplitAccessesCore(MethodAnalysisContext method)
     {
@@ -252,6 +318,7 @@ public static class ArrayRecovery
     // (BDSP fork) x = (i + c) << 32 for a 32-bit integer i: (i, c); through same-width 64-bit reinterpretations
     private static (IOperand? Value,long Constant,Instruction? SnapshotAt) UpperLane(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
     {
+        if(depth<=6 && _parallelLanes!=null && _parallelLanes.TryGetValue(local,out var parallel)) return (new NarrowedLane(parallel),0,null);
         if(depth>6 || !definitions.TryGetValue(local,out var definition) || definition==null) return (null,0,null);
         switch(definition)
         {
