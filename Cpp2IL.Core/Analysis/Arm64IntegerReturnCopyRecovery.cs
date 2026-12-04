@@ -36,7 +36,7 @@ public static class Arm64IntegerReturnCopyRecovery
                     consumer=consumer.Successors[0];
                 }
             }
-            if(TryWiden(method,cfg,consumer,at,size))changed++;
+            if(TryWiden(method,cfg,consumer,at,size,type))changed++;
         }
         // (gap-verify) the copy at a join: `p = cond ? (AnimationClipPlayable)mixer.GetInput(i) : default; p.GetAnimationClip()` -
         // every arm reaching the stp either comes from such a call (through its projection block and plain jumps) or sets
@@ -65,17 +65,34 @@ public static class Arm64IntegerReturnCopyRecovery
                 else if(!ZeroPair(arm)){ok=false;break;}
             }
             if(!ok || calls==0 || type==null)continue;
-            if(TryWiden(method,cfg,join,0,TypeSizes.UnboxedSize(type,8)))changed++;
+            if(TryWiden(method,cfg,join,0,TypeSizes.UnboxedSize(type,8),type))changed++;
         }
         return changed;
     }
 
 
-    private static bool TryWiden(MethodAnalysisContext method,ISILControlFlowGraph cfg,Block consumer,int at,long size)
+    private static bool TryWiden(MethodAnalysisContext method,ISILControlFlowGraph cfg,Block consumer,int at,long size,TypeAnalysisContext type)
     {
         var highWidth=size-8;
         if(at+1>=consumer.Instructions.Count)return false;
-        var low=consumer.Instructions[at];var high=consumer.Instructions[at+1];
+        var low=consumer.Instructions[at];
+        // (gap-verify F11) the high half's store may come a few register-only instructions after the low half's (`str x0, [sp];
+        // mov w0, wzr; mov x2, xzr; str w1, [sp, #8]` - SystemTimeWork.GetDailyEventLastTime's 12-byte GMTIME, then `ldur x1,
+        // [sp, #4]` = .timestmp): nothing between may call, touch memory or a frame slot, or read X0/X1 or write X1; an X0
+        // written there is no longer the struct's low half after the copy
+        var highAt=at+1;var liveAfter=3;
+        for(;highAt<consumer.Instructions.Count && highAt<=at+4;highAt++)
+        {
+            var between=consumer.Instructions[highAt];
+            if(between is {OpCode:OpCode.Move,Operands:[_,Register {Name:"X1"}]})break;
+            if(between.IsCall || between.ImplicitDefinition!=null || between.OpCode is not (OpCode.Move or OpCode.NumericConvert)
+                || between.Destination is not Register {Name:var written} || written=="X1" || written.StartsWith("stack",System.StringComparison.Ordinal)
+                || between.Operands.Skip(1).Any(o=>o is MemoryOperand || Uses(o,"X0") || Uses(o,"X1")
+                    || o is Register {Name:var name} && name.StartsWith("stack",System.StringComparison.Ordinal)))return false;
+            if(written=="X0")liveAfter&=~1;
+        }
+        if(highAt>=consumer.Instructions.Count)return false;
+        var high=consumer.Instructions[highAt];
         // the low half's destination: [base + off], or (gap-verify) a frame slot StackAnalyzer named stack_N (the struct's start)
         if(low is not {OpCode:OpCode.Move,NativeWriteSize:8,Operands:[var lowOperand,Register lowValue]})return false;
         Register basis;long lowAddend;
@@ -87,8 +104,56 @@ public static class Arm64IntegerReturnCopyRecovery
             || highValue.Name!="X1" || high.NativeWriteSize!=highWidth
             || !HighHalf(basis,lowAddend,upperOperand,lowOperand is Register)
             || low.ImplicitDefinition!=null || high.ImplicitDefinition!=null
-            || !UnobservedAfter(method,consumer,at+2)
+            || !UnobservedAfter(method,consumer,highAt+1,liveAfter)
             || upperOperand is Register upperSlot && SlotRead(cfg,upperSlot.Name))return false;
+        // (gap-verify F11) frame slots strictly inside the widened copy (`ldur x1, [sp, #4]` of GMTIME.timestmp at +4) would read a
+        // slot nothing writes now: each read of one after the copy in this block, before any call or write into the copy, that is
+        // exactly a field of the struct becomes [copy + k]; a read of an inner slot anywhere else refuses the widening
+        var innerReads=new List<(Instruction Instruction,int Operand,long Offset)>();
+        if(lowOperand is Register lowSlotRegister && SlotOffset(lowSlotRegister.Name,out var lowStart))
+        {
+            bool Inner(string name,out long k)=>SlotOffset(name,out k) && k>lowStart && k<lowStart+size;
+            var proof=new LocalVariable("layout-proof",lowSlotRegister,type);
+            var stopped=false;
+            for(var i=highAt+1;i<consumer.Instructions.Count && !stopped;i++)
+            {
+                var instruction=consumer.Instructions[i];
+                for(var n=0;n<instruction.Operands.Count;n++)
+                {
+                    if(n==0 && instruction.Destination is Register)continue;
+                    if(instruction.Operands[n] is not Register {Name:var read} || !Inner(read,out var k))continue;
+                    var width=instruction.NativeReadSize;
+                    if(width<=0 || k+width>lowStart+size || NestedFieldAccess.Find(type,proof,k-lowStart,width) is not {} field
+                        || ChainOffset(field)!=k-lowStart
+                        || (field.Field.FieldType.IsValueType?TypeSizes.UnboxedSize(field.Field.FieldType,8):8)!=width)return false;
+                    innerReads.Add((instruction,n,k-lowStart));
+                }
+                if(instruction.IsCall || instruction.ImplicitDefinition!=null
+                    || instruction.Destination is Register {Name:var w} && SlotOffset(w,out var wk) && wk>=lowStart && wk<lowStart+size)stopped=true;
+            }
+            var claimed=innerReads.Select(r=>r.Instruction).ToHashSet();
+            foreach(var instruction in cfg.Instructions)
+            {
+                if(claimed.Contains(instruction))continue;
+                for(var n=0;n<instruction.Operands.Count;n++)
+                {
+                    if(n==0 && instruction.Destination is Register && instruction.Operands[0] is Register)continue;   // a write
+                    if(instruction.Operands[n] switch{Register r=>r.Name,AddressOf {Target:Register t}=>t.Name,MemoryOperand {Base:Register b}=>b.Name,_=>null} is {} named
+                        && Inner(named,out _))return false;
+                }
+            }
+        }
+        // read through a register copy of the returned value made at the low store (the frame slot may hold other structs
+        // elsewhere in the method - UnionStateTransitionController.TransitionShowTrainerCard reuses it for a ZUKAN_WORK - and its
+        // one local then takes that type, which has no field there)
+        if(innerReads.Count>0)
+        {
+            var serial=cfg.Instructions.Select(i=>i.Index).DefaultIfEmpty(0).Max()+1;
+            var copy=new Register(null,"ret_copy_"+serial);
+            consumer.Instructions.Insert(at,new Instruction(serial,OpCode.Move,copy,new Register(null,"X0")){NativeAddress=low.NativeAddress});
+            foreach(var (instruction,operand,offset) in innerReads)
+                instruction.SetOperand(operand,new MemoryOperand(copy,addend:offset));
+        }
         low.NativeWriteSize=checked((int)size);
         high.OpCode=OpCode.Nop;high.SetOperands();high.NativeWriteSize=0;high.NativeZeroSize=0;
         return true;
@@ -167,9 +232,9 @@ public static class Arm64IntegerReturnCopyRecovery
         offset=negative?-value:value;return true;
     }
 
-    private static bool UnobservedAfter(MethodAnalysisContext method,Block start,int index)
+    private static bool UnobservedAfter(MethodAnalysisContext method,Block start,int index,int initial=3)
     {
-        var pending=new Queue<(Block Block,int Index,int Live)>();pending.Enqueue((start,index,3));
+        var pending=new Queue<(Block Block,int Index,int Live)>();pending.Enqueue((start,index,initial));
         var seen=new HashSet<(Block,int,int)>();var budget=0;
         while(pending.TryDequeue(out var point))
         {
@@ -201,4 +266,11 @@ public static class Arm64IntegerReturnCopyRecovery
         AddressOf a=>Uses(a.Target,name),
         _=>false
     };
+
+    private static long ChainOffset(FieldReference access)
+    {
+        long total=0;
+        for(var link=access;link!=null;link=link.Parent)total+=link.Offset;
+        return total;
+    }
 }
