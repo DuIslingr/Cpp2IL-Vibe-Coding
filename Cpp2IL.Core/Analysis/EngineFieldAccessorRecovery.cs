@@ -254,7 +254,7 @@ public static class EngineFieldAccessorRecovery
     }
 
     // the operand an instruction writes (Instruction.Destination counts a FieldReference as a constant, so it is not asked here)
-    private static int DestinationSlot(Instruction instruction) => instruction.OpCode switch
+    internal static int DestinationSlot(Instruction instruction) => instruction.OpCode switch
     {
         OpCode.Call or OpCode.IndirectCall => instruction.Operands.Count >= 2 ? 1 : -1,
         OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft
@@ -376,6 +376,11 @@ public static class EngineFieldAccessorRecovery
         block.Instructions.Insert(index + 1, call);
         return true;
     }
+
+    // (r2) for other passes: operand `slot` of `instruction` is the `this` of a struct method of `structType` the player's class library
+    // proves never writes its receiver (a copy of the receiver gives the same result)
+    internal static bool NeverWritesReceiver(MethodAnalysisContext method, Instruction instruction, int slot, TypeAnalysisContext structType)
+        => !Disabled && ReadonlyReceiver(Get(method.AppContext), instruction, slot, structType);
 
     // operand `slot` is the `this` of a call to a readonly method of the addressed struct's own type
     private static bool ReadonlyReceiver(Catalog catalog, Instruction instruction, int slot, TypeAnalysisContext structType)
