@@ -97,7 +97,7 @@ public static class MixedValueLocalSplit
                 }
                 handlerFeeds.Add((handler, tryBlocks.ToList()));
             }
-        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_WEB_SPLIT") == method.UnderlyingPointer.ToString("X");
+        var trace = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_WEB_SPLIT")?.Split(",").Contains(method.UnderlyingPointer.ToString("X")) == true;
         var all = graph.Instructions.ToList();
         static int DestinationIndex(Instruction i) => i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
         var definitions = new Dictionary<LocalVariable, List<Instruction>>();
@@ -141,91 +141,194 @@ public static class MixedValueLocalSplit
                 split++;
                 continue;
             }
-            var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
-            var blocks = graph.Blocks;
-            var outSets = blocks.ToDictionary(b => b, _ => new HashSet<int>());
-            var inSets = blocks.ToDictionary(b => b, _ => new HashSet<int>());
-            for (var changed = true; changed;)
-            {
-                changed = false;
-                foreach (var block in blocks)
-                {
-                    var incoming = new HashSet<int>(block.Predecessors.SelectMany(p => outSets[p]));
-                    foreach (var (handler, tryBlocks) in handlerFeeds)
-                        if (ReferenceEquals(handler, block))
-                            foreach (var t in tryBlocks)
-                            {
-                                incoming.UnionWith(inSets[t]);
-                                foreach (var i in t.Instructions) if (defId.TryGetValue(i, out var made)) incoming.Add(made);
-                            }
-                    if (!incoming.SetEquals(inSets[block])) changed = true;
-                    inSets[block] = incoming;
-                    var current = new HashSet<int>(incoming);
-                    foreach (var i in block.Instructions)
-                        if (defId.TryGetValue(i, out var id)) { current.Clear(); current.Add(id); }
-                    if (!current.SetEquals(outSets[block])) { outSets[block] = current; changed = true; }
-                }
-            }
-            var parent = Enumerable.Range(0, defs.Count).ToArray();
-            int Find(int x) => parent[x] == x ? x : parent[x] = Find(parent[x]);
-            var uses = new List<(Instruction Instruction, HashSet<int> Reaching)>();
-            var ok = true;
-            foreach (var block in blocks)
-            {
-                var current = new HashSet<int>(inSets[block]);
-                foreach (var i in block.Instructions)
-                {
-                    var destination = i.Destination is LocalVariable ? DestinationIndex(i) : -1;
-                    if (i.Operands.Where((o, k) => k != destination).Any(o => Contains(o, local)))
-                    {
-                        if (current.Count == 0) { ok = false; break; }
-                        uses.Add((i, new HashSet<int>(current)));
-                        var first = current.First();
-                        foreach (var other in current) parent[Find(other)] = Find(first);
-                    }
-                    if (defId.TryGetValue(i, out var id)) { current.Clear(); current.Add(id); }
-                }
-                if (!ok) break;
-            }
-            if (!ok) { if (trace) System.Console.Error.WriteLine(" a read no definition reaches"); continue; }
-            var webs = defs.Select((d, k) => (d, k)).GroupBy(p => Find(p.k)).ToList();
-            if (webs.Count < 2) { if (trace) System.Console.Error.WriteLine(" one web"); continue; }
-            // every web one kind of value
-            var webKinds = webs.ToDictionary(w => w.Key, w => w.Select(p => values[p.k]).Where(v => v.Kind is not (Kind.None or Kind.Zero)).ToList());
-            if (webKinds.Values.Any(v => v.Select(Key).Distinct().Count() > 1)) { if (trace) System.Console.Error.WriteLine(" a web is mixed itself"); continue; }
-            // the local keeps the webs of its own kind (or of no known kind); an untyped local keeps the first web
-            var ownKey = own.Kind != Kind.None ? Key(own) : webKinds.Values.Where(v => v.Count > 0).Select(v => Key(v[0])).FirstOrDefault();
-            var replacement = new Dictionary<int, LocalVariable>();
-            var n = 0;
-            foreach (var web in webs)
-            {
-                var kinds = webKinds[web.Key];
-                if (kinds.Count == 0 || Key(kinds[0]) == ownKey) { replacement[web.Key] = local; continue; }
-                // the web's type: the first typed definition's (an integer web of bare constants/arithmetic is typed later)
-                var type = kinds.Select(v => v.Type).FirstOrDefault(t => t != null);
-                if (kinds[0].Kind == Kind.Integer && kinds.Any(v => v.Type != null && v.Type.FullName != type!.FullName)) type = null;
-                replacement[web.Key] = new LocalVariable(local.Name + "_s" + ++n, local.Register, type);
-            }
-            if (n == 0) continue;
-            foreach (var def in defs)
-                if (replacement[Find(defId[def])] is var target && !ReferenceEquals(target, local))
-                    def.SetOperand(DestinationIndex(def), target);
-            foreach (var (use, reaching) in uses)
-            {
-                var target = replacement[Find(reaching.First())];
-                if (ReferenceEquals(target, local)) continue;
-                var destination = use.Destination is LocalVariable ? DestinationIndex(use) : -1;
-                for (var k = 0; k < use.Operands.Count; k++)
-                    if (k != destination && Contains(use.Operands[k], local))
-                        use.SetOperand(k, InlineClassCastRecovery.Replace(use.Operands[k], local, target));
-            }
-            foreach (var target in replacement.Values.Distinct())
-                if (!method.Locals.Contains(target)) method.Locals.Add(target);
-            if (trace) System.Console.Error.WriteLine($" split into {n + 1}");
-            split++;
+            // (gap-verify r2) a try/finally whose register holds the method's result on the normal paths and the pending
+            // exception in the finally's pad: the pad's `exception == null` exit joins the result's return, so one use is reached
+            // by both kinds of value and they stay one web. On the edge a zero test of the local takes for zero, the local IS 0;
+            // that edge then counts as a definition of 0 of its own (materialized as `local' = 0` before the test, when the web it
+            // joins gets another local than the tested value and is dead on the test's other edges). Tried only when the plain
+            // webs fail, so bodies split before keep their split.
+            var outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, false, trace);
+            if (outcome == null) outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, true, trace);
+            if (outcome == true) split++;
         }
         if (split > 0) DeadCodeEliminator.Run(method);
         return split;
+    }
+
+    // a block ending `T = local ==/!= 0; if (T) goto S`: the successor control reaches when the local is 0 (a full-width test)
+    private static Graphs.Block? ZeroSuccessor(Graphs.Block block, LocalVariable local, out Instruction? compare)
+    {
+        compare = null;
+        if (block.Instructions.Count < 2 || block.Successors.Count != 2 || ReferenceEquals(block.Successors[0], block.Successors[1])) return null;
+        if (block.Instructions[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [Graphs.Block taken, LocalVariable condition] }) return null;
+        var test = block.Instructions[^2];
+        if (test is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, NativeComparisonSize: 8, Operands: [LocalVariable result, var a, var b] }
+            || !ReferenceEquals(result, condition)) return null;
+        if (!(a is LocalVariable la && ReferenceEquals(la, local) && b is Immediate { Value: 0 }
+              || b is LocalVariable lb && ReferenceEquals(lb, local) && a is Immediate { Value: 0 })) return null;
+        if (!block.Successors.Contains(taken)) return null;
+        compare = test;
+        return test.OpCode == OpCode.CheckEqual ? taken : block.Successors.First(s => !ReferenceEquals(s, taken));
+    }
+
+    // true: split; false: refused; null: refused because the definitions form one web / a mixed web (worth a retry with the
+    // zero edges)
+    private static bool? SplitWebs(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, List<Instruction> all, LocalVariable local,
+        List<Instruction> defs, List<(Kind Kind, TypeAnalysisContext? Type)> realValues, (Kind Kind, TypeAnalysisContext? Type) own,
+        List<(Graphs.Block Handler, List<Graphs.Block> Try)> handlerFeeds, bool zeroEdges, bool trace)
+    {
+        static int DestinationIndex(Instruction i) => i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+        var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
+        var values = realValues.ToList();
+        // the zero edges: (test block, zero successor) -> pseudo definition id
+        var edges = new List<(Graphs.Block Test, Graphs.Block Zero, Instruction Compare)>();
+        if (zeroEdges)
+            foreach (var block in graph.Blocks)
+                if (ZeroSuccessor(block, local, out var compare) is { } zero) edges.Add((block, zero, compare!));
+        if (zeroEdges && edges.Count == 0) return false;
+        var edgeId = new Dictionary<(Graphs.Block, Graphs.Block), int>();
+        foreach (var (test, zero, _) in edges) { edgeId[(test, zero)] = values.Count; values.Add((Kind.Zero, null)); }
+        var total = values.Count;
+        var blocks = graph.Blocks;
+        var outSets = blocks.ToDictionary(b => b, _ => new HashSet<int>());
+        var inSets = blocks.ToDictionary(b => b, _ => new HashSet<int>());
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var block in blocks)
+            {
+                var incoming = new HashSet<int>();
+                foreach (var p in block.Predecessors)
+                    if (edgeId.TryGetValue((p, block), out var pseudo)) incoming.Add(pseudo);
+                    else incoming.UnionWith(outSets[p]);
+                foreach (var (handler, tryBlocks) in handlerFeeds)
+                    if (ReferenceEquals(handler, block))
+                        foreach (var t in tryBlocks)
+                        {
+                            incoming.UnionWith(inSets[t]);
+                            foreach (var i in t.Instructions) if (defId.TryGetValue(i, out var made)) incoming.Add(made);
+                        }
+                if (!incoming.SetEquals(inSets[block])) changed = true;
+                inSets[block] = incoming;
+                var current = new HashSet<int>(incoming);
+                foreach (var i in block.Instructions)
+                    if (defId.TryGetValue(i, out var id)) { current.Clear(); current.Add(id); }
+                if (!current.SetEquals(outSets[block])) { outSets[block] = current; changed = true; }
+            }
+        }
+        var parent = Enumerable.Range(0, total).ToArray();
+        int Find(int x) => parent[x] == x ? x : parent[x] = Find(parent[x]);
+        var uses = new List<(Instruction Instruction, HashSet<int> Reaching)>();
+        foreach (var block in blocks)
+        {
+            var current = new HashSet<int>(inSets[block]);
+            foreach (var i in block.Instructions)
+            {
+                var destination = i.Destination is LocalVariable ? DestinationIndex(i) : -1;
+                if (i.Operands.Where((o, k) => k != destination).Any(o => Contains(o, local)))
+                {
+                    if (current.Count == 0) { if (trace) System.Console.Error.WriteLine(" a read no definition reaches"); return false; }
+                    uses.Add((i, new HashSet<int>(current)));
+                    var first = current.First();
+                    foreach (var other in current) parent[Find(other)] = Find(first);
+                }
+                if (defId.TryGetValue(i, out var id)) { current.Clear(); current.Add(id); }
+            }
+        }
+        var read = uses.SelectMany(u => u.Reaching).ToHashSet();
+        var webs = Enumerable.Range(0, total).Where(k => k < defs.Count || read.Contains(k)).GroupBy(Find).ToList();
+        if (webs.Count < 2) { if (trace) System.Console.Error.WriteLine(" one web"); return zeroEdges ? false : null; }
+        // every web one kind of value
+        var webKinds = webs.ToDictionary(w => w.Key, w => w.Select(k => values[k]).Where(v => v.Kind is not (Kind.None or Kind.Zero)).ToList());
+        if (webKinds.Values.Any(v => v.Select(Key).Distinct().Count() > 1)) { if (trace) System.Console.Error.WriteLine(" a web is mixed itself"); return zeroEdges ? false : null; }
+        // the local keeps the webs of its own kind (or of no known kind); an untyped local keeps the first web
+        var ownKey = own.Kind != Kind.None ? Key(own) : webKinds.Values.Where(v => v.Count > 0).Select(v => Key(v[0])).FirstOrDefault();
+        var replacement = new Dictionary<int, LocalVariable>();
+        var n = 0;
+        foreach (var web in webs)
+        {
+            var kinds = webKinds[web.Key];
+            if (kinds.Count == 0 || Key(kinds[0]) == ownKey) { replacement[web.Key] = local; continue; }
+            // the web's type: the first typed definition's (an integer web of bare constants/arithmetic is typed later)
+            var type = kinds.Select(v => v.Type).FirstOrDefault(t => t != null);
+            if (kinds[0].Kind == Kind.Integer && kinds.Any(v => v.Type != null && v.Type.FullName != type!.FullName)) type = null;
+            replacement[web.Key] = new LocalVariable(local.Name + "_s" + ++n, local.Register, type);
+        }
+        if (n == 0) return false;
+        // (zero edges) an untyped integer web read only by returns (the result of a bool method kept in the finally's register)
+        // has the method's return type
+        if (zeroEdges && method.ReturnType is { } returned && (Integral(returned) || returned is { IsEnumType: true }))
+            foreach (var web in webs)
+                if (replacement[web.Key] is { Type: null } untyped && !ReferenceEquals(untyped, local)
+                    && webKinds[web.Key].All(v => v.Kind == Kind.Integer && (v.Type == null || v.Type.FullName == returned.FullName))
+                    && uses.Where(u => Find(u.Reaching.First()) == web.Key).ToList() is { Count: > 0 } webUses
+                    && webUses.All(u => u.Instruction is { OpCode: OpCode.Return }))
+                    untyped.Type = returned;
+        // a zero edge read through another local than the tested value's: `that = 0` goes before the test, which is exact only
+        // when that local is dead on the test's other edges (nothing reads it there before writing it) and the test block is
+        // outside every try (a handler would see the new value)
+        var useTarget = uses.ToDictionary(u => u.Instruction, u => replacement[Find(u.Reaching.First())]);
+        var materialize = new List<(Instruction Compare, LocalVariable Target)>();
+        foreach (var (test, zero, compare) in edges)
+        {
+            var pseudo = edgeId[(test, zero)];
+            if (!read.Contains(pseudo)) continue;
+            var target = replacement[Find(pseudo)];
+            if (!useTarget.TryGetValue(compare, out var tested)) return false;
+            if (ReferenceEquals(target, tested)) continue;
+            if (handlerFeeds.Any(f => f.Try.Contains(test))) { if (trace) System.Console.Error.WriteLine(" zero edge in a try"); return false; }
+            foreach (var other in test.Successors)
+                if (!ReferenceEquals(other, zero) && LiveIn(other, target, useTarget, defs, defId, d => replacement[Find(d)], handlerFeeds))
+                { if (trace) System.Console.Error.WriteLine($" zero edge: {target} live on the other edge"); return false; }
+            materialize.Add((compare, target));
+        }
+        foreach (var def in defs)
+            if (replacement[Find(defId[def])] is var target && !ReferenceEquals(target, local))
+                def.SetOperand(DestinationIndex(def), target);
+        foreach (var (use, reaching) in uses)
+        {
+            var target = replacement[Find(reaching.First())];
+            if (ReferenceEquals(target, local)) continue;
+            var destination = use.Destination is LocalVariable ? DestinationIndex(use) : -1;
+            for (var k = 0; k < use.Operands.Count; k++)
+                if (k != destination && Contains(use.Operands[k], local))
+                    use.SetOperand(k, InlineClassCastRecovery.Replace(use.Operands[k], local, target));
+        }
+        var nextIndex = all.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var (compare, target) in materialize)
+        {
+            var block = graph.Blocks.First(b => b.Instructions.Contains(compare));
+            block.Instructions.Insert(block.Instructions.IndexOf(compare),
+                new Instruction(nextIndex++, OpCode.Move, target, new Immediate(0)) { NativeAddress = compare.NativeAddress });
+        }
+        foreach (var target in replacement.Values.Distinct())
+            if (!method.Locals.Contains(target)) method.Locals.Add(target);
+        if (trace) System.Console.Error.WriteLine($" split into {n + 1}{(zeroEdges ? $" ({materialize.Count} zero edge(s) written)" : "")}");
+        return true;
+    }
+
+    // is `target` read from the start of `start` before it is written (following successors, and a try block's handler)?
+    private static bool LiveIn(Graphs.Block start, LocalVariable target, Dictionary<Instruction, LocalVariable> useTarget, List<Instruction> defs,
+        Dictionary<Instruction, int> defId, System.Func<int, LocalVariable> defTarget, List<(Graphs.Block Handler, List<Graphs.Block> Try)> handlerFeeds)
+    {
+        var seen = new HashSet<Graphs.Block>();
+        var work = new Stack<Graphs.Block>();
+        work.Push(start);
+        while (work.Count > 0)
+        {
+            var block = work.Pop();
+            if (!seen.Add(block)) continue;
+            var killed = false;
+            foreach (var i in block.Instructions)
+            {
+                if (useTarget.TryGetValue(i, out var read) && ReferenceEquals(read, target)) return true;
+                if (defId.TryGetValue(i, out var id) && ReferenceEquals(defTarget(id), target)) { killed = true; break; }
+            }
+            foreach (var (handler, tryBlocks) in handlerFeeds)
+                if (tryBlocks.Contains(block)) work.Push(handler);
+            if (!killed) foreach (var successor in block.Successors) work.Push(successor);
+        }
+        return false;
     }
 
     private static bool Contains(IOperand operand, LocalVariable local) => operand switch
