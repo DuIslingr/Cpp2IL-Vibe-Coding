@@ -395,8 +395,21 @@ public static class InductionArrayAccessRecovery
                         if (!structLocal && fields is [var only] && (only.FieldType.IsValueType ? TypeSizes.UnboxedSize(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType, 8) : 8) == width
                             && (TypeSizes.IsScalarValueType(only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType! : only.FieldType) || !only.FieldType.IsValueType))
                         { structUses.Add((instruction, slot, only, sm.Addend + inner0 - inner)); continue; }
+                        // (gap-memory r18) a scalar field read or written together with the padding after it (`ldp x21, x25, [x27,
+                        // #-8]` over PreloadRequest's assetBundleName and its bool loadAllAssets + 7 padding bytes; AssetManager
+                        // .SetupOperation): no other leaf of the element in those bytes, so the access is that field alone
+                        if (!structLocal && fields is [var padded] && padded.FieldType.IsValueType
+                            && (padded.FieldType.IsEnumType ? padded.FieldType.EnumUnderlyingType! : padded.FieldType) is var paddedScalar
+                            && TypeSizes.IsScalarValueType(paddedScalar) && paddedScalar.FullName is not ("System.Single" or "System.Double")
+                            && TypeSizes.UnboxedSize(paddedScalar, 8) is var paddedSize && paddedSize < width && inner + width <= size
+                            && ConstantStoreLaneRecovery.LeafRanges(element) is { } elementLeaves
+                            && elementLeaves.Where(l => l.Offset < inner + width && l.Offset + l.Size > inner).ToList() is [var paddedLeaf]
+                            && paddedLeaf.Offset == inner && paddedLeaf.Size == paddedSize)
+                        { structUses.Add((instruction, slot, padded, sm.Addend + inner0 - inner)); continue; }
                         if (slot == 0 && inner == 0 && StructPrefixCopy(graph, defs, instruction, element, width) is { } copy)
                         { structUses.Add((instruction, slot, null, rel - inner)); copies[instruction] = copy; continue; }
+                        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INDUCTION") == method.UnderlyingPointer.ToString("X"))
+                            System.Console.Error.WriteLine($"induction pointer {pointer} refused struct use {instruction} width {width} inner {inner}");
                         ok = false; break;
                     }
                     if (isStruct && inner0 == 0 && ReferenceEquals(operand, pointer) && instruction.OpCode is OpCode.Call or OpCode.CallVoid
