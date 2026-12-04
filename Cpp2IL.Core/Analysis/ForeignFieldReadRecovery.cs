@@ -198,7 +198,7 @@ public static class ForeignFieldReadRecovery
         if (method.ControlFlowGraph is not { } graph) return 0;
         // List<T> element loads run here too: by now every access through the element is field-resolved with the element's type
         // (run early, the element local lost its array-element type to a later re-typing: NotesLane.DeactiveNotesBg)
-        var count = WholeStructFirstField(graph) + ListElementReads(method, graph) + SetterWrites(method, graph) + DeadCopies(graph);
+        var count = WholeStructFirstField(graph, method) + ListElementReads(method, graph) + SetterWrites(method, graph) + DeadCopies(graph);
         foreach (var instruction in graph.Instructions)
         {
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
@@ -258,18 +258,23 @@ public static class ForeignFieldReadRecovery
     // a store of a Nullable into its T field - a wrong body). When the other side's type IS the containing struct (the parent field's
     // type, or the receiver local's), the copy targets the container itself; a field at offset 0 of a struct never has its
     // container's type, so nothing else matches.
-    private static int WholeStructFirstField(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    // (gap-enginefields) also a RETURN of the first field where the method returns the container's type (MsgWindowDataModel.
+    // get_WndAnchorPosition returned wndAnchorPos.value - a Vector2 - from a Nullable<Vector2> method; once the value read went
+    // through the public GetValueOrDefault the verifier saw it)
+    private static int WholeStructFirstField(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, MethodAnalysisContext? method = null)
     {
         var count = 0;
+        var returnType = method?.ReturnType;
+        var returns = new List<(Instruction Return, IOperand Container, TypeAnalysisContext Type)>();
         foreach (var instruction in graph.Instructions)
         {
-            if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
-            for (var slot = 0; slot < 2; slot++)
+            var returned = instruction.OpCode == OpCode.Return && instruction.Operands.Count == 1 && returnType is { IsValueType: true };
+            if (!returned && (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2)) continue;
+            for (var slot = 0; slot < (returned ? 1 : 2); slot++)
             {
                 if (instruction.Operands[slot] is not FieldReference { Field: { IsStatic: false, Offset: 0 } field } reference
                     || field.DeclaringType is not { IsValueType: true, IsEnumType: false } declaring) continue;   // an enum's value__ is its value already
-                var other = instruction.Operands[1 - slot];
-                var otherType = other switch { LocalVariable l => l.Type, FieldReference f => f.Field.FieldType, _ => null };
+                var otherType = returned ? returnType : instruction.Operands[1 - slot] switch { LocalVariable l => l.Type, FieldReference f => f.Field.FieldType, _ => null };
                 if (otherType == null || !otherType.IsValueType) continue;
                 // the container: the parent field's storage, or the receiver local (a value, or a ref to one)
                 IOperand? container = null; TypeAnalysisContext? containerType = null;
@@ -282,9 +287,21 @@ public static class ForeignFieldReadRecovery
                 var declaringDefinition = declaring is GenericInstanceTypeAnalysisContext d ? d.GenericType : declaring;
                 if (!TrivialConstructorRecovery.SameType(containerType, declaring) && !TrivialConstructorRecovery.SameType(generic, declaringDefinition)
                     || TrivialConstructorRecovery.SameType(field.FieldType, containerType)) continue;
-                instruction.SetOperand(slot, container);
+                // a returned struct goes through a local of its type (the emitter's struct-return paths take locals)
+                if (returned) returns.Add((instruction, container, containerType));
+                else instruction.SetOperand(slot, container);
                 count++;
             }
+        }
+        foreach (var (ret, container, type) in returns)
+        {
+            var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(ret));
+            if (block == null) { count--; continue; }
+            var name = "whole_return_" + method!.Locals.Count;
+            var local = new LocalVariable(name, new Register(null, name), type);
+            method.Locals.Add(local);
+            block.Instructions.Insert(block.Instructions.IndexOf(ret), new Instruction(ret.Index, OpCode.Move, local, container));
+            ret.SetOperand(0, local);
         }
         return count;
     }

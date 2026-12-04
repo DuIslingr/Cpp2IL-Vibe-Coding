@@ -948,6 +948,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-memory r18) piece stores next to a whole struct copy that write the same bytes of the same field (a switch over
         // struct fields returned through the hidden buffer: EmissionColorChanger.get_Item)
         WholeCopyRedundantPieces.Run(this); _prof?.Mark();
+        // (gap-enginefields) the non-public engine/BCL fields left (inlined accessors IL2CPP stripped): the player's public accessor
+        // whose IL is exactly that access (EngineFieldAccessors.tsv); runs last so no later pass makes another one
+        EngineFieldAccessorRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
