@@ -189,6 +189,27 @@ public static class DeadArgumentDefaulting
         };
     }
 
+    // (gap-boot r2) the case targets of a recognised jump table whose BR is at `branch`, recognised the way the lifter does on the
+    // whole function from `entry` to the next method's start (cached per function); null when its tables are not a closed set
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, IReadOnlyList<InstructionSets.Arm64JumpTableRecovery.Table>> FunctionTables = new();
+    private static ulong[]? JumpTableTargets(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, ulong branch)
+    {
+        var tables = FunctionTables.GetOrAdd(entry, _ =>
+        {
+            var body = new List<Arm64Instruction>();
+            for (var at = entry; body.Count < 16384; at += 4)
+            {
+                if (at != entry && app.MethodsByAddress.ContainsKey(at)) break;
+                if (nso.ReadOnlyMappedData(at, 4) is not { } bytes) break;
+                try { body.Add(Disassembler.Disassemble(bytes, at, new Disassembler.Options(true, true, false)).Single()); }
+                catch (Exception) { return []; }
+            }
+            return InstructionSets.Arm64JumpTableRecovery.RecognizeAll(body, (address, length) => nso.ReadOnlyMappedData(address, length));
+        });
+        return tables.Count == 0 ? null : tables.FirstOrDefault(t => t.Targets.Length > 0 && TableBranch(t, entry) == branch)?.Targets;
+    }
+    private static ulong TableBranch(InstructionSets.Arm64JumpTableRecovery.Table table, ulong entry) => entry + (ulong)(4 * table.BranchIndex);
+
     // On every native path from `entry` the register is written before it is read (or the function returns)
     // (gap-classmeta r6) per (function, register): the proofs of direct callees, reused across call sites
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<(ulong, string), bool>> Proofs = new();
@@ -234,7 +255,8 @@ public static class DeadArgumentDefaulting
         {
             FailedAt = address;
             if (!visited.Add(address)) continue;
-            if (visited.Count > 1024 || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
+            // (gap-boot r2) 16384, was 1024: put_core (every argument format) walks ~5000 instructions
+            if (visited.Count > 16384 || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
             if (address != entry && app.MethodsByAddress.ContainsKey(address)) return false; // ran into another method
             Arm64Instruction n;
             try { n = Disassembler.Disassemble(word, address, new Disassembler.Options(true, true, false)).Single(); }
@@ -258,6 +280,14 @@ public static class DeadArgumentDefaulting
             if (n.Mnemonic == Arm64Mnemonic.BL && depth < 3 && app.MethodsByAddress.ContainsKey(n.BranchTarget))
             {
                 if (!DeadOnEntry(nso, app, n.BranchTarget, registerName, depth + 1)) return false;
+                continue;
+            }
+            // (2026-12-04 gap-boot r2) a switch's jump table (the lifter's own recognition, on the whole function): its cases are the
+            // successors; the table's load and arithmetic were walked above like any instruction (ServerCommandQueue
+            // .Put_ToReservedPos -> put_reserved_pos_core -> put_core: x4 is never set by the caller - LTO - and never read)
+            if (n.Mnemonic == Arm64Mnemonic.BR && JumpTableTargets(nso, app, entry, address) is { } cases)
+            {
+                foreach (var caseTarget in cases) pending.Push(caseTarget);
                 continue;
             }
             if (n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK)

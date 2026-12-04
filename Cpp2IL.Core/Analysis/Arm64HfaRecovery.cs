@@ -131,6 +131,18 @@ public static class Arm64HfaRecovery
                         arguments[ordinal]=whole;
                         continue;
                     }
+                    // (2026-12-04 gap-boot r2) or copied from one contiguous run of OTHER frame bytes (OpLoadPokemonModel b__1: Item4
+                    // of a returned tuple, `ldur x8, [sp, #0x2c]; str x8, [sp]; ldr s7, [sp, #0x34]; str s7, [sp, #8]`): that frame
+                    // slot read whole - a field of what it holds, else FrameSlotAggregateArgument.Check refuses the body
+                    if(StackAreaFromSlots(block,index,slot,TypeSizes.UnboxedSize(type,8)) is { } copiedSlot)
+                    {
+                        var whole=new Register(null,"hfa_stack_out_"+serial++);
+                        var read=new Instruction(-1,OpCode.Move,whole,new Register(null,copiedSlot));
+                        FrameSlotAggregateArgument.Register(read,type);
+                        prefix.Add(read);
+                        arguments[ordinal]=whole;
+                        continue;
+                    }
                     if(!lanes.All(field=>WritesSlot(graph,SlotName(slot+field.Offset),LaneWidth(field)))) continue;
                     var storage=new Register(null,"hfa_stack_out_"+serial++);
                     prefix.Add(Move(storage,new DefaultStructValue(type)));
@@ -405,6 +417,49 @@ public static class Arm64HfaRecovery
     // the call's block (after its last earlier call) by a store of a register that a load of the same width from [base + k] set
     // there, all bytes from one base at one contiguous run (byte b at addend0 + b - slot), the base not rewritten and no store
     // through memory between the first of those loads and the call: [base + addend0] read whole at the call. Anything else: null.
+    // (gap-boot r2) the outgoing bytes [slot, slot + size) each last written in the call's block (after its last call) by a store of a
+    // register a load of the same width from frame slot F + k set, all from one contiguous run F..F+size; nothing writes that run
+    // between the first load and the call: the name of the slot at F. Anything else: null.
+    private static string? StackAreaFromSlots(Block block,int callIndex,long slot,long size)
+    {
+        if(size is <= 0 or > 64) return null;
+        var source=new long?[size];
+        var firstLoad=callIndex;
+        for(var k=callIndex-1;k>=0;k--)
+        {
+            var store=block.Instructions[k];
+            if(store.IsCall) break;
+            if(store is not {OpCode:OpCode.Move,Operands:[Register {Name:var name},Register {Name:var value}],NativeWriteSize:var width and >0}
+                || !TrySlot(name,out var at) || at+width<=slot || at>=slot+size) continue;
+            long? loadedAt=null;
+            for(var j=k-1;j>=0;j--)
+            {
+                var def=block.Instructions[j];
+                if(def.IsCall) return null;
+                if(def.Destination is not Register {Name:var written} || written!=value) continue;
+                if(def is not {OpCode:OpCode.Move,Operands:[_,Register {Name:var from}]} || def.NativeReadSize!=width || !TrySlot(from,out var fromAt)) return null;
+                loadedAt=fromAt;firstLoad=System.Math.Min(firstLoad,j);
+                break;
+            }
+            if(loadedAt is not { } load) return null;
+            for(var b=0;b<width;b++)
+            {
+                var offset=at+b-slot;
+                if(offset<0 || offset>=size || source[offset]!=null) continue;
+                source[offset]=load+b;
+            }
+        }
+        if(source.Any(x=>x==null)) return null;
+        var first=source[0]!.Value;
+        for(var o=1;o<size;o++) if(source[o]!.Value!=first+o) return null;
+        if(first<slot+size && slot<first+size) return null;
+        for(var k=firstLoad;k<callIndex;k++)
+            if(block.Instructions[k] is var i && (i.IsCall || i.Destination is MemoryOperand
+                || i.Destination is Register {Name:var w} && TrySlot(w,out var wAt) && wAt<first+size && first<wAt+System.Math.Max(1,i.NativeWriteSize)))
+                return null;
+        return SlotName(first);
+    }
+
     private static MemoryOperand? StackAreaFromMemory(Block block,int callIndex,long slot,long size)
     {
         if(size is <= 0 or > 64) return null;
