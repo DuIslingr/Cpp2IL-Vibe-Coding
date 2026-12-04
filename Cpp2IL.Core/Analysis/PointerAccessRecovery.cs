@@ -19,6 +19,7 @@ public static class PointerAccessRecovery
         var system = method.AppContext.SystemTypes;
         var count = 0;
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        count += FixedBufferElements(method, graph, ref nextIndex);
         // pointer arithmetic: p + n / p - n with p a typed pointer and n an integer is that pointer type (untyped results only)
         for (var grew = true; grew;)
         {
@@ -158,6 +159,68 @@ public static class PointerAccessRecovery
         // the pointer + index sums folded into the accesses are dead now
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // (gap-memory r20) an element past the first of a fixed buffer inside an object or a struct (BTL_CLIENT..ctor:
+    // m_syncClientTime.limitTime[1..3] = t as strh to [this + 0xDA / 0xDC / 0xDE]; element 0 resolved as FixedElementField): a raw
+    // [O + off] of the element's width, off inside a `<x>e__FixedBuffer` field reached through value-type fields of O's type,
+    // on the element grid -> a byref to the buffer's FixedElementField (`ref O....limitTime.FixedElementField`, interior
+    // pointer arithmetic as C# emits for a movable fixed buffer) and the access through it at the element's byte offset
+    private static int FixedBufferElements(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, ref int nextIndex)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions.ToArray())
+        {
+            if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
+            var store = instruction.Operands[0] is MemoryOperand;
+            if (!store && instruction.Operands[1] is not MemoryOperand) continue;
+            var memory = (MemoryOperand)instruction.Operands[store ? 0 : 1];
+            var width = store ? instruction.NativeWriteSize : instruction.NativeReadSize;
+            if (memory is not { Base: LocalVariable { Type: { } rootType } root, Index: null, Addend: var offset } || width <= 0 || offset < 0) continue;
+            TypeAnalysisContext? owner = rootType switch
+            {
+                ByRefTypeAnalysisContext { ElementType: { IsValueType: true } e } => e,
+                { IsValueType: false } t when t is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or PointerTypeAnalysisContext
+                    or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) && !t.HasAnyGenericParameters()
+                    && t is not GenericInstanceTypeAnalysisContext && t.FullName != "System.Object" => t,
+                _ => null,
+            };
+            if (owner == null || FixedBuffer(owner, offset, width, 0) is not var (bufferStart, element)) continue;
+            if (NestedFieldAccess.FindInMemory(owner, root, bufferStart, width, method) is not { } first
+                || first.Field.Name != "FixedElementField" || !ReferenceEquals(first.Field.FieldType, element)) continue;
+            var name = "fixed_element_" + nextIndex;
+            var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
+            method.Locals.Add(address);
+            block.Instructions.Insert(block.Instructions.IndexOf(instruction), new Instruction(nextIndex++, OpCode.Move, address, new AddressOf(first)));
+            instruction.SetOperand(store ? 0 : 1, new PointerAccess(address, null, 0, offset - bufferStart, element));
+            if (store) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+            count++;
+        }
+        return count;
+    }
+
+    // the start of the fixed buffer holding [offset, offset + width) on its element grid, and its element type
+    private static (long Start, TypeAnalysisContext Element)? FixedBuffer(TypeAnalysisContext owner, long offset, int width, int depth)
+    {
+        if (depth > 6) return null;
+        for (var type = owner; type != null; type = owner.IsValueType ? null : type.BaseType)
+        {
+            if (type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext) return null;
+            foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0))
+            {
+                var fieldType = field.FieldType;
+                if (!fieldType.IsValueType || fieldType.IsEnumType || TypeSizes.IsScalarValueType(fieldType) || field.Offset < 0) continue;
+                var size = Size(fieldType);
+                if (offset < field.Offset || offset + width > field.Offset + size) continue;
+                if (fieldType.Name.Contains("e__FixedBuffer") && fieldType.Fields.Where(f => !f.IsStatic).ToList() is [var element]
+                    && Scalar(element.FieldType) is { } scalar && Size(scalar) == width && (offset - field.Offset) % width == 0)
+                    return (field.Offset, element.FieldType);
+                return FixedBuffer(fieldType, offset - field.Offset, width, depth + 1) is var (inner, innerElement)
+                    ? (inner + field.Offset, innerElement) : null;
+            }
+        }
+        return null;
     }
 
     private static TypeAnalysisContext? FieldElement(TypeAnalysisContext owner, long offset, int width)
