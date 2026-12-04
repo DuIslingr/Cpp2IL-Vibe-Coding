@@ -566,6 +566,10 @@ public static class ArrayRecovery
                     needed.Remove(d);
                     continue;
                 }
+                // (gap-memory r17) a multi-definition local (an out-of-SSA loop counter, `i = 0` before the loop and `i++` after the
+                // access: _DENDOU_SAVEDATA..ctor's record[i] = rec as stp pieces) written here, below a chain read of it, is the same
+                // case as the phi-defined counters above: the chain read sees an older value
+                if (definitions[d] == null && !needed.Contains(d)) { written.Add(d); continue; }
                 if (!needed.Remove(d)) continue;
                 if (i.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.ShiftLeft or OpCode.Multiply or OpCode.Move or OpCode.NumericConvert)
                     || i.OpCode == OpCode.Move && i.Operands[1] is not LocalVariable) continue;   // an opaque single-def value: a term
@@ -573,12 +577,13 @@ public static class ArrayRecovery
                 {
                     if (o is not LocalVariable l) continue;
                     if (written.Contains(l)) return null;
-                    if (!definitions.ContainsKey(l) && !method.ParameterLocals.Contains(l)) proven.Add(l);
+                    // (r17) a multi-definition counter read here and not written between here and the access: proven too
+                    if ((!definitions.TryGetValue(l, out var ld) || ld == null) && !method.ParameterLocals.Contains(l)) proven.Add(l);
                     needed.Add(l);
                 }
             }
             foreach (var l in needed)
-                if (definitions.ContainsKey(l) && !FullWidthAddressStable(l, use)) return null;
+                if (definitions.ContainsKey(l) && !proven.Contains(l) && !FullWidthAddressStable(l, use)) return null;
             return proven;
         }
         bool TermsStable(Dictionary<LocalVariable, long> terms, MemoryOperand memory, Instruction use, Func<LocalVariable, bool> lane)
@@ -748,7 +753,9 @@ public static class ArrayRecovery
                                 || width >= only.Size || slot == 1 && !TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress)) return false;
                             leafRange = only;
                         }
-                        if (index is LocalVariable { Type: null } || !TermsStable(terms, memory, instruction, LaneTerm))
+                        // (gap-memory r17) a constant store may take a still-untyped counter as its index, as the exact-field path
+                        // below does (record[i].pokemon and the zeroed record[i].time of one copy share &record[i])
+                        if (index is LocalVariable { Type: null } && !constantStore || !TermsStable(terms, memory, instruction, LaneTerm))
                         {
                             if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_ARRAY") == method.UnderlyingPointer.ToString("X"))
                                 Console.Error.WriteLine($"element base refused {instruction}: index {index} terms unstable={!TermsStable(terms, memory, instruction, LaneTerm)}");
