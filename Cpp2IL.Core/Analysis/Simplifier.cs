@@ -176,6 +176,10 @@ public static class Simplifier
                     && next.Operands[0] is LocalVariable or MemoryOperand or FieldReference
                 || next.OpCode==OpCode.CallVoid && next.Operands.Count>1 && ReferenceEquals(next.Operands[1],local);
             if(!permitted)return false;
+            // (gap-memory r15) a load through an UNTYPED base (address arithmetic not yet recovered: arr + i*0x38 for a struct
+            // element) keeps its move into a Return / call argument: the array and pointer recoveries after this rewrite Moves
+            // only (RandomGroupWork.GetUserID: `return [arr + no*0x38 + 0x50]` stayed a raw memory read)
+            if(next.OpCode!=OpCode.Move && block.Instructions[index].Operands[1] is MemoryOperand {Base:LocalVariable {Type:null}})return false;
             // (gap-memory r14, F9) a Return or call argument does not carry the load's native width: a narrower (or wider)
             // read than the local's scalar type keeps its own move, where the width converts explicitly
             // (Accessor.GetCheckSum: `ldrh w0, [p, #6]` returned as uint read 4 bytes)
