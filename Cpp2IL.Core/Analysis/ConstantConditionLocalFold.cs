@@ -32,7 +32,7 @@ public static class ConstantConditionLocalFold
             return defs[0] switch
             {
                 { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var source] } when source is Immediate or LocalVariable => Value(source, depth + 1),
-                { OpCode: OpCode.Not, Operands: [_, var inner] } => Value(inner, depth + 1) is { } v ? (v == 0 ? 1 : 0) : null,
+                { OpCode: OpCode.Not, NativeBitwiseNot: false, Operands: [_, var inner] } => Value(inner, depth + 1) is { } v ? (v == 0 ? 1 : 0) : null,
                 // (gap-e2e) the flag value compared with 0 (`cbnz w8` after `mov w8, #1` on the only way left in: SetActiveForPofin)
                 // (only against 0, in the compare's native width)
                 { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var left, Immediate { Value: 0 }] } compare

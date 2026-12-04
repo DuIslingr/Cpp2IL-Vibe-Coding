@@ -76,8 +76,8 @@ public static class ConstantFolder
         if(instruction.NativeFloatingPointSize!=0)return false;
         // Unary constant folds.
         if (instruction is { OpCode: OpCode.Not, Operands: [_, Immediate n] })
-            return ToConstant(instruction, instruction.Destination is LocalVariable { Type.FullName: "System.Boolean" }
-                ? (n.Value == 0 ? 1 : 0) : ~n.Value);
+            return ToConstant(instruction, instruction.Destination is LocalVariable { Type.FullName: "System.Boolean" } && !instruction.NativeBitwiseNot
+                ? (n.Value == 0 ? 1 : 0) : instruction is { NativeBitwiseNot: true, NativeLogicalSize: 4 } ? (int)~n.Value : ~n.Value);
         if (instruction is { OpCode: OpCode.Negate, Operands: [_, Immediate m] })
             return ToConstant(instruction,instruction.NativeArithmeticSize==4?unchecked((uint)-m.Value):unchecked(-m.Value));
 

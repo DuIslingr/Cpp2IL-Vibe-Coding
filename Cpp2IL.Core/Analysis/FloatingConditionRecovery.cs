@@ -96,7 +96,7 @@ public static class FloatingConditionRecovery
                         result = Relations.Single(r => r.Code == definition.OpCode).Mask;
                     else if (value.Type?.FullName == "System.Boolean")
                     {
-                        if (definition.Operands is [_, var one] && definition.OpCode is OpCode.Move or OpCode.Not)
+                        if (definition.Operands is [_, var one] && definition.OpCode is OpCode.Move or OpCode.Not && !definition.NativeBitwiseNot)
                         {
                             var mask = Evaluate(one, definition, depth + 1);
                             if (mask != null) result = definition.OpCode == OpCode.Not ? mask ^ 15 : mask;
