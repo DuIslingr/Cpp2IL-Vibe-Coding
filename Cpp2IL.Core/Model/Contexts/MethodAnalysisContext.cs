@@ -926,6 +926,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         // (gap-misc) an argument register the method never wrote, handed to a callee that ignores it: the type's zero
         UndefinedArgumentRecovery.Run(this); _prof?.Mark();
+        // (gap-misc r2, F16) a narrow-typed register local that a register copy gives a full 32-bit value: Int32
+        NarrowRegisterLocalWidening.Run(this); _prof?.Mark();
+        // (gap-misc r2, F15) a W-result passed on to a 64-bit integer parameter arrives zero-extended: (ulong)(uint)
+        WordResultZeroExtension.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
