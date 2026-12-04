@@ -750,6 +750,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (the address arithmetic a rewritten access no longer reads goes too: Lotto's (i - 1) << 3 chain)
         if (ArrayRecovery.RecoverSplitAccesses(this)) DeadCodeEliminator.Run(this);
         _prof?.Mark();
+        // (gap-boot r3) a struct-element array walked with a stepping element pointer beside the counter: &arr[i] at each use,
+        // and a whole element written from a `ref` in raw pieces as *E = *R (Setup.player_balldeco)
+        if (ElementPointerInductionRecovery.Run(this) > 0) DeadCodeEliminator.Run(this);
+        _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
