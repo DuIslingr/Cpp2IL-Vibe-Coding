@@ -281,7 +281,7 @@ public static class DeadCodeEliminator
         {
             OpCode.Move or OpCode.Phi
                 or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
-                or OpCode.ShiftLeft or OpCode.ShiftRight
+                or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned // (2026-12-04 gap-boot) the logical right shift is as pure as the others
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 or OpCode.Not or OpCode.Negate or OpCode.Absolute
                 or OpCode.NumericConvert => true,

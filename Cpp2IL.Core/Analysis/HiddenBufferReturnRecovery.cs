@@ -28,6 +28,20 @@ public static class HiddenBufferReturnRecovery
         buffer = graph.Instructions.Select(i => i.OpCode == OpCode.Move && i.Operands.Count > 0 && i.Operands[0] is FieldReference f ? Root(f) : i.Destination as LocalVariable)
             .FirstOrDefault(IsBuffer) ?? buffer;
         var count = 0;
+        // (2026-12-04 gap-boot) a returned join of copies, some of the buffer (or a value of the return type) and some of a stale X0 of
+        // another kind (PlayerWork.<SetWarp>g__GetLocationWork: the default arm zeroes the buffer and leaves X0 = the closure ref):
+        // the stale copies carry the buffer instead - the result is the buffer on every path
+        foreach (var ret in graph.Instructions.Where(i => i.OpCode == OpCode.Return).ToList())
+        {
+            if (ret.Operands is not [LocalVariable joined] || IsBuffer(joined) || joined.ParameterIndex >= 0 || method.ParameterLocals.Contains(joined)) continue;
+            var copies = graph.Instructions.Where(i => ReferenceEquals(i.Destination, joined)).ToArray();
+            if (copies.Length < 2 || copies.Any(c => c is not { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: not null }] })) continue;
+            bool Struct(LocalVariable l) => IsBuffer(l) || TrivialConstructorRecovery.SameType(l.Type!, returned) || l.Type!.FullName == returned.FullName;
+            var stale = copies.Where(c => !Struct((LocalVariable)c.Operands[1])
+                && ((LocalVariable)c.Operands[1]).Type is { IsValueType: false } or ByRefTypeAnalysisContext or PointerTypeAnalysisContext).ToList();
+            if (stale.Count == 0 || stale.Count == copies.Length || copies.Any(c => !stale.Contains(c) && !Struct((LocalVariable)c.Operands[1]))) continue;
+            foreach (var copy in stale) { copy.SetOperand(1, buffer); count++; }
+        }
         foreach (var ret in graph.Instructions.Where(i => i.OpCode == OpCode.Return))
         {
             if (ret.Operands is not [LocalVariable value] || IsBuffer(value)) continue;
