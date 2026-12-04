@@ -285,6 +285,9 @@ public static class EngineFieldAccessorRecovery
                 && !instruction.Operands.Skip(2).Any(o => Mentions(o, target.Local))) return target;
             return null;
         }
+        var noHandlers = !graph.Instructions.Any(i => i.Operands.Count > 0 && i.Operands[0] is not MethodAnalysisContext
+            && i.Operands[0]?.ToString()?.Contains("il2cpp_eh") == true);
+        count += BoxedPieceValues(method, catalog, graph, PieceStore) + DeadUnmappableReads(method, catalog, graph);
         foreach (var block in graph.Blocks)
         {
             for (var index = 0; index < block.Instructions.Count; index++)
@@ -292,29 +295,170 @@ public static class EngineFieldAccessorRecovery
                 if (PieceStore(block.Instructions[index]) is not { } store
                     || store.Local is not { IsThis: false, ParameterIndex: < 0, Type: { IsValueType: true } localType } local || store.RequiresReceiver == false
                     || Chain(store) is not { } chain || !chain.Any(link => Foreign(method, link.Field) && !Writable(catalog, link.Field))) continue;
-                var dead = false;
-                for (var next = index + 1; next < block.Instructions.Count; next++)
+                // (r2) a piece copy `L.chain = M.chain` (the same field path) after `L = M` in this block with nothing between that
+                // names L or M (other such copies aside): it stores what L already holds (an enumerator copied whole, then its
+                // `current` again piece by piece: BattleShadowCastSystem.Dispose); a zero stored into a piece of L while L is still
+                // default (nothing names it on any path from the entry: the zeroing IL2CPP kept of a `T? x` slot, UgFieldManager.
+                // CheckWall) stores what L already holds too
+                // (a ref to L kept in another local could read it unnamed: then only the in-block rule as before)
+                var aliased = graph.Instructions.Any(i => i.OpCode != OpCode.Call && i.OpCode != OpCode.CallVoid
+                    && i.Operands.Any(o => o is AddressOf a && Mentions(a, local)));
+                // else dead when, on every path on (this block, then - with no exception handlers in the method - its successors),
+                // L is wholly re-initialised before anything else names it, or the method ends
+                var dead = RedundantPieceCopy(block, index, store)
+                    || NextUseReinitialises(block, index + 1, local, localType, PieceStore, noHandlers && !aliased, new HashSet<Block>());
+                if (!dead && !aliased && ZeroIntoDefault(graph, block, index, local, PieceStore, noHandlers))
                 {
-                    var later = block.Instructions[next];
-                    if (!later.Operands.Any(o => Mentions(o, local))) continue;
-                    // another piece store of the same local (its value not reading it): look further
-                    if (PieceStore(later) is { } other && ReferenceEquals(other.Local, local)) continue;
-                    if (later is { OpCode: OpCode.Move, Operands: [LocalVariable whole, var w] } && ReferenceEquals(whole, local) && !Mentions(w, local)) dead = true;
-                    else if (later.OpCode == OpCode.CallVoid && later.Operands.Count >= 2 && later.Operands[0] is MethodAnalysisContext { Name: ".ctor", IsStatic: false } ctor
-                             && later.Operands[1] is AddressOf { Target: LocalVariable receiver } && ReferenceEquals(receiver, local)
-                             && !later.Operands.Skip(2).Any(o => Mentions(o, local)) && ctor.DeclaringType is { } ctorOwner
-                             && (TrivialConstructorRecovery.SameType(ctorOwner, localType)
-                                 || localType is GenericInstanceTypeAnalysisContext g && TrivialConstructorRecovery.SameType(ctorOwner is GenericInstanceTypeAnalysisContext c ? c.GenericType : ctorOwner, g.GenericType)))
-                        dead = true;
-                    break;
+                    // L is read later: the zeroing says it whole - `L = default` (once: a later zero piece after it just goes)
+                    if (!block.Instructions.Take(index).Any(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable reset, DefaultStructValue] } && ReferenceEquals(reset, local)))
+                    {
+                        block.Instructions[index].OpCode = OpCode.Move;
+                        block.Instructions[index].SetOperands(local, new DefaultStructValue(localType));
+                        block.Instructions[index].NativeWriteSize = 0;
+                        count++;
+                        continue;
+                    }
+                    dead = true;
                 }
                 if (!dead) continue;
-                block.Instructions.RemoveAt(index);
-                index--;
+                if (Drop(block, index)) index--;
                 count++;
             }
         }
         return count;
+    }
+
+    // the next instruction naming L, on every path from (block, from): a whole re-initialisation (`L = w` with w not naming L, or a
+    // constructor of L's own type called on &L); other piece stores of L are skipped; a path that ends names nothing. Successor
+    // blocks are followed only with no exception handlers in the method (an exceptional edge is not in the graph)
+    private static bool NextUseReinitialises(Block block, int from, LocalVariable local, TypeAnalysisContext localType,
+        Func<Instruction, FieldReference?> pieceStore, bool followSuccessors, HashSet<Block> seen)
+    {
+        for (var next = from; next < block.Instructions.Count; next++)
+        {
+            var later = block.Instructions[next];
+            if (!later.Operands.Any(o => Mentions(o, local))) continue;
+            if (pieceStore(later) is { } other && ReferenceEquals(other.Local, local)) continue;
+            if (later is { OpCode: OpCode.Move, Operands: [LocalVariable whole, var w] } && ReferenceEquals(whole, local) && !Mentions(w, local)) return true;
+            return later.OpCode == OpCode.CallVoid && later.Operands.Count >= 2 && later.Operands[0] is MethodAnalysisContext { Name: ".ctor", IsStatic: false } ctor
+                && later.Operands[1] is AddressOf { Target: LocalVariable receiver } && ReferenceEquals(receiver, local)
+                && !later.Operands.Skip(2).Any(o => Mentions(o, local)) && ctor.DeclaringType is { } ctorOwner
+                && (TrivialConstructorRecovery.SameType(ctorOwner, localType)
+                    || localType is GenericInstanceTypeAnalysisContext g && TrivialConstructorRecovery.SameType(ctorOwner is GenericInstanceTypeAnalysisContext c ? c.GenericType : ctorOwner, g.GenericType));
+        }
+        if (!followSuccessors) return false;
+        // the block ends without a Return/Throw only into successors; a Return / Throw that does not name L ends the path
+        if (block.Instructions.LastOrDefault() is { OpCode: OpCode.Return or OpCode.Throw }) return true;
+        if (block.Successors.Count == 0) return false;
+        foreach (var successor in block.Successors)
+            if (seen.Add(successor) && !NextUseReinitialises(successor, 0, local, localType, pieceStore, true, seen)) return false;
+        return true;
+    }
+
+    // a zero piece store into L where no instruction on any path from the method's entry to it names L except other zero piece stores
+    // of L or `L = default`: L still holds its default (the IL declares its locals zero-initialised)
+    private static bool ZeroIntoDefault(ISILControlFlowGraph graph, Block block, int index, LocalVariable local,
+        Func<Instruction, FieldReference?> pieceStore, bool noHandlers)
+    {
+        static bool Zero(IOperand o) => o is Immediate { Value: 0 } || o is FloatLiteral f && BitConverter.SingleToInt32Bits(f.Value) == 0;
+        // a zero stored whole into the piece, or passed to the piece's exact setter (set_x(&L.value, 0))
+        bool ZeroPiece(Instruction i) => pieceStore(i) is { } p && ReferenceEquals(p.Local, local)
+            && (i is { OpCode: OpCode.Move, Operands: [_, var stored] } && Zero(stored) || i is { OpCode: OpCode.CallVoid, Operands: [_, _, var set] } && Zero(set));
+        if (!noHandlers || !ZeroPiece(block.Instructions[index])) return false;
+        bool Harmless(Instruction i) => !i.Operands.Any(o => Mentions(o, local))
+            || ZeroPiece(i)
+            || i is { OpCode: OpCode.Move, Operands: [LocalVariable reset, DefaultStructValue] } && ReferenceEquals(reset, local);
+        if (!block.Instructions.Take(index).All(Harmless)) return false;
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>(block.Predecessors);
+        while (work.Count > 0)
+        {
+            var b = work.Pop();
+            if (!seen.Add(b)) continue;
+            // a loop back to the store's own block: everything in it runs before the store again
+            if (!b.Instructions.All(Harmless)) return false;
+            foreach (var p in b.Predecessors) work.Push(p);
+        }
+        return true;
+    }
+
+    // removes the instruction (true), or - the block's last one - makes it a Nop (false): an emptied block lost its branch target
+    // ("Branch target block not in cfg": UgFieldManager.GetWallGridPos' `return null` arm)
+    private static bool Drop(Block block, int index)
+    {
+        if (block.Instructions.Count > 1) { block.Instructions.RemoveAt(index); return true; }
+        var only = block.Instructions[index];
+        only.OpCode = OpCode.Nop; only.SetOperands(); only.NativeReadSize = 0; only.NativeWriteSize = 0;
+        return false;
+    }
+
+    // `V = R.chain` into a local nothing else names, where the chain goes through an unmappable foreign field and cannot throw: its
+    // root is `this` or a struct value local and every link after the root a field of a struct (a dead read of the inlined
+    // Playable handle: PokemonPlayable.CreatePlayables' `_mixer.m_Handle.m_Handle`) - removed
+    private static int DeadUnmappableReads(MethodAnalysisContext method, Catalog catalog, ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                if (block.Instructions[index] is not { OpCode: OpCode.Move, Operands: [LocalVariable { IsThis: false, ParameterIndex: < 0 } target, FieldReference read] }
+                    || Chain(read) is not { } chain || !chain.Any(link => Foreign(method, link.Field) && !catalog.Getters.ContainsKey(Declared(link.Field)))
+                    || chain.Any(link => link.Field.IsStatic) || !(read.Local.IsThis || read.Local.Type is { IsValueType: true })
+                    || chain.Skip(1).Any(link => link.Field.DeclaringType is not { IsValueType: true })
+                    || graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, target))) != 1) continue;
+                if (Drop(block, index)) index--;
+                count++;
+            }
+        return count;
+    }
+
+    // `L.f = x` then, later in the block with nothing between naming L or redefining x, `Box T, &L` where f is L's field at offset 0
+    // of type T: the box reads exactly f (the native code boxed the int it had just stored into a stack slot that a Nullable<int>
+    // local shares: BoxSearchDescription.Apply) - it boxes x
+    private static int BoxedPieceValues(MethodAnalysisContext method, Catalog catalog, ISILControlFlowGraph graph, Func<Instruction, FieldReference?> pieceStore)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                if (block.Instructions[index] is not { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext boxed, AddressOf { Target: LocalVariable { Type: { IsValueType: true } localType } local }] } box
+                    || TrivialConstructorRecovery.SameType(localType, boxed)) continue;
+                for (var back = index - 1; back >= 0; back--)
+                {
+                    var earlier = block.Instructions[back];
+                    if (!earlier.Operands.Any(o => Mentions(o, local))) continue;
+                    if (earlier is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Offset: 0 } piece, var value and (Immediate or LocalVariable)] }
+                        && ReferenceEquals(piece.Local, local) && pieceStore(earlier) != null && !piece.Field.IsStatic
+                        && Foreign(method, piece.Field) && !Writable(catalog, piece.Field)
+                        && TrivialConstructorRecovery.SameType(piece.Field.FieldType, boxed)
+                        && (value is not LocalVariable v || !block.Instructions.Skip(back + 1).Take(index - back - 1).Any(i => ReferenceEquals(i.Destination, v))))
+                    {
+                        box.SetOperand(2, value);
+                        count++;
+                    }
+                    break;
+                }
+            }
+        return count;
+    }
+
+    private static bool RedundantPieceCopy(Block block, int index, FieldReference store)
+    {
+        if (block.Instructions[index] is not { OpCode: OpCode.Move, Operands: [_, FieldReference source] } || Chain(store) is not { } to
+            || Chain(source) is not { } from || from.Count != to.Count || source.Local is not { } other || ReferenceEquals(other, store.Local)
+            || !from.Zip(to).All(p => ReferenceEquals(Declared(p.First.Field), Declared(p.Second.Field)))) return false;
+        bool Copy(Instruction i) => i is { OpCode: OpCode.Move, Operands: [FieldReference a, FieldReference b] } && ReferenceEquals(a.Local, store.Local)
+            && ReferenceEquals(b.Local, other) && Chain(a) is { } ca && Chain(b) is { } cb && ca.Count == cb.Count
+            && ca.Zip(cb).All(p => ReferenceEquals(Declared(p.First.Field), Declared(p.Second.Field)));
+        for (var back = index - 1; back >= 0; back--)
+        {
+            var earlier = block.Instructions[back];
+            if (earlier is { OpCode: OpCode.Move, Operands: [LocalVariable whole, LocalVariable copied] } && ReferenceEquals(whole, store.Local) && ReferenceEquals(copied, other))
+                return TrivialConstructorRecovery.SameType(whole.Type, copied.Type);
+            if (Copy(earlier)) continue;
+            if (earlier.Operands.Any(o => Mentions(o, store.Local) || Mentions(o, other))) return false;
+        }
+        return false;
     }
 
     // a link a store can go through as it is (public) or through an exact setter (get/modify/set when it is not the leaf)
