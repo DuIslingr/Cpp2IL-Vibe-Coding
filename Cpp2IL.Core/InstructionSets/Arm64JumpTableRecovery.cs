@@ -57,12 +57,15 @@ public static class Arm64JumpTableRecovery
                 ?? RecognizeCompressed(body,start,readOnlyData,false)) is { } table)tables.Add(table);
         if(tables.Count==0)return tables;
         var branches=body.Select((i,n)=>(i,n)).Where(p=>p.i.Mnemonic==Arm64Mnemonic.BR).Select(p=>p.n).ToHashSet();
+        var traceAll=Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1";
         if(!branches.SetEquals(tables.Select(t=>t.BranchIndex))
-            || tables.Select(t=>t.BranchIndex).Distinct().Count()!=tables.Count)return [];
+            || tables.Select(t=>t.BranchIndex).Distinct().Count()!=tables.Count)
+        {if(traceAll)Console.Error.WriteLine($"jump tables @{body[0].Address:X}: {tables.Count} tables for {branches.Count} BRs");return [];}
         foreach(var table in tables)
             foreach(var other in tables.Where(t=>!ReferenceEquals(t,table)))
             {
-                if(table.GuardIndex<=other.BranchIndex && other.GuardIndex<=table.BranchIndex)return [];
+                if(table.GuardIndex<=other.BranchIndex && other.GuardIndex<=table.BranchIndex)
+                {if(traceAll)Console.Error.WriteLine($"jump tables @{body[0].Address:X}: overlap {body[table.GuardIndex].Address:X} / {body[other.GuardIndex].Address:X}");return [];}
                 var from=body[other.GuardIndex].Address;var through=body[other.BranchIndex].Address;
                 // (2026-12-04 gap-boot) a case entering the other dispatch AT its CMP runs that whole guarded dispatch (a nested
                 // switch: BTL_SERVER.seq_EXIT_SWITCH's first table jumps to the second's `cmp w21, #7`) - when that dispatch's
@@ -72,7 +75,8 @@ public static class Arm64JumpTableRecovery
                 var selfContained=otherCmp.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30
                     || otherCmp.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
                        && other.Selector!=Arm64Register.X0+(otherCmp.Op0Reg-Arm64Register.W0);
-                if(table.Targets.Any(target=>(selfContained ? target>from : target>=from) && target<=through))return [];
+                if(table.Targets.Any(target=>(selfContained ? target>from : target>=from) && target<=through))
+                {if(traceAll)Console.Error.WriteLine($"jump tables @{body[0].Address:X}: {body[table.GuardIndex].Address:X} enters {from:X}..{through:X} (self-contained {selfContained})");return [];}
             }
         return tables;
     }
@@ -271,6 +275,7 @@ public static class Arm64JumpTableRecovery
         var scheduledMoves=new List<Arm64Instruction>();
         for(var n=start+1;n<guardAt;n++)if(ScheduledLoad(body[n]))scheduledMoves.Add(body[n]);
         var copyIndex=-1;
+        Arm64Instruction? maskCopySeed=null;
         // (gap-e2e) up to 20: clang schedules metadata GOT loads (adrp/ldr pairs) and a field load into the dispatch (TimeLineBinder
         // OpLoadAssets MoveNext: br at guard+13); every one is still proved below to write no register the dispatch reads
         for(var at=guardAt+1;at<body.Count && at<=guardAt+20;at++)
@@ -285,6 +290,19 @@ public static class Arm64JumpTableRecovery
                     && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Kind==Arm64OperandKind.Register
                     && i.Op1Reg==selector && i.Op2Kind==Arm64OperandKind.Immediate && (ulong)i.Op2Imm==0xFFFFFFFFUL
                     && i.Op3Kind!=Arm64OperandKind.Immediate){copied=i.Op0Reg;copyIndex=at;continue;}
+                // (2026-12-04 gap-boot) the same mask taken again from the selector's own source (`and w9, w8, #0xff; cmp w9, #0x31;
+                // b.hi; and x8, x8, #0xff; ldrh w10, [x22, x8, lsl #1]` - BTL_SERVER.updateSeq): the index equals the zero-extended
+                // selector when the source is not written in between
+                if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.AND && start>=1
+                    && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op1Kind==Arm64OperandKind.Register
+                    && i.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.Op2Kind==Arm64OperandKind.Immediate
+                    && i.Op3Kind!=Arm64OperandKind.Immediate && i.Op2Imm is > 0 and <= 0xFFFFFFFFL
+                    && body[start-1] is { Mnemonic: Arm64Mnemonic.AND, Op1Kind: Arm64OperandKind.Register, Op2Kind: Arm64OperandKind.Immediate } maskSeed
+                    && maskSeed.Address+4==cmp.Address && maskSeed.Op0Reg==cmp.Op0Reg && maskSeed.Op3Kind!=Arm64OperandKind.Immediate
+                    && maskSeed.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
+                    && X(maskSeed.Op1Reg)==i.Op1Reg && maskSeed.Op2Imm==i.Op2Imm
+                    && Enumerable.Range(start,at-start).All(n=>!Writes(body[n],i.Op1Reg)))
+                {copied=i.Op0Reg;copyIndex=at;maskCopySeed=maskSeed;continue;}
                 if(page==null && i.Mnemonic==Arm64Mnemonic.ADRP && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){page=i;continue;}
                 // (gap-calls) an earlier ADRP that got no ADD was a scheduled metadata load (adrp x21, page; ldr x21, [x21, #lo]),
                 // not the table's page: it is lifted in order like any statement, and this ADRP is the candidate
@@ -353,7 +371,12 @@ public static class Arm64JumpTableRecovery
         var load=body[loadIndex];var entryReg=X(load.Op0Reg);var target=baseAdr.Value.Op0Reg;
         var index=copied!=Arm64Register.INVALID?copied:selector;
         var registers=new[]{page.Value.Op0Reg,target,entryReg,index};
-        if(registers.Distinct().Count()!=registers.Length || selector==page.Value.Op0Reg || selector==target){if(trace)Console.Error.WriteLine(" regs");return null;}
+        // (2026-12-04 gap-boot) with a copied index the selector register itself may be reused after the copy (adr x9 over the
+        // compared w9 in BTL_SERVER.updateSeq): the dispatch reads only the copy
+        var selectorDead=copied!=Arm64Register.INVALID && copyIndex>=0
+            && (selector!=target || baseAdr.Value.Address>body[copyIndex].Address)
+            && (selector!=page.Value.Op0Reg || page.Value.Address>body[copyIndex].Address);
+        if(registers.Distinct().Count()!=registers.Length || !selectorDead && (selector==page.Value.Op0Reg || selector==target)){if(trace)Console.Error.WriteLine(" regs");return null;}
         // (gap-calls r3) scheduled work may write a dispatch register only BEFORE the dispatch defines it (ldr x9, [x0, #0xb8];
         // ldr x20, [x9, #0x10]; adrp x9, table: EvDataManager.EvCmdSeedSetWater); the selector never
         var pageReg=page.Value.Op0Reg;var copyAt=copyIndex;var pageAt=page.Value.Address;var adrAt=baseAdr.Value.Address;
@@ -393,7 +416,7 @@ public static class Arm64JumpTableRecovery
             // the guard with the same register proven in range by its own compare (LS: <= imm, LO: < imm + 1); the zero-
             // extending copy and everything after it run on that path too
             if(into>cmp.Address && into<=branch.Address && !(copyIndex>=0 && into>guard.Address && into<=body[copyIndex].Address
-                && DuplicatedGuard(body,i,cmp)))
+                && DuplicatedGuard(body,i,cmp,maskCopySeed)))
             {if(trace)Console.Error.WriteLine(" into from "+i);return null;}
         }
         var tableAddress=unchecked((ulong)((long)(page.Value.Address&~0xfffUL)+page.Value.Op1Imm+address.Value.Op2Imm));
@@ -420,6 +443,18 @@ public static class Arm64JumpTableRecovery
         return i.Mnemonic==Arm64Mnemonic.LDP && i.MemIndexMode==Arm64MemoryIndexMode.Offset && Fp(i.Op0Reg) && Fp(i.Op1Reg);
     }
 
+    // (2026-12-04 gap-boot) whether an instruction writes the general register r (its X or W view, or a writeback base)
+    private static bool Writes(Arm64Instruction i,Arm64Register r)
+    {
+        static Arm64Register X(Arm64Register w)=>w is >= Arm64Register.W0 and <= Arm64Register.W30 ? Arm64Register.X0+(w-Arm64Register.W0) : w;
+        if(i.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST or Arm64Mnemonic.B or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
+           or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ) return false;
+        if(PlainStore(i)) return false;
+        if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR) return true;
+        if(i.MemIndexMode is Arm64MemoryIndexMode.PreIndex or Arm64MemoryIndexMode.PostIndex && X(i.MemBase)==r) return true;
+        return X(i.Op0Reg)==r || i.Mnemonic is Arm64Mnemonic.LDP or Arm64Mnemonic.LDPSW && X(i.Op1Reg)==r;
+    }
+
     // a store with an immediate offset and no writeback: it writes neither the flags nor any register
     private static bool PlainStore(Arm64Instruction i)
         => i.Mnemonic is Arm64Mnemonic.STR or Arm64Mnemonic.STRB or Arm64Mnemonic.STRH or Arm64Mnemonic.STUR
@@ -427,15 +462,23 @@ public static class Arm64JumpTableRecovery
            && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemAddendReg==Arm64Register.INVALID;
 
     // `cmp wS, #imm; b.ls` (or `cmp wS, #imm-1; b.lo`) right before a branch into a dispatch guarded by `cmp wS, #imm; b.hi`
-    private static bool DuplicatedGuard(IReadOnlyList<Arm64Instruction> body,Arm64Instruction branch,Arm64Instruction cmp)
+    private static bool DuplicatedGuard(IReadOnlyList<Arm64Instruction> body,Arm64Instruction branch,Arm64Instruction cmp,
+        Arm64Instruction? maskCopySeed=null)
     {
         if(branch.Mnemonic!=Arm64Mnemonic.B || branch.MnemonicConditionCode is not (Arm64ConditionCode.LS or Arm64ConditionCode.CC))return false;
         var at=-1;
         for(var n=0;n<body.Count;n++)if(body[n].Address==branch.Address){at=n;break;}
         if(at<1)return false;
-        var check=body[at-1];
-        if(check.Address+4!=branch.Address || check.Mnemonic!=Arm64Mnemonic.CMP || check.Op0Reg!=cmp.Op0Reg
+        // (2026-12-04 gap-boot) plain stores may sit between the duplicated compare and its branch (strb w8, [sp, #0xc])
+        var checkAt=at-1;
+        while(checkAt>0 && PlainStore(body[checkAt]) && body[checkAt].Address+4==body[checkAt+1].Address)checkAt--;
+        var check=body[checkAt];
+        if(check.Address+4!=body[checkAt+1].Address || check.Mnemonic!=Arm64Mnemonic.CMP || check.Op0Reg!=cmp.Op0Reg
             || check.Op1Kind!=Arm64OperandKind.Immediate)return false;
+        // an index copied by re-masking the selector's source needs the same mask right before the duplicated compare too
+        if(maskCopySeed is { } seed && !(checkAt>=1 && body[checkAt-1] is { Mnemonic: Arm64Mnemonic.AND, Op1Kind: Arm64OperandKind.Register,
+                Op2Kind: Arm64OperandKind.Immediate } dupSeed && dupSeed.Address+4==check.Address && dupSeed.Op0Reg==seed.Op0Reg
+                && dupSeed.Op1Reg==seed.Op1Reg && dupSeed.Op2Imm==seed.Op2Imm && dupSeed.Op3Kind!=Arm64OperandKind.Immediate))return false;
         return branch.MnemonicConditionCode==Arm64ConditionCode.LS ? check.Op1Imm<=cmp.Op1Imm : check.Op1Imm<=cmp.Op1Imm+1;
     }
 
