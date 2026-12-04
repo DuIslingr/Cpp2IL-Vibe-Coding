@@ -45,7 +45,22 @@ public static class HiddenStructReturnRecovery
             // address: record the slot; the resolution makes it the result storage when the target returns through X8
             if(call.OpCode==OpCode.IndirectCall
                 && ResolveStackAddress(block,block.Instructions.IndexOf(call),new Register(null,"X8")) is {} indirectBuffer)
+            {
                 call.NativeIndirectHiddenBufferSlot=indirectBuffer.Name;
+                // (2026-12-04 gap-boot r4) an interface call whose method the inlined lookup names (StackSlotCopyChainRecovery
+                // .InterfaceCallee) returning a large struct through X8: the slot is its result, as for a direct call - the copies
+                // and field reads of the buffer after it (CheckAttackMotionTimming's wazaParam) then read that value
+                if(call.Operands is [_,Register {Name:"X0"},..]
+                    && StackSlotCopyChainRecovery.InterfaceCallee(method,graph,block,block.Instructions.IndexOf(call)) is {} interfaceTarget
+                    && resolver.ReturnsViaHiddenBuffer(interfaceTarget) && resolver.HiddenReturnBufferRegister(interfaceTarget)?.Name=="X8"
+                    && resolver.ReturnStorageSize(interfaceTarget) is var interfaceSize and >16 and <=4096)
+                {
+                    call.Destination=indirectBuffer;
+                    call.ImplicitDefinition=new Register(null,"X0");
+                    call.NativeReturnStorageSize=(int)interfaceSize;
+                    changed=true;
+                }
+            }
             if(call.OpCode!=OpCode.Call || call.Operands[0] is not Immediate address
                 || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue,out var targets)
                 || targets.Count==0) continue;
