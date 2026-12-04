@@ -67,6 +67,10 @@ public static class HiddenBufferReturnRecovery
                     or OpCode.Not or OpCode.Negate)
                 // (gap-memory r9) nothing defines it at all (the last call before the RET was the write barrier, removed as a key
                 // function: RELARIVE_POKE_OPTION.Factory returned an unassigned local) and it is no parameter
+                // (gap-verify r3) only defined from constants / runtime handles (FastMath.Reflection: X0 kept the Mathf class
+                // pointer from the class-init check; the local was typed Matrix4x4 by this return alone): never a struct value
+                || definitions.Length > 0 && value.ParameterIndex < 0 && !method.ParameterLocals.Contains(value)
+                   && definitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate or TypeAnalysisContext or MethodAnalysisContext] })
                 || definitions.Length == 0 && value.ParameterIndex < 0 && !value.IsThis && !method.ParameterLocals.Contains(value)
                 // (gap-memory r9 / gap-typetail r5) only copies of values of another known type: the out-of-SSA copies of X0 at a
                 // join (ShadowCastObject.Factory: a loop's last call's ShadowCastingMode; FieldObjWork.Get: the call's
