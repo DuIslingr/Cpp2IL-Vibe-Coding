@@ -155,6 +155,26 @@ public static class AddressedStackFieldStoreRecovery
         var innerRead=roots.Where(r=>Offset(r.Slot,out var b) && TypeSizes.UnboxedSize(r.Type,8) is var sz and >0
             && graph.Instructions.Any(i=>i is {OpCode:OpCode.Move,Operands:[Register,Register read],NativeReadSize:>0}
                 && Offset(read,out var at) && at>b && at<b+sz)).Select(r=>r.Slot.Name).ToHashSet();
+        // ... and only padding bytes no read ever covers (a whole-copy read of [root] as 8 bytes over an int and its padding -
+        // PokemonMaskController.Register's MaskAndCore argument copy - needs those bytes' zero to stay proven)
+        var readBytes=new HashSet<int>();
+        foreach(var i in graph.Instructions)
+            if(i is {OpCode:OpCode.Move,NativeReadSize:>0} && i.Operands.Count==2)
+            {
+                var from=i.Operands[1] switch
+                {
+                    Register r when Offset(r,out var at)=>at,
+                    MemoryOperand {Base:Register mb,Index:null} m when Offset(mb,out var at2)=>at2+(int)m.Addend,
+                    _=>int.MinValue,
+                };
+                if(from!=int.MinValue)for(var k=0;k<i.NativeReadSize;k++)readBytes.Add(from+k);
+            }
+        var tracePadding=Environment.GetEnvironmentVariable("CPP2IL_TRACE_PADDING")=="1";
+        bool PaddingUnread(int at)
+        {
+            if(tracePadding && readBytes.Contains(at))Console.Error.WriteLine($"padding byte {at:X} read: kept");
+            return !readBytes.Contains(at);
+        }
         foreach(var block in graph.Blocks)
         for(var index=0;index<block.Instructions.Count;index++)
         {
@@ -164,7 +184,7 @@ public static class AddressedStackFieldStoreRecovery
                 || !Offset(slot,out var written))continue;
             var matches=new List<(Register Root,List<Piece> Pieces)>();
             foreach(var root in roots)
-                if(Pieces(block,index,root.Slot,root.Type,innerRead.Contains(root.Slot.Name)) is { } pieces)matches.Add((root.Slot,pieces));
+                if(Pieces(block,index,root.Slot,root.Type,innerRead.Contains(root.Slot.Name)?PaddingUnread:null) is { } pieces)matches.Add((root.Slot,pieces));
             if(matches.Count!=1)continue;
             var match=matches[0];var first=match.Pieces[0];
             instruction.SetOperands(new MemoryOperand(match.Root,addend:first.Offset),first.Value);
@@ -282,7 +302,7 @@ public static class AddressedStackFieldStoreRecovery
     internal sealed record Piece(long Offset,int Width,IOperand Value);
 
     // the field pieces a store into the root's bytes writes (null: not exactly scalar leaves of the root's type)
-    internal static List<Piece>? Pieces(Block block,int index,Register rootSlot,TypeAnalysisContext rootType,bool zeroPadding=false)
+    internal static List<Piece>? Pieces(Block block,int index,Register rootSlot,TypeAnalysisContext rootType,Func<int,bool>? zeroPadding=null)
     {
         var instruction=block.Instructions[index];
         if(instruction is not {OpCode:OpCode.Move,Operands:[Register slot,var value],NativeWriteSize:1 or 2 or 4 or 8 or 16}
@@ -328,7 +348,7 @@ public static class AddressedStackFieldStoreRecovery
             // as a slot of its own; the later deltaTime reads stayed on that slot, saw only the zero, and every `* deltaTime`
             // became `* 0f`): skip them when no leaf of the root's type covers the byte and it lies inside the root - only for a
             // root whose inner bytes are also read through slots of their own (see Recover), so nothing else changes form
-            if(piece==null && zeroPadding && resolved is Immediate {Value:0} && padding.Value is { } rootLayout && delta+cursor<rootLayout.Size
+            if(piece==null && zeroPadding!=null && zeroPadding(written+cursor) && resolved is Immediate {Value:0} && padding.Value is { } rootLayout && delta+cursor<rootLayout.Size
                 && !rootLayout.Leaves.Any(l=>l.Offset<=delta+cursor && delta+cursor<l.Offset+l.Size))
             {
                 cursor++;
