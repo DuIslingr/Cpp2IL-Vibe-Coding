@@ -79,12 +79,25 @@ public static class PackedStructLaneRecovery
         var count = 0;
         // (2026-12-04 gap-boot) a whole read of a small packed struct field into a local typed as the integer of its size (ldr w8,
         // [x0, #0x70] of PLAYER_DATA.playtime, typed by its integer uses): the local holds the struct - IL cannot store the struct
-        // into the integer local anyway (verify refuses it), so typing it as the struct only lets the lane rules below read fields
+        // into the integer local anyway (verify refuses it), so typing it as the struct only lets the lane rules below read fields.
+        // A one-field struct only when the local just moves it whole into locals of that type (GameManager._nowTime into the
+        // DateTime receiver of get_Day, `ldr x8, [x8, #0x10]; str x8, [sp, #8]`): otherwise its integer is its field (SingleField
+        // StructIntegerRecovery reads the leaf: ANetData<JoinDigPermission>.data.isOK)
         foreach (var definition in definitions.Values)
+        {
             if (definition is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { } held } holder, FieldReference { Field.FieldType: { IsValueType: true, IsEnumType: false } fieldType }] }
                 && TypeSizes.IsScalarValueType(held) && Integral(held) && !TypeSizes.IsScalarValueType(fieldType) && !fieldType.HasAnyGenericParameters()
-                && Size(fieldType) is > 0 and <= 8 && TypeSizes.UnboxedSize(held, 8) == Size(fieldType) && AllLanes(fieldType, Size(fieldType)) != null)
+                && Size(fieldType) is > 0 and <= 8 && TypeSizes.UnboxedSize(held, 8) == Size(fieldType) && AllLanes(fieldType, Size(fieldType)) is { } holderLanes
+                && (holderLanes.Count >= 2 || uses.TryGetValue(holder, out var holderUses) && holderUses.All(u => WholeStoreOf(u, holder, fieldType) != null)))
+            {
                 holder.Type = fieldType;
+                // the one-field struct's moves: `dest.onlyField = holder` is the whole struct again
+                if (holderLanes.Count == 1)
+                    foreach (var store in uses[holder])
+                        if (WholeStoreOf(store, holder, fieldType) is LocalVariable whole && store.Operands[0] is FieldReference)
+                            store.SetOperands(whole, holder);
+            }
+        }
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
         {
@@ -110,7 +123,8 @@ public static class PackedStructLaneRecovery
                 }
                 // (2026-12-04 gap-boot) a 32-bit and of a struct with a mask no 4-byte lane takes goes on to the mask rule below
                 // (and w9, w8, #0xffff of PLAYTIME {ushort hour; byte minute; byte second}: hour)
-                if (firstLane || instruction.OpCode != OpCode.And) continue;
+                if (firstLane || instruction.OpCode != OpCode.And
+                    || !instruction.Operands.Skip(1).Any(o => StructOf(o) is { Type: { } t } && AllLanes(t, Size(t)) is { Count: >= 2 })) continue;
             }
             // (gap-calls r4) a 64-bit compare / subtract of a fully packed 8-byte struct against a constant that does not fit 32 bits
             // (CancelModel {reason, fromStationIndex}: cmp x20, #0xFFFFFFFEFFFFFFFF; b.ls - fromStationIndex != -1): the struct's
@@ -292,6 +306,18 @@ public static class PackedStructLaneRecovery
             }
         }
         return count;
+    }
+
+    // (2026-12-04 gap-boot) a move of the holder into a local of the struct type, or into that local's only field (the store the
+    // typing made of `str x8, [sp, #8]`: v48.dateData = holder): that local; else null
+    private static LocalVariable? WholeStoreOf(Instruction use, LocalVariable holder, TypeAnalysisContext type)
+    {
+        if (use is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [var target, LocalVariable moved] } || !ReferenceEquals(moved, holder)) return null;
+        if (target is LocalVariable { Type: { } t } local && !ReferenceEquals(local, holder) && TrivialConstructorRecovery.SameType(t, type)) return local;
+        if (target is FieldReference { Parent: null, Local: { Type: { } owner } ownerLocal, Field: var field } && !ReferenceEquals(ownerLocal, holder)
+            && TrivialConstructorRecovery.SameType(owner, type) && field.Offset == 0
+            && type.Fields.Count(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0) == 1) return ownerLocal;
+        return null;
     }
 
     // a field the generated assembly may read: public, or of the method's own assembly; or one NullableFieldReadRecovery turns
