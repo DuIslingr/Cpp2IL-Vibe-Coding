@@ -156,7 +156,11 @@ public static class StackFieldRecovery
                         // Closed generic values carry all-zero metadata offsets; use the
                         // validated per-instantiation layout and an exact-width leaf.
                         var reference = local.Type is { IsValueType: false } && local.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext);
-                        if (local.Type == null || !reference && !Scalars.Contains(local.Type.FullName) && !local.Type.IsEnumType
+                        // (2026-12-04 gap-boot r2) or a whole non-generic struct field (an HFA argument read whole from inside a
+                        // returned tuple: OpLoadPokemonModel b__1's parameters.Item2, a Vector3 slot nothing defines)
+                        var wholeStruct = local.Type is { IsValueType: true, IsEnumType: false } structType && !Scalars.Contains(structType.FullName)
+                            && structType is not GenericInstanceTypeAnalysisContext && !structType.HasAnyGenericParameters() && TypeSizes.UnboxedSize(structType, 8) > 0;
+                        if (local.Type == null || !reference && !wholeStruct && !Scalars.Contains(local.Type.FullName) && !local.Type.IsEnumType
                             || NestedFieldAccess.Find(closed,writer.Storage,delta,reference ? 8 : (int)TypeSizes.UnboxedSize(local.Type,8),method)
                                 is not { } nested || ChainOffset(nested) != delta) continue;
                         // (a nested leaf - enumerator.current.value - keeps its parent chain)

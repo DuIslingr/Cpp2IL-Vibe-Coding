@@ -1115,6 +1115,21 @@ public static class IlGenerator
                         continue;
                     }
 
+                    // (2026-12-04 gap-boot r2) an HFA argument (its lanes loaded from the start of a frame struct) that is a local of a
+                    // LARGER struct whose first field (offset 0) has the argument's type: that field (OpLoadPokemonModel b__1: Item1 of
+                    // the ValueTuple<Vector3, Vector3, float, Vector3, Vector2> GetModelViewParameters returned into the frame; the
+                    // whole tuple was passed for a Vector3)
+                    if (i < availableArgs && Arm64HfaLayout.Fields(parameterType) != null
+                        && instruction.Operands[callParamIndex + i] is LocalVariable { Type: { IsValueType: true, IsEnumType: false } wholeType } wholeHolder
+                        && !TrivialConstructorRecovery.SameType(wholeType, parameterType) && TypeSizes.UnboxedSize(parameterType, 8) is var hfaSize and > 0
+                        && TypeSizes.UnboxedSize(wholeType, 8) > hfaSize
+                        && NestedFieldAccess.Find(wholeType, wholeHolder, 0, (int)hfaSize, context) is { Offset: 0, Parent: null, Field.FieldType: { } wholeHead } headAccess
+                        && TrivialConstructorRecovery.SameType(wholeHead, parameterType))
+                    {
+                        LoadOperand(headAccess, method, locals, writeLine, parameterType);
+                        continue;
+                    }
+
                     if (i < availableArgs)
                         LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
                     else

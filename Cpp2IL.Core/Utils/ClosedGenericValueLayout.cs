@@ -60,7 +60,10 @@ public static class ClosedGenericValueLayout
         // The existing HFA resolver only handles flat nongeneric metadata.
         // Do not let a known byte count misclassify a possibly homogeneous
         // floating aggregate's return ABI. Its generic HFA needs separate proof.
-        return layout is { HasNonFloatingLeaf: true } known ? (known.Size, known.Alignment) : null;
+        // (2026-12-04 gap-boot r2) an all-float struct of more than 32 bytes is no HFA (at most four float/double members): its
+        // size is safe (ValueTuple<Vector3, Vector3, float, Vector3, Vector2>, 44 bytes, returned through X8 - its return slot)
+        return layout is { HasNonFloatingLeaf: true } known ? (known.Size, known.Alignment)
+            : layout is { Size: > 32 } large ? (large.Size, large.Alignment) : null;
     }
 
     private static (long Size, long Alignment, bool HasNonFloatingLeaf)? Layout(TypeAnalysisContext type, int pointerSize,
