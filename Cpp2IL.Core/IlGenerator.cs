@@ -613,6 +613,14 @@ public static class IlGenerator
                 // (gap-calls) an enum target converts as its underlying integer
                 var numericTargetName = numericTarget.IsEnumType && numericTarget.EnumUnderlyingType is { } underlyingTarget
                     ? underlyingTarget.FullName : numericTarget.FullName;
+                // (gap-memory r13, F1) a widening to 64 bits / native int extends by the SOURCE's signedness: CIL's conv.i8 /
+                // conv.i sign-extend the int32 on the stack, so an unsigned 32-bit source (a `& 0xFFFFFFFF` low half, a
+                // `mov wN, wM` zero-extension: (long)(uint)x) needs conv.u8 / conv.u - with conv.i8 a half >= 2^31 filled the
+                // high word with ones (DailyEventWork.UpdateSafari's UMULH halves, SICKCONT.Unite32bit)
+                var numericSourceName = numericSource.IsEnumType && numericSource.EnumUnderlyingType is { } underlyingSource
+                    ? underlyingSource.FullName : numericSource.FullName;
+                if (numericSourceName is "System.UInt32" or "System.UInt16" or "System.Byte" or "System.Char" or "System.Boolean")
+                    numericTargetName = numericTargetName switch { "System.Int64" => "System.UInt64", "System.IntPtr" => "System.UIntPtr", var same => same };
                 instructions.Add(numericTargetName switch
                 {
                     "System.SByte" => CilOpCodes.Conv_I1,

@@ -29,7 +29,10 @@ public static class NullPageAccessRecovery
                 if (slot < 0 || instruction.Operands[slot] is not MemoryOperand { Index: null } memory) continue;
                 long? address = null;
                 if (memory.Base == null) address = memory.Addend;
-                else if (memory.Base is LocalVariable local)
+                // (gap-memory r13, F2) a local whose address is taken anywhere (`add x1, sp, #8` into Adapter.GetRecvData(void**)):
+                // a callee may write it through that address, so its constant definition is not its value at the access
+                // (BTL_CLIENT.expandServerResult read the pointer GetRecvData stored: it became an unconditional throw)
+                else if (memory.Base is LocalVariable local && !AddressTaken(cfg, local))
                 {
                     // the base's last write before the access in this block: a constant
                     for (var back = at - 1; back >= 0; back--)
@@ -54,4 +57,8 @@ public static class NullPageAccessRecovery
         if (count > 0) cfg.RemoveUnreachableBlocks();
         return count;
     }
+
+    private static bool AddressTaken(Graphs.ISILControlFlowGraph cfg, LocalVariable local)
+        => cfg.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: LocalVariable addressed } && (ReferenceEquals(addressed, local)
+            || addressed.Name == local.Name)));
 }
