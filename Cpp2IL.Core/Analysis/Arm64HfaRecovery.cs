@@ -163,7 +163,7 @@ public static class Arm64HfaRecovery
                     // (gap-memory r10) both halves read from one stack struct that only a callee wrote (decimal.TryParse(.., out
                     // num); ExecuteCalc(num, ..)): that struct is the argument - unpacking the halves wrote decimal's private fields
                     // and read the upper half from a slot SSA never saw written
-                    if(AdjacentStackPairLoad(graph,block,index,first) is { } stackWhole)
+                    if(AdjacentStackPairLoad(method,graph,block,index,first) is { } stackWhole)
                     {
                         prefix.Add(new Instruction(-1,OpCode.Move,storage,stackWhole){NativeReadSize=16});
                         return true;
@@ -193,6 +193,18 @@ public static class Arm64HfaRecovery
                     {
                         saved.Block.Instructions.Insert(saved.At,new Instruction(-1,OpCode.Move,storage,saved.Source){NativeReadSize=16});
                         if(ReferenceEquals(saved.Block,block) && saved.At<=index) index++;
+                        return true;
+                    }
+                    if(SavedStackPairLoad(method,graph,block,index,first) is { } savedSlot)
+                    {
+                        savedSlot.Block.Instructions.Insert(savedSlot.At,new Instruction(-1,OpCode.Move,storage,savedSlot.Slot));
+                        if(ReferenceEquals(savedSlot.Block,block) && savedSlot.At<=index) index++;
+                        return true;
+                    }
+                    if(PairFromSavedCallResult(method,block,index,first,storage.Name) is { } savedResult)
+                    {
+                        savedResult.Block.Instructions.Insert(savedResult.At,new Instruction(-1,OpCode.Move,storage,new Register(null,"X0")));
+                        if(ReferenceEquals(savedResult.Block,block) && savedResult.At<=index) index++;
                         return true;
                     }
                     if(first==0 && PairFromCallResult(method,block,index,storage.Name) is { } x0)
@@ -256,6 +268,7 @@ public static class Arm64HfaRecovery
                 {
                     var suffix=PackPair(method,new Pair(x0,target.ReturnType,0,pairFields),ref serial,onlyHalf:1).ToList();
                     var projection=new Block {ID=graph.Blocks.Max(b=>b.ID)+1,BlockType=BlockType.Fall,Instructions=suffix};
+                    PairResultProjections.AddOrUpdate(projection,projection);
                     projection.Predecessors.Add(block);
                     projection.Successors=block.Successors;
                     foreach(var successor in projection.Successors)
@@ -581,7 +594,13 @@ public static class Arm64HfaRecovery
     // null - the argument stays undefined and the body is refused downstream, never silently another value.
     private static Register? PairFromCallResult(MethodAnalysisContext method, Block block, int callIndex, string storageName)
     {
-        var call = block.Instructions[callIndex];
+        if (PairArgumentType(method, block.Instructions[callIndex], storageName) is not { } wanted) return null;
+        return PairResultAt(method, block, callIndex, wanted) ? new Register(null, "X0") : null;
+    }
+
+    // the declared type of the pair argument `storageName` (pair_arg_<n>_c<k>) of this call
+    private static TypeAnalysisContext? PairArgumentType(MethodAnalysisContext method, Instruction call, string storageName)
+    {
         if (call.Operands[0] is not Immediate address || !method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var callees)
             || callees.Count == 0) return null;
         var callee = Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet.RepresentativeCallee(callees);
@@ -593,7 +612,69 @@ public static class Arm64HfaRecovery
         if (ordinal < 0) return null;
         var paramIndex = ordinal - (callee.IsStatic ? 0 : 1);
         if (paramIndex < 0 || paramIndex >= callee.Parameters.Count) return null;
-        var wanted = callee.Parameters[paramIndex].ParameterType;
+        return callee.Parameters[paramIndex].ParameterType;
+    }
+
+    // (gap-memory r19) the pair argument's halves are, on every path, register copies of X0 and X1 made in one block right after a
+    // call returning the argument's type (AnimationClipPlayable p = (AnimationClipPlayable)GetInput(..): `mov x19, x0; mov x20, x1;
+    // IsValid(p); mov x0, x19; mov x1, x20; GetTime(p)` - PokemonPlayable.OnUpdate): that result, taken where the copies were made
+    private static (Block Block, int At)? PairFromSavedCallResult(MethodAnalysisContext method, Block block, int callIndex, int first, string storageName)
+    {
+        if (PairArgumentType(method, block.Instructions[callIndex], storageName) is not { } wanted) return null;
+        Instruction? lowCopy = null, highCopy = null;
+        if (CopyOrigin(block, callIndex, "X" + first, "X0", [], ref lowCopy) != true || CopyOrigin(block, callIndex, "X" + (first + 1), "X1", [], ref highCopy) != true
+            || lowCopy == null || highCopy == null || ReferenceEquals(lowCopy, highCopy)) return null;
+        if (!CopyHomes.TryGetValue(lowCopy, out var home) || !CopyHomes.TryGetValue(highCopy, out var highHome) || !ReferenceEquals(home, highHome)) return null;
+        int a = home.Instructions.IndexOf(lowCopy), b = home.Instructions.IndexOf(highCopy);
+        // the register copied second is not written after the first copy (ConnectInput(layerMixer, ..): `mov x22, x0; add x0, x21,
+        // #0x20; mov x23, x1` - X0 reused once copied)
+        var later = a < b ? "X1" : "X0";
+        for (var k = System.Math.Min(a, b) + 1; k < System.Math.Max(a, b); k++)
+            if (home.Instructions[k].IsCall || home.Instructions[k].Destination is Register { Name: var w } && w == later) return null;
+        var at = System.Math.Min(a, b);
+        return PairResultAt(method, home, at, wanted) ? (home, at) : null;
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, Block> CopyHomes = new();
+
+    // the one `Move r, <source>` whose copy of `source` the register `name` holds at (block, index) on every path, through
+    // register-to-register moves (a caller-saved register may not cross a call); true with `copy` set, null when unproven
+    private static bool? CopyOrigin(Block block, int index, string name, string source, HashSet<(Block, string)> visiting, ref Instruction? copy)
+    {
+        for (var k = index - 1; k >= 0; k--)
+        {
+            var i = block.Instructions[k];
+            if (i.IsCall && CallerSaved(name)) return null;
+            if (i.Destination is Register { Name: var written } && written == name)
+            {
+                if (i is not { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, Register { Name: var from }] } || !from.StartsWith('X')) return null;
+                if (from == source && name != source)
+                {
+                    if (copy != null && !ReferenceEquals(copy, i)) return null;
+                    copy = i; CopyHomes.AddOrUpdate(i, block);
+                    return true;
+                }
+                if (from == source) return null;
+                name = from; continue;
+            }
+        }
+        if (block.Predecessors.Count == 0 || Prologues.TryGetValue(block, out _)) return null;
+        if (!visiting.Add((block, name))) return false;
+        bool? found = false;
+        foreach (var predecessor in block.Predecessors)
+        {
+            var r = CopyOrigin(predecessor, predecessor.Instructions.Count, name, source, visiting, ref copy);
+            if (r == null) return null;
+            if (r == true) found = true;
+        }
+        return found;
+    }
+
+    // X0 at (block, end) is the result of a call returning `wanted`: X0 last written (this block, then up to three single-predecessor
+    // blocks back - the pair projection block sits between) by that call, X1 written since only by its projection
+    private static bool PairResultAt(MethodAnalysisContext method, Block block, int at, TypeAnalysisContext wanted)
+    {
+        var callIndex = at;
         var x1Writers = 0;
         var current = block; var end = callIndex;
         for (var hop = 0; hop < 4 && current != null; hop++)
@@ -606,21 +687,21 @@ public static class Arm64HfaRecovery
                     if (i.Destination is not Register { Name: "X0" } || i.Operands[0] is not Immediate producerAddress
                         || !method.AppContext.MethodsByAddress.TryGetValue(producerAddress.UnsignedValue, out var producers) || producers.Count == 0
                         // (BDSP fork) folded bodies (GetInput<AnimationMixerPlayable> / GetInput<...>): every one returns that type
-                        || !producers.All(producer => TrivialConstructorRecovery.SameType(producer.ReturnType, wanted))) return null;
+                        || !producers.All(producer => TrivialConstructorRecovery.SameType(producer.ReturnType, wanted))) return false;
                     // X1 written only in the projection block after this call (hop 1 = the block right after it)
-                    return x1Writers == 0 || hop >= 1 ? new Register(null, "X0") : null;
+                    return x1Writers == 0 || hop >= 1;
                 }
-                if (i.Destination is Register { Name: "X0" }) return null;
+                if (i.Destination is Register { Name: "X0" }) return false;
                 if (i.Destination is Register { Name: "X1" })
                 {
-                    if (hop == 0) return null;               // X1 changed after the projection, in the argument's own block
+                    if (hop == 0) return false;              // X1 changed after the projection, in the argument's own block
                     x1Writers++;
                 }
             }
-            if (current.Predecessors.Count != 1) return null;
+            if (current.Predecessors.Count != 1) return false;
             current = current.Predecessors[0]; end = current.Instructions.Count;
         }
-        return null;
+        return false;
     }
 
     // (BDSP fork) an unlaned pair argument whose halves X[first], X[first+1] are, on every path from the entry, unmodified copies
@@ -648,6 +729,8 @@ public static class Arm64HfaRecovery
 
     // (gap-classmeta r7) the synthetic blocks that project this method's own parameters: they only re-materialise the entry registers
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Block, Block> Prologues = new();
+    // (gap-memory r19) the blocks packing a pair result's upper half into X1 right after its call (X1 still that half)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Block, Block> PairResultProjections = new();
 
     private static TypeAnalysisContext? PairType(MethodAnalysisContext target, IOperand[] arguments, Register storage)
     {
@@ -726,7 +809,9 @@ public static class Arm64HfaRecovery
             if (i.Destination is Register { Name: var written } && written == name)
             {
                 if (i is { OpCode: OpCode.Move, Operands: [_, Register { Name: var source }] } && source.StartsWith('X')) { name = source; continue; }
-                if (i is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] } || load != null && !ReferenceEquals(load, i)) return null;
+                // (gap-memory r19) a frame slot read (`Move X21, stack_-50`) is a load as well (SavedStackPairLoad's)
+                if (i is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand or Register { Name: ['s', 't', 'a', 'c', 'k', '_', ..] }] }
+                    || load != null && !ReferenceEquals(load, i)) return null;
                 load = i; LoadHomes.AddOrUpdate(i, block);
                 return true;
             }
@@ -854,10 +939,11 @@ public static class Arm64HfaRecovery
     // base register B (not SP/FP), with no call and no write of B between those loads and the call: [B + off]
     // (gap-memory r10) X<first> = [sp+O] and X<first+1> = [sp+O+8] (8-byte loads in the call's block, nothing between them and the
     // call writing those 16 bytes) of a stack struct whose address a call took and that the method itself only zeroes: the slot
-    private static Register? AdjacentStackPairLoad(Graphs.ISILControlFlowGraph graph, Block block, int callIndex, int first)
+    private static Register? AdjacentStackPairLoad(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, Block block, int callIndex, int first)
     {
         string low = "X" + first, high = "X" + (first + 1);
         int? lowSlot = null, highSlot = null; var earliest = callIndex;
+        var copied = 0;
         for (var k = callIndex - 1; k >= 0 && (lowSlot == null || highSlot == null); k--)
         {
             var i = block.Instructions[k];
@@ -865,13 +951,37 @@ public static class Arm64HfaRecovery
             if (i.Destination is not Register { Name: var written }) continue;
             if (written != low && written != high) continue;
             if (written == low && lowSlot != null || written == high && highSlot != null) continue;
-            if (i is not { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, Register slot] } || !SlotOffset(slot.Name, out var o)) return null;
+            // (gap-memory r19) a half moved in from another general register loaded from the slot earlier in the block (`ldp x21, x20,
+            // [sp]; mov x0, x21; ...; mov x1, x20`): follow that register (once per half)
+            if (copied < 2 && i is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, Register { Name: var via }] } && via.Length is 2 or 3 && via[0] == 'X'
+                && int.TryParse(via.AsSpan(1), out var viaNumber) && viaNumber <= 28 && via != low && via != high)
+            {
+                if (written == low) low = via; else high = via;
+                copied++;
+                continue;
+            }
+            // (gap-memory r19) the half inside an address-taken slot may be lifted as memory through the slot (`[stack_-50+8]`:
+            // AnimationLayer.OnUpdate's GetTime(playable) after GetAnimationClip(&playable)): its frame offset is slot + addend
+            int o;
+            if (i is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, Register slot] } && SlotOffset(slot.Name, out var direct)) o = direct;
+            else if (i is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register memorySlot, Index: null } through] }
+                && SlotOffset(memorySlot.Name, out var throughBase)) o = throughBase + (int)through.Addend;
+            else return null;
             if (written == low) lowSlot = o; else highSlot = o;
             earliest = k;
         }
         if (lowSlot is not { } lo || highSlot != lo + 8) return null;
         for (var k = earliest; k < callIndex; k++)
-            if (block.Instructions[k].Destination is Register { Name: var w } && SlotOffset(w, out var wo) && wo >= lo - 8 && wo < lo + 16) return null;
+            if (block.Instructions[k].Destination is Register { Name: var w } && SlotOffset(w, out var wo) && wo >= lo - 8 && wo < lo + 16
+                || block.Instructions[k].Destination is MemoryOperand { Base: Register { Name: var mw } } wm && SlotOffset(mw, out var mwo)
+                    && mwo + wm.Addend >= lo - 8 && mwo + wm.Addend < lo + 16) return null;
+        return WholeStackPairSlot(method, graph, lo);
+    }
+
+    // the 16-byte stack struct at frame offset lo whose address a call took and that the method itself only zeroes or fills with a
+    // pair call result: the slot (its whole value is what a call wrote, the zeroing or that result)
+    private static Register? WholeStackPairSlot(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, int lo)
+    {
         var slotName = lo < 0 ? "stack_-" + (-lo).ToString("X") : "stack_" + lo.ToString("X");
         var addressed = false;
         foreach (var i in graph.Instructions)
@@ -879,9 +989,74 @@ public static class Arm64HfaRecovery
             if (i.Operands.Any(o => o is AddressOf { Target: Register { Name: var n } } && n == slotName)) addressed = true;
             if (i.Destination is Register { Name: var d } && SlotOffset(d, out var od)
                 && od < lo + 16 && od + (i.NativeWriteSize > 0 ? i.NativeWriteSize : 16) > lo
-                && !(i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or DefaultStructValue] } && od >= lo)) return null;
+                && !(i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or DefaultStructValue] } && od >= lo)
+                && !(od == lo && PairResultStore(method, graph, i, "X0") || od == lo + 8 && PairResultStore(method, graph, i, "X1"))) return null;
         }
         return addressed ? new Register(null, slotName) : null;
+    }
+
+    // (gap-memory r19) the halves loaded from such a stack struct by one ldp in an earlier block and carried to the call in other
+    // registers across calls (AnimationLayer.OnUpdate: `ldp x21, x20, [sp]; GetTime(..); get_length(); mov x0, x21; mov x1, x20;
+    // SetTime(playable, ..)`): the whole slot read right after the later load (SavedPairLoad's shape, frame memory)
+    private static (Block Block, int At, Register Slot)? SavedStackPairLoad(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, Block block, int callIndex, int first)
+    {
+        Instruction? lowLoad = null, highLoad = null;
+        if (LoadOrigin(block, callIndex, "X" + first, [], ref lowLoad) != true || LoadOrigin(block, callIndex, "X" + (first + 1), [], ref highLoad) != true) return null;
+        static int? Offset(Instruction? i)
+        {
+            if (i is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, Register { Name: var s }] } && SlotOffset(s, out var o)) return o;
+            if (i is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, MemoryOperand { Base: Register { Name: var b }, Index: null } m] } && SlotOffset(b, out var ob))
+                return ob + (int)m.Addend;
+            return null;
+        }
+        if (Offset(lowLoad) is not { } lo || Offset(highLoad) != lo + 8) return null;
+        var home = LoadHomes.TryGetValue(lowLoad!, out var h) ? h : null;
+        if (home == null || !LoadHomes.TryGetValue(highLoad!, out var highHome) || !ReferenceEquals(home, highHome)) return null;
+        int a = home.Instructions.IndexOf(lowLoad!), b = home.Instructions.IndexOf(highLoad!);
+        for (var k = System.Math.Min(a, b) + 1; k < System.Math.Max(a, b); k++)
+        {
+            var i = home.Instructions[k];
+            if (i.IsCall || i.NativeWriteSize > 0 || i.Destination is MemoryOperand || i.Destination is Register { Name: var w } && SlotOffset(w, out _)) return null;
+        }
+        return WholeStackPairSlot(method, graph, lo) is { } slot ? (home, System.Math.Max(a, b) + 1, slot) : null;
+    }
+
+    // (gap-memory r19) `stack_S = X0` / `stack_S+8 = X1` (8 bytes each) of a struct call result still in X0:X1: the call earlier in
+    // the store's block returns a 9..16-byte struct in two registers, with no other call and no write of the register between
+    // (AnimationLayer.OnUpdate: playable = (AnimationClipPlayable)GetInput(..) stored by `stp x0, x1, [sp]`, then passed by value
+    // after GetAnimationClip(&playable)) - the slot then holds that whole value, as the zeroing does
+    private static bool PairResultStore(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, Instruction store, string half)
+    {
+        if (store is not { OpCode: OpCode.Move, NativeWriteSize: 8, Operands: [_, Register { Name: var from }] } || from != half) return false;
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(store));
+        if (home == null) return false;
+        // a call ends its block: the scan goes on into a single predecessor (past a pair result's X1 projection block)
+        var seen = new HashSet<Block>();
+        for (var k = home.Instructions.IndexOf(store) - 1; ; k--)
+        {
+            if (k < 0)
+            {
+                if (!seen.Add(home) || home.Predecessors.Count != 1) return false;
+                home = home.Predecessors[0];
+                if (PairResultProjections.TryGetValue(home, out _))
+                {
+                    if (!seen.Add(home) || home.Predecessors.Count != 1) return false;
+                    home = home.Predecessors[0];
+                }
+                k = home.Instructions.Count;
+                continue;
+            }
+            var i = home.Instructions[k];
+            if (i.IsCall)
+            {
+                var target = i.Operands.Count > 0 && i.Operands[0] is Immediate address
+                    && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var targets) && targets.Count >= 1
+                    ? Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet.RepresentativeCallee(targets) : i.Operands.Count > 0 ? i.Operands[0] as MethodAnalysisContext : null;
+                return i.OpCode == OpCode.Call && target != null && (Arm64CallingConventionResolver.PairSize(target.ReturnType) > 0
+                    || Arm64CallingConventionResolver.PairSize(target.ReturnType, true) > 0);
+            }
+            if (i.Destination is Register { Name: var w } && (w == "X0" || w == "X1")) return false;
+        }
     }
 
     private static bool SlotOffset(string name, out int offset)
