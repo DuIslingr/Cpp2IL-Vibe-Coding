@@ -50,9 +50,12 @@ public static class StackMemcpyAggregateRecovery
             known[at] = (returned, size);
         }
         foreach (var bad in known.Where(k => k.Value.Size < 0).Select(k => k.Key).ToList()) known.Remove(bad);
+        if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1")
+            Console.Error.WriteLine($"memcpy known {method.FullName}: {string.Join(", ", known.Select(k => $"{k.Key}={k.Value.Type?.FullName}/{k.Value.Size}"))}");
         if (known.Count == 0) return 0;
 
         // the libc calls with their constant arguments
+        DominatorInfo? dominators = null;
         var calls = new List<(Block Block, Instruction Call, bool Copy, int Destination, int? Source, long Size)>();
         foreach (var block in graph.Blocks)
         foreach (var call in block.Instructions)
@@ -61,8 +64,10 @@ public static class StackMemcpyAggregateRecovery
             var copy = copies.Contains(target.UnsignedValue);
             if (!copy && !sets.Contains(target.UnsignedValue)) continue;
             var index = block.Instructions.IndexOf(call);
+            if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1")
+                Console.Error.WriteLine($"memcpy site {method.FullName} {call}: X0 {Last(block, index, "X0")} X1 {Last(block, index, "X1")} X2 {Last(block, index, "X2")} dead {ResultDead(graph, block, index)}");
             if (Last(block, index, "X0") is not { Operands: [_, AddressOf { Target: Register dst }] } || !Offset(dst, out var d)
-                || Last(block, index, "X2") is not { Operands: [_, Immediate { Value: > 16 and <= 4096 } n] }) continue;
+                || SizeArgument(graph, block, index, ref dominators) is not { Value: > 16 and <= 4096 } n) continue;
             int? s = null;
             if (copy)
             {
@@ -93,7 +98,11 @@ public static class StackMemcpyAggregateRecovery
         if (regions.Count == 0) return 0;
         // regions must not overlap one another or a known buffer
         foreach (var (start, (_, size)) in regions.ToList())
-            if (regions.Concat(known).Any(o => o.Key != start && o.Key < start + size && start < o.Key + o.Value.Size)) regions.Remove(start);
+            if (regions.Concat(known).Any(o => o.Key != start && o.Key < start + size && start < o.Key + o.Value.Size))
+            {
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"memcpy region {method.FullName} {start} refused: overlaps");
+                regions.Remove(start);
+            }
         if (regions.Count == 0) return 0;
 
         // slot accesses inside each region: every one must be rewritable (a plain register-slot move of a width that stays inside)
@@ -112,9 +121,19 @@ public static class StackMemcpyAggregateRecovery
                     if (instruction.Destination is Register { Name: "X0" } && barrier != 0
                         && block.Instructions.Skip(i + 1).Take(3).Any(n => n is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [Immediate { UnsignedValue: var t }, ..] } && t == barrier))
                     { barrierAddresses.Add(instruction); continue; }
+                    // (gap-misc) or kept in another register that only ever reaches the barrier's first argument (TvWork.Initialize:
+                    // `add x20, x25, #8` before the array allocation, `mov x0, x20; bl write_barrier` after it)
+                    if (instruction is { OpCode: OpCode.Move, Operands: [Register keeper, AddressOf] } && barrier != 0
+                        && MixedWidthStackLoadRecovery.Harmless(block, i + 1, keeper.Name, barrier, [], 0))
+                    { barrierAddresses.Add(instruction); continue; }
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"memcpy region {method.FullName} {s0} refused by address {instruction}");
                     regions.Remove(s0);
                 }
-                if (operand is MemoryOperand { Base: Register mb } && Offset(mb, out var mk) && Inside(mk, out var ms)) regions.Remove(ms);
+                if (operand is MemoryOperand { Base: Register mb } && Offset(mb, out var mk) && Inside(mk, out var ms))
+                {
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"memcpy region {method.FullName} {ms} refused by memory {instruction}");
+                    regions.Remove(ms);
+                }
             }
             // every narrower access inside a region must be exactly one leaf field of its type (an 8-byte store of two packed
             // floats would stay an unresolvable [slot + k]: MysteryGiftWork.ResetReceivedFlag) - else the region is left alone
@@ -129,7 +148,7 @@ public static class StackMemcpyAggregateRecovery
                 if (!SlotLeaf.Exact(regions[s0].Type, k - s0, width)
                     && !(slot == 0 && instruction.Operands.Count == 2 && instruction.Operands[1] is Immediate && SlotLeaf.WholeLeaves(regions[s0].Type, k - s0, width)))
                 {
-                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"memcpy region {s0} refused by {instruction} (k {k - s0} w {width})");
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_COPYCHAIN") == "1") Console.Error.WriteLine($"memcpy region {method.FullName} {s0} refused by {instruction} (k {k - s0} w {width})");
                     regions.Remove(s0);
                 }
             }
@@ -176,6 +195,37 @@ public static class StackMemcpyAggregateRecovery
             }
         return count;
     }
+
+    // (gap-misc) memcpy's X2: an immediate, or a register holding one - set earlier in the block, or (a callee-saved register
+    // reused for both copies of a round trip: TvWork.Initialize `mov w19, #0x90`) by its only definition in the method, which
+    // dominates the call
+    private static Immediate? SizeArgument(ISILControlFlowGraph graph, Block block, int index, ref DominatorInfo? dominators)
+    {
+        var name = "X2";
+        for (var hops = 0; hops < 4; hops++)
+        {
+            var definition = Last(block, index, name);
+            if (definition is { OpCode: OpCode.Move, Operands: [_, Immediate value] }) return value;
+            if (definition is { OpCode: OpCode.Move, Operands: [_, Register next] })
+            {
+                name = next.Name; index = block.Instructions.IndexOf(definition); continue;
+            }
+            if (definition != null || hops == 0) return null;
+            // no write of it before the call in this block (Last stops at a call: only a callee-saved register survives one)
+            if (!CalleeSaved(name)) return null;
+            var writes = graph.Blocks.SelectMany(b => b.Instructions.Select(i => (Block: b, Instruction: i)))
+                .Where(x => x.Instruction.Destination is Register { Name: var w } && w == name).ToList();
+            if (writes is not [{ Instruction: { OpCode: OpCode.Move, Operands: [_, Immediate only] } } single]) return null;
+            dominators ??= new DominatorInfo(graph);
+            if (ReferenceEquals(single.Block, block) ? single.Block.Instructions.IndexOf(single.Instruction) >= index
+                : !dominators.Dominates(single.Block, block)) return null;
+            return only;
+        }
+        return null;
+    }
+
+    private static bool CalleeSaved(string register)
+        => register.Length >= 3 && register[0] == 'X' && int.TryParse(register.AsSpan(1), out var n) && n >= 19 && n <= 28;
 
     // the last instruction in `block` before `index` writing register `name` (straight-line only)
     private static Instruction? Last(Block block, int index, string name)
