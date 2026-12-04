@@ -276,8 +276,9 @@ public static class Arm64HfaRecovery
                     && !lastGeneric.HasAnyGenericParameters() && ClosedGenericValueLayout.LayoutFields(lastGeneric,8) is { Size: >= 9 and <= 16 }
                     && arguments.Length==target.Parameters.Count+(target.IsStatic?0:1)+1
                     && arguments[^2] is Register { Name: var lowName } && arguments[^1] is Register { Name: var highName }
-                    && lowName.Length>=2 && lowName[0]=='X' && int.TryParse(lowName.AsSpan(1),out var lowRegister) && lowRegister<7
-                    && highName=="X"+(lowRegister+1) && ZeroPair(block,index,lowRegister))
+                    && lowName.Length>=2 && lowName[0]=='X' && int.TryParse(lowName.AsSpan(1),out var lowRegister) && lowRegister<6
+                    // (gap-verify r4) the pair occupies x[n] and x[n+1] at call sites now: the operand after it is the MethodInfo's x[n+2]
+                    && highName=="X"+(lowRegister+2) && ZeroPair(block,index,lowRegister))
                 {
                     var zeroed=new Register(null,"pair_zero_"+serial++);
                     prefix.Add(Move(zeroed,new DefaultStructValue(lastGeneric)));
