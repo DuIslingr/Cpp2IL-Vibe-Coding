@@ -312,7 +312,11 @@ public static class IlGenerator
                 || Cpp2IL.Core.Analysis.TrivialConstructorRecovery.BindConstructorOwner(ctor,allocatedType) is not { } bound) continue;
             var (calls,viaAlias,usedBefore)=FindConstructorCalls(context,allocation);
             if(calls.Count!=1 || viaAlias || usedBefore) continue;
-            var arguments=call.Operands.Skip(2).Take(bound.Parameters.Count).OfType<LocalVariable>().ToHashSet();
+            // (gap-verify r3) an argument passed by address counts too: the struct behind `ref param` filled between the allocation
+            // and the call (createServerCommandExecutor: the SetupParam copy assembled right before .ctor(ref param) - fused at the
+            // allocation, the ctor got a param with only its first field set, and every battle NRE'd in UpdateIllusion)
+            var arguments=call.Operands.Skip(2).Take(bound.Parameters.Count)
+                .Select(a=>a is AddressOf{Target:LocalVariable addressed}?addressed:a as LocalVariable).OfType<LocalVariable>().ToHashSet();
             if(arguments.Count==0 || !DefinedBetween(context.ControlFlowGraph,allocation,call,arguments)) continue;
             absorbedConstructors.Remove(call);
             _deferredConstructors[call]=allocation;
