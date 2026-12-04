@@ -20,8 +20,15 @@ namespace Cpp2IL.Core.Analysis;
 // byte of another origin, anything else between: unchanged.
 // Whole copies `D = *R` read straight into the stores are ArrayElementPiecewiseCopyRecovery.FromReference's (gap-memory r11, it
 // runs first); this pass takes the rest: runs of leaves, values through frame copies and byte arithmetic.
+// (gap-memory r16) A base may also be a struct array element B = arr + i*size (ArrayElementPiecewiseCopyRecovery.ElementOf's shape;
+// [B + 0x20 + c] is byte c of arr[i]): `var d = arr[i]; d.f = x; arr[j] = d` (BtlTowerWork.Restart / RoundAdd: the 64-byte
+// BTLTOWER_CLASSDATA read as ldp/ldur pieces that cut its ulong and its reference, the changed fields stored typed in between).
+// The same proofs hold - typed field stores through `&arr[j]` (the same array local, the same index) count as the destination's -
+// and the leaves are read and written through a new element address local (&arr[i] / &arr[j]) at the first read / last store.
 public static class RefPieceCopyRecovery
 {
+    private sealed record ElementBase(LocalVariable Array, LocalVariable Index, TypeAnalysisContext Element, long Size);
+
     // Kind: 0 unknown, 1 zero, 2 byte `Offset` of the memory at Root, read by Read
     private readonly record struct Origin(int Kind, LocalVariable? Root, long Offset, Instruction? Read)
     {
@@ -41,6 +48,12 @@ public static class RefPieceCopyRecovery
             if (instruction.Destination is LocalVariable d) definitions[d] = definitions.ContainsKey(d) ? null : instruction;
         }
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var bases = new Dictionary<LocalVariable, ElementBase>();
+        foreach (var (local, definition) in definitions)
+            if (definition is { OpCode: OpCode.Add } && local.Type == null
+                && ArrayElementPiecewiseCopyRecovery.ElementOf(new MemoryOperand(local, null, 0x20, 0), definitions, method) is var (array, index, _, _, element, size)
+                && array != null && index != null && size > 0 && ValueOwner(element) != null)
+                bases[local] = new ElementBase(array, index, element, size);
         var count = 0;
         foreach (var block in graph.Blocks)
         {
@@ -48,7 +61,7 @@ public static class RefPieceCopyRecovery
                 .Where(i => i is { OpCode: OpCode.Move, NativeWriteSize: >= 1 and <= 8, Operands: [MemoryOperand { Index: null, Scale: 0, Base: LocalVariable, Addend: >= 0 }, _] })
                 .GroupBy(i => (LocalVariable)((MemoryOperand)i.Operands[0]).Base!).ToList();
             foreach (var group in groups)
-                if (Recover(method, block, group.Key, group.ToList(), definitions, blockOf, ref nextIndex)) count++;
+                if (Recover(method, block, group.Key, group.ToList(), definitions, blockOf, bases, ref nextIndex)) count++;
         }
         if (count > 0) DeadCodeEliminator.Run(graph);
         return count;
@@ -64,21 +77,37 @@ public static class RefPieceCopyRecovery
                 or StaticFieldStorageTypeAnalysisContext) => t,
             _ => null,
         };
+        return ValueOwner(type);
+    }
+
+    private static TypeAnalysisContext? ValueOwner(TypeAnalysisContext? type)
+    {
         if (type == null || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
             || type is GenericInstanceTypeAnalysisContext || type.FullName is "System.String" or "System.Object") return null;
         return type;
     }
 
+    // (gap-memory r16) a field store's root that is `&arr[i]` of the element base's array and index
+    private static bool SameElement(LocalVariable? root, ElementBase? element, Dictionary<LocalVariable, Instruction?> definitions)
+        => root != null && element != null
+           && definitions.GetValueOrDefault(root) is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: ArrayAccess { Array: var array, Index: LocalVariable index } }] }
+           && ReferenceEquals(array, element.Array)
+           && ReferenceEquals(ArrayElementPiecewiseCopyRecovery.Canonical(index, definitions), element.Index);
+
     private static bool Recover(MethodAnalysisContext method, Block block, LocalVariable destination, List<Instruction> stores,
-        Dictionary<LocalVariable, Instruction?> definitions, Dictionary<Instruction, Block> blockOf, ref int nextIndex)
+        Dictionary<LocalVariable, Instruction?> definitions, Dictionary<Instruction, Block> blockOf, Dictionary<LocalVariable, ElementBase> bases,
+        ref int nextIndex)
     {
-        if (Owner(destination) is not { } owner || ConstantStoreLaneRecovery.LeafRanges(owner) is not { } leaves) return false;
+        var destinationElement = Owner(destination) == null ? bases.GetValueOrDefault(destination) : null;
+        if ((Owner(destination) ?? destinationElement?.Element) is not { } owner || ConstantStoreLaneRecovery.LeafRanges(owner) is not { } leaves) return false;
+        long Shift(LocalVariable root) => Owner(root) == null && bases.ContainsKey(root) ? 0x20 : 0;
         // the final writer of every stored byte, in block order
         var bytes = new Dictionary<long, Origin>();
         var memo = new Dictionary<LocalVariable, Origin[]>();
         foreach (var store in stores)
         {
-            var at = ((MemoryOperand)store.Operands[0]).Addend;
+            var at = ((MemoryOperand)store.Operands[0]).Addend - Shift(destination);
+            if (destinationElement != null && (at < 0 || at + store.NativeWriteSize > destinationElement.Size)) return false;
             var value = Evaluate(store.Operands[1], store.NativeWriteSize, definitions, memo, 0);
             for (var i = 0; i < store.NativeWriteSize; i++) bytes[at + i] = value[i];
         }
@@ -103,11 +132,12 @@ public static class RefPieceCopyRecovery
             for (var b = o; b < o + size; b++)
             {
                 var origin = bytes[b];
-                if (origin.Kind != 2 || origin.Offset != b || origin.Root == null || source != null && !ReferenceEquals(source, origin.Root)) return false;
+                if (origin.Kind != 2 || origin.Root == null || origin.Offset - Shift(origin.Root) != b || source != null && !ReferenceEquals(source, origin.Root)) return false;
                 source = origin.Root;
                 reads.Add(origin.Read!);
             }
-        if (source == null || Owner(source) is not { } sourceOwner || !TrivialConstructorRecovery.SameType(sourceOwner, owner)) return false;
+        var sourceElement = source == null || Owner(source) != null ? null : bases.GetValueOrDefault(source);
+        if (source == null || (Owner(source) ?? sourceElement?.Element) is not { } sourceOwner || !TrivialConstructorRecovery.SameType(sourceOwner, owner)) return false;
         // the reads: one block, nothing written or called between the first and the last
         var readBlocks = reads.Select(r => blockOf.GetValueOrDefault(r)).Distinct().ToArray();
         if (readBlocks is not [{ } readBlock]) return false;
@@ -115,7 +145,7 @@ public static class RefPieceCopyRecovery
         if (readPositions.Any(p => p < 0)) return false;
         var firstRead = readPositions.Min();
         for (var i = firstRead; i <= readPositions.Max(); i++)
-            if (readBlock.Instructions[i] is var between && (between.IsCall || WritesMemory(between))) return false;
+            if (readBlock.Instructions[i] is var between && (between.IsCall || between.OpCode == OpCode.IndirectCall || WritesMemory(between))) return false;
         // the stores: nothing between them but pure arithmetic and field stores of the destination outside the copied bytes
         var storePositions = stores.Select(s => block.Instructions.IndexOf(s)).ToArray();
         var lastStore = storePositions.Max();
@@ -123,19 +153,29 @@ public static class RefPieceCopyRecovery
         {
             var between = block.Instructions[i];
             if (stores.Contains(between)) continue;
-            if (between.IsCall) return false;
-            if (ReadsMemory(between)) return false;
-            if (between.Destination is FieldReference written && ReferenceEquals(Root(written), destination)
+            if (between.IsCall || between.OpCode == OpCode.IndirectCall) return false;
+            // (gap-memory r16) a field store has no Destination (a FieldReference operand counts as a constant there): its
+            // operand 0 is what it writes, its value must not read memory
+            if (between is { OpCode: OpCode.Move, Operands: [FieldReference written, var stored] } && !IsMemory(stored)
+                && (ReferenceEquals(Root(written), destination) || SameElement(Root(written), destinationElement, definitions))
                 && Start(written) is var ws && LeafSize(written.Field.FieldType) is var wz and > 0
                 && !bytes.Keys.Any(b => b >= ws && b < ws + wz)) continue;
+            if (ReadsMemory(between)) return false;
             if (WritesMemory(between)) return false;
         }
-        // the leaves as fields of both bases
+        // the leaves as fields of both bases (an element base through a new `&arr[i]` local)
+        LocalVariable ElementAddress(ElementBase element, ref int serial)
+        {
+            var name = "arrayElementAddress" + serial++;
+            return new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element.Element));
+        }
+        var sourceAddress = sourceElement != null ? ElementAddress(sourceElement, ref nextIndex) : null;
+        var destinationAddress = destinationElement != null ? ElementAddress(destinationElement, ref nextIndex) : null;
         var plan = new List<(FieldReference From, FieldReference To, TypeAnalysisContext Type)>();
         foreach (var (o, size) in inside)
         {
-            var from = NestedFieldAccess.FindInMemory(owner, source, o, (int)size, method);
-            var to = NestedFieldAccess.FindInMemory(owner, destination, o, (int)size, method);
+            var from = NestedFieldAccess.FindInMemory(owner, sourceAddress ?? source, o, (int)size, method);
+            var to = NestedFieldAccess.FindInMemory(owner, destinationAddress ?? destination, o, (int)size, method);
             if (from == null || to == null || Start(from) != o || Start(to) != o || LeafSize(from.Field.FieldType) != size) return false;
             plan.Add((from, to, from.Field.FieldType));
         }
@@ -151,8 +191,20 @@ public static class RefPieceCopyRecovery
             temps.Add(temp);
             prefix.Add(new Instruction(nextIndex++, OpCode.Move, temp, from) { NativeAddress = readAt.NativeAddress });
         }
+        if (sourceAddress != null)
+        {
+            method.Locals.Add(sourceAddress);
+            prefix.Insert(0, new Instruction(nextIndex++, OpCode.Move, sourceAddress,
+                new AddressOf(new ArrayAccess(sourceElement!.Array, sourceElement.Index))) { NativeAddress = readAt.NativeAddress });
+        }
         readBlock.Instructions.InsertRange(readBlock.Instructions.IndexOf(readAt), prefix);
         var writes = new List<Instruction>();
+        if (destinationAddress != null)
+        {
+            method.Locals.Add(destinationAddress);
+            writes.Add(new Instruction(nextIndex++, OpCode.Move, destinationAddress,
+                new AddressOf(new ArrayAccess(destinationElement!.Array, destinationElement.Index))) { NativeAddress = writeAt.NativeAddress });
+        }
         for (var k = 0; k < plan.Count; k++)
             writes.Add(new Instruction(nextIndex++, OpCode.Move, plan[k].To, temps[k]) { NativeAddress = writeAt.NativeAddress });
         block.Instructions.InsertRange(block.Instructions.IndexOf(writeAt), writes);
@@ -275,11 +327,21 @@ public static class RefPieceCopyRecovery
 
     private static bool IsMemory(IOperand operand) => operand is MemoryOperand or FieldReference or ArrayAccess or PointerAccess;
 
-    private static bool WritesMemory(Instruction instruction) => instruction.Destination is { } d && IsMemory(d);
+    // (gap-memory r16) what an instruction writes: its Destination, or - since a FieldReference / PointerAccess / constant-address
+    // operand is no Destination - operand 0 of any non-call, non-branch instruction (a store to a field was missed here)
+    private static IOperand? Written(Instruction instruction)
+    {
+        if (instruction.Destination is { } destination) return destination;
+        if (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall || instruction.Operands.Count == 0
+            || instruction.OpCode is OpCode.Return or OpCode.Jump or OpCode.ConditionalJump or OpCode.Throw or OpCode.Nop) return null;
+        return instruction.Operands[0];
+    }
+
+    private static bool WritesMemory(Instruction instruction) => Written(instruction) is { } d && IsMemory(d);
 
     private static bool ReadsMemory(Instruction instruction)
     {
-        for (var i = instruction.Destination != null ? 1 : 0; i < instruction.Operands.Count; i++)
+        for (var i = Written(instruction) != null ? 1 : 0; i < instruction.Operands.Count; i++)
             if (IsMemory(instruction.Operands[i])) return true;
         return false;
     }

@@ -522,7 +522,7 @@ public static class ArrayElementPiecewiseCopyRecovery
 
     // the element a raw store writes: [arr + 0x20 + k*size + c] (constant k), or [B + 0x20 + c] with B = arr + i*size (one definition
     // each; i an integer local of one definition or a parameter)
-    private static (LocalVariable? Array, LocalVariable? IndexLocal, long Index, long Offset, TypeAnalysisContext Element, long Stride) ElementOf(
+    internal static (LocalVariable? Array, LocalVariable? IndexLocal, long Index, long Offset, TypeAnalysisContext Element, long Stride) ElementOf(
         MemoryOperand memory, Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
     {
         // (gap-e2e) closed generic value types too (ValueTuple`3<int, int, int>[]), laid out per instantiation
@@ -596,7 +596,7 @@ public static class ArrayElementPiecewiseCopyRecovery
     }
 
     // an index through its widenings ((long)i is i): the narrowest local of one definition that carries it
-    private static LocalVariable Canonical(LocalVariable index, Dictionary<LocalVariable, Instruction?> definitions)
+    internal static LocalVariable Canonical(LocalVariable index, Dictionary<LocalVariable, Instruction?> definitions)
     {
         for (var depth = 0; depth < 6; depth++)
         {
