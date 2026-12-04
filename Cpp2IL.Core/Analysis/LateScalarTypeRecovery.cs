@@ -67,10 +67,63 @@ public static class LateScalarTypeRecovery
         return width;
     }
 
+    // (gap-verify r3) an untyped local whose every definition is an integer constant and every use a comparison with values of
+    // one integer / enum type T, each constant within T's width: a T (CommandCallback's string-hash switch kept the case hash
+    // 0xCAEB6A55 in a register compared with a CommandNo - its I4 / I8 constants made it an object local)
+    private static int ConstantCompareWebs(MethodAnalysisContext method, Instruction[] instructions)
+    {
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var instruction in instructions)
+            if (instruction.Destination is LocalVariable { Type: null } written)
+            {
+                if (!definitions.TryGetValue(written, out var list)) definitions[written] = list = new List<Instruction>();
+                list.Add(instruction);
+            }
+        var candidates = definitions.Where(d => d.Value.All(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate] }))
+            .Select(d => d.Key).ToHashSet();
+        if (candidates.Count == 0) return 0;
+        var compared = new Dictionary<LocalVariable, TypeAnalysisContext>();
+        var rejected = new HashSet<LocalVariable>();
+        foreach (var instruction in instructions)
+            for (var index = 0; index < instruction.Operands.Count; index++)
+            {
+                var operand = instruction.Operands[index];
+                foreach (var local in candidates)
+                {
+                    if (rejected.Contains(local) || !Contains(operand, local)) continue;
+                    if (index == 0 && ReferenceEquals(instruction.Destination, local) && definitions[local].Contains(instruction)) continue;
+                    if (instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLess or OpCode.CheckGreater
+                            or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual
+                        && instruction.Operands is [_, var a, var b] && index > 0 && ReferenceEquals(operand, local)
+                        && (index == 1 ? b : a) is LocalVariable { Type: { } other } && Scalar(other)
+                        && (!compared.TryGetValue(local, out var seen) || ReferenceEquals(seen, other) || seen.FullName == other.FullName))
+                        compared[local] = other;
+                    else
+                        rejected.Add(local);
+                }
+            }
+        var count = 0;
+        foreach (var (local, type) in compared)
+        {
+            if (rejected.Contains(local)) continue;
+            var storage = type.IsEnumType ? type.EnumUnderlyingType : type;
+            if (storage == null) continue;
+            var width = TypeSizes.UnboxedSize(storage, 8);
+            if (width is not (1 or 2 or 4 or 8)) continue;
+            if (width < 8 && definitions[local].Any(d => d.Operands[1] is Immediate { Value: var v }
+                    && (v < -(1L << (8 * (int)width - 1)) || v > (long)((1UL << (8 * (int)width)) - 1))))
+                continue;
+            local.Type = type;
+            count++;
+        }
+        return count;
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
         var instructions = graph.Instructions.ToArray();
+        var constantWebs = ConstantCompareWebs(method, instructions);
         // (BDSP fork) a box's result is an object reference: an untyped one compared against 0 (the inlined covariant array
         // store's `if (boxed != null)` check) loaded the 0 as an int (compares O with I4)
         var boxed = 0;
@@ -87,7 +140,7 @@ public static class LateScalarTypeRecovery
                 || o is LocalVariable copied && Copyable(copied.Type)
                 || o is ArrayLength
                 || o is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext } }
-                || o is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } && Copyable(element)))) return 0;
+                || o is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } && Copyable(element)))) return constantWebs;
         var definitions = instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToArray());
         var homes = graph.Blocks.SelectMany(b => b.Instructions.Select((i, n) => (i, b, n)))
@@ -210,7 +263,7 @@ public static class LateScalarTypeRecovery
         if (merged == 0) break;
         safeResults.Clear();
         }
-        return boxed + changes;
+        return boxed + changes + constantWebs;
     }
 
     // (BDSP fork) A value with SEVERAL definitions (a loop counter `n += cond`, a select `x = c ? len - 4 : 0`, a loaded
