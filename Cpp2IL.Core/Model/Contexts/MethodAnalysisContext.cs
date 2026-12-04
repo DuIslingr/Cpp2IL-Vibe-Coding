@@ -743,6 +743,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         AllocatedArrayElementClassRecovery.Run(this); _prof?.Mark();
         EmptyRuntimeGuardRecovery.Run(this); _prof?.Mark();
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
+        // (gap-misc r2) a struct copied through a frame buffer (memmove in, pieces out): whole n-byte moves for the induction pass
+        FrameBufferPieceCopyRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
@@ -847,6 +849,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
         TraceAnalysis("pre-struct-copy");
+        // (gap-misc r2) whole-T memcpy copies and RGCTX calls taking T in a generic definition whose body is a value instantiation
+        GenericValueCopyRecovery.Run(this); _prof?.Mark();
         NativeStructCopyRecovery.Run(this); _prof?.Mark();
         // (gap-e2e) memset over whole struct fields of an object; a register-pair struct stored into a field in pieces
         HeapFieldAggregateRecovery.Run(this); _prof?.Mark();
@@ -926,6 +930,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         // (gap-misc) an argument register the method never wrote, handed to a callee that ignores it: the type's zero
         UndefinedArgumentRecovery.Run(this); _prof?.Mark();
+        // (gap-misc r2, F16) a narrow-typed register local that a register copy gives a full 32-bit value: Int32
+        NarrowRegisterLocalWidening.Run(this); _prof?.Mark();
+        // (gap-misc r2, F15) a W-result passed on to a 64-bit integer parameter arrives zero-extended: (ulong)(uint)
+        WordResultZeroExtension.Run(this); _prof?.Mark();
         // (gap-memory r17) a raw store of a register packed from field-sized lanes (a frame struct copied out in one 8-byte piece):
         // the field stores (last: a lane's own type - a generic call's int result - settles only in the late typing passes)
         PackedLaneFieldStoreRecovery.Run(this); _prof?.Mark();

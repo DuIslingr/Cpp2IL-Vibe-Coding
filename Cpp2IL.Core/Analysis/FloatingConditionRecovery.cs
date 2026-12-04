@@ -91,7 +91,9 @@ public static class FloatingConditionRecovery
                     if (cache.TryGetValue(value, out var known)) return known;
                     if (!active.Add(value)) return null;
                     int? result = null;
-                    if (definition.Operands is [_, var a, var b]
+                    // (gap-misc r2, F14) an integer cmp of float-typed registers (fmov w8, s2; fmov w9, s0; cmp w8, w9 - the BITS, typed
+                    // Single by the copy) carries its W/X width; only FCMP's flags (width 0) are a floating comparison
+                    if (definition.Operands is [_, var a, var b] && definition.NativeComparisonSize == 0
                         && Relations.Any(r => r.Code == definition.OpCode) && FloatingPair(a, b, definition))
                         result = Relations.Single(r => r.Code == definition.OpCode).Mask;
                     else if (value.Type?.FullName == "System.Boolean")
