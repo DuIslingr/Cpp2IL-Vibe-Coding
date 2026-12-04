@@ -75,6 +75,36 @@ public static class SingleFieldStructIntegerRecovery
                     changed++;
                     continue;
                 }
+                // (2026-12-04 gap-boot) the same as a call argument (the copy folded into the call): a struct local passed for an
+                // integral / enum parameter is its leading field when that field is exactly the parameter's width
+                if (instruction is { OpCode: OpCode.Call or OpCode.CallVoid } && instruction.Operands.Count > 0 && instruction.Operands[0] is MethodAnalysisContext argumentTarget)
+                {
+                    var firstArgument = (instruction.OpCode == OpCode.Call ? 2 : 1) + (argumentTarget.IsStatic ? 0 : 1);
+                    for (var p = 0; p < argumentTarget.Parameters.Count && firstArgument + p < instruction.Operands.Count; p++)
+                        if (argumentTarget.Parameters[p].ParameterType is { } parameterType && Integral(parameterType)
+                            && instruction.Operands[firstArgument + p] is LocalVariable { Type: { IsValueType: true, IsEnumType: false } argumentStruct } structArgument
+                            && LeadingIntegral(argumentStruct, TypeSizes.UnboxedSize(parameterType.IsEnumType ? parameterType.EnumUnderlyingType ?? parameterType : parameterType, 8)) is { } argumentLead)
+                        {
+                            instruction.SetOperand(firstArgument + p, new FieldReference(argumentLead, structArgument, 0));
+                            changed++;
+                        }
+                }
+                // (2026-12-04 gap-boot) a narrower native read of a larger struct local into an integer local (`ldr w0, [sp, #8]` of
+                // the LOCATION_WORK get_Value returned into the frame, passed as set_transitionZoneID's ZoneID - FieldConnector.
+                // <PrepareOperation>d__17.MoveNext): the struct's integral field at offset 0 when it is exactly that wide
+                if (instruction is { OpCode: OpCode.Move, NativeReadSize: 1 or 2 or 4 or 8, NativeBitCast: 0,
+                        Operands: [LocalVariable { Type: { } narrowType }, LocalVariable { Type: { IsValueType: true, IsEnumType: false } wideType } wideLocal] }
+                    && Integral(narrowType) && !TypeSizes.IsScalarValueType(wideType) && !wideType.HasAnyGenericParameters()
+                    && wideType is not GenericInstanceTypeAnalysisContext && Arm64HfaLayout.Fields(wideType) == null
+                    && TypeSizes.UnboxedSize(wideType, 8) > instruction.NativeReadSize
+                    && wideType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == 0).ToList() is [var leading]
+                    && Integral(leading.FieldType)
+                    && TypeSizes.UnboxedSize(leading.FieldType.IsEnumType ? leading.FieldType.EnumUnderlyingType ?? leading.FieldType : leading.FieldType, 8) == instruction.NativeReadSize)
+                {
+                    instruction.SetOperand(1, new FieldReference(leading, wideLocal, 0));
+                    changed++;
+                    continue;
+                }
                 if (instruction.Destination is not LocalVariable { Type: { } type } destination || Single(type) is not { } field) continue;
                 var integerDefinition = instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or or OpCode.Xor
                         or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.Multiply or OpCode.Not
@@ -140,6 +170,17 @@ public static class SingleFieldStructIntegerRecovery
         if (fields is not [var only] || only.Offset != 0 || !Integral(only.FieldType) || only.FieldType.IsEnumType) return null;
         var size = TypeSizes.UnboxedSize(type, 8);
         return size > 0 && size == TypeSizes.UnboxedSize(only.FieldType, 8) ? only : null;
+    }
+
+    // (2026-12-04 gap-boot) the integral field at offset 0 of a (non-generic, non-HFA) struct larger than width, exactly width wide
+    private static FieldAnalysisContext? LeadingIntegral(TypeAnalysisContext type, long width)
+    {
+        if (TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters() || type is GenericInstanceTypeAnalysisContext
+            || Arm64HfaLayout.Fields(type) != null || width is not (1 or 2 or 4 or 8) || TypeSizes.UnboxedSize(type, 8) <= width) return null;
+        var atZero = type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == 0).ToList();
+        if (atZero is not [var lead] || !Integral(lead.FieldType)) return null;
+        var leadType = lead.FieldType.IsEnumType ? lead.FieldType.EnumUnderlyingType ?? lead.FieldType : lead.FieldType;
+        return TypeSizes.UnboxedSize(leadType, 8) == width ? lead : null;
     }
 
     // the field at offset 0 of a register-sized struct (at most 16 bytes, not a floating aggregate), integral or an enum, exactly
