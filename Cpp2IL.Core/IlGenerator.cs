@@ -75,7 +75,7 @@ public static class IlGenerator
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         try { GenerateIlCore(context, definition); }
-        finally { _homes = null; _deferredConstructors = null; _caughtValues = null; }   // never keep a (possibly huge) graph alive past its method
+        finally { _homes = null; _deferredConstructors = null; _caughtValues = null; _typeLocals = null; }   // never keep a (possibly huge) graph alive past its method
     }
 
     // (BDSP fixpass-C 2026-12-02) locals that may hold an exception caught by a native-EH handler (TryRegionLayout's catch
@@ -154,6 +154,8 @@ public static class IlGenerator
 
     // (gap-calls r7) constructor calls that are their allocation's newobj (and that allocation itself, mapped to itself)
     [System.ThreadStatic] private static Dictionary<Instruction, Instruction>? _deferredConstructors;
+    // (gap-verify) klass-pointer locals that only take part in exact type tests: CIL System.Type locals (see ExactTypeLocals)
+    [System.ThreadStatic] private static HashSet<LocalVariable>? _typeLocals;
 
     private static void GenerateIlCore(MethodAnalysisContext context, MethodDefinition definition)
     {
@@ -234,12 +236,15 @@ public static class IlGenerator
         // Map ISIL locals to IL
         Dictionary<LocalVariable, CilLocalVariable> locals = [];
         AnalysisProfiler.Here();
+        _typeLocals = ExactTypeLocals(context);
         foreach (var local in context.Locals)
         {
             TypeSignature ilType;
 
+            if (_typeLocals.Contains(local))
+                ilType = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false);
             // Use object if type couldn't be determined, or if it's void, which no locals sig can hold
-            if (local.Type != null && local.Type != context.AppContext.SystemTypes.SystemVoidType)
+            else if (local.Type != null && local.Type != context.AppContext.SystemTypes.SystemVoidType)
                 ilType = local.Type.ToTypeSignature();
             else
                 ilType = module.CorLibTypeFactory.Object;
@@ -640,6 +645,18 @@ public static class IlGenerator
                 break;
 
             case OpCode.Move:
+                // (gap-verify) a klass-pointer load into an exact-type-test local: obj.GetType()
+                if (instruction.Operands is [LocalVariable typeLocal, var klassSource] && _typeLocals?.Contains(typeLocal) == true
+                    && IsKlassPointerLoad(klassSource, out var klassOwner))
+                {
+                    var module0 = method.DeclaringModule!;
+                    LoadLocal(klassOwner, method, locals);
+                    instructions.Add(CilOpCodes.Callvirt, module0.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Object")
+                        .CreateMemberReference("GetType", MethodSignature.CreateInstance(
+                            module0.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false))));
+                    StoreToOperand(typeLocal, method, locals, writeLine);
+                    break;
+                }
                 // Initialize the actual local, not a scratch struct followed
                 // by a copy. Both are CLI initobj at this exact program point;
                 // keep .locals init and all nonlocal destination handling.
@@ -2163,6 +2180,66 @@ public static class IlGenerator
         StoreToOperand(instruction.Operands[0], method, locals, writeLine);
         return true;
     }
+
+    // (gap-verify) `x as SealedT` / an exact class test inlined: ldr x10, [obj]; ldr x9, =T's class; cmp x10, x9 - the klass load
+    // stays in its own local when obj is used again (csel x8, x8, xzr, eq). Such a local was emitted as a native int holding obj
+    // itself (verify: stores O into a I local), compared with typeof(T): never equal. A local of the runtime class type whose every
+    // definition is a klass load from a reference (or a plain type constant, or another such local) and whose every use is an
+    // equality test against a type constant or another such local holds exactly obj.GetType() / typeof(T): System.Type, and the
+    // tests compare the Type objects (exact type, as the class pointers).
+    private static HashSet<LocalVariable> ExactTypeLocals(MethodAnalysisContext context)
+    {
+        var result = new HashSet<LocalVariable>();
+        if (context.ControlFlowGraph is not { } graph) return result;
+        static bool TypeConstant(IOperand o) => o is TypeAnalysisContext and not (RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
+            or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) && o is not GenericParameterTypeAnalysisContext;
+        foreach (var local in context.Locals)
+            if (local.Type is RuntimeClassTypeAnalysisContext && !local.IsThis) result.Add(local);
+        bool changed = true;
+        while (changed && result.Count > 0)
+        {
+            changed = false;
+            foreach (var local in result.ToArray())
+            {
+                var ok = true; var definitions = 0;
+                foreach (var instruction in graph.Instructions)
+                {
+                    var operands = instruction.Operands;
+                    for (var i = 0; i < operands.Count && ok; i++)
+                    {
+                        if (!Mentions(operands[i], local)) continue;
+                        if (instruction.OpCode == OpCode.Move && i == 0 && operands.Count == 2 && ReferenceEquals(operands[0], local))
+                        {
+                            definitions++;
+                            ok = IsKlassPointerLoad(operands[1], out _) || TypeConstant(operands[1])
+                                 || operands[1] is LocalVariable other && result.Contains(other);
+                        }
+                        else if (instruction.OpCode == OpCode.Move && i == 1 && operands.Count == 2 && ReferenceEquals(operands[1], local))
+                            ok = operands[0] is LocalVariable target && result.Contains(target);
+                        else if (instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual && operands.Count == 3 && i > 0
+                                 && ReferenceEquals(operands[i], local))
+                        {
+                            var otherSide = operands[i == 1 ? 2 : 1];
+                            ok = TypeConstant(otherSide) || otherSide is LocalVariable peer && result.Contains(peer);
+                        }
+                        else ok = false;
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || definitions == 0 || local.ParameterIndex >= 0 || local.IsReturn || local.IsMethodInfo) { result.Remove(local); changed = true; }
+            }
+        }
+        return result;
+    }
+
+    private static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+        AddressOf a => Mentions(a.Target, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
+        _ => false,
+    };
 
     private static bool IsKlassPointerLoad(IOperand operand, out LocalVariable local)
     {
