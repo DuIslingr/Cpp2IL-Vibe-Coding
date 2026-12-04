@@ -28,8 +28,30 @@ public static class Arm64AggregateReturnLowWordRecovery
         var changed = 0;
         // operands change below, never blocks, instruction positions or definitions
         var snapshot = new GraphSnapshot(graph);
+        changed += RetypeRegisterResults(method, graph, definitions);
         foreach (var instruction in graph.Instructions.ToArray())
         {
+            // (gap-memory r12) a W store (`str w0, [x19, #off]` of Pop()'s EvCallData - this._eventListIndex = data.EventListIndex)
+            // or the return of a method returning a 4-byte integer (ret reads w0: GetSealData(id).Count after `lsr x0, x0, #32`)
+            // reads the same four-byte view
+            if (instruction is { OpCode: OpCode.Move, NativeWriteSize: 4, NativeFloatingPointSize: 0, Operands: [FieldReference, LocalVariable] }
+                    or { OpCode: OpCode.Return, Operands: [LocalVariable] })
+            {
+                var storedSlot = instruction.OpCode == OpCode.Return ? 0 : 1;
+                if (instruction.OpCode == OpCode.Return && !FourByteInteger(method.ReturnType)
+                    || instruction.Operands[storedSlot] is not LocalVariable stored
+                    || !TryResolveRegisterView(graph, definitions, instruction, stored, out var viewRoot, out var viewOrigin, out var viewOffset, snapshot)
+                    || ProvenAggregateReturn(method, viewRoot, viewOrigin) is not { } viewType
+                    || NestedFieldAccess.Find(viewType, viewRoot, viewOffset, 4, method) is not { Parent: null } viewField
+                    || viewField.Field.IsStatic || viewField.Field.Offset != viewOffset || viewField.Field.BackingData == null
+                    || viewField.Field.Attributes.HasFlag(FieldAttributes.Literal)
+                    || viewField.Field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(viewField.Field.DeclaringType, method.DeclaringType)
+                    || !FourByteInteger(viewField.Field.FieldType)
+                    || instruction.OpCode == OpCode.Move && !FourByteInteger(((FieldReference)instruction.Operands[0]).Field.FieldType)) continue;
+                instruction.SetOperand(storedSlot, viewField);
+                changed++;
+                continue;
+            }
             // (BDSP fork 2026-12-02) a W arithmetic (`sub w8, w0, w1` of GetUgItem(id).Count - num) reads the same view
             var arithmetic = instruction is { NativeArithmeticSize: 4, NativeFloatingPointSize: 0,
                 OpCode: OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor };
@@ -78,6 +100,7 @@ public static class Arm64AggregateReturnLowWordRecovery
                 changed++;
             }
         }
+        changed += RecoverMaskedShifts(method, graph, definitions, snapshot);
         changed += RecoverMaskedNot(method, graph, definitions, snapshot);
         changed += RecoverMaskedConversions(method, graph, definitions, snapshot);
         changed += RecoverReferenceArguments(method, graph, definitions, snapshot);
@@ -286,6 +309,133 @@ public static class Arm64AggregateReturnLowWordRecovery
                 call.SetOperand(slot, field);
                 changed++;
             }
+        }
+        return changed;
+    }
+
+    private static bool FourByteInteger(TypeAnalysisContext? type)
+    {
+        if (type is { IsEnumType: true }) type = type.EnumUnderlyingType;
+        return type?.FullName is "System.Int32" or "System.UInt32";
+    }
+
+    // the small ordinary aggregate a proven direct call returned in X0 (root its result register), else null
+    private static TypeAnalysisContext? ProvenAggregateReturn(MethodAnalysisContext method, LocalVariable root, Instruction? origin)
+    {
+        if (root.Type is not { IsValueType: true, IsEnumType: false } type || TypeSizes.IsScalarValueType(type)
+            || type.IsGenericInstance || type.HasAnyGenericParameters() || type.Definition?.RawSizes == null
+            || TypeSizes.UnboxedSize(type, 8) is <= 1 or > 16 || Arm64HfaLayout.Fields(type) != null) return null;
+        if (origin is not { OpCode: OpCode.Call, NativeVirtualDispatch: false, Operands: [MethodAnalysisContext target, LocalVariable returned, ..] }
+            || !ReferenceEquals(returned, root) || root.Register.Name != "X0" || !HasMetadata(target) || target.UnderlyingPointer == 0
+            || origin.NativeDirectCallTarget != target.UnderlyingPointer
+            || !method.AppContext.MethodsByAddress.TryGetValue(target.UnderlyingPointer, out var aliases)
+            || !ProveReturnAliases(method, target, aliases) || !TrivialConstructorRecovery.SameType(target.ReturnType, type)
+            || method.AppContext.InstructionSet.CallingConventionResolver!.ReturnsViaHiddenBuffer(target)) return null;
+        return type;
+    }
+
+    // (gap-memory r12) a small ordinary aggregate a proven direct call returns in X0 (SaveItem from PlayerWork.GetItem) whose
+    // result register the typing named after one scalar use - `return GetItem(n)` of ItemInfo.get_count typed it Int32, the
+    // (ulong) view under `lsr x8, x0, #40` UInt64: the register holds the struct the call returns, so the local is that struct
+    // and the view rules here read its fields by their bytes. A struct where a scalar is wanted was never CIL (the call's
+    // result stored into a scalar local), so the retyping only replaces a body the verifier refused; a consumer no rule
+    // rewrites leaves it refused the same way.
+    private static int RetypeRegisterResults(MethodAnalysisContext method, ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        var changed = 0;
+        foreach (var call in graph.Instructions)
+        {
+            if (call is not { OpCode: OpCode.Call, NativeVirtualDispatch: false, Operands: [MethodAnalysisContext target, LocalVariable result, ..] }
+                || result.Type?.FullName is not ("System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+                || result.Register.Name != "X0"
+                || !definitions.TryGetValue(result, out var definition) || !ReferenceEquals(definition, call)
+                || target.ReturnType is not { IsValueType: true, IsEnumType: false } returned || TypeSizes.IsScalarValueType(returned)
+                || !graph.Instructions.Any(i => !ReferenceEquals(i, call) && i.Sources.Any(o => o is LocalVariable l && ReferenceEquals(l, result)))) continue;
+            var previous = result.Type;
+            result.Type = returned;
+            if (ProvenAggregateReturn(method, result, call) == null) { result.Type = previous; continue; }
+            changed++;
+        }
+        return changed;
+    }
+
+    // (gap-memory r12) `lsr x8, x0, #8k` of a small aggregate return whose every use, through register copies, phis and
+    // widening or 32-bit conversions, masks it to w bytes (`tst w8, #0xff` - ItemInfo.get_bIsFavorite: GetItem(n).FavoriteFlag
+    // at byte 5, merged with a dummy flag before the test): the bytes kept are exactly bytes [k, k + w) of the struct, the
+    // field there when one field fills them - its value, zero-extended (the shift becomes that read, the masks stay)
+    private static int RecoverMaskedShifts(MethodAnalysisContext method, ISILControlFlowGraph graph, Dictionary<LocalVariable, Instruction?> definitions,
+        GraphSnapshot snapshot)
+    {
+        var changed = 0;
+        var uses = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var instruction in graph.Instructions)
+            foreach (var source in instruction.Sources.OfType<LocalVariable>())
+            {
+                if (!uses.TryGetValue(source, out var list)) uses[source] = list = [];
+                if (!list.Contains(instruction)) list.Add(instruction);
+            }
+        long? MaskValue(IOperand operand)
+        {
+            for (var depth = 0; depth < 4; depth++)
+            {
+                if (operand is Immediate immediate) return immediate.Value;
+                if (operand is not LocalVariable holder || !definitions.TryGetValue(holder, out var def) || def == null) return null;
+                operand = def switch
+                {
+                    { OpCode: OpCode.Move, Operands: [_, var source] } => source,
+                    { OpCode: OpCode.NumericConvert, Operands: [_, _, _, var source] } => source,
+                    _ => null!,
+                };
+                if (operand == null) return null;
+            }
+            return null;
+        }
+        // the one width every use keeps (0: some use keeps more, or reads the value otherwise)
+        int Width(LocalVariable value, HashSet<LocalVariable> seen)
+        {
+            if (!seen.Add(value) || seen.Count > 12 || !uses.TryGetValue(value, out var readers) || readers.Count == 0) return 0;
+            var width = -1;
+            foreach (var use in readers)
+            {
+                var w = use switch
+                {
+                    { OpCode: OpCode.And, Operands: [_, var a, var b] } when (a is LocalVariable la && ReferenceEquals(la, value)) != (b is LocalVariable lb && ReferenceEquals(lb, value))
+                        => MaskValue(ReferenceEquals(a, value) ? b : a) switch { 0xFF => 1, 0xFFFF => 2, 0xFFFFFFFF => 4, _ => 0 },
+                    { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, NativeBitCast: 0, Operands: [LocalVariable copy, LocalVariable copied] }
+                        when ReferenceEquals(copied, value) => Width(copy, seen),
+                    { OpCode: OpCode.Phi, Operands: [LocalVariable merged, ..] } => Width(merged, seen),
+                    { OpCode: OpCode.NumericConvert, Operands: [LocalVariable converted, TypeAnalysisContext { FullName: "System.UInt32" or "System.Int32" or "System.UInt64" or "System.Int64" } to, _, LocalVariable from] }
+                        when ReferenceEquals(from, value) => Width(converted, seen) is var inner && (inner <= 4 || TypeSizes.UnboxedSize(to, 8) == 8) ? inner : 0,
+                    _ => 0,
+                };
+                if (w == 0 || width != -1 && width != w) return 0;
+                width = w;
+            }
+            return width;
+        }
+        foreach (var shift in graph.Instructions.ToArray())
+        {
+            if (shift is not { OpCode: OpCode.ShiftRightUnsigned, NativeArithmeticSize: 8, Operands: [LocalVariable shifted, LocalVariable input, Immediate { Value: >= 8 and <= 56 } amount] }
+                || amount.Value % 8 != 0
+                || !definitions.TryGetValue(shifted, out var shiftDefinition) || !ReferenceEquals(shiftDefinition, shift)
+                || !TryResolveRegisterView(graph, definitions, shift, input, out var root, out var origin, out var offset, snapshot) || offset != 0
+                || ProvenAggregateReturn(method, root, origin) is not { } type) continue;
+            var start = (int)(amount.Value / 8);
+            var width = Width(shifted, []);
+            if (width == 0 || start + width > 8 || start + width > TypeSizes.UnboxedSize(type, 8)) continue;
+            var fields = type.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToList();
+            var holder = fields.Where(f => f.Offset == start).ToList();
+            if (holder is not [var field] || field.BackingData == null
+                || fields.Any(f => !ReferenceEquals(f, field) && f.Offset < start + width && f.Offset + TypeSizes.UnboxedSize(f.FieldType, 8) > start)
+                || field.Visibility != FieldAttributes.Public && !TrivialConstructorRecovery.SameType(field.DeclaringType, method.DeclaringType)
+                || (field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType : field.FieldType) is not { } storage
+                || storage.FullName is not ("System.Byte" or "System.SByte" or "System.UInt16" or "System.Int16" or "System.Char" or "System.Boolean"
+                    or "System.Int32" or "System.UInt32")
+                || TypeSizes.UnboxedSize(storage, 8) != width) continue;
+            shift.OpCode = OpCode.NumericConvert;
+            shift.SetOperands(shifted, method.AppContext.SystemTypes.SystemUInt64Type, storage, new FieldReference(field, root, start));
+            shift.NativeArithmeticSize = 0;
+            changed++;
         }
         return changed;
     }
