@@ -17,11 +17,33 @@ public static class DelegateConstructionRecovery
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
         var count = 0; var virtualSlots = 0;
-        foreach (var block in graph.Blocks.ToList())
-        foreach (var allocation in block.Instructions.ToArray())
+        Cpp2IL.Core.Graphs.DominatorInfo? dominance = null;
+        var work = graph.Blocks.ToList().SelectMany(b => b.Instructions.ToArray().Select(i => (Block: b, Allocation: i))).ToList();
+        for (var w = 0; w < work.Count; w++)
         {
+            var (block, allocation) = work[w];
             if (allocation is not { OpCode: OpCode.Newobj, Operands: [LocalVariable created, TypeAnalysisContext { IsDelegate: true } delegateType] }
                 || IlGenerator.FindConstructorCall(method, allocation) != null) continue;
+            // (2026-12-04 gap-boot r2) an allocation followed by a two-way branch, each arm entered only from here, and nothing after
+            // the allocation in its block mentioning the object: the allocation moves into both arms, where each initialises it
+            // (MainModule.setSubProcForSetup: `new SubProc(this, multi ? setup_alone_double_multi : setup_alone_double)` - a
+            // csel of the two MethodInfo slots after the allocation, the shared initialisation copied into both arms)
+            if (block.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } && block.Successors is [var armA, var armB] && armA != armB
+                && block.Successors.All(arm => arm.Predecessors is [var only] && only == block && arm != graph.ExitBlock
+                    // (each arm initialises it itself: a store of its MethodInfo - not a null-check throw arm of a straight path)
+                    && InitialisesOnPath(arm, created))
+                && !block.Instructions.Skip(block.Instructions.IndexOf(allocation) + 1).Any(i => i.Operands.Any(o => Mentions(o, created)))
+                && !graph.Instructions.Any(i => !ReferenceEquals(i, allocation) && ReferenceEquals(i.Destination, created)))
+            {
+                foreach (var arm in block.Successors)
+                {
+                    var moved = allocation.CloneWithIndex(allocation.Index);
+                    arm.Instructions.Insert(0, moved);
+                    work.Add((arm, moved));
+                }
+                allocation.OpCode = OpCode.Nop; allocation.SetOperands();
+                continue;
+            }
             var constructor = delegateType.Methods.FirstOrDefault(m => m.Name == ".ctor" && !m.IsStatic && m.Parameters.Count == 2
                 && m.Parameters[0].ParameterType.FullName == "System.Object" && m.Parameters[1].ParameterType.FullName == "System.IntPtr");
             if (constructor == null) continue;
@@ -62,8 +84,12 @@ public static class DelegateConstructionRecovery
             if (target is LocalVariable t && !t.IsThis && !method.ParameterLocals.Contains(t))
             {
                 var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, t)).ToList();
-                if (definitions is not [var def] || graph.Blocks.First(b => b.Instructions.Contains(def)) != block
-                    || block.Instructions.IndexOf(def) > block.Instructions.IndexOf(allocation)) continue;
+                if (definitions is not [var def]) continue;
+                var defBlock = graph.Blocks.First(b => b.Instructions.Contains(def));
+                // (2026-12-04 gap-boot r2) or in a block that dominates the allocation's (an iterator's `<>4__this` read once at
+                // the top of MoveNext: BattleProc.<ActivateOperation>d__25 - `updateCore = UpdateInitialze` in a later state)
+                if (defBlock == block ? block.Instructions.IndexOf(def) > block.Instructions.IndexOf(allocation)
+                    : !(dominance ??= new Cpp2IL.Core.Graphs.DominatorInfo(graph)).Dominates(defBlock, block)) continue;
             }
             else if (target is not (LocalVariable or Immediate { Value: 0 })) continue;
             var last = stores[^1];
@@ -87,6 +113,20 @@ public static class DelegateConstructionRecovery
         // (the fused delegate leaves the receiver's class read without a use)
         if (virtualSlots > 0 && VirtualDelegateRecovery.Run(method) > 0) DeadCodeEliminator.Run(method);
         return count;
+    }
+
+    // (gap-boot r2) the arm stores the delegate's MethodInfo on its straight path (the arm, then single-entry single-exit blocks)
+    private static bool InitialisesOnPath(Block arm, LocalVariable created)
+    {
+        var current = arm;
+        for (var hops = 0; hops < 4; hops++)
+        {
+            if (current.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [FieldReference { Local: var owner, Field.Name: "method" }, _] }
+                    && ReferenceEquals(owner, created))) return true;
+            if (current.Successors is not [var next] || next.Predecessors is not [var only] || only != current) return false;
+            current = next;
+        }
+        return false;
     }
 
     private static bool Mentions(IOperand operand, LocalVariable local) => operand switch

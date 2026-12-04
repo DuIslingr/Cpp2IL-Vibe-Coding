@@ -222,6 +222,22 @@ public static class ArgumentAggregateAssembly
             regions.Add(new Region(new Register(null, baseName), int.MinValue / 2, type, 1 << 21, Epoch: epoch, Heap: true, Generation: g, FirstLoad: index, StoreBlock: current));
             return regions.Count - 1;
         }
+        // (gap-boot r2) the bytes of a load of `width` through a heap base register, by the rules of a register load below (wide:
+        // any block; else in the call's block only, the base's current write count and epoch); null when neither applies
+        Byte[]? HeapLoadBytes(string baseName, long addend, int width, Block current, int index)
+        {
+            if (wide)
+            {
+                if (HeapAddress(baseName) is not { } wideAt || addend + wideAt.Offset is < 0 or >= 1 << 20) return null;
+                var wr = WideHeapRegion(wideAt.Base, current, index);
+                return Enumerable.Range(0, width).Select(k => new Byte(wr, wideAt.Offset + (int)addend + k)).ToArray();
+            }
+            if (!inCallBlock || !ReferenceEquals(current, block) || !IsHeapBase(baseName) || addend is < 0 or >= 1 << 20) return null;
+            var g = generation.TryGetValue(baseName, out var known) ? known : generation[baseName] = 0;
+            var hr = regions.FindIndex(r => r.Heap && r.Slot.Name == baseName && r.Generation == g && r.Epoch == epoch);
+            if (hr < 0) { hr = regions.Count; regions.Add(new Region(new Register(null, baseName), int.MinValue / 2, type, 1 << 21, Epoch: epoch, Heap: true, Generation: g, FirstLoad: index)); }
+            return Enumerable.Range(0, width).Select(k => new Byte(hr, (int)addend + k)).ToArray();
+        }
         void Write(int at, IReadOnlyList<Byte> bytes) { for (var k = 0; k < bytes.Count; k++) memory[at + k] = bytes[k]; }
         Byte[] Read(int at, int width) => Enumerable.Range(0, width).Select(k => memory.TryGetValue(at + k, out var b) ? b : Byte.Unknown).ToArray();
         // the bytes a store writes: an untracked register's value becomes a scalar region of its own (it lives in `registers`)
@@ -408,6 +424,13 @@ public static class ArgumentAggregateAssembly
                             && method.Parameters[wholeParameter - (method.IsStatic ? 0 : 1)].ParameterType is ByRefTypeAnalysisContext == dereferenced
                             && ParameterRegion(wholeParameter) is var wr)
                         { Write(at, Enumerable.Range(0, regions[wr].Size).Select(k => new Byte(wr, k)).ToArray()); lastWholeWrite = instruction; }
+                        // (2026-12-04 gap-boot r2) a whole struct read from the heap into a slot (`copy = [X20 + 0x90]`, what an earlier
+                        // assembly emitted right before the call for another argument copy): the heap bytes, as a load of that width
+                        // through the register (UILevelUp.OnUpdate: SetStatus(panel.BeforePokemonStatus, panel.CurrentPokemonStatus) -
+                        // the second copy's lane stores came before the first copy's emitted read, which forgot the frame)
+                        else if (value is MemoryOperand { Base: Register { Name: var wholeHeapBase }, Index: null } wholeHeapRead && instruction.NativeReadSize > 0
+                            && HeapLoadBytes(wholeHeapBase, wholeHeapRead.Addend, instruction.NativeReadSize, current, index) is { } heapBytes)
+                        { Write(at, heapBytes); lastWholeWrite = instruction; }
                         else memory.Clear();
                         continue;
                     }
@@ -728,9 +751,33 @@ public static class ArgumentAggregateAssembly
                 heapBase = captured;
             }
             var heapAt = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
+            // (gap-boot r2) the whole read an earlier attempt already emitted before the call (its bytes are now modelled), with
+            // only register moves after it: proven, nothing emitted again
+            for (var back = heapAt - 1; back >= 0; back--)
+            {
+                var earlier = block.Instructions[back];
+                if (earlier is { OpCode: OpCode.Move, Operands: [Register { Name: var already }, MemoryOperand { Base: Register { Name: var alreadyBase }, Index: null } alreadyRead] }
+                    && already == storage.Name && alreadyBase == ((Register)heapBase).Name && alreadyRead.Addend == copy[0].Offset && earlier.NativeReadSize == size)
+                { proven = true; return false; }
+                if (earlier.OpCode == OpCode.Nop) continue;
+                if (earlier.IsCall || earlier.OpCode != OpCode.Move || earlier.Destination is not Register { Name: var movedInto }
+                    || movedInto == storage.Name || movedInto == ((Register)heapBase).Name) break;
+            }
             RemoveDeadLanes(heapAt);
             block.Instructions.Insert(heapAt, new Instruction(-1, OpCode.Move, storage, new MemoryOperand((Register)heapBase, addend: copy[0].Offset)) { NativeReadSize = size });
             if (tracingHeap) Console.Error.WriteLine($"Aggregate emitted: heap {storage} = [{heapBase}+{copy[0].Offset:X}] ({size})");
+            return true;
+        }
+        // (2026-12-04 gap-boot r2) every byte a constant zero (stp xzr, xzr over the whole copy, before the call's allocation):
+        // `copy = default(T)` - `new PostEffects(filter, null)`'s Nullable<PfxParam>, `Initialize(default(TrainerSimpleParam), ..)`;
+        // field by field it was refused at the first reference or struct field
+        if (size > 0 && copy.All(b => b == Byte.Constant(0)) && !parameterCopy)
+        {
+            var zeroAt = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
+            RemoveDeadLanes(zeroAt);
+            zeroAt = call != null ? block.Instructions.IndexOf(call) : EndOf(block);
+            block.Instructions.Insert(zeroAt, new Instruction(-1, OpCode.Move, storage, new DefaultStructValue(type)));
+            if (tracingHeap) Console.Error.WriteLine($"Aggregate emitted: {storage} = default({type.Name})");
             return true;
         }
         // or a struct field of another value, read whole: every byte comes from region r at one constant shift c, and r's type
@@ -1002,7 +1049,7 @@ public static class ArgumentAggregateAssembly
             if (managed[p + thisOffset] is not Register { Name: var argument } || stackAddress(new Register(null, argument)) is not { } address) continue;
             var parameter = callee.Parameters[p].ParameterType;
             if (parameter is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } element } && !element.HasAnyGenericParameters()
-                && TypeSizes.UnboxedSize(element, 8) is var elementSize and > 0 and <= 4096)
+                && MemorySize(element) is var elementSize and > 0 and <= 4096)
             {
                 // the callee may rewrite the referent: afterwards it is a value of its own (the slot holding it)
                 if ((callee.Parameters[p].Attributes & System.Reflection.ParameterAttributes.In) == 0)
@@ -1024,7 +1071,7 @@ public static class ArgumentAggregateAssembly
         if (!callee.IsStatic && managed.Length > 0 && managed[0] is Register { Name: var receiver } && stackAddress(new Register(null, receiver)) is { } receiverAddress)
         {
             if (callee.DeclaringType is not { IsValueType: true, IsEnumType: false } receiverType || receiverType.HasAnyGenericParameters()
-                || TypeSizes.UnboxedSize(receiverType, 8) is not (var receiverSize and > 0 and <= 4096)) return false;
+                || MemorySize(receiverType) is not (var receiverSize and > 0 and <= 4096)) return false;
             // (gap-calls r9) any other method of the struct (Vector2Int.get_y, Matrix4x4.MultiplyPoint on a local) may change its
             // receiver - and nothing else of the frame (`ref this`): afterwards the receiver is, like a ref argument's referent,
             // a value of its own type, whatever the method did (MirrorPlane: `worldToCameraMatrix * reflection` after
@@ -1041,6 +1088,14 @@ public static class ArgumentAggregateAssembly
         return !managed.OfType<Register>().Any(r => !explained.Contains(r.Name) && stackAddress(r) != null);
     }
 
+    // (2026-12-04 gap-boot r2) the bytes a struct occupies in memory: a closed generic struct of floats only (FromToPair<Vector2>,
+    // a homogeneous floating aggregate the ABI size path refuses on purpose) has its per-instantiation field layout. A struct
+    // method's receiver / a ref argument's referent of that type in the frame is then, after the call, a value of its own - the
+    // call no longer forgets every other frame byte (TaskRadialBlurControl's ctor: three FromToPair ctors on frame temporaries
+    // between the PfxParam copy's loads and SetPfxParam)
+    private static long MemorySize(TypeAnalysisContext type)
+        => TypeSizes.UnboxedSize(type, 8) is var size and > 0 ? size : ClosedGenericValueLayout.LayoutFields(type, 8)?.Size ?? 0;
+
     private static Byte[] Bytes(IOperand value, Dictionary<string, Byte[]> registers, int width)
     {
         if (value is Immediate i)
@@ -1054,9 +1109,17 @@ public static class ArgumentAggregateAssembly
     {
         var result = new List<(TypeAnalysisContext, int)>();
         // the leaf first (any width), then walk its parents while they start at the same offset
+        // (2026-12-04 gap-boot r2) the deepest leaf of all widths: an 8-byte access at a Vector2 field names the Vector2 itself, so
+        // its x (4 bytes, a float register's value: TaskRadialBlurControl's param.radialBlurCenter from s13 / s11) was never offered
         FieldReference? leaf = null;
+        var depth = -1;
         foreach (var width in new[] { 8, 4, 2, 1 })
-            if (NestedFieldAccess.Find(type, proof, offset, width, method) is { } f && ChainOffset(f) == offset) { leaf = f; break; }
+            if (NestedFieldAccess.Find(type, proof, offset, width, method) is { } f && ChainOffset(f) == offset)
+            {
+                var chain = 0;
+                for (var link = f; link != null; link = link.Parent) chain++;
+                if (chain > depth) { leaf = f; depth = chain; }
+            }
         if (leaf == null) return result;
         var links = new List<FieldReference>();
         for (var link = leaf; link != null; link = link.Parent) links.Insert(0, link);

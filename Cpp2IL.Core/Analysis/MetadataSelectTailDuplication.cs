@@ -37,6 +37,12 @@ public static class MetadataSelectTailDuplication
         // (MainModule.setup_comm_single builds the delegate, then goes on with the rest of the method)
         var chain = new List<Block> { head };
         var total = head.Instructions.Count;
+        // (2026-12-04 gap-boot r2) the index of the first block of the chain that other paths enter too (-1: none). A merge is
+        // taken into the tail only when from it on the code runs straight (single successors, no other entries) to a return:
+        // each copy then carries the merge's code too, while the original stays for the merge's other predecessors
+        // (MainModule.setSubProcForSetup: five cases load their MethodInfo slot and meet at `mov x20, x0`; the multi case picks
+        // one of two slots with a csel and joins one instruction later, at the shared `new SubProc(this, m)` tail)
+        var sharedFrom = -1;
         for (var current = head; ;)
         {
             if (current.Instructions.LastOrDefault()?.OpCode is OpCode.IndirectJump) return false;
@@ -50,7 +56,30 @@ public static class MetadataSelectTailDuplication
             }
             if (current.Instructions.LastOrDefault()?.OpCode == OpCode.Return && current.Successors is [var exit] && exit == graph.ExitBlock) break;
             if (current.Successors is not [var next] || next == graph.ExitBlock || chain.Contains(next) || next == head) return false;
-            if (next.Predecessors is not [var only] || only != current) break;   // a merge: the copies jump there
+            if (next.Predecessors is not [var only] || only != current)
+            {
+                // a merge: the copies jump there - or, when it runs straight to a return, each copy carries it
+                var straight = new List<Block>();
+                var straightTotal = total;
+                for (var probe = next; ; )
+                {
+                    if (chain.Contains(probe) || probe == head || probe == graph.ExitBlock || straight.Count > 0 && probe.Predecessors.Count != 1
+                        || probe.Instructions.Any(i => i.OpCode is OpCode.IndirectJump or OpCode.Phi or OpCode.ConditionalJump)) { straight.Clear(); break; }
+                    straight.Add(probe);
+                    straightTotal += probe.Instructions.Count;
+                    if (straightTotal > MaxTailInstructions) { straight.Clear(); break; }
+                    if (probe.Instructions.LastOrDefault()?.OpCode == OpCode.Return && probe.Successors is [var probeExit] && probeExit == graph.ExitBlock) break;
+                    if (probe.Successors is not [var probeNext]) { straight.Clear(); break; }
+                    probe = probeNext;
+                }
+                if (straight.Count > 0)
+                {
+                    sharedFrom = chain.Count;
+                    chain.AddRange(straight);
+                    total = straightTotal;
+                }
+                break;
+            }
             // a branching block is not copied: the copies jump to it, and it becomes the merge
             if (next.Instructions.LastOrDefault()?.OpCode is OpCode.ConditionalJump or OpCode.IndirectJump) break;
             chain.Add(next);
@@ -147,8 +176,8 @@ public static class MetadataSelectTailDuplication
             foreach (var copy in copies) copy.CalculateBlockType();
             predecessor.CalculateBlockType();
         }
-        // the original tail is unreachable now
-        foreach (var original in chain)
+        // the original tail is unreachable now (up to a shared merge, which the merge's other predecessors still enter)
+        foreach (var original in sharedFrom >= 0 ? chain.Take(sharedFrom) : chain)
         {
             graph.Blocks.Remove(original);
             foreach (var successor in original.Successors) successor.Predecessors.Remove(original);
