@@ -2036,6 +2036,24 @@ public static class IlGenerator
             case StringLiteral s:
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
                 break;
+            // (gap-verify r3) a struct value where a value of its offset-0 field's kind is wanted (see HeadFieldRead): that field
+            // (AudioManager.Load: audioData._bankName = loadParam - the register held LoadParam's first 8 bytes, its bankName)
+            case LocalVariable { Type: { } wholeType } headOwner when expectedType != null
+                && (headOwner.IsThis || ParameterFor(headOwner, method) != null || locals.ContainsKey(headOwner))
+                && HeadFieldRead(wholeType, expectedType) is { } readHead:
+                LoadLocalAddress(headOwner, method, locals);
+                instructions.Add(CilOpCodes.Ldfld, readHead.ToFieldDescriptor());
+                break;
+            case FieldReference { Field.FieldType: { } wholeFieldType } headField when expectedType != null
+                && HeadFieldRead(wholeFieldType, expectedType) is { } readFieldHead:
+                if (headField.Field.IsStatic) instructions.Add(CilOpCodes.Ldsflda, headField.Field.ToFieldDescriptor());
+                else
+                {
+                    LoadFieldReceiver(headField, method, locals);
+                    instructions.Add(CilOpCodes.Ldflda, headField.Field.ToFieldDescriptor());
+                }
+                instructions.Add(CilOpCodes.Ldfld, readFieldHead.ToFieldDescriptor());
+                break;
             case LocalVariable local:
                 LoadLocal(local, method, locals);
                 break;
@@ -2368,6 +2386,41 @@ public static class IlGenerator
             default:
                 return null;
         }
+    }
+
+    // (gap-verify r3) the field of a struct value that stands for it where a value of another kind is wanted: the offset-0 field
+    // of a reference type the wanted class takes (a register holding a struct holds its first 8 bytes - that reference), or the
+    // only field of a one-field wrapper (PokeTypePair.value, nn.Result.innerValue, BTL_ACTION_PARAM.raw) of the same scalar
+    // kind. Never for object / ValueType / an interface (that is a box of the struct) or a multi-field struct read as a scalar
+    // (packed lanes)
+    private static FieldAnalysisContext? HeadFieldRead(TypeAnalysisContext holder, TypeAnalysisContext wanted)
+    {
+        if (!holder.IsValueType || holder.IsEnumType || TypeSizes.IsScalarValueType(holder) || holder is GenericInstanceTypeAnalysisContext
+            || holder.HasAnyGenericParameters() || wanted is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+            || TrivialConstructorRecovery.SameType(holder, wanted) || holder.FullName == wanted.FullName)
+            return null;
+        var fields = holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).ToList();
+        if (fields.Count == 0 || fields[0].Offset != 0 || fields.Count(f => f.Offset == 0) != 1) return null;
+        var head = fields[0];
+        var headType = head.FieldType;
+        if (headType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext) return null;
+        if (!wanted.IsValueType)
+        {
+            if (wanted.IsInterface || wanted.FullName is "System.Object" or "System.ValueType" or "System.Enum" || headType.IsValueType)
+                return null;
+            return Cpp2IL.Core.Extensions.AccessibilityExtensions.IsAssignableTo(headType, wanted) ? head : null;
+        }
+        if (fields.Count != 1 || !headType.IsValueType) return null;
+        var headStorage = headType.IsEnumType ? headType.EnumUnderlyingType : headType;
+        var wantedStorage = wanted.IsEnumType ? wanted.EnumUnderlyingType : wanted;
+        if (headStorage == null || wantedStorage == null || !TypeSizes.IsScalarValueType(headStorage) || !TypeSizes.IsScalarValueType(wantedStorage))
+            return null;
+        var headFloat = headStorage.FullName is "System.Single" or "System.Double";
+        var wantedFloat = wantedStorage.FullName is "System.Single" or "System.Double";
+        if (headFloat != wantedFloat || headFloat && headStorage.FullName != wantedStorage.FullName) return null;
+        // the field must be all of the struct: a fixed buffer (<bankUniqueID>e__FixedBuffer: one byte field, 8 bytes) read whole
+        // is its bytes, not its first element
+        return TypeSizes.UnboxedSize(holder, 8) == TypeSizes.UnboxedSize(headStorage, 8) ? head : null;
     }
 
     private static TypeAnalysisContext? DestinationType(IOperand destination) =>
