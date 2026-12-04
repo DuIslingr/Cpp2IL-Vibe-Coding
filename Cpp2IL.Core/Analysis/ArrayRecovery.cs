@@ -24,7 +24,29 @@ public static class ArrayRecovery
 
     // ARM commonly computes array + (index << log2(stride)) in separate ADDs.
     // Recover only proven memory loads/stores, never a pointer-valued load/LEA.
+    // (gap-memory r18) lane-index instructions that must be computed right after the lane's shift (the shifted value is a counter
+    // the loop redefines: the access reads the value it had at the shift), keyed by lane instruction -> the shift's definition.
+    // Only RecoverSplitAccesses inserts lanes that way; elsewhere a redefined lane value is refused as before.
+    [ThreadStatic] private static Dictionary<Instruction,Instruction>? _laneSnapshots;
+    // (gap-memory r18) 64-bit registers that are loop counters (every definition a small constant start or the register plus a
+    // small constant): their low half is the int index they count (FindSpriteAtlasIndex's i inlined into _spriteAtlasParams[i])
+    [ThreadStatic] private static HashSet<LocalVariable>? _laneCounters;
+
     public static bool RecoverSplitAccesses(MethodAnalysisContext method)
+    {
+        var outerSnapshots=_laneSnapshots;var outerCounters=_laneCounters;
+        _laneSnapshots=new Dictionary<Instruction,Instruction>();
+        _laneCounters=method.ControlFlowGraph!.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!)
+            .Where(g=>g.Key.Type?.FullName is "System.Int64" or "System.UInt64" && g.Count()>=2
+                && g.All(d=>d is {OpCode:OpCode.Move,Operands:[_,Immediate {Value:>=0 and <1<<20}]}
+                    || d is {OpCode:OpCode.Add or OpCode.Subtract,Operands:[_,LocalVariable self,Immediate {Value:>0 and <=4096}]} && ReferenceEquals(self,g.Key))
+                && g.Any(d=>d.OpCode is OpCode.Add or OpCode.Subtract))
+            .Select(g=>g.Key).ToHashSet();
+        try { return RecoverSplitAccessesCore(method); }
+        finally { _laneSnapshots=outerSnapshots;_laneCounters=outerCounters; }
+    }
+
+    private static bool RecoverSplitAccessesCore(MethodAnalysisContext method)
     {
         var cfg=method.ControlFlowGraph!;
         var definitions=SingleDefinitions(cfg);
@@ -81,10 +103,19 @@ public static class ArrayRecovery
                     else continue;
                     // (BDSP fork) an index the address computed in the upper 32-bit lane (i + c): materialised before the access
                     var laned=false;
+                    var placedAfter=new Dictionary<Instruction,Instruction>();
                     foreach(var lane in lanes.Any(l=>ReferenceEquals(l.Destination,index)) ? lanes : [])
                     {
                         lane.Index=nextIndex++;
-                        block.Instructions.Insert(block.Instructions.IndexOf(instruction),lane);
+                        if(_laneSnapshots!.TryGetValue(lane,out var shiftDefinition)
+                            && cfg.Blocks.FirstOrDefault(b=>b.Instructions.Contains(shiftDefinition)) is { } shiftBlock)
+                        {
+                            // after the shift (and after the lanes already placed there, in order)
+                            var after=placedAfter.GetValueOrDefault(shiftDefinition,shiftDefinition);
+                            shiftBlock.Instructions.Insert(shiftBlock.Instructions.IndexOf(after)+1,lane);
+                            placedAfter[shiftDefinition]=lane;
+                        }
+                        else block.Instructions.Insert(block.Instructions.IndexOf(instruction),lane);
                         laned=true;
                     }
                     instruction.SetOperand(slot,new ArrayAccess(array,index));changed=true;
@@ -178,12 +209,14 @@ public static class ArrayRecovery
             // (BDSP fork) `add x8, x9, x10, asr #k` over x10 = (i + c) << 32: the 32-bit value i + c (wrapping), sign-extended and
             // scaled by 2^(32-k) - lsl x10, x21, #32 for arr[i]; mov x9, #-0x100000000; add x8, x9, x8, lsl #32 for arr[len - 1]
             if(definition is {OpCode:OpCode.ShiftRight,Operands:[_,LocalVariable laned,Immediate {Value:>=0 and <=32} laneShift]}
-                && UpperLane(laned,definitions,0) is var (laneValue,laneConstant) && laneValue!=null)
+                && UpperLane(laned,definitions,0) is var (laneValue,laneConstant,snapshotAt) && laneValue!=null)
             {
                 var scale=checked(factor*(1L<<(32-(int)laneShift.Value)));
-                if(laneConstant==0 && laneValue is LocalVariable laneLocal){terms[laneLocal]=checked(terms.GetValueOrDefault(laneLocal)+scale);return true;}
+                if(snapshotAt==null && laneConstant==0 && laneValue is LocalVariable laneLocal){terms[laneLocal]=checked(terms.GetValueOrDefault(laneLocal)+scale);return true;}
+                if(snapshotAt!=null && (lanes==null || method==null || _laneSnapshots==null)) return false;
                 if(lanes!=null && method!=null)
                 {
+                    var firstLane=lanes.Count;
                     var name="lane_index_"+lanes.Count;
                     var int32=method.AppContext.SystemTypes.SystemInt32Type;
                     var sum=new LocalVariable(name,new Register(null,name),int32);
@@ -196,6 +229,8 @@ public static class ArrayRecovery
                     }
                     lanes.Add(laneConstant==0 ? new Instruction(-1,OpCode.Move,sum,laneValue)
                         : new Instruction(-1,OpCode.Add,sum,laneValue,new Immediate(laneConstant)));
+                    if(snapshotAt!=null)
+                        for(var k=firstLane;k<lanes.Count;k++) _laneSnapshots![lanes[k]]=snapshotAt;
                     terms[sum]=checked(terms.GetValueOrDefault(sum)+scale);
                     return true;
                 }
@@ -215,9 +250,9 @@ public static class ArrayRecovery
     }
 
     // (BDSP fork) x = (i + c) << 32 for a 32-bit integer i: (i, c); through same-width 64-bit reinterpretations
-    private static (IOperand? Value,long Constant) UpperLane(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
+    private static (IOperand? Value,long Constant,Instruction? SnapshotAt) UpperLane(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
     {
-        if(depth>6 || !definitions.TryGetValue(local,out var definition) || definition==null) return (null,0);
+        if(depth>6 || !definitions.TryGetValue(local,out var definition) || definition==null) return (null,0,null);
         switch(definition)
         {
             case {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},
@@ -226,19 +261,21 @@ public static class ArrayRecovery
             case {OpCode:OpCode.Move,Operands:[_,LocalVariable source]}:
                 return UpperLane(source,definitions,depth+1);
             case {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable shifted,Immediate {Value:32}]}
-                when Low32(shifted,definitions,0) is { } value
-                // the lane's value is read again at the access: one definition (or a parameter), so it is still the same there
-                && (value is not (LocalVariable or NarrowedLane) || (value as LocalVariable ?? ((NarrowedLane)value).Source) is var valueLocal
-                    && (!definitions.TryGetValue(valueLocal,out var valueDefinition) || valueDefinition!=null)):
-                return (value,0);
+                when Low32(shifted,definitions,0) is { } value:
+                // the lane's value is read again at the access: one definition (or a parameter), so it is still the same there;
+                // (gap-memory r18) else (a loop counter) it is read right after the shift instead - the snapshot the register holds
+                if(value is not (LocalVariable or NarrowedLane) || (value as LocalVariable ?? ((NarrowedLane)value).Source) is var valueLocal
+                    && (!definitions.TryGetValue(valueLocal,out var valueDefinition) || valueDefinition!=null))
+                    return (value,0,null);
+                return (value,0,definition);
             case {OpCode:OpCode.Add,Operands:[_,Immediate {Value:var k},LocalVariable other]} when k%(1L<<32)==0:
-                return UpperLane(other,definitions,depth+1) is var (v,c) && v!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
-                    ? (v,(int)unchecked((int)(c+(k>>32)))) : (null,0);
+                return UpperLane(other,definitions,depth+1) is var (v,c,at) && v!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
+                    ? (v,(int)unchecked((int)(c+(k>>32))),at) : (null,0,null);
             case {OpCode:OpCode.Add,Operands:[_,LocalVariable other,Immediate {Value:var k}]} when k%(1L<<32)==0:
-                return UpperLane(other,definitions,depth+1) is var (v2,c2) && v2!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
-                    ? (v2,(int)unchecked((int)(c2+(k>>32)))) : (null,0);
+                return UpperLane(other,definitions,depth+1) is var (v2,c2,at2) && v2!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
+                    ? (v2,(int)unchecked((int)(c2+(k>>32))),at2) : (null,0,null);
         }
-        return (null,0);
+        return (null,0,null);
     }
 
     // the constant the index register's own definitions add (w12 = x9 + 1 used as [x10, w12, sxtw #2]): 0 when none, or unknown
@@ -269,6 +306,7 @@ public static class ArrayRecovery
     {
         if(local.Type?.FullName is "System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte")
             return local;
+        if(depth<=4 && _laneCounters!=null && _laneCounters.Contains(local)) return new NarrowedLane(local);
         if(depth>4 || !definitions.TryGetValue(local,out var definition) || definition==null) return null;
         if(definition is {OpCode:OpCode.Move,Operands:[_,MemoryOperand {Base:LocalVariable {Type:SzArrayTypeAnalysisContext} array,
                 Index:null,Addend:var lengthOffset}]} && lengthOffset==3L*8
