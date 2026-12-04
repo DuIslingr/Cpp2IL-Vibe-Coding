@@ -745,6 +745,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (gap-misc r2) a struct copied through a frame buffer (memmove in, pieces out): whole n-byte moves for the induction pass
         FrameBufferPieceCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r18) split array accesses again, over arrays the class-test passes typed only now: `(asset as T).Data` walked
+        // as [arr + 0x20 + i*8] (DataManager.<>c.<Load>b__34_0; LateFieldLoadTyping runs inside InlineClassTestRecovery)
+        // (the address arithmetic a rewritten access no longer reads goes too: Lotto's (i - 1) << 3 chain)
+        if (ArrayRecovery.RecoverSplitAccesses(this)) DeadCodeEliminator.Run(this);
+        _prof?.Mark();
         // (BDSP fork) a covariant store whose element address was an induction offset is an ArrayAccess only now
         if (InductionArrayAccessRecovery.Run(this) > 0)
         {
