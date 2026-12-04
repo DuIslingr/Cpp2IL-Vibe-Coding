@@ -225,8 +225,31 @@ public static class WholeStackValueCopyRecovery
         var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         block.Instructions.InsertRange(completing + 1, fields.Select(f => new Instruction(serial++, OpCode.Move,
             new MemoryOperand(destinationRegister, addend: f.Offset), f.Value) { NativeWriteSize = f.Width }));
+        // (gap-verify F4) a frame slot inside the copy whose ADDRESS is taken on its own (`add x19, x8, #8; bl
+        // OkurimonoIdFlagInit(ref data.receiveFlag)`) is StackAnalyzer's separate register, which the whole copy did not define:
+        // the callee got the slot's older value (the zeroing before the copy: null). Define it from the copy - the field at its
+        // offset, a whole 8-byte field starting exactly there - so the ref passes data.field's value and the reload after the
+        // call reads what the callee wrote.
+        if (type is { IsValueType: true } && !type.HasAnyGenericParameters()
+            && (type.Attributes & System.Reflection.TypeAttributes.LayoutMask) != System.Reflection.TypeAttributes.ExplicitLayout)
+        {
+            var proof = new LocalVariable("layout-proof", storage, type);
+            var defined = new List<Instruction>();
+            for (var inner = 8; inner + 8 <= size; inner += 8)
+            {
+                var slot = SlotName(destination + inner);
+                if (!AddressTaken(graph, slot) || NestedFieldAccess.Find(type, proof, inner, 8) is not { } access
+                    || ChainOffset(access) != inner || (access.Field.FieldType.IsValueType ? TypeSizes.UnboxedSize(access.Field.FieldType, 8) : 8) != 8) continue;
+                defined.Add(new Instruction(serial++, OpCode.Move, new Register(null, slot), new MemoryOperand(destinationRegister, addend: inner))
+                    { NativeReadSize = 8 });
+            }
+            block.Instructions.InsertRange(completing + 1 + fields.Count, defined);
+        }
         return true;
     }
+
+    private static bool AddressTaken(ISILControlFlowGraph graph, string slot)
+        => graph.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: Register { Name: var n } } && n == slot));
 
     private static long ChainOffset(FieldReference access)
     {
