@@ -228,11 +228,17 @@ public static class WholeStackValueCopyRecovery
         var innerSlots = new List<(string Slot, int Inner, int Width)>();
         // (gap-memory r17, F13 half 2: NotificationEventInt.ExchangePtrToStruct) an address of the destination that is computed and
         // never used (`add x8, sp, #0x30` whose only use, &ev + 0x18, StackAnalyzer already resolved to its own slot) takes nothing
-        if (!AddressTakenLive(graph, SlotName(destination)))
+        // (2026-12-04 gap-boot) a destination whose address IS taken still has its inner slots defined when no read of them is
+        // reachable from an instruction taking the address (FieldConnector.SetupOperation / SwitchingOperation: the Nullable<
+        // LOCATION_WORK> return copied to the local, its hasValue byte at +0x14 read by `ldrb w8, [sp, #0x5c]` BEFORE
+        // `add x0, sp, #0x48` hands &location to get_Value): no call can have written through &dest before that read
+        var liveAddresses = LiveAddressInstructions(graph, SlotName(destination));
+        var afterAddress = liveAddresses.Count == 0 ? null : ReachableFrom(graph, liveAddresses);
         for (var inner = 1; inner < size; inner++)
         {
             var slot = SlotName(destination + inner);
             if (AddressTaken(graph, slot) || !graph.Instructions.Any(i => Reads(i, slot)) || !LiveAfter(graph, whole, slot)) continue;
+            if (afterAddress != null && graph.Instructions.Where(i => Reads(i, slot)).Any(afterAddress.Contains)) continue;
             var widths = new HashSet<int>();
             foreach (var reader in graph.Instructions.Where(i => Reads(i, slot)))
             {
@@ -300,16 +306,40 @@ public static class WholeStackValueCopyRecovery
         return null;
     }
 
-    // an address of the slot that something uses: a `Move r, &slot` whose register is overwritten in its block before any read
-    // of it (and is not read by the instructions between) takes nothing
-    private static bool AddressTakenLive(ISILControlFlowGraph graph, string slot)
+    // every instruction strictly after one of `from` on some path (the rest of its block, then every block reachable from it)
+    private static HashSet<Instruction> ReachableFrom(ISILControlFlowGraph graph, List<Instruction> from)
     {
+        var result = new HashSet<Instruction>();
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>();
+        foreach (var block in graph.Blocks)
+        foreach (var start in from)
+        {
+            var at = block.Instructions.IndexOf(start);
+            if (at < 0) continue;
+            for (var k = at + 1; k < block.Instructions.Count; k++) result.Add(block.Instructions[k]);
+            foreach (var next in block.Successors) work.Push(next);
+        }
+        while (work.TryPop(out var block))
+        {
+            if (!seen.Add(block)) continue;
+            foreach (var i in block.Instructions) result.Add(i);
+            foreach (var next in block.Successors) work.Push(next);
+        }
+        return result;
+    }
+
+    // the instructions taking an address of the slot that something uses: a `Move r, &slot` whose register is overwritten in its
+    // block before any read of it (and is not read by the instructions between) takes nothing
+    private static List<Instruction> LiveAddressInstructions(ISILControlFlowGraph graph, string slot)
+    {
+        var live = new List<Instruction>();
         foreach (var block in graph.Blocks)
         for (var n = 0; n < block.Instructions.Count; n++)
         {
             var i = block.Instructions[n];
             if (!i.Operands.Any(o => o is AddressOf { Target: Register { Name: var t } } && t == slot)) continue;
-            if (i is not { OpCode: OpCode.Move, Operands: [Register { Name: var held }, AddressOf] }) return true;
+            if (i is not { OpCode: OpCode.Move, Operands: [Register { Name: var held }, AddressOf] }) { live.Add(i); continue; }
             var dead = false;
             for (var m = n + 1; m < block.Instructions.Count; m++)
             {
@@ -319,13 +349,12 @@ public static class WholeStackValueCopyRecovery
                 var writes = operands.Count > 0 && later.Destination is Register { Name: var d } && d == held;
                 if (operands.Skip(writes ? 1 : 0).Any(Mentions)) break;
                 if (writes) { dead = true; break; }
-                // a call that does not take it clobbers a caller-saved register (x0-x17)
                 if (later.IsCall && held.Length is 2 or 3 && held[0] == 'X' && int.TryParse(held.AsSpan(1), out var number) && number <= 17)
                 { dead = true; break; }
             }
-            if (!dead) return true;
+            if (!dead) live.Add(i);
         }
-        return false;
+        return live;
     }
 
     private static bool AddressTaken(ISILControlFlowGraph graph, string slot)
