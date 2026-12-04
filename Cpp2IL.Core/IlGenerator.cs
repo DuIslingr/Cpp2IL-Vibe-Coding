@@ -894,6 +894,14 @@ public static class IlGenerator
                 if (instruction.Operands is [_, TypeAnalysisContext boxedType, var boxedValue])
                 {
                     // il2cpp_value_box takes the value by address, but IL boxes it by value
+                    // (gap-verify r4) a T& local (a phi of addresses, see LocalVariables): the value through it
+                    if (boxedValue is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } boxedReferent } } boxedRef
+                        && TrivialConstructorRecovery.SameType(boxedReferent, boxedType))
+                    {
+                        LoadOperand(boxedRef, method, locals, writeLine, boxedRef.Type);
+                        instructions.Add(CilOpCodes.Ldobj, boxedType.ToTypeSignature().ToTypeDefOrRef());
+                    }
+                    else
                     LoadOperand(boxedValue is AddressOf { Target: LocalVariable byRef } ? byRef : boxedValue, method, locals, writeLine, boxedType);
                     instructions.Add(CilOpCodes.Box, boxedType.ToTypeSignature().ToTypeDefOrRef());
                 }
