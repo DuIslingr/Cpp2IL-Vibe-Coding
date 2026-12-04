@@ -27,6 +27,12 @@ namespace Cpp2IL.Core.Analysis;
 // and the leaves are read and written through a new element address local (&arr[i] / &arr[j]) at the first read / last store.
 public static class RefPieceCopyRecovery
 {
+    private static bool Fail([System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+    {
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_REFPIECE") != null) System.Console.Error.WriteLine($"REFPIECE refused at line {line}");
+        return false;
+    }
+
     private sealed record ElementBase(LocalVariable Array, LocalVariable Index, TypeAnalysisContext Element, long Size);
 
     // Kind: 0 unknown, 1 zero, 2 byte `Offset` of the memory at Root, read by Read
@@ -99,7 +105,18 @@ public static class RefPieceCopyRecovery
         ref int nextIndex)
     {
         var destinationElement = Owner(destination) == null ? bases.GetValueOrDefault(destination) : null;
-        if ((Owner(destination) ?? destinationElement?.Element) is not { } owner || ConstantStoreLaneRecovery.LeafRanges(owner) is not { } leaves) return false;
+        if ((Owner(destination) ?? destinationElement?.Element) is not { } owner) return Fail();
+        // (gap-memory r20) a class whose full leaf list is unavailable (a generic base: PlayerWork : PlayerPrefsProvider<PlayerWork>,
+        // or nesting too deep): the leaves of the value-type field that holds every stored byte (_saveData.systemData for a
+        // SYSTEMDATA copied in pieces), shifted to its offset
+        var leaves = ConstantStoreLaneRecovery.LeafRanges(owner);
+        if (leaves == null && stores.Count > 0)
+        {
+            var lo = stores.Min(st => ((MemoryOperand)st.Operands[0]).Addend);
+            var hi = stores.Max(st => ((MemoryOperand)st.Operands[0]).Addend + st.NativeWriteSize);
+            leaves = RegionLeaves(owner, lo, hi, 0);
+        }
+        if (leaves == null) return Fail();
         long Shift(LocalVariable root) => Owner(root) == null && bases.ContainsKey(root) ? 0x20 : 0;
         // the final writer of every stored byte, in block order
         var bytes = new Dictionary<long, Origin>();
@@ -107,7 +124,7 @@ public static class RefPieceCopyRecovery
         foreach (var store in stores)
         {
             var at = ((MemoryOperand)store.Operands[0]).Addend - Shift(destination);
-            if (destinationElement != null && (at < 0 || at + store.NativeWriteSize > destinationElement.Size)) return false;
+            if (destinationElement != null && (at < 0 || at + store.NativeWriteSize > destinationElement.Size)) return Fail();
             var value = Evaluate(store.Operands[1], store.NativeWriteSize, definitions, memo, 0);
             for (var i = 0; i < store.NativeWriteSize; i++) bytes[at + i] = value[i];
         }
@@ -117,7 +134,7 @@ public static class RefPieceCopyRecovery
             var covered = 0;
             for (var b = o; b < o + size; b++) if (bytes.ContainsKey(b)) covered++;
             if (covered == 0) continue;
-            if (covered != size) return false;
+            if (covered != size) return Fail();
             inside.Add((o, size));
         }
         if (inside.Count == 0) return PaddingRoundTrip(method, owner, stores, bytes, Shift, bases);
@@ -125,27 +142,27 @@ public static class RefPieceCopyRecovery
         // storage the metadata does not name (a fixed buffer's elements 1..n-1: RAIDBOSS_CAPTURE_RESULT's fixed bool isThrow[5]
         // is a 5-byte struct of one bool FixedElementField) - copying only the named leaves would drop it
         foreach (var b in bytes.Keys)
-            if (!inside.Any(l => b >= l.Offset && b < l.Offset + l.Size) && !Padding(owner, b, 0)) return false;
+            if (!inside.Any(l => b >= l.Offset && b < l.Offset + l.Size) && !Padding(owner, b, 0)) { if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_REFPIECE") != null) System.Console.Error.WriteLine($"REFPIECE {destination} byte 0x{b:X} not a leaf"); return Fail(); }
         LocalVariable? source = null;
         var reads = new HashSet<Instruction>();
         foreach (var (o, size) in inside)
             for (var b = o; b < o + size; b++)
             {
                 var origin = bytes[b];
-                if (origin.Kind != 2 || origin.Root == null || origin.Offset - Shift(origin.Root) != b || source != null && !ReferenceEquals(source, origin.Root)) return false;
+                if (origin.Kind != 2 || origin.Root == null || origin.Offset - Shift(origin.Root) != b || source != null && !ReferenceEquals(source, origin.Root)) { if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_REFPIECE") != null) System.Console.Error.WriteLine($"REFPIECE {destination} byte 0x{b:X} origin {origin.Kind} {origin.Root} 0x{origin.Offset:X} {origin.Read}"); return Fail(); }
                 source = origin.Root;
                 reads.Add(origin.Read!);
             }
         var sourceElement = source == null || Owner(source) != null ? null : bases.GetValueOrDefault(source);
-        if (source == null || (Owner(source) ?? sourceElement?.Element) is not { } sourceOwner || !TrivialConstructorRecovery.SameType(sourceOwner, owner)) return false;
+        if (source == null || (Owner(source) ?? sourceElement?.Element) is not { } sourceOwner || !TrivialConstructorRecovery.SameType(sourceOwner, owner)) return Fail();
         // the reads: one block, nothing written or called between the first and the last
         var readBlocks = reads.Select(r => blockOf.GetValueOrDefault(r)).Distinct().ToArray();
-        if (readBlocks is not [{ } readBlock]) return false;
+        if (readBlocks is not [{ } readBlock]) return Fail();
         var readPositions = reads.Select(r => readBlock.Instructions.IndexOf(r)).ToArray();
-        if (readPositions.Any(p => p < 0)) return false;
+        if (readPositions.Any(p => p < 0)) return Fail();
         var firstRead = readPositions.Min();
         for (var i = firstRead; i <= readPositions.Max(); i++)
-            if (readBlock.Instructions[i] is var between && (between.IsCall || between.OpCode == OpCode.IndirectCall || WritesMemory(between))) return false;
+            if (readBlock.Instructions[i] is var between && (between.IsCall || between.OpCode == OpCode.IndirectCall || WritesMemory(between))) return Fail();
         // the stores: nothing between them but pure arithmetic and field stores of the destination outside the copied bytes
         var storePositions = stores.Select(s => block.Instructions.IndexOf(s)).ToArray();
         var lastStore = storePositions.Max();
@@ -153,15 +170,15 @@ public static class RefPieceCopyRecovery
         {
             var between = block.Instructions[i];
             if (stores.Contains(between)) continue;
-            if (between.IsCall || between.OpCode == OpCode.IndirectCall) return false;
+            if (between.IsCall || between.OpCode == OpCode.IndirectCall) return Fail();
             // (gap-memory r16) a field store has no Destination (a FieldReference operand counts as a constant there): its
             // operand 0 is what it writes, its value must not read memory
             if (between is { OpCode: OpCode.Move, Operands: [FieldReference written, var stored] } && !IsMemory(stored)
                 && (ReferenceEquals(Root(written), destination) || SameElement(Root(written), destinationElement, definitions))
-                && Start(written) is var ws && LeafSize(written.Field.FieldType) is var wz and > 0
+                && Start(written) is var ws && FieldSize(written.Field.FieldType) is var wz and > 0
                 && !bytes.Keys.Any(b => b >= ws && b < ws + wz)) continue;
-            if (ReadsMemory(between)) return false;
-            if (WritesMemory(between)) return false;
+            if (ReadsMemory(between)) return Fail();
+            if (WritesMemory(between)) return Fail();
         }
         // the leaves as fields of both bases (an element base through a new `&arr[i]` local)
         LocalVariable ElementAddress(ElementBase element, ref int serial)
@@ -176,7 +193,7 @@ public static class RefPieceCopyRecovery
         {
             var from = NestedFieldAccess.FindInMemory(owner, sourceAddress ?? source, o, (int)size, method);
             var to = NestedFieldAccess.FindInMemory(owner, destinationAddress ?? destination, o, (int)size, method);
-            if (from == null || to == null || Start(from) != o || Start(to) != o || LeafSize(from.Field.FieldType) != size) return false;
+            if (from == null || to == null || Start(from) != o || Start(to) != o || LeafSize(from.Field.FieldType) != size) return Fail();
             plan.Add((from, to, from.Field.FieldType));
         }
         var readAt = readBlock.Instructions[firstRead];
@@ -299,6 +316,34 @@ public static class RefPieceCopyRecovery
         PointerAccess p => ReferenceEquals(p.Base, local) || p.Index is { } pi && Uses(pi, local),
         _ => false,
     };
+
+    // the leaves of the innermost value-type field of `owner` holding all of [lo, hi) that has a leaf list, at owner offsets
+    private static List<(long Offset, long Size)>? RegionLeaves(TypeAnalysisContext owner, long lo, long hi, int depth)
+    {
+        if (depth > 8) return null;
+        foreach (var field in InstanceFieldsNonGeneric(owner))
+        {
+            var type = field.FieldType;
+            if (field.Offset < 0 || !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
+                || type is GenericInstanceTypeAnalysisContext) continue;
+            var size = TypeSizes.UnboxedSize(type, 8);
+            if (lo < field.Offset || hi > field.Offset + size) continue;
+            var inner = ConstantStoreLaneRecovery.LeafRanges(type) ?? RegionLeaves(type, lo - field.Offset, hi - field.Offset, depth + 1);
+            return inner?.Select(r => (r.Offset + field.Offset, r.Size)).ToList();
+        }
+        return null;
+    }
+
+    // instance fields of the type and its bases, skipping generic bases (their fields lie at offsets below the derived ones)
+    private static IEnumerable<FieldAnalysisContext> InstanceFieldsNonGeneric(TypeAnalysisContext type)
+    {
+        for (var level = type; level != null; level = type.IsValueType ? null : level.BaseType)
+        {
+            if (level.HasAnyGenericParameters() || level is GenericInstanceTypeAnalysisContext) continue;
+            foreach (var field in level.Fields)
+                if (!field.IsStatic && (field.Attributes & System.Reflection.FieldAttributes.Literal) == 0) yield return field;
+        }
+    }
 
     private static IEnumerable<FieldAnalysisContext> InstanceFields(TypeAnalysisContext type)
     {

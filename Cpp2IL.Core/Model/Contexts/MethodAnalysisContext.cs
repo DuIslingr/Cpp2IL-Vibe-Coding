@@ -369,11 +369,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             if (requested == null || !requested.Split(',').Any(value => string.Equals(value.Trim(),
                     UnderlyingPointer.ToString("X"), StringComparison.OrdinalIgnoreCase))) return;
             Console.Error.WriteLine("ANALYSIS_STAGE " + stage + " " + FullName);
+            var traceSizes = Environment.GetEnvironmentVariable("CPP2IL_TRACE_SIZES") == "1";
             foreach (var block in ControlFlowGraph!.Blocks)
             {
                 Console.Error.WriteLine("BLOCK " + block.ID + " PREDECESSORS "
                     + string.Join(",", block.Predecessors.Select(b => b.ID)));
-                foreach (var instruction in block.Instructions) Console.Error.WriteLine((instruction.NativeAddress != 0 ? instruction.NativeAddress.ToString("X") + " " : "") + instruction);
+                foreach (var instruction in block.Instructions) Console.Error.WriteLine((instruction.NativeAddress != 0 ? instruction.NativeAddress.ToString("X") + " " : "") + instruction
+                    // (gap-verify r3) CPP2IL_TRACE_SIZES=1: the native read / write / zero widths beside each instruction
+                    + (traceSizes && (instruction.NativeReadSize | instruction.NativeWriteSize | instruction.NativeZeroSize) != 0
+                        ? $"  [r{instruction.NativeReadSize} w{instruction.NativeWriteSize} z{instruction.NativeZeroSize}]" : ""));
             }
         }
         // (BDSP 2026-12-02) the attribute generator keeps the 30 KB cap whatever CPP2IL_MAX_METHOD_BYTES says: on BDSP it is a
@@ -672,6 +676,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r20) elements and bounds lengths of multi-dimensional arrays: A.Get(i, j) / A.Set(i, j, v) / A.GetLength(k)
+        MultiDimArrayAccessRecovery.Run(this); _prof?.Mark();
 
         LocalVariables.TypeAddressedLocals(this); _prof?.Mark();
         LocalVariables.TypeStringLiteralLocals(this); _prof?.Mark();

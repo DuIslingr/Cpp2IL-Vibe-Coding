@@ -814,6 +814,17 @@ public static class LocalVariables
             && move.NativeReadSize == TypeSizes.UnboxedSize(scalarType, pointerSize))
             return SetTypeIfUnknown(scalarDest, scalarType);
 
+        // (gap-verify r3) Move local, [byref S] reading all of a struct larger than 16 bytes at once: the whole S (a by-value argument
+        // copy assembled from the referent, ArgumentAggregateAssembly's `copy = [ref]` - NexPlugin's AsyncResultInt callbacks handed
+        // GetAsyncResult(*asyncResult) an untyped object local). No single field read is that wide; a field of the same size
+        // as the struct (a one-field wrapper) is excluded by the size floor
+        if (destination is LocalVariable { Type: null } wholeDest
+            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0,
+                Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } wholeType } } }
+            && !TypeSizes.IsScalarValueType(wholeType) && wholeType is not GenericInstanceTypeAnalysisContext && !wholeType.HasAnyGenericParameters()
+            && TypeSizes.UnboxedSize(wholeType, pointerSize) is > 16 and var wholeSize && move.NativeReadSize == wholeSize)
+            return SetTypeIfUnknown(wholeDest, wholeType);
+
         // Move local, [byref]: dereferencing a managed pointer to a reference type yields that referent
         // (a struct byref accesses fields directly with no deref, so this only fires for class referents).
         if (destination is LocalVariable { Type: null } derefDest
@@ -1010,6 +1021,34 @@ public static class LocalVariables
                 && instruction.Operands[0] is LocalVariable pointer
                 && instruction.Operands[1] is AddressOf { Target: LocalVariable pointee })
                 addressesOf[pointer] = pointee;
+        }
+        // (gap-verify r3) a phi whose every input is the address of one and the same local carries that address too: several
+        // paths each build the same stack temporary and join at one constructor call (get_currentPeriodOfDayEx: five arms zero
+        // the ValueTuple`3 slot, set X0 = &slot and jump to the shared .ctor(X0, ..) - the slot stayed untyped, so object)
+        for (var grew = addressesOf.Count > 0; grew;)
+        {
+            grew = false;
+            foreach (var instruction in method.ControlFlowGraph.Instructions)
+            {
+                if (instruction is not { OpCode: OpCode.Phi, Operands: [LocalVariable joined, _, ..] } || addressesOf.ContainsKey(joined))
+                    continue;
+                LocalVariable? common = null;
+                for (var i = 1; i < instruction.Operands.Count; i++)
+                {
+                    if (instruction.Operands[i] is not LocalVariable input || !addressesOf.TryGetValue(input, out var pointee)
+                        || common != null && !ReferenceEquals(common, pointee))
+                    {
+                        common = null;
+                        break;
+                    }
+                    common = pointee;
+                }
+                if (common != null)
+                {
+                    addressesOf[joined] = common;
+                    grew = true;
+                }
+            }
         }
 
         LocalVariable? Addressed(IOperand operand) => operand switch
