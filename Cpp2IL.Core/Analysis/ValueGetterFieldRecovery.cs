@@ -113,12 +113,21 @@ public static class ValueGetterFieldRecovery
         if(destination.Parent!=null || block.Instructions[index] is not {OpCode:OpCode.Move,Operands:[_,LocalVariable value]})return null;
         var root=destination.Local;
         if(root.Type is not GenericInstanceTypeAnalysisContext {IsValueType:true} closed)return null;
-        int copyAt=-1,valueAt=-1;LocalVariable? source=null;
+        int copyAt=-1,valueAt=-1,aliasAt=-1;LocalVariable? source=null,alias=null;
         for(var k=index-1;k>=0 && (copyAt<0 || valueAt<0);k--)
         {
             var candidate=block.Instructions[k];
-            if(copyAt<0 && candidate is {OpCode:OpCode.Move,Operands:[LocalVariable whole,LocalVariable from]} && ReferenceEquals(whole,root)
-                && from.Type!=null && TrivialConstructorRecovery.SameType(from.Type,closed)){copyAt=k;source=from;}
+            if(copyAt<0 && candidate is {OpCode:OpCode.Move,Operands:[LocalVariable whole,LocalVariable from]} && ReferenceEquals(whole,root))
+            {
+                if(from.Type!=null && TrivialConstructorRecovery.SameType(from.Type,closed)){copyAt=k;source=from;}
+                // (gap-classmeta r8, e2e battle: BattleCharacterSystem.<StartLoadAllCharacter>d__11) the copy through a register pair
+                // kept as an untyped temp: W = E (earlier in this block, W's only definition), S = W, S.current = E.current - W is E
+                else if(from.Type==null && method.ControlFlowGraph is {} graph
+                    && graph.Instructions.Where(i=>ReferenceEquals(i.Destination,from)).ToList() is [{OpCode:OpCode.Move,Operands:[_,LocalVariable original]} aliasDef]
+                    && original.Type!=null && TrivialConstructorRecovery.SameType(original.Type,closed)
+                    && block.Instructions.IndexOf(aliasDef) is var at && at>=0 && at<k)
+                {copyAt=k;source=original;alias=from;aliasAt=at;}
+            }
             if(valueAt<0 && ReferenceEquals(candidate.Destination,value))valueAt=k;
         }
         if(copyAt<0 || valueAt<0 || source==null)return null;
@@ -133,10 +142,10 @@ public static class ValueGetterFieldRecovery
             _=>false
         };
         if(!fromSource)return null;
-        for(var k=Math.Min(copyAt,valueAt)+1;k<index;k++)
+        for(var k=Math.Min(aliasAt>=0?Math.Min(aliasAt,copyAt):copyAt,valueAt)+1;k<index;k++)
         {
             if(k==copyAt || k==valueAt)continue;
-            if(block.Instructions[k].Operands.Any(o=>Mentions(o,root) || Mentions(o,source)))return null;
+            if(block.Instructions[k].Operands.Any(o=>Mentions(o,root) || Mentions(o,source) || alias!=null && Mentions(o,alias)))return null;
         }
         // the read before the copy must not be separated from it by a write of E (checked above); a read after the copy reads E
         // after S = E, equally E.f
