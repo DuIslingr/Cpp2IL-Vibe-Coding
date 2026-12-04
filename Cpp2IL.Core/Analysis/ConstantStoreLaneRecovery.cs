@@ -161,6 +161,16 @@ public static class ConstantStoreLaneRecovery
                     replacements.Add(new Instruction(nextIndex++, OpCode.Move, leaf.Access!, value) { NativeWriteSize = leaf.Size });
                     continue;
                 }
+                // (gap-memory r20) part of a REFERENCE leaf zeroed here, its other bytes zeroed by neighbouring constant stores to the
+                // same base (EventVar..ctor: stur xzr, [x19, #0x1c] = m_mulMax + the low half of m_address; str wzr, [x19, #0x24] its
+                // high half, nothing between): the leaf is null once both have run and nothing reads it between - null here (the
+                // neighbour writes it null again)
+                if (!leaf.Type.IsValueType && laneBits == 0
+                    && RestZeroed(block, index, root, memory.Addend + (leaf.Offset - start), leaf.Size, memory.Addend + (from - start), to - from))
+                {
+                    replacements.Add(new Instruction(nextIndex++, OpCode.Move, leaf.Access!, new Immediate(0)) { NativeWriteSize = leaf.Size });
+                    continue;
+                }
                 // part of an integral field: read-modify-write in its unsigned width
                 TypeAnalysisContext? unsignedType = storage.FullName switch
                 {
@@ -201,6 +211,41 @@ public static class ConstantStoreLaneRecovery
             count++;
         }
         return count;
+    }
+
+    // the bytes [leafAt, leafAt + leafSize) outside [ownAt, ownAt + ownSize) are all written with zero by constant stores to [root + k]
+    // in the same block, each separated from this store only by other constant stores to root and moves between registers/locals
+    private static bool RestZeroed(Graphs.Block block, int index, LocalVariable root, long leafAt, int leafSize, long ownAt, long ownSize)
+    {
+        var covered = new HashSet<long>();
+        for (var b = ownAt; b < ownAt + ownSize; b++) covered.Add(b);
+        foreach (var direction in new[] { -1, 1 })
+            for (var k = index + direction; k >= 0 && k < block.Instructions.Count; k += direction)
+            {
+                var other = block.Instructions[k];
+                if (other.OpCode == OpCode.Nop) continue;
+                if (other is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable otherRoot, Index: null, Addend: var at }, Immediate { Value: 0 }] }
+                    && ReferenceEquals(otherRoot, root) && other.NativeWriteSize > 0)
+                {
+                    for (var b = at; b < at + other.NativeWriteSize; b++) covered.Add(b);
+                    continue;
+                }
+                // a field store of a constant to the same root (already split / resolved) neither reads nor calls; a zero one covers
+                // its field's bytes
+                if (other is { OpCode: OpCode.Move, Operands: [FieldReference f, Immediate { Value: var fieldValue }] } && ReferenceEquals(f.Local, root) && f.Parent == null)
+                {
+                    if (fieldValue == 0 && f.Offset == f.Field.Offset)
+                    {
+                        var fieldSize = f.Field.FieldType.IsValueType ? StorageSize(f.Field.FieldType) : 8;
+                        for (var b = f.Offset; b < f.Offset + fieldSize; b++) covered.Add(b);
+                    }
+                    continue;
+                }
+                if (other is { OpCode: OpCode.Move, Operands: [LocalVariable or Register, LocalVariable or Register or Immediate] }) continue;
+                break;
+            }
+        for (var b = leafAt; b < leafAt + leafSize; b++) if (!covered.Contains(b)) return false;
+        return true;
     }
 
     // (gap-typetail) leaf byte ranges of owner (scalars, references, opaque generic parts), no access paths; null = unknown layout
