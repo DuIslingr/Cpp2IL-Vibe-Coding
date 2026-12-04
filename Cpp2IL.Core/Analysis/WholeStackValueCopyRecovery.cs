@@ -271,8 +271,12 @@ public static class WholeStackValueCopyRecovery
             "System.Int32" => new Immediate(unchecked((int)bits)),
             "System.Byte" or "System.Char" or "System.UInt16" or "System.UInt32" or "System.Int64" or "System.UInt64"
                 or "System.IntPtr" or "System.UIntPtr" => new Immediate(unchecked((long)bits)),
-            "System.Single" when bits == 0 => new FloatLiteral(0),
-            "System.Double" when bits == 0 => new DoubleLiteral(0),
+            // (gap-verify r2, shape F) any finite float constant field written on the way (DendouiriWork.SetReturnPlayerPosition:
+            // TownMapLocation.posX/Y/Z = -116, 1, 884 packed two per `stp x8, x9`); NaN payloads are not carried by the literal
+            "System.Single" when !float.IsNaN(BitConverter.Int32BitsToSingle(unchecked((int)(uint)bits)))
+                => new FloatLiteral(BitConverter.Int32BitsToSingle(unchecked((int)(uint)bits))),
+            "System.Double" when !double.IsNaN(BitConverter.Int64BitsToDouble(unchecked((long)bits)))
+                => new DoubleLiteral(BitConverter.Int64BitsToDouble(unchecked((long)bits))),
             _ => null
         };
     }
