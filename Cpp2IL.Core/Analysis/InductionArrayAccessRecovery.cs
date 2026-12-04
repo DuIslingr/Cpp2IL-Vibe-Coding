@@ -210,7 +210,7 @@ public static class InductionArrayAccessRecovery
                 // (BDSP fork) this runs after the type fixpoint: a loaded value's only definition takes the element/field type
                 if (returned == 0 && slot == 1 && access.Operands[0] is LocalVariable { Type: null } loaded
                     && defs.GetValueOrDefault(loaded)?.Count == 1 && !method.ParameterLocals.Contains(loaded))
-                    loaded.Type = nested?.Field.FieldType ?? structField?.FieldType ?? element;
+                { loaded.Type = nested?.Field.FieldType ?? structField?.FieldType ?? element; LateTyped(method, loaded); }
                 if (prefix.Count > 0)
                     foreach (var branch in graph.Instructions)
                     for (var s = 0; s < branch.Operands.Count; s++)
@@ -519,7 +519,7 @@ public static class InductionArrayAccessRecovery
                     // (a reference compared against 0 is a null test, not an int)
                     if (slot == 1 && instruction.Destination is LocalVariable { Type: null } loaded
                         && defs.TryGetValue(loaded, out var loadedDefs) && loadedDefs.Count == 1)
-                        loaded.Type = field.FieldType;
+                    { loaded.Type = field.FieldType; LateTyped(method, loaded); }
                 }
             }
             count++;
@@ -791,7 +791,8 @@ public static class InductionArrayAccessRecovery
             var real = NestedFieldAccess.FindInMemory(e.Element, elementRef, e.Fo, e.Width, method)!;
             e.Access.SetOperand(e.Slot, real);
             if (e.Slot == 0) e.Access.NativeWriteSize = 0; else e.Access.NativeReadSize = 0;
-            if (e.Slot == 1 && e.Access.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1) loaded.Type = real.Field.FieldType;
+            if (e.Slot == 1 && e.Access.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1)
+            { loaded.Type = real.Field.FieldType; LateTyped(method, loaded); }
             count++;
         }
         foreach (var load in leftovers.Where(l => l.Slot == 1))
@@ -843,6 +844,15 @@ public static class InductionArrayAccessRecovery
     // (gap-typetail r5) [e + off] through the class elements typed by the pointer inductions (e = arr[c], typed only after the
     // type fixpoint): the field of exactly that width (a reference: 8 bytes), and on through untyped single-definition locals
     // those loads define - only accesses rooted at those locals, nothing else is re-resolved here.
+    // (gap-memory r18) a reference typed only now by an induction rewrite (a class field read out of a struct element:
+    // _ranking[i]._pokemonIcon): ResolveThroughTypedElements resolves the fields read through it (_pokemonIcon._imageMonsIcon)
+    private static void LateTyped(MethodAnalysisContext method, LocalVariable loaded)
+    {
+        if (loaded.Type is { IsValueType: false } t && t is not (SzArrayTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+                or GenericParameterTypeAnalysisContext) && !t.HasAnyGenericParameters())
+            (method.LateTypedElements ??= []).Add(loaded);
+    }
+
     public static void ResolveThroughTypedElements(MethodAnalysisContext method)
     {
         if (method.LateTypedElements is not { Count: > 0 } roots || method.ControlFlowGraph is not { } graph) return;
