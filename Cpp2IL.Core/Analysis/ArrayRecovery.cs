@@ -75,14 +75,26 @@ public static class ArrayRecovery
         }
         foreach(var (lane,laneDefs) in defs)
         {
-            if(lane.Type?.FullName is not ("System.Int64" or "System.UInt64") || laneDefs.Count<2)continue;
-            var starts=laneDefs.Where(d=>!(d.Instruction is {OpCode:OpCode.Add,Operands:[_,LocalVariable self,Immediate {Value:0x100000000}]} && ReferenceEquals(self,lane))).ToList();
-            if(starts.Count!=1 || Shifted(starts[0].Instruction) is not {} source)continue;
+            // (an untyped lane too: its definitions are integer constants and constant steps only, checked below)
+            if(lane.Type!=null && lane.Type.FullName is not ("System.Int64" or "System.UInt64") || laneDefs.Count<2)continue;
+            // (gap-memory r21) a step of k << 32 with a counter stepping by k (k <= 4096), and both starting at 0 (EvolveTableExtensions
+            // .GetEvolutionRouteNum: `add x11, x11, #5 << 32` beside `add x10, x10, #5`, the element at (x11 >> 31) of a ushort[])
+            long laneStep=0;
+            bool LaneStep(Instruction i)=>i is {OpCode:OpCode.Add,Operands:[_,LocalVariable self,Immediate {Value:var v}]} && ReferenceEquals(self,lane)
+                && v>0 && (v&0xFFFFFFFFL)==0 && (v>>32)<=4096 && (laneStep==0 || laneStep==v>>32);
+            var starts=new List<(Block Block,Instruction Instruction)>();
+            foreach(var d in laneDefs){if(LaneStep(d.Instruction))laneStep=d.Instruction.Operands[2] is Immediate st?st.Value>>32:0;else starts.Add(d);}
+            if(laneStep==0 || starts.Count!=1)continue;
+            var zeroStart=starts[0].Instruction is {OpCode:OpCode.Move,Operands:[_,Immediate {Value:0}]};
+            if(lane.Type==null && !zeroStart)continue;
+            LocalVariable? source=zeroStart?null:Shifted(starts[0].Instruction);
+            if(!zeroStart && (source==null || laneStep!=1))continue;
             foreach(var (counter,counterDefs) in defs)
             {
                 if(ReferenceEquals(counter,lane) || counterDefs.Count!=laneDefs.Count)continue;
-                var counterStarts=counterDefs.Where(d=>!(d.Instruction is {OpCode:OpCode.Add,Operands:[_,LocalVariable self,Immediate {Value:1}]} && ReferenceEquals(self,counter))).ToList();
-                if(counterStarts.Count!=1 || counterStarts[0].Instruction is not {OpCode:OpCode.Move,Operands:[_,LocalVariable copied]} || !ReferenceEquals(copied,source))continue;
+                var counterStarts=counterDefs.Where(d=>!(d.Instruction is {OpCode:OpCode.Add,Operands:[_,LocalVariable self,Immediate {Value:var cs}]} && ReferenceEquals(self,counter) && cs==laneStep)).ToList();
+                if(counterStarts.Count!=1 || (zeroStart ? counterStarts[0].Instruction is not {OpCode:OpCode.Move,Operands:[_,Immediate {Value:0}]}
+                    : counterStarts[0].Instruction is not {OpCode:OpCode.Move,Operands:[_,LocalVariable copied]} || !ReferenceEquals(copied,source)))continue;
                 var ok=true;
                 foreach(var block in laneDefs.Select(d=>d.Block).Concat(counterDefs.Select(d=>d.Block)).Distinct())
                 {
@@ -95,11 +107,14 @@ public static class ArrayRecovery
                     {
                         var between=block.Instructions[k];
                         if(between.Operands.Where((o,n)=>!(n==0 && ReferenceEquals(o,between.Destination))).Any(o=>Mentions(o,lane) || Mentions(o,counter))
-                           || ReferenceEquals(between.Destination,source))ok=false;
+                           || source!=null && ReferenceEquals(between.Destination,source))ok=false;
                     }
                     if(!ok)break;
                 }
-                if(ok){result[lane]=counter;break;}
+                // (a counter of only constant starts and steps may still be untyped: it is a 64-bit integer like the lane)
+                // (an untyped counter of only constant starts and steps is a 64-bit integer: typed where the lane is read)
+                if(ok && (counter.Type==null && zeroStart || counter.Type?.FullName is "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32"))
+                {result[lane]=counter;break;}
             }
         }
         return result;
@@ -290,6 +305,7 @@ public static class ArrayRecovery
                     if(laneValue is NarrowedLane narrowed)
                     {
                         var low=new LocalVariable(name+"_low",new Register(null,name+"_low"),int32);
+                        narrowed.Source.Type??=method.AppContext.SystemTypes.SystemInt64Type;
                         lanes.Add(new Instruction(-1,OpCode.NumericConvert,low,int32,narrowed.Source.Type!,narrowed.Source));
                         laneValue=low;
                     }
