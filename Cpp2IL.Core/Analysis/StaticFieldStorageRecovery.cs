@@ -31,6 +31,7 @@ public static class StaticFieldStorageRecovery
         foreach (var block in graph.Blocks)
             changes += ConstantRuns(method, block);
         changes += Addresses(method, graph);
+        changes += PaddedLeafAccesses(graph);
         foreach (var block in graph.Blocks)
             changes += PairCopies(block) + PieceCopies(block);
         changes += Receivers(method, graph);
@@ -43,6 +44,63 @@ public static class StaticFieldStorageRecovery
     private static IEnumerable<FieldAnalysisContext> StaticFields(TypeAnalysisContext owner)
         => owner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.BackingData != null
             && f.BackingData.FieldOffset >= 0);
+
+    // (gap-memory r17, e2e boot: GameController.UpdateNpadState) a raw access of a static struct field's bytes that are ONE scalar
+    // leaf followed only by padding (`ldp x11, x8, [storage, #0x90]`: npadState.attributes, a 4-byte enum, and the 4 padding bytes
+    // after it), whose value local is typed as that leaf (by its other uses): the leaf itself. Padding has no managed value, so
+    // the access is exactly the leaf's. Loads and stores of a value of another type, or bytes reaching another leaf or outside
+    // the field, stay as they were.
+    private static int PaddedLeafAccesses(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var changes = 0;
+        foreach (var access in graph.Instructions)
+        {
+            if (access is not { OpCode: OpCode.Move, Operands: [var to, var from] }) continue;
+            var slot = to is MemoryOperand ? 0 : from is MemoryOperand ? 1 : -1;
+            if (slot < 0 || access.Operands[slot] is not MemoryOperand { Base: LocalVariable storage, Index: null, Scale: 0, Addend: var addend }
+                || Owner(storage) == null || access.Operands[1 - slot] is not LocalVariable { Type: { } valueType }) continue;
+            var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
+            if (width is not (2 or 4 or 8)) continue;
+            FieldAnalysisContext? field = null; long fieldStart = 0;
+            for (var start = addend; start >= 0 && start > addend - 256 && field == null; start--)
+                if (StaticFieldStarting(storage, start) is { } f) { field = f; fieldStart = start; }
+            if (field?.FieldType is not { IsValueType: true, IsEnumType: false } structType || TypeSizes.IsScalarValueType(structType)
+                || structType.HasAnyGenericParameters() || structType is GenericInstanceTypeAnalysisContext) continue;
+            var k = addend - fieldStart;
+            if (k + width > TypeSizes.UnboxedSize(structType, 8) || ConstantStoreLaneRecovery.LeafRanges(structType) is not { } leaves) continue;
+            if (leaves.Where(l => l.Offset < k + width && l.Offset + l.Size > k).ToList() is not [var leaf] || leaf.Offset != k || leaf.Size >= width) continue;
+            if (LeafChain(structType, k, 0) is not { } chain || chain[^1].Field.FieldType is not { } leafType
+                || !(TrivialConstructorRecovery.SameType(leafType, valueType)
+                     || leafType.IsEnumType && leafType.EnumUnderlyingType is { } u && TrivialConstructorRecovery.SameType(u, valueType))) continue;
+            var reference = new FieldReference(field, storage, (int)fieldStart);
+            foreach (var (link, linkOffset) in chain) reference = new FieldReference(link, storage, (int)linkOffset) { Parent = reference };
+            access.SetOperand(slot, reference);
+            if (slot == 0) access.NativeWriteSize = (int)leaf.Size; else access.NativeReadSize = (int)leaf.Size;
+            changes++;
+        }
+        return changes;
+    }
+
+    // the field chain from a struct to the scalar leaf starting at `offset` (each link with its offset in its own struct)
+    private static List<(FieldAnalysisContext Field, long Offset)>? LeafChain(TypeAnalysisContext type, long offset, int depth)
+    {
+        if (depth > 6) return null;
+        foreach (var f in type.Fields)
+        {
+            if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0) continue;
+            var ft = f.FieldType;
+            var size = !ft.IsValueType ? 8 : TypeSizes.UnboxedSize(ft.IsEnumType ? ft.EnumUnderlyingType ?? ft : ft, 8);
+            if (size <= 0 || offset < f.Offset || offset >= f.Offset + size) continue;
+            if (ft.IsValueType && !ft.IsEnumType && !TypeSizes.IsScalarValueType(ft))
+            {
+                if (LeafChain(ft, offset - f.Offset, depth + 1) is not { } inner) return null;
+                inner.Insert(0, (f, f.Offset));
+                return inner;
+            }
+            return offset == f.Offset ? [(f, f.Offset)] : null;
+        }
+        return null;
+    }
 
     // ---- constant runs ----
 
@@ -403,7 +461,7 @@ public static class StaticFieldStorageRecovery
             if (Target(instructions[n]) is not { } head) continue;
             var type = head.Field.FieldType;
             if (!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()) continue;
-            var size = TypeSizes.UnboxedSize(type, 8);
+            var size = ValueSize(type);
             if (size <= instructions[n].NativeWriteSize || size > 64) continue;
             // a run starting later than its field's first piece is that piece's run (refused there or taken whole)
             if (head.K != 0 && n > 0 && Enumerable.Range(0, n).Any(q => Target(instructions[q]) is { } earlier
@@ -470,6 +528,10 @@ public static class StaticFieldStorageRecovery
         return changes;
     }
 
+    // (gap-memory r17) a struct's size, closed generics (ValueTuple<float, float>) by their per-instantiation layout
+    private static long ValueSize(TypeAnalysisContext type)
+        => type is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.LayoutFields(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
+
     private static bool Mentions(IOperand? operand, LocalVariable local) => operand switch
     {
         LocalVariable l => ReferenceEquals(l, local),
@@ -492,7 +554,7 @@ public static class StaticFieldStorageRecovery
                 // the static field containing [addend, addend + width)
                 for (var start = addend; start >= 0 && start > addend - 64; start--)
                     if (StaticFieldStarting(storage, start) is { } field)
-                        return field.FieldType.IsValueType && addend + store.NativeWriteSize <= start + TypeSizes.UnboxedSize(field.FieldType, 8)
+                        return field.FieldType.IsValueType && addend + store.NativeWriteSize <= start + ValueSize(field.FieldType)
                             ? new StoreTarget(storage, field, start, addend - start) : null;
                 return null;
             case FieldReference reference when Root(reference) is var root && Owner(root.Local) != null:
@@ -517,6 +579,10 @@ public static class StaticFieldStorageRecovery
                 case { OpCode: OpCode.Move, Operands: [_, LocalVariable z] } when i.NativeReadSize == width
                     && z.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal):
                     return (z, 0, m);
+                // (gap-memory r17, PoketchAppCalc..cctor) Z's bytes at k read raw, `width` of them ([tmp + 4] of a ValueTuple<float, float>)
+                case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable { Type.IsValueType: true } z, Index: null, Addend: >= 0 and var k }] }
+                    when i.NativeReadSize == width && z.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal):
+                    return (z, k, m);
                 case { OpCode: OpCode.Move, Operands: [_, FieldReference leaf] } when Root(leaf).Local.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)
                     && Root(leaf).Local.Type is { IsValueType: true } && leaf.Field.FieldType.IsValueType
                     && TypeSizes.UnboxedSize(leaf.Field.FieldType.IsEnumType ? leaf.Field.FieldType.EnumUnderlyingType ?? leaf.Field.FieldType : leaf.Field.FieldType, 8) == width:

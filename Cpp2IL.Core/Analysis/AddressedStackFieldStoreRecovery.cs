@@ -17,7 +17,80 @@ public static class AddressedStackFieldStoreRecovery
 {
     public static int Run(MethodAnalysisContext method)
         =>method.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
-            && method.AppContext.Binary.PointerSizeBytes==8 ? Recover(method.ControlFlowGraph!):0;
+            && method.AppContext.Binary.PointerSizeBytes==8
+            ? Recover(method.ControlFlowGraph!):0;
+
+    // whether one of `targets` can run after an instruction that takes &root (forward over the CFG from each such instruction)
+    private static bool ReachedFromEscape(ISILControlFlowGraph graph,Register root,HashSet<Instruction> targets)
+    {
+        var seen=new HashSet<Block>();
+        var work=new Stack<Block>();
+        foreach(var block in graph.Blocks)
+        {
+            var at=block.Instructions.FindIndex(i=>i.Operands.Any(o=>o is AddressOf {Target:Register a} && a.Name==root.Name));
+            if(at<0)continue;
+            if(block.Instructions.Skip(at+1).Any(targets.Contains))return true;
+            foreach(var successor in block.Successors)work.Push(successor);
+        }
+        while(work.Count>0)
+        {
+            var block=work.Pop();
+            if(!seen.Add(block))continue;
+            if(block.Instructions.Any(targets.Contains))return true;
+            foreach(var successor in block.Successors)work.Push(successor);
+        }
+        return false;
+    }
+
+    // every field of a struct at any nesting depth (nested struct fields and their leaves) with its offset and size
+    private static List<(long Offset,long Size)>? FieldSpans(TypeAnalysisContext type,long at=0,int depth=0)
+    {
+        if(depth>6)return null;
+        IEnumerable<(TypeAnalysisContext Type,long Offset)> fields;
+        if(type is GenericInstanceTypeAnalysisContext)
+        {
+            if(ClosedGenericValueLayout.LayoutFields(type,8) is not { } closed)return null;
+            fields=closed.Fields.Select(f=>(f.Field.FieldType,f.Offset));
+        }
+        else fields=type.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0).Select(f=>(f.FieldType,(long)f.Offset));
+        var spans=new List<(long,long)>();
+        foreach(var (ft,offset) in fields)
+        {
+            if(ft.IsValueType && !ft.IsEnumType && !TypeSizes.IsScalarValueType(ft))
+            {
+                if(Layout(ft,depth+1) is not { } inner || FieldSpans(ft,at+offset,depth+1) is not { } nested)return null;
+                spans.Add((at+offset,inner.Size));
+                spans.AddRange(nested);
+            }
+            else spans.Add((at+offset,!ft.IsValueType?8:TypeSizes.UnboxedSize(ft.IsEnumType?ft.EnumUnderlyingType??ft:ft,8)));
+        }
+        return spans;
+    }
+
+    // every scalar / reference leaf of a struct (closed generics by their per-instantiation layout) and the struct's size
+    private static (List<(long Offset,long Size)> Leaves,long Size)? Layout(TypeAnalysisContext type,int depth=0)
+    {
+        if(depth>6)return null;
+        if(type is GenericInstanceTypeAnalysisContext)
+        {
+            if(ClosedGenericValueLayout.LayoutFields(type,8) is not { } closed)return null;
+            var (fields,size)=closed;
+            var leaves=new List<(long,long)>();
+            foreach(var field in fields)
+            {
+                var ft=field.Field.FieldType;
+                if(ft.IsValueType && !ft.IsEnumType && !TypeSizes.IsScalarValueType(ft))
+                {
+                    if(Layout(ft,depth+1) is not { } inner)return null;
+                    leaves.AddRange(inner.Leaves.Select(l=>(l.Offset+field.Offset,l.Size)));
+                }
+                else leaves.Add((field.Offset,field.Size));
+            }
+            return (leaves,size);
+        }
+        return ConstantStoreLaneRecovery.LeafRanges(type) is { } plain && TypeSizes.UnboxedSize(type,8) is var plainSize and >0
+            ? (plain,plainSize):null;
+    }
 
     internal static int Recover(ISILControlFlowGraph graph)
         =>Recover(graph,[]);
@@ -54,6 +127,68 @@ public static class AddressedStackFieldStoreRecovery
             changed++;
         }
         changed+=SiblingLoads(graph,roots);
+        // (r17) only for the by-ref argument roots the caller proved (contracts: `ref T` parameters of the calls), not for every
+        // zero-initialized struct slot whose address is taken somewhere (receivers of BCL constructors: Nullable<T> pieces named
+        // as its private has_value)
+        var contractNames=contracts.Select(c=>c.Slot.Name).ToHashSet();
+        changed+=EscapedRootSlots(graph,roots.Where(r=>contractNames.Contains(r.Slot.Name)).ToArray());
+        return changed;
+    }
+
+    // (gap-memory r17, e2e boot: GameController.UpdateNpadState) `state = npadState; Npad.GetState(ref state, ...); npadState =
+    // state`: the copies in and out are 8-byte register pieces, and the pieces that are no single scalar leaf (an
+    // AnalogStickState's x and y, a 4-byte enum and its padding) kept frame slots of their own (stack_-60/-58/-50) beside the
+    // root's [root + k] accesses. SSA names slots by start offset, so the copy out read those slots' values from BEFORE the call
+    // that wrote the root through its address (stale sticks and attributes). For a root whose address is taken, every remaining
+    // direct access of a slot strictly inside it - a plain move of 1..16 bytes covering whole leaves of the root's type (padding
+    // allowed), never cutting one - becomes [root + k] of the same width, so all of them read and write the root's own storage.
+    // All or nothing per root: any other mention of such a slot (its address, an operand of something else), or an access that
+    // cuts a leaf or sticks out of the root, leaves the root as it was.
+    private static int EscapedRootSlots(ISILControlFlowGraph graph,(Register Slot,TypeAnalysisContext Type)[] roots)
+    {
+        var changed=0;
+        foreach(var root in roots)
+        {
+            if(!Offset(root.Slot,out var basis))continue;
+            // never a framework struct (Nullable<T>: its leaves are private fields another runtime names differently)
+            var definition=root.Type is GenericInstanceTypeAnalysisContext g ? g.GenericType : root.Type;
+            if(definition.Namespace is {} ns && (ns=="System" || ns.StartsWith("System.",StringComparison.Ordinal)))continue;
+            if(Layout(root.Type) is not { } layout || layout.Size<=0 || layout.Size>256)continue;
+            var (leaves,size)=layout;
+            bool Inside(Register r,out int at)=>Offset(r,out at) && at>basis && at<basis+size;
+            // the bytes must name one field (a scalar leaf or a nested struct field exactly), or one leaf followed by padding only:
+            // what field resolution can name ([root + 0x10] of 8 bytes over Bounds.m_Extents.y and .z names nothing)
+            var spans=FieldSpans(root.Type);
+            bool WholeLeaves(long start,int width)=>width is 1 or 2 or 4 or 8 or 16 && start>=0 && start+width<=size && spans!=null
+                && (spans.Any(f=>f.Offset==start && f.Size==width)
+                    || leaves.Where(l=>l.Offset<start+width && l.Offset+l.Size>start).ToList() is [var only] && only.Offset==start && only.Size<width);
+            var accesses=new List<(Instruction Instruction,int Slot,int At)>();
+            var refused=false;
+            foreach(var instruction in graph.Instructions)
+            {
+                for(var k=0;k<instruction.Operands.Count && !refused;k++)
+                {
+                    var operand=instruction.Operands[k];
+                    if(operand is AddressOf {Target:Register a} && Inside(a,out _)){refused=true;break;}
+                    if(operand is MemoryOperand {Base:Register mb} && Inside(mb,out _)){refused=true;break;}
+                    if(operand is not Register r || !Inside(r,out var at))continue;
+                    // a plain store into the slot (operand 0) or a plain load from it (operand 1)
+                    var width=k==0?instruction.NativeWriteSize:instruction.NativeReadSize;
+                    if(instruction.OpCode!=OpCode.Move || instruction.Operands.Count!=2 || k==0 && instruction.Operands[1] is Register {} same && Inside(same,out _)
+                        || !WholeLeaves(at-basis,width)){refused=true;break;}
+                    accesses.Add((instruction,k,at));
+                }
+                if(refused)break;
+            }
+            if(refused || accesses.Count==0)continue;
+            // only where the hazard is real: a read of such a slot reachable from a point that takes the root's address (a callee
+            // may write the root there, which the slot's SSA name never sees)
+            var reads=accesses.Where(a=>a.Slot==1).Select(a=>a.Instruction).ToHashSet();
+            if(reads.Count==0 || !ReachedFromEscape(graph,root.Slot,reads))continue;
+            foreach(var (instruction,slot,at) in accesses)
+                instruction.SetOperand(slot,new MemoryOperand(root.Slot,addend:at-basis));
+            changed+=accesses.Count;
+        }
         return changed;
     }
 
