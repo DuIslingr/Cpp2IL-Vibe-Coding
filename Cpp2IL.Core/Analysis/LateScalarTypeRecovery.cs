@@ -119,11 +119,34 @@ public static class LateScalarTypeRecovery
         return count;
     }
 
+    // (gap-verify r3) an untyped local every definition of which is a plain register copy of a local of one and the same type
+    // (an out-of-SSA copy of a struct value: CheckSpecialChainAttakDefine's `saved = wazaParam; ...; wazaParam = saved` around a
+    // GetWazaParam / SetWazaParam pair was an object local) has that type. No native width (a narrower read is a piece).
+    private static int UniformCopyWebs(Instruction[] instructions)
+    {
+        var sources = new Dictionary<LocalVariable, TypeAnalysisContext?>();
+        var rejected = new HashSet<LocalVariable>();
+        foreach (var instruction in instructions)
+        {
+            if (instruction.Destination is not LocalVariable { Type: null } written || rejected.Contains(written)) continue;
+            if (instruction is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable { Type: { } copied }] }
+                && copied is not (GenericParameterTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                && (!sources.TryGetValue(written, out var seen) || seen != null && (ReferenceEquals(seen, copied) || seen.FullName == copied.FullName)))
+                sources[written] = copied;
+            else
+                rejected.Add(written);
+        }
+        var count = 0;
+        foreach (var (local, type) in sources)
+            if (!rejected.Contains(local) && type != null) { local.Type = type; count++; }
+        return count;
+    }
+
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
         var instructions = graph.Instructions.ToArray();
-        var constantWebs = ConstantCompareWebs(method, instructions);
+        var constantWebs = ConstantCompareWebs(method, instructions) + UniformCopyWebs(instructions);
         // (BDSP fork) a box's result is an object reference: an untyped one compared against 0 (the inlined covariant array
         // store's `if (boxed != null)` check) loaded the 0 as an int (compares O with I4)
         var boxed = 0;

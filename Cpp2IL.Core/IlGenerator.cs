@@ -777,6 +777,7 @@ public static class IlGenerator
                     break;
                 }
 
+                ReportPartialWholeCopy(context, instruction);
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, DestinationType(instruction.Operands[0]));
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
@@ -2466,6 +2467,34 @@ public static class IlGenerator
         // the field must be all of the struct: a fixed buffer (<bankUniqueID>e__FixedBuffer: one byte field, 8 bytes) read whole
         // is its bytes, not its first element
         return TypeSizes.UnboxedSize(holder, 8) == TypeSizes.UnboxedSize(headStorage, 8) ? head : null;
+    }
+
+    // (gap-verify r3, gate-hole probe) CPP2IL_PARTIAL_COPY_REPORT=<file>: every whole struct copy emitted whose native access was
+    // narrower than the struct (a 4-byte read of an X8 hidden-return slot lifted as `copy = slot` - CheckAttackMotionTimming in
+    // a gap-boot intermediate dropped the field stores after it and still passed verify + diffscan). One line per copy:
+    // method rva, native address, struct, native read / write width, struct size. Report only; no behaviour change.
+    private static readonly object PartialCopyReportLock = new();
+    private static void ReportPartialWholeCopy(MethodAnalysisContext context, Instruction instruction)
+    {
+        var path = System.Environment.GetEnvironmentVariable("CPP2IL_PARTIAL_COPY_REPORT");
+        if (string.IsNullOrEmpty(path) || instruction.Operands is not [var destination, var source]) return;
+        if (DestinationType(destination) is not { IsValueType: true, IsEnumType: false } type || TypeSizes.IsScalarValueType(type)
+            || type.HasAnyGenericParameters()) return;
+        var sourceType = source switch
+        {
+            LocalVariable l => l.Type,
+            FieldReference f => f.Field.FieldType,
+            MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: var referent } }, Index: null, Addend: 0 } => referent,
+            ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } } => element,
+            _ => null,
+        };
+        if (sourceType == null || !TrivialConstructorRecovery.SameType(sourceType, type) && sourceType.FullName != type.FullName) return;
+        var size = type is GenericInstanceTypeAnalysisContext
+            ? ClosedGenericValueLayout.TryGet(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
+        var read = instruction.NativeReadSize; var write = instruction.NativeWriteSize;
+        if (size <= 0 || !(read > 0 && read < size || write > 0 && write < size)) return;
+        lock (PartialCopyReportLock)
+            System.IO.File.AppendAllText(path, $"{context.UnderlyingPointer:X}\t{instruction.NativeAddress:X}\t{type.FullName}\t{read}\t{write}\t{size}\t{context.FullName}\n");
     }
 
     private static TypeAnalysisContext? DestinationType(IOperand destination) =>
