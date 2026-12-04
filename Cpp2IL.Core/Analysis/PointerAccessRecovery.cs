@@ -107,8 +107,12 @@ public static class PointerAccessRecovery
                 };
             // a load into an integer local of another width (several definitions, typed nint): load the width, then convert
             LocalVariable? convertInto = null;
+            // (gap-memory r13) also an integer / enum local of another width (BTL_CLIENT.expandServerResult: `ldrh w19, [p, #2]`
+            // into a BtlResult, `ldrh w1, [p]` into the byte client id argument): the width's integer, then converted
             if (element == null && slot == 1 && other is LocalVariable { Type: { } destType } multi
-                && destType.FullName is "System.IntPtr" or "System.UIntPtr" or "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32")
+                && (destType.FullName is "System.IntPtr" or "System.UIntPtr" or "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32"
+                    || Scalar(destType)?.FullName is "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" or "System.Int16"
+                        or "System.UInt16" or "System.Byte" or "System.SByte"))
             {
                 var unsignedLoad = Unsigned(method.AppContext, instruction.NativeAddress);
                 element = width switch
