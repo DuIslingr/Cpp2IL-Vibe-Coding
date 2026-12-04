@@ -919,6 +919,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         BitCastValueRecovery.IntegerFieldBitsToFloat(this); _prof?.Mark();
         // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
         SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
+        // (gap-misc) an argument register the method never wrote, handed to a callee that ignores it: the type's zero
+        UndefinedArgumentRecovery.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
