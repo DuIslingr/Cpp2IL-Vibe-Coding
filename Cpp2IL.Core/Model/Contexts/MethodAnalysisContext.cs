@@ -811,7 +811,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativePublicFieldAccessorRecovery.Run(this); _prof?.Mark();
         ValueGetterFieldRecovery.Run(this); _prof?.Mark();
         SingleDefinitionTypeRefinement.RunLate(this); _prof?.Mark();
-        SelectedFieldOffsetRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r14) the selected field's value is a typed object now: offsets read through it (EggGenerator.DecideEggParam_*:
+        // `(cond ? parents.father : parents.mother).m_accessor` stayed [v + 0x20]) resolve like any other
+        if (SelectedFieldOffsetRecovery.Run(this) > 0) MetadataResolver.ResolveFieldOffsets(this);
+        _prof?.Mark();
         // (gap-typetail-b) ---- the gap-typetail-b passes (Analysis/TypeTailBRecovery.cs) all run from this one spot ----
         TypeTailBRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) what is still a typed-pointer access becomes ldind/stind
