@@ -17,7 +17,18 @@ namespace Cpp2IL.Core.Analysis;
 // reads writing memory or calling, the piece stores write what the whole copy writes: they go. Anything else stays.
 public static class WholeCopyRedundantPieces
 {
-    public static int Run(MethodAnalysisContext method)
+    // (gap-memory r29) only the first part (pieces next to `D = W` for a local D), before the packed-lane split: the field-copy parts
+    // stay late - there a "whole" field copy can still be the narrow native store of its first lanes (UnionWork.<StartHeight>:
+    // targetPos = v's 8-byte store beside the z piece) that the passes between split into lane stores
+    public static int RunLocals(MethodAnalysisContext method)
+    {
+        var count = Run(method, localsOnly: true);
+        return count;
+    }
+
+    public static int Run(MethodAnalysisContext method) => Run(method, localsOnly: false);
+
+    private static int Run(MethodAnalysisContext method, bool localsOnly)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
         var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
@@ -66,6 +77,7 @@ public static class WholeCopyRedundantPieces
                 count++;
             }
         }
+        if (localsOnly) { if (count > 0) DeadCodeEliminator.Run(method); return count; }
         count += SplitWholeValueStores(graph, defs);
         count += FieldCopyPieces(graph);
         count += FrameSlotPieceCopies(method, graph);

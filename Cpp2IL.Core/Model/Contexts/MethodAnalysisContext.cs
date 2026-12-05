@@ -1064,7 +1064,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-memory r29) piece stores beside a whole struct copy, dropped BEFORE the packed-lane split turns them into lane stores: a
         // frame root rewritten to [root + k] by EscapedRootSlots keeps its copy-in pieces (IlcaNetSession.GameState_JoinProcessAll's
         // Result = PiaPlugin.ProgrammingErrorResult: [root + 8] = [static + 0x24] next to root = ProgrammingErrorResult)
-        WholeCopyRedundantPieces.Run(this); _prof?.Mark();
+        WholeCopyRedundantPieces.RunLocals(this); _prof?.Mark();
         PackedLaneFieldStoreRecovery.Run(this); _prof?.Mark();
         // (gap-verify r9) one wide load of neighbouring byte[] / short[] elements (bounds proven) into a struct of element-wide lanes:
         // a lane store per element
