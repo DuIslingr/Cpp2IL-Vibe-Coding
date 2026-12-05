@@ -1044,6 +1044,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         HeadLaneScalarRead.Run(this); _prof?.Mark();
         // (gap-verify r8) an untyped local holding one reference type or the null the compiler knew: that type
         LateReferenceWebTyping.Run(this); _prof?.Mark();
+        // (gap-verify r8) once more: by-value struct arguments (> 16 bytes, passed through a copy's address) whose local got its type
+        // only in the late passes
+        NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
         // (gap-memory r18) piece stores next to a whole struct copy that write the same bytes of the same field (a switch over
         // struct fields returned through the hidden buffer: EmissionColorChanger.get_Item)
         WholeCopyRedundantPieces.Run(this); _prof?.Mark();
