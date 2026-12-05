@@ -20,7 +20,9 @@ public static class ArrayDefinitionRetype
         foreach (var group in cfg.Instructions.Where(i => i.Destination is LocalVariable l && bases.Contains(l)).GroupBy(i => (LocalVariable)i.Destination!))
         {
             var local = group.Key;
-            if (local.Type is null or SzArrayTypeAnalysisContext || local.IsThis || method.ParameterLocals.Contains(local)) continue;
+            // (r3) or untyped: a late field resolution named the array the local holds after the typing pass ran
+            // (BattleSequenceSystem.SEQ_CAMERA_FUNC_DEF_CameraNearFarFovSet: macro.enableElem of a Macro narrowed by `is`)
+            if (local.Type is SzArrayTypeAnalysisContext || local.IsThis || method.ParameterLocals.Contains(local)) continue;
             SzArrayTypeAnalysisContext? array = null;
             var ok = true;
             foreach (var write in group)
@@ -35,7 +37,7 @@ public static class ArrayDefinitionRetype
                 if (type is not SzArrayTypeAnalysisContext found || array != null && found.FullName != array.FullName) { ok = false; break; }
                 array = found;
             }
-            if (!ok || array == null || !Implements(array, local.Type)) continue;
+            if (!ok || array == null || local.Type != null && !Implements(array, local.Type)) continue;
             local.Type = array;
             count++;
         }

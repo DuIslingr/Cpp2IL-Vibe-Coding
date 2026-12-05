@@ -835,6 +835,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
                 MetadataResolver.ResolveFieldOffsets(this);
                 LateFieldLoadTyping.Run(this);
             }
+        // (gap-battleui r3) an array local only a late field resolution named (all its writes T[], the local still untyped): T[]
+        if (ArrayDefinitionRetype.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         ArrayRecovery.RecoverLateConstantAccesses(this); _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
