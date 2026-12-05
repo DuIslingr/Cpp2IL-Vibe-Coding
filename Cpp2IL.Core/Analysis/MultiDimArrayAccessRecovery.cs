@@ -100,11 +100,15 @@ public static class MultiDimArrayAccessRecovery
         foreach (var instruction in cfg.Instructions.ToArray())
         {
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
-            var load = instruction.Operands[1] is MemoryOperand { Index: null, Addend: 0x20, Base: LocalVariable } && instruction.Operands[0] is LocalVariable;
-            var store = instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0x20, Base: LocalVariable };
+            // (gap-memory r23) or through the data address itself, Q = P + 0x20 (a pre-indexed `ldr w12, [x11, #0x20]!` leaves Q in
+            // the base register; DigBoard.DigMap's `map[y, x]--` then stores through [Q])
+            IOperand? ElementBase(IOperand o) => o is MemoryOperand { Index: null, Base: LocalVariable b } m
+                ? m.Addend == 0x20 ? b : Def(b) is { OpCode: OpCode.Add, Operands: [_, LocalVariable p, Immediate { Value: var c }] } && c + m.Addend == 0x20 ? p : null
+                : null;
+            var load = ElementBase(instruction.Operands[1]) != null && instruction.Operands[0] is LocalVariable;
+            var store = !load && ElementBase(instruction.Operands[0]) != null;
             if (!load && !store) continue;
-            var memory = (MemoryOperand)instruction.Operands[load ? 1 : 0];
-            if (Element(memory.Base!) is not { } access) continue;
+            if (Element(ElementBase(instruction.Operands[load ? 1 : 0])!) is not { } access) continue;
             var arrayType = (ArrayTypeAnalysisContext)access.Array.Type!;
             var size = ElementSize(arrayType.ElementType);
             var width = load ? instruction.NativeReadSize : instruction.NativeWriteSize;

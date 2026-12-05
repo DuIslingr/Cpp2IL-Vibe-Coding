@@ -49,6 +49,16 @@ public static class FieldAddressValueRecovery
             {
                 if (StaticFieldStorageRecovery.FieldAt(storageType.OwnerType, storageLocal, staticOffset.Value) is { } staticField)
                     cands[add] = (staticField, null);
+                // (gap-memory r23) or a scalar leaf INSIDE a static struct field starting exactly there (UnionRoomManager.GetStartPos:
+                // `p = netType == 0 ? &UnionWork.startPos : &UnionWork.startPosGlobal` read as x / y / z, the z addresses of both
+                // arms merged into one local): as a leaf candidate, the set's uses prove the width
+                else
+                    foreach (var width in new[] { 4, 8, 2, 1 })
+                        if (MetadataResolver.StaticStructInterior(storageType.OwnerType, storageLocal, staticOffset.Value, width, method) is { } interior
+                            && LeafStart(interior) == staticOffset.Value
+                            && (interior.Field.FieldType.IsEnumType ? interior.Field.FieldType.EnumUnderlyingType : interior.Field.FieldType) is { } interiorType
+                            && TypeSizes.IsScalarValueType(interiorType) && TypeSizes.UnboxedSize(interiorType, 8) == width)
+                        { cands[add] = (null!, interior); break; }
                 continue;
             }
             // ... and the storage pointer itself kept as a `ref` value: the address of the static field at offset 0 (ref
@@ -199,7 +209,7 @@ public static class FieldAddressValueRecovery
                     box.SetOperand(2, new MemoryOperand(boxedFrom));
             count++;
             // (BDSP gap-classmeta) a static field's address no longer reads the storage pointer: let its class reads die
-            staticRoots |= adds.Any(a => a.Field?.Field.IsStatic == true);
+            staticRoots |= adds.Any(a => a.Field?.Field.IsStatic == true || a.Field == null && a.Leaf is { } leafRoot && TopOf(leafRoot).Field.IsStatic);
             // (gap-memory r23) the address computed before the null test is no longer read
             staticRoots |= adds.Any(a => sinks.Any(sink => ReferenceEquals(sink.Copy, a.Add)));
         }
@@ -241,6 +251,10 @@ public static class FieldAddressValueRecovery
         }
         return false;
     }
+
+    private static FieldReference TopOf(FieldReference f) { while (f.Parent != null) f = f.Parent; return f; }
+
+    private static long LeafStart(FieldReference f) { long start = 0; for (var level = f; level != null; level = level.Parent) start += level.Offset; return start; }
 
     // (gap-memory r23) the copies `m = q` of an address `q = root + k` (defined only there, used only by such copies), each in a
     // block the add dominates and where the root is proven non-null; the root defined at most once, so it holds the same object

@@ -502,9 +502,14 @@ public static class ArrayRecovery
         for (var i = 0; i < instruction.Operands.Count; i++)
         {
             if (instruction.Operands[i] is not MemoryOperand { Base: LocalVariable local, Index: null } memory) continue;
-            if (local.Type is not SzArrayTypeAnalysisContext arrayType || instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2)
+            // (gap-memory r23) an element read folded into the return (`return table[0]`)
+            if (local.Type is SzArrayTypeAnalysisContext && instruction is { OpCode: OpCode.Return, Operands.Count: 1 } && i == 0
+                && memory.Addend != LengthOffset(pointerSize)) { }
+            else if (local.Type is not SzArrayTypeAnalysisContext || instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2)
                 continue;
-            var width = i == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
+            var arrayType = (SzArrayTypeAnalysisContext)local.Type;
+            var returned = instruction.OpCode == OpCode.Return;
+            var width = returned ? instruction.NativeReadSize : i == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
             if (memory.Addend == LengthOffset(pointerSize) && memory.Scale == 0 && i == 1 && width is 4 or 8)
             {
                 instruction.SetOperand(i, new ArrayLength(local));
@@ -517,18 +522,29 @@ public static class ArrayRecovery
             var elementStorage = arrayType.ElementType.IsEnumType ? arrayType.ElementType.EnumUnderlyingType ?? arrayType.ElementType : arrayType.ElementType;
             var size = ElementSize(elementStorage, pointerSize);
             var offset = memory.Addend - ElementsOffset(pointerSize);
-            if (size == 0 || width != size || memory.Scale != 0 || offset < 0 || offset % size != 0) continue;
+            if (size == 0 || width != size && !(returned && width == 0) || memory.Scale != 0 || offset < 0 || offset % size != 0) continue;
+            // a returned element: exactly the method's return type
+            if (returned && !TrivialConstructorRecovery.SameType(method.ReturnType, arrayType.ElementType)) continue;
             var index = new Immediate(offset / size);
             // reference element STORES stay for the covariant-store passes (their inlined element class check)
-            if (i == 0 && !arrayType.ElementType.IsValueType) continue;
+            if (i == 0 && !returned && !arrayType.ElementType.IsValueType) continue;
             instruction.SetOperand(i, new ArrayAccess(local, index));
-            if (i == 0) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+            if (i == 0 && !returned) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
             if (i == 1 && instruction.Operands[0] is LocalVariable { Type: null } loaded && defs.GetValueOrDefault(loaded)?.Count == 1
                 && !method.ParameterLocals.Contains(loaded))
                 loaded.Type = arrayType.ElementType;
             count++;
         }
         return count;
+    }
+
+    // (gap-memory r23) the generic interfaces a T[] implements (and their non-generic forms)
+    internal static bool ArrayImplements(SzArrayTypeAnalysisContext array, TypeAnalysisContext iface)
+    {
+        if (iface is GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.IEnumerable`1" or "System.Collections.Generic.IList`1"
+                or "System.Collections.Generic.ICollection`1" or "System.Collections.Generic.IReadOnlyList`1" or "System.Collections.Generic.IReadOnlyCollection`1" } generic)
+            return generic.GenericArguments is [var argument] && TrivialConstructorRecovery.SameType(argument, array.ElementType);
+        return iface.FullName is "System.Collections.IEnumerable" or "System.Collections.IList" or "System.Collections.ICollection";
     }
 
     // Later CFG/typing cleanup can make array-data pointers unambiguous. Do
