@@ -346,7 +346,9 @@ public static class MetadataResolver
                 // (gap-memory r22) through a heap reference / ref / pointer the bytes are in MEMORY: a closed generic struct field is
                 // laid out even when all-float (TaskRadialBlurControl._center, a FromToPair<Vector2>: [this + 0x7C] = _center.from.y)
                 if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner==null
-                    && (local.Type is { IsValueType: false }
+                    // (gap-battleui r3) or a struct in a FRAME slot (its bytes are memory too: TaskFeedBackEffectControl..ctor reads
+                    // a FromToPair<float> built on the stack back as `ldp w9, w8, [sp, #..]` = .from / .to)
+                    && (local.Type is { IsValueType: false } || local.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)
                         ? NestedFieldAccess.FindInMemory(owner,local,memory.Addend,nativeWidth,method)
                         : NestedFieldAccess.Find(owner,local,memory.Addend,nativeWidth,method)) is { } nested)
                 {

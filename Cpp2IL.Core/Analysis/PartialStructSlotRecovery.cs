@@ -123,9 +123,11 @@ public static class PartialStructSlotRecovery
     {
         if (slot.Type is not { IsValueType: true } type || type.IsEnumType || TypeSizes.IsScalarValueType(type)
             || type.HasAnyGenericParameters() || !slot.Register.Name.StartsWith("stack_")) return null;
-        var size = type is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.TryGet(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
+        // (gap-battleui r3) a frame slot is memory: a closed generic struct's layout as storage, all-float too (FromToPair<float>
+        // read back as `ldp w9, w8` in TaskFeedBackEffectControl..ctor; TryGet refuses an HFA for its return ABI only)
+        var size = type is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.LayoutFields(type, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(type, 8);
         if (width >= size) return null;
-        var leaf = NestedFieldAccess.Find(type, slot, 0, width, method);
+        var leaf = type is GenericInstanceTypeAnalysisContext ? NestedFieldAccess.FindInMemory(type, slot, 0, width, method) : NestedFieldAccess.Find(type, slot, 0, width, method);
         return leaf != null && TypeSizes.UnboxedSize(leaf.Field.FieldType, 8) == width ? leaf : null;
     }
 
