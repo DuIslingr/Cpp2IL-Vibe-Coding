@@ -112,6 +112,7 @@ public static class PackedLaneFieldStoreRecovery
         count += SplitIntegralStores(method, graph);
         count += SplitComposedHalves(method, graph);
         count += SplitPartialZeroStores(method, graph);
+        count += SplitStructPrefixCopies(method, graph);
         if (count > 0) DeadCodeEliminator.Run(graph);
         RefuseWidenedFloats(graph);
         return count;
@@ -261,6 +262,57 @@ public static class PackedLaneFieldStoreRecovery
         }
         lanes?.Retype(retype);
         return count;
+    }
+
+    // (gap-battleui r4) the first w bytes of a struct local copied into the first w bytes of a wider struct field, as one raw piece
+    // (CameraFilePlayable..ctor: ShakeParam.Factory inlined - Strength built in a Vector3 on the frame, `ldur x8, [x29, #-0x20]; str
+    // x8, [x19, #0xb0]` = Strength.x/y, then z alone): resolved as `v = s` (the field's struct type) and `this._shakeParam = v`. When
+    // the two prefixes have the same leaves (offsets, widths, types), one move per leaf; the piece local goes if nothing else reads it
+    private static int SplitStructPrefixCopies(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        for (var n = 0; n < block.Instructions.Count; n++)
+        {
+            var store = block.Instructions[n];
+            if (store is not { OpCode: OpCode.Move, NativeWriteSize: > 0 and var width, Operands: [FieldReference { Field.FieldType: { IsValueType: true, IsEnumType: false } fieldType } field, LocalVariable piece] }
+                || TypeSizes.IsScalarValueType(fieldType) || fieldType is GenericInstanceTypeAnalysisContext || TypeSizes.UnboxedSize(fieldType, 8) <= width
+                || Root(field) is not { } root || Owner(root) is not { } owner) continue;
+            var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, piece)).ToList();
+            if (defs is not [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { IsValueType: true, IsEnumType: false } sourceType } source] } def]
+                || def.NativeReadSize != width || TypeSizes.IsScalarValueType(sourceType) || TypeSizes.UnboxedSize(sourceType, 8) < width) continue;
+            var start = ChainOffset(field);
+            if (NativeStructCopyRecovery.Leaves(owner, root, start, width, method) is not { Length: > 0 } to
+                || NativeStructCopyRecovery.Leaves(sourceType, source, 0, width, method) is not { } from || from.Length != to.Length) continue;
+            var replacement = new List<Instruction>();
+            for (var k = 0; k < to.Length && replacement != null; k++)
+            {
+                if (to[k].Offset != from[k].Offset || to[k].Width != from[k].Width || to[k].Type.FullName != from[k].Type.FullName
+                    || NestedFieldAccess.Find(owner, root, start + to[k].Offset, to[k].Width, method) is not { } target || ThroughGeneric(target)
+                    || NestedFieldAccess.Find(sourceType, source, from[k].Offset, from[k].Width, method) is not { } value || ThroughGeneric(value)) { replacement = null; break; }
+                replacement.Add(new Instruction(store.Index, OpCode.Move, target, value) { NativeAddress = store.NativeAddress, NativeWriteSize = to[k].Width });
+            }
+            if (replacement == null || replacement.Count == 0) continue;
+            // the source is not written between the piece's read and the store
+            var defBlock = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(def));
+            if (!ReferenceEquals(defBlock, block) || block.Instructions.IndexOf(def) > n
+                || block.Instructions.Skip(block.Instructions.IndexOf(def) + 1).Take(n - block.Instructions.IndexOf(def) - 1)
+                    .Any(i => ReferenceEquals(i.Destination, source) || i.Operands.Any(o => o is AddressOf { Target: var t } && ReferenceEquals(t, source)))) continue;
+            block.Instructions.RemoveAt(n);
+            block.Instructions.InsertRange(n, replacement);
+            n += replacement.Count - 1;
+            if (!graph.Instructions.Any(i => !ReferenceEquals(i, def) && i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => ReferenceEquals(o, piece)
+                    || o is FieldReference fr && ReferenceEquals(fr.Local, piece) || o is MemoryOperand { Base: var mb } && ReferenceEquals(mb, piece))))
+            {
+                block.Instructions.Remove(def);
+                n--;
+            }
+            count++;
+        }
+        return count;
+
+        static LocalVariable? Root(FieldReference f) { while (f.Parent != null) f = f.Parent; return f.Local; }
+        static long ChainOffset(FieldReference f) { long total = 0; for (var link = f; link != null; link = link.Parent) total += link.Offset; return total; }
     }
 
     // (gap-battleui r4, CameraData.Factory: dofParam = default as `stp xzr, xzr`, resolved to `this.dofParam = 0` of 8 bytes, the

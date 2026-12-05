@@ -1084,6 +1084,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         EngineFieldAccessorRecovery.Run(this); _prof?.Mark();
         // (gap-battleui r4) copies of an allocation made before its constructor call (the IL's newobj fuses the two): the allocation
         PreConstructionCopyForwarding.Run(this); _prof?.Mark();
+        // (gap-battleui r4) FP-register locals typed Int32 that only ever hold Singles
+        FloatRegisterIntegerRetype.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
