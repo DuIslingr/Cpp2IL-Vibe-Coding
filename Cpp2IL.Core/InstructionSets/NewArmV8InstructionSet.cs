@@ -114,7 +114,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 || sub.Op0Reg is < Arm64Register.X0 or > Arm64Register.X28 || sub.Op2Imm is <= 0 or > 4096 || sub.Op2Imm % 4 != 0)
                 continue;
             var reg = sub.Op0Reg;
+            // (gap-memory r22) up to 32 instructions on (BattleSequenceSystem.DeleteAllVector zeroes 14 frame slots between `sub x21,
+            // sp, #0x20` and `mov sp, x21`), the register not written again before sp takes it
             var spSets = insns.Skip(i + 1).Take(12).Where(n => SetsSp(n, reg)).Select(n => n.Address).ToList();
+            var window = insns.Skip(i + 1).Take(32).ToList();
+            var firstSet = window.FindIndex(n => SetsSp(n, reg));
+            if (spSets.Count == 0) spSets = firstSet >= 0 && !window.Take(firstSet).Any(n => n.Op0Kind == Arm64OperandKind.Register && n.Op0Reg != Arm64Register.INVALID
+                    && !n.Mnemonic.ToString().StartsWith("ST") && NormalizeRegister(n.Op0Reg) == NormalizeRegister(reg)
+                    || n.Mnemonic.ToString().StartsWith("LDP") && n.Op1Reg != Arm64Register.INVALID && NormalizeRegister(n.Op1Reg) == NormalizeRegister(reg)
+                    || n.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+                        or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
+                ? window.Skip(firstSet).Take(1).Where(n => SetsSp(n, reg)).Select(n => n.Address).ToList()
+                : new List<ulong>();
             if (trace) Console.Error.WriteLine($"alloca? 0x{sub.Address:X} {NormalizeRegister(reg)} setsSp={spSets.Count > 0}");
             if (spSets.Count == 0) continue;
             var size = sub.Op2Imm;
