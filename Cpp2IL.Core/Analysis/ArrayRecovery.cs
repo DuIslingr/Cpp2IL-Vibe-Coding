@@ -466,6 +466,20 @@ public static class ArrayRecovery
 
     public static void Run(MethodAnalysisContext method)
     {
+        ClosedGenericArgumentSize.Current = method;
+        try { RunCore(method); }
+        finally { ClosedGenericArgumentSize.Current = null; }
+        // (gap-battleui r4) a zero of T's whole size stored into an element of T[] (an open body: `str wzr, [x8, #0x20]` of
+        // DelAry<T>: p[i] = default) is default(T)
+        if (method.ControlFlowGraph is { } graph)
+            foreach (var store in graph.Instructions)
+                if (store is { OpCode: OpCode.Move, Operands: [ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: GenericParameterTypeAnalysisContext element } }, Immediate { Value: 0 }] }
+                    && (store.NativeWriteSize == 0 || store.NativeWriteSize == ClosedGenericArgumentSize.Of(method, element)))
+                    store.SetOperand(1, new DefaultStructValue(element));
+    }
+
+    private static void RunCore(MethodAnalysisContext method)
+    {
         RecoverSplitAccesses(method);
         RecoverStructComponents(method);
         RecoverAccesses(method);
@@ -1259,6 +1273,9 @@ public static class ArrayRecovery
 
     private static long ElementSize(TypeAnalysisContext elementType, int pointerSize)
     {
+        // (gap-battleui r4) T of an open body lifted from closed code: the size T has in every instantiation at its address
+        if (elementType is GenericParameterTypeAnalysisContext && ClosedGenericArgumentSize.Of(ClosedGenericArgumentSize.Current, elementType) is var closedSize and > 0)
+            return closedSize;
         if (!elementType.IsValueType)
             return pointerSize;
 

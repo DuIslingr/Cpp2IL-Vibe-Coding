@@ -35,8 +35,11 @@ public static class ArrayElementAddressValueRecovery
             TypeAnalysisContext? wanted = receiverOnly ? ((LocalVariable)add.Operands[0]).Type
                 : add is { OpCode: OpCode.Add, Operands: [LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } byRefElement } }, _, _] } ? byRefElement : null;
             // (BDSP fork) or a sealed reference element (ref GRights g = ref arr[i]: ldelema cannot hit an array-covariance mismatch)
+            // (gap-battleui r4) or T of an open body whose size every closed instantiation at its address agrees on (`Del(ref p[i])`
+            // in Mem.DelAryIDisposable<T>: the source's own `ldelema !!0`)
+            var closedT = wanted is GenericParameterTypeAnalysisContext ? ClosedGenericArgumentSize.Of(method, wanted) : 0;
             if (wanted == null || add.Operands[0] is not LocalVariable result
-                || !wanted.IsValueType && !((wanted.IsSealed || !HasDerivedTypes(wanted)) && !wanted.IsInterface && !wanted.HasAnyGenericParameters()
+                || closedT == 0 && !wanted.IsValueType && !((wanted.IsSealed || !HasDerivedTypes(wanted)) && !wanted.IsInterface && !wanted.HasAnyGenericParameters()
                     && wanted is not GenericInstanceTypeAnalysisContext)) continue;
             // (gap-dispatch r5) the result may have other definitions (`return ref ok ? ref arr[i] : ref this.Dummy`: GetBallDeco):
             // this add alone becomes &arr[i], the other paths keep theirs
@@ -48,7 +51,7 @@ public static class ArrayElementAddressValueRecovery
             var arrays = terms.Where(t => t.Term is LocalVariable { Type: SzArrayTypeAnalysisContext }).ToList();
             if (arrays is not [{ Factor: 1, Term: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array }]
                 || !TrivialConstructorRecovery.SameType(arrayType.ElementType, wanted)) continue;
-            var size = !wanted.IsValueType ? 8 : wanted is GenericInstanceTypeAnalysisContext
+            var size = closedT > 0 ? closedT : !wanted.IsValueType ? 8 : wanted is GenericInstanceTypeAnalysisContext
                 ? ClosedGenericValueLayout.TryGet(wanted, 8)?.Size ?? 0
                 : TypeSizes.UnboxedSize(wanted, 8);
             if (size <= 0) continue;
