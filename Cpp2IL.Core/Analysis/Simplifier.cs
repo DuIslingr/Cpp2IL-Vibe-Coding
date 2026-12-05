@@ -427,17 +427,22 @@ public static class Simplifier
         private HashSet<Block> Rewritten(Block start, int copyIndex, LocalVariable local, IOperand replacement)
         {
             var replacementLocal = replacement as LocalVariable;
-            bool Writes(Instruction instruction) => instruction.Destination is LocalVariable d
-                    && (ReferenceEquals(d, local) || ReferenceEquals(d, replacementLocal))
-                || instruction.Operands.Any(o => o is AddressOf { Target: LocalVariable a } && (ReferenceEquals(a, local) || ReferenceEquals(a, replacementLocal)));
+            bool Either(LocalVariable? l) => l != null && (ReferenceEquals(l, local) || ReferenceEquals(l, replacementLocal));
             var result = new HashSet<Block>();
             var work = new Stack<Block>();
             foreach (var block in _graph.Blocks)
             {
                 var from = ReferenceEquals(block, start) ? copyIndex + 1 : 0;
                 var writes = false;
+                // what the walk itself stops at: a write, the address passed on, a use of a local holding the address
                 for (var n = from; n < block.Instructions.Count && !writes; n++)
-                    writes = Writes(block.Instructions[n]);
+                {
+                    var instruction = block.Instructions[n];
+                    writes = Either(instruction.Destination as LocalVariable);
+                    foreach (var operand in instruction.Operands)
+                        writes |= operand is AddressOf { Target: LocalVariable addressed } && Either(addressed)
+                            || operand is LocalVariable held && _addressHolders.TryGetValue(held, out var heldTarget) && Either(heldTarget);
+                }
                 if (!writes) continue;
                 foreach (var successor in block.Successors)
                     if (!ReferenceEquals(successor, start) && result.Add(successor)) work.Push(successor);
