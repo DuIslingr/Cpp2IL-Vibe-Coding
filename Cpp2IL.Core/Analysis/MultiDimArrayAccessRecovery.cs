@@ -25,7 +25,14 @@ public static class MultiDimArrayAccessRecovery
         if (!cfg.Instructions.Any(i => i.Operands.Any(o => o is LocalVariable { Type: ArrayTypeAnalysisContext { Rank: > 1 } }))) return 0;
         var defs = cfg.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
-        Instruction? Def(IOperand o) => o is LocalVariable l && defs.TryGetValue(l, out var d) ? d : null;
+        // (gap-ssa) the instructions the address expression was matched through, recorded per access (see Unchanged below)
+        HashSet<Instruction>? tree = null;
+        Instruction? Def(IOperand o)
+        {
+            var d = o is LocalVariable l && defs.TryGetValue(l, out var found) ? found : null;
+            if (d != null) tree?.Add(d);
+            return d;
+        }
         // through copies to the defining value
         IOperand Copy(IOperand o)
         {
@@ -108,7 +115,13 @@ public static class MultiDimArrayAccessRecovery
             var load = ElementBase(instruction.Operands[1]) != null && instruction.Operands[0] is LocalVariable;
             var store = !load && ElementBase(instruction.Operands[0]) != null;
             if (!load && !store) continue;
-            if (Element(ElementBase(instruction.Operands[load ? 1 : 0])!) is not { } access) continue;
+            tree = new HashSet<Instruction>(ReferenceEqualityComparer.Instance);
+            var matched = Element(ElementBase(instruction.Operands[load ? 1 : 0])!);
+            var nodes = tree;
+            tree = null;
+            if (matched is not { } access) continue;
+            if (Unchanged(method, cfg, nodes, instruction, access.Array, access.Indices) is not { } kept) continue;
+            access = kept;
             var arrayType = (ArrayTypeAnalysisContext)access.Array.Type!;
             var size = ElementSize(arrayType.ElementType);
             var width = load ? instruction.NativeReadSize : instruction.NativeWriteSize;
@@ -143,5 +156,77 @@ public static class MultiDimArrayAccessRecovery
             }
         if (count > 0) DeadCodeEliminator.Run(cfg);
         return count;
+    }
+
+    // (gap-ssa) the array and the indices are read at the access instead of where the address arithmetic read them: only when no
+    // path from such a read to the access writes the local again. After out-of-SSA coalescing an index and its increment share
+    // one local (DigBoard.RandomDeposit: `madd x9, y, len, x` before `add x22, x22, #1`, the store after it) - forwarded, the
+    // store hit map[y, x + 1]. A local written again in the access's own block after its reads (and before the access) is kept
+    // in a copy made just before that write; anything else leaves the access unrecovered. Null = not recovered.
+    private static (LocalVariable Array, List<IOperand> Indices)? Unchanged(MethodAnalysisContext method, Graphs.ISILControlFlowGraph cfg,
+        HashSet<Instruction> nodes, Instruction access, LocalVariable array, List<IOperand> indices)
+    {
+        var homes = new Dictionary<Instruction, (Graphs.Block Block, int Index)>(ReferenceEqualityComparer.Instance);
+        foreach (var block in cfg.Blocks)
+            for (var n = 0; n < block.Instructions.Count; n++)
+                homes.TryAdd(block.Instructions[n], (block, n));
+        if (!homes.TryGetValue(access, out var at)) return null;
+        // the blocks on some path to the access
+        var toAccess = new HashSet<Graphs.Block>(ReferenceEqualityComparer.Instance) { at.Block };
+        var back = new Stack<Graphs.Block>([at.Block]);
+        while (back.Count > 0)
+            foreach (var predecessor in back.Pop().Predecessors)
+                if (toAccess.Add(predecessor)) back.Push(predecessor);
+
+        var leaves = new List<IOperand>([array, ..indices]);
+        var copies = new List<(int Before, LocalVariable Leaf)>();
+        foreach (var leaf in leaves.OfType<LocalVariable>().Distinct())
+        {
+            var readers = nodes.Where(n => SsaForm.Reads(n).Any(l => ReferenceEquals(l, leaf))).ToList();
+            var killed = false;
+            foreach (var reader in readers)
+            {
+                if (!homes.TryGetValue(reader, out var from)) return null;
+                var visited = new HashSet<Graphs.Block>(ReferenceEqualityComparer.Instance);
+                var work = new Stack<(Graphs.Block Block, int Index)>();
+                work.Push((from.Block, from.Index + 1));
+                while (work.Count > 0 && !killed)
+                {
+                    var (block, start) = work.Pop();
+                    var reached = false;
+                    for (var n = start; n < block.Instructions.Count; n++)
+                    {
+                        var instruction = block.Instructions[n];
+                        if (ReferenceEquals(instruction, access)) { reached = true; break; }
+                        if (ReferenceEquals(instruction.Destination, leaf)) { killed = true; break; }
+                    }
+                    if (reached || killed) continue;
+                    foreach (var successor in block.Successors)
+                        if (toAccess.Contains(successor) && visited.Add(successor))
+                            work.Push((successor, 0));
+                }
+                if (killed) break;
+            }
+            if (!killed) continue;
+            // every read in the access's block, before the first write of the leaf that follows them, and that write before the access
+            if (readers.Any(r => !ReferenceEquals(homes[r].Block, at.Block))) return null;
+            var lastRead = readers.Max(r => homes[r].Index);
+            var write = at.Block.Instructions.FindIndex(lastRead + 1, i => ReferenceEquals(i.Destination, leaf));
+            if (write < 0 || write > at.Index || at.Block.Instructions.Take(lastRead).Skip(readers.Min(r => homes[r].Index))
+                    .Any(i => ReferenceEquals(i.Destination, leaf))) return null;
+            copies.Add((write, leaf));
+        }
+        if (copies.Count == 0) return (array, indices);
+        foreach (var (before, leaf) in copies.OrderByDescending(c => c.Before))
+        {
+            var name = "index_before_write_" + method.Locals.Count;
+            var copy = new LocalVariable(name, new Register(null, name), leaf.Type);
+            method.Locals.Add(copy);
+            at.Block.Instructions.Insert(before, new Instruction(-1, OpCode.Move, copy, leaf));
+            if (ReferenceEquals(array, leaf)) array = copy;
+            for (var k = 0; k < indices.Count; k++)
+                if (ReferenceEquals(indices[k], leaf)) indices[k] = copy;
+        }
+        return (array, indices);
     }
 }

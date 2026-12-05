@@ -395,10 +395,20 @@ public class SsaForm
     /// <c>dest = phi(s0, s1, ...)</c> a <c>Move dest, s[i]</c> is appended (before the terminator)
     /// to the i-th predecessor. Phi operands are positionally aligned to the predecessor list, so
     /// the i-th source belongs to the i-th predecessor.
+    /// (gap-ssa) After SSA copy propagation the phi copies of one edge are a PARALLEL copy (a phi may read another phi's
+    /// destination of the same block: `i = next; next = i + 1` becomes i' = phi(.., next'), next' = phi(.., next'')), so they are
+    /// sequentialised in dependency order, with a temporary to break a cycle (Briggs' swap problem). And a predecessor with
+    /// another successor runs its copies on every outgoing edge: when a copied-to local is live on another edge of that
+    /// predecessor (or read by its branch) the edge is split and the copies get their own block (the lost-copy problem:
+    /// Section_SortByAgility.Execute's `j = i + 1` loop overwrote i on the back edge before the exit edge's `k = i` read it).
     /// </summary>
     public static void Remove(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
+        EdgeLiveness? liveness = null;
+        var nextId = cfg.Blocks.Count == 0 ? 0 : cfg.Blocks.Max(b => b.ID) + 1;
+        var temps = 0;
+        var added = new List<Block>();
 
         foreach (var block in cfg.Blocks)
         {
@@ -416,7 +426,7 @@ public class SsaForm
                 // the same version, and a second set appended after the first adds nothing but risk
                 if (block.Predecessors.IndexOf(predecessor) != predIndex)
                     continue;
-                var moves = new List<Instruction>();
+                var copies = new List<(LocalVariable Destination, IOperand Source)>();
 
                 foreach (var phi in phiInstructions)
                 {
@@ -430,10 +440,57 @@ public class SsaForm
                     if (Equals(destination, source))
                         continue;
 
-                    moves.Add(new Instruction(-1, OpCode.Move, destination, source));
+                    if (destination is not LocalVariable local)
+                    {
+                        // not a local (never seen): the old plain copy, it takes part in no ordering
+                        InsertBeforeTerminator(predecessor, [new Instruction(-1, OpCode.Move, destination, source)]);
+                        continue;
+                    }
+
+                    copies.Add((local, source));
                 }
 
-                InsertBeforeTerminator(predecessor, moves);
+                if (copies.Count == 0)
+                    continue;
+
+                var moves = Sequentialize(method, copies, ref temps);
+
+                // the copies sit in the predecessor only when every edge out of it sees them harmlessly
+                var otherEdges = predecessor.Successors.Any(s => !ReferenceEquals(s, block));
+                var terminator = predecessor.Instructions.Count > 0 && !predecessor.Instructions[^1].IsFallThrough
+                    ? predecessor.Instructions[^1] : null;
+                var unsafeHere = false;
+                if (otherEdges || terminator != null)
+                {
+                    liveness ??= new EdgeLiveness(cfg);
+                    var clobbered = new HashSet<LocalVariable>(copies.Select(c => c.Destination), ReferenceEqualityComparer.Instance);
+                    if (terminator != null && Reads(terminator).Any(clobbered.Contains))
+                        unsafeHere = true;
+                    else if (otherEdges)
+                        foreach (var other in predecessor.Successors.Distinct())
+                            if (!ReferenceEquals(other, block) && liveness.LiveOnEdge(predecessor, other).Overlaps(clobbered))
+                            {
+                                unsafeHere = true;
+                                break;
+                            }
+                }
+
+                if (!unsafeHere)
+                {
+                    InsertBeforeTerminator(predecessor, moves);
+                    continue;
+                }
+
+                if (SplitEdge(cfg, predecessor, block, predIndex, moves, ref nextId) is { } edge)
+                {
+                    added.Add(edge);
+                    continue;
+                }
+
+                // an edge that cannot be split here (a switch, or both edges of a branch into this block with the branch
+                // reading a copied-to local): refused rather than a copy that changes what another path sees
+                InsertBeforeTerminator(predecessor, [new Instruction(-1, OpCode.NotImplemented,
+                    new StringLiteral("Phi copies on an edge that cannot be split would change a value another edge reads"))]);
             }
 
             foreach (var phi in phiInstructions)
@@ -443,8 +500,200 @@ public class SsaForm
             }
         }
 
+        cfg.Blocks.AddRange(added);
         cfg.RemoveNops();
         cfg.RemoveEmptyBlocks();
+    }
+
+    // (gap-ssa) the parallel copy {d_k <- s_k} as a sequence of moves: a copy goes once no other pending copy still reads its
+    // destination (the original order kept where it already is one); a cycle (a swap) saves one destination in a temporary first
+    private static List<Instruction> Sequentialize(MethodAnalysisContext method, List<(LocalVariable Destination, IOperand Source)> copies,
+        ref int temps)
+    {
+        var pending = copies.ToList();
+        var moves = new List<Instruction>();
+        while (pending.Count > 0)
+        {
+            var ready = pending.FindIndex(c => !pending.Any(o => !ReferenceEquals(o.Destination, c.Destination) && ReadsLocal(o.Source, c.Destination)));
+            if (ready >= 0)
+            {
+                var (d, s) = pending[ready];
+                moves.Add(new Instruction(-1, OpCode.Move, d, s));
+                pending.RemoveAt(ready);
+                continue;
+            }
+
+            // every pending copy's destination is still read by another: keep the first one's old value aside
+            var saved = pending[0].Destination;
+            var name = "phi_copy_" + temps++;
+            var temp = new LocalVariable(name, new Register(null, name), saved.Type);
+            method.Locals.Add(temp);
+            moves.Add(new Instruction(-1, OpCode.Move, temp, saved));
+            for (var k = 0; k < pending.Count; k++)
+                if (ReferenceEquals(pending[k].Source, saved))
+                    pending[k] = (pending[k].Destination, temp);
+                else if (ReadsLocal(pending[k].Source, saved))
+                    throw new System.InvalidOperationException("Phi copy cycle through a compound operand");
+        }
+        return moves;
+    }
+
+    // (gap-ssa) a new block on the edge predecessor -> target holding the copies, then a jump to the target; the predecessor's
+    // branch (or fall-through successor) goes to it instead. Null when the edge is not one branch of a jump / conditional jump.
+    private static Block? SplitEdge(ISILControlFlowGraph cfg, Block predecessor, Block target, int predIndex, List<Instruction> moves, ref int nextId)
+    {
+        if (predecessor.Successors.Count(s => ReferenceEquals(s, target)) != 1
+            || target.Predecessors.Count(p => ReferenceEquals(p, predecessor)) != 1)
+            return null;
+        var last = predecessor.Instructions.Count > 0 ? predecessor.Instructions[^1] : null;
+        bool JumpsToTarget(Instruction jump) => jump.Operands.Count > 0 && (jump.Operands[0] is Block b ? ReferenceEquals(b, target)
+            : jump.Operands[0] is Instruction i && target.Instructions.Any(x => ReferenceEquals(x, i)));
+        Instruction? retarget = null;
+        if (last is { OpCode: OpCode.ConditionalJump or OpCode.Jump } && JumpsToTarget(last))
+            retarget = last;
+        else if (last is { OpCode: OpCode.ConditionalJump })
+        {
+            // the fall-through edge: the target must be the one successor the branch does not name
+            if (predecessor.Successors.Count != 2) return null;
+        }
+        else if (last is { OpCode: OpCode.Jump or OpCode.IndirectJump or OpCode.Return or OpCode.Throw })
+            return null;
+        else if (predecessor.Successors.Count != 1)
+            return null;
+
+        var edge = new Block { ID = nextId++ };
+        edge.Instructions.AddRange(moves);
+        edge.Instructions.Add(new Instruction(-1, OpCode.Jump, target));
+        edge.Predecessors.Add(predecessor);
+        edge.Successors.Add(target);
+        edge.CalculateBlockType();
+        for (var s = 0; s < predecessor.Successors.Count; s++)
+            if (ReferenceEquals(predecessor.Successors[s], target))
+                predecessor.Successors[s] = edge;
+        target.Predecessors[predIndex] = edge;
+        retarget?.SetOperand(0, edge);
+        return edge;
+    }
+
+    // every local an instruction reads: its operands, the locals inside memory / field / array operands (also in the destination
+    // position, where they are an address being read), but not a plain destination local
+    internal static IEnumerable<LocalVariable> Reads(Instruction instruction)
+    {
+        var destination = instruction.Destination as LocalVariable;
+        var destinationIndex = destination == null ? -1 : instruction.OpCode == OpCode.Call ? 1 : 0;
+        for (var n = 0; n < instruction.Operands.Count; n++)
+        {
+            if (n == destinationIndex && ReferenceEquals(instruction.Operands[n], destination))
+                continue;
+            foreach (var local in LocalsIn(instruction.Operands[n]))
+                yield return local;
+        }
+    }
+
+    private static bool ReadsLocal(IOperand operand, LocalVariable local) => LocalsIn(operand).Any(l => ReferenceEquals(l, local));
+
+    private static IEnumerable<LocalVariable> LocalsIn(IOperand? operand)
+    {
+        switch (operand)
+        {
+            case LocalVariable local:
+                yield return local;
+                break;
+            case MemoryOperand memory:
+                foreach (var l in LocalsIn(memory.Base)) yield return l;
+                foreach (var l in LocalsIn(memory.Index)) yield return l;
+                break;
+            case FieldReference field:
+                yield return field.Local;
+                break;
+            case ArrayAccess array:
+                yield return array.Array;
+                foreach (var l in LocalsIn(array.Index)) yield return l;
+                break;
+            case ArrayLength length:
+                yield return length.Array;
+                break;
+            case AddressOf address:
+                foreach (var l in LocalsIn(address.Target)) yield return l;
+                break;
+            case ConstantTable table:
+                foreach (var l in LocalsIn(table.Index)) yield return l;
+                break;
+            case PinnedArrayAddress pinnedArray:
+                yield return pinnedArray.Array;
+                break;
+            case PinnedStringAddress pinnedString:
+                yield return pinnedString.Text;
+                break;
+            case PointerAccess pointer:
+                yield return pointer.Base;
+                foreach (var l in LocalsIn(pointer.Index)) yield return l;
+                break;
+        }
+    }
+
+    // (gap-ssa) liveness on the SSA graph, per edge: what the target reads before writing it (its phis write their destinations
+    // first) plus the phi operands that come from this predecessor
+    private sealed class EdgeLiveness
+    {
+        private readonly Dictionary<Block, HashSet<LocalVariable>> _liveIn = new(ReferenceEqualityComparer.Instance);
+
+        public EdgeLiveness(ISILControlFlowGraph cfg)
+        {
+            var uses = new Dictionary<Block, HashSet<LocalVariable>>(ReferenceEqualityComparer.Instance);
+            var defs = new Dictionary<Block, HashSet<LocalVariable>>(ReferenceEqualityComparer.Instance);
+            foreach (var block in cfg.Blocks)
+            {
+                var use = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
+                var def = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
+                foreach (var instruction in block.Instructions)
+                {
+                    if (instruction.OpCode == OpCode.Phi)
+                    {
+                        if (instruction.Operands.Count > 0 && instruction.Operands[0] is LocalVariable phiDestination) def.Add(phiDestination);
+                        continue;
+                    }
+                    foreach (var read in Reads(instruction))
+                        if (!def.Contains(read)) use.Add(read);
+                    if (instruction.Destination is LocalVariable written) def.Add(written);
+                }
+                uses[block] = use;
+                defs[block] = def;
+                _liveIn[block] = new HashSet<LocalVariable>(use, ReferenceEqualityComparer.Instance);
+            }
+
+            var work = new Stack<Block>(cfg.Blocks);
+            var queued = new HashSet<Block>(cfg.Blocks, ReferenceEqualityComparer.Instance);
+            while (work.Count > 0)
+            {
+                var block = work.Pop();
+                queued.Remove(block);
+                var live = _liveIn[block];
+                var grew = false;
+                foreach (var successor in block.Successors.Distinct())
+                    foreach (var local in LiveOnEdge(block, successor))
+                        if (!defs[block].Contains(local) && live.Add(local))
+                            grew = true;
+                if (!grew) continue;
+                foreach (var predecessor in block.Predecessors)
+                    if (queued.Add(predecessor))
+                        work.Push(predecessor);
+            }
+        }
+
+        public HashSet<LocalVariable> LiveOnEdge(Block from, Block to)
+        {
+            var live = new HashSet<LocalVariable>(_liveIn.TryGetValue(to, out var into) ? into : [], ReferenceEqualityComparer.Instance);
+            for (var p = 0; p < to.Predecessors.Count; p++)
+            {
+                if (!ReferenceEquals(to.Predecessors[p], from)) continue;
+                foreach (var phi in to.Instructions)
+                    if (phi.OpCode == OpCode.Phi && 1 + p < phi.Operands.Count)
+                        foreach (var local in LocalsIn(phi.Operands[1 + p]))
+                            live.Add(local);
+            }
+            return live;
+        }
     }
 
     /// <summary>
