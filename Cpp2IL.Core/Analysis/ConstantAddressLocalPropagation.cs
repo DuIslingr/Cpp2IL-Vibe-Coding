@@ -1,6 +1,7 @@
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -34,7 +35,26 @@ public static class ConstantAddressLocalPropagation
                     if (read.Operands[n] is LocalVariable l && ReferenceEquals(l, local))
                         read.SetOperand(n, new AddressOf(targets[0]));
                     else if (read.Operands[n] is MemoryOperand { Base: LocalVariable b } m && ReferenceEquals(b, local))
-                    { read.SetOperand(n, new MemoryOperand((LocalVariable)targets[0], addend: m.Addend)); resolve = true; }
+                    {
+                        // (gap-battleui) [&X + 0] of a scalar (or still untyped) X is X itself, at X's whole width: the inlined
+                        // Mathe.Rewind(v, 0, max) reads `*(v > max ? &zero : &this._pokeIndex)` with zero a stack slot
+                        // (BUISituationDetail.OnChangePoke); a struct X keeps [X + k] for the field resolver
+                        var whole = (LocalVariable)targets[0];
+                        var width = n == 0 && read.IsAssignment ? read.NativeWriteSize : read.NativeReadSize;
+                        if (m.Addend == 0 && (whole.Type == null && width is 0 or 1 or 2 or 4 or 8
+                                || whole.Type is { } wholeType && TypeSizes.IsScalarValueType(wholeType)
+                                    && (width == 0 || TypeSizes.UnboxedSize(wholeType, 8) == width)))
+                        {
+                            read.SetOperand(n, whole);
+                            // an untyped slot (a constant spilled for the address: `str wzr, [sp, #0xc]`) takes the scalar type
+                            // of the value it is moved to / from
+                            if (whole.Type == null && read is { OpCode: OpCode.Move, Operands.Count: 2 } && read.Operands[1 - n] is LocalVariable
+                                    { Type: { } otherType } && TypeSizes.IsScalarValueType(otherType)
+                                && (width == 0 || TypeSizes.UnboxedSize(otherType, 8) == width))
+                                whole.Type = otherType;
+                        }
+                        else { read.SetOperand(n, new MemoryOperand(whole, addend: m.Addend)); resolve = true; }
+                    }
             foreach (var write in writes) { write.OpCode = OpCode.Nop; write.SetOperands(); }
             count++;
         }

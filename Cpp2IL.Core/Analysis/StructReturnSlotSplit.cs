@@ -104,6 +104,25 @@ public static class StructReturnSlotSplit
         if (trace) System.Console.Error.WriteLine($"slotsplit {method.FullName} candidates {string.Join(",", candidates.Select(c => c.Name))}");
         foreach (var local in candidates)
         {
+            // (gap-memory r22) raw stores into the slot's own bytes that a value-type constructor on the whole slot overwrites next, in
+            // the same block before anything else touches the slot (the zero init of `new Vector3(..)` built in a frame slot a HashSet
+            // enumerator also uses: BTL_SEQ_FUNC_DEF_Sound3DFollowPoke) - dead, and they would join the constructor's web with the
+            // enumerator's
+            foreach (var deadBlock in graph.Blocks)
+                for (var at0 = 0; at0 < deadBlock.Instructions.Count; at0++)
+                {
+                    // (or already bound to a field of the slot's current type: `v._index = 0f`, the Vector3's z zeroed in an enumerator slot)
+                    if (deadBlock.Instructions[at0] is not { OpCode: OpCode.Move, Operands: [var piece, Immediate or FloatLiteral or DoubleLiteral] } dead
+                        || PieceRange(dead, local) is not var (at, pieceWidth) || pieceWidth <= 0) continue;
+                    // (the other raw constant stores into the slot before the constructor are skipped: they are dead the same way)
+                    bool ConstantPiece(Instruction i, LocalVariable l) => i is { OpCode: OpCode.Move, Operands: [var p, Immediate or FloatLiteral or DoubleLiteral] }
+                        && PieceRange(i, l) is (_, > 0);
+                    var next = deadBlock.Instructions.Skip(at0 + 1).FirstOrDefault(i => i.Operands.Any(o => Contains(o, local)) && !ConstantPiece(i, local));
+                    if (next == null || !ConstructsWhole(next, local) || ((MethodAnalysisContext)next.Operands[0]).DeclaringType is not { } built
+                        || built.HasAnyGenericParameters() || at + pieceWidth > Utils.TypeSizes.UnboxedSize(built, 8)) continue;
+                    dead.OpCode = OpCode.Nop; dead.SetOperands(); dead.NativeWriteSize = 0;
+                }
+            all = graph.Instructions.ToList();
             // (BDSP fork) except as the receiver of a value-type constructor on the whole slot: `new Vector3(..)` built in the frame
             // slot a HashSet enumerator also uses (ParticleFollowPoke) - the constructor writes the whole slot, so it is a definition
             // and starts its own web; any other address (MoveNext(ref e), a field's address, a pointer kept) could reach any web, so
@@ -288,6 +307,15 @@ public static class StructReturnSlotSplit
                 return null;
         }
     }
+
+    // (gap-memory r22) the bytes a raw store / a direct field store writes inside the slot local: (offset, width), or null
+    private static (long Offset, long Width)? PieceRange(Instruction store, LocalVariable local) => store.Operands[0] switch
+    {
+        MemoryOperand { Base: LocalVariable b, Index: null, Addend: >= 0 and var a } when ReferenceEquals(b, local) && store.NativeWriteSize > 0 => (a, store.NativeWriteSize),
+        FieldReference { Parent: null, Local: var l, Field: { FieldType: var t } f } when ReferenceEquals(l, local) && f.Offset >= 0
+            => (f.Offset, t.IsValueType ? Utils.TypeSizes.UnboxedSize(t.IsEnumType ? t.EnumUnderlyingType ?? t : t, 8) : 8),
+        _ => null,
+    };
 
     private static bool Contains(IOperand operand, LocalVariable local) => operand switch
     {

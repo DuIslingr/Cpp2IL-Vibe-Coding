@@ -632,6 +632,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-eh round 6) copy propagation can move a still-raw access onto a better typed base ([v101 (UIWindow) + 0x70] -> [v64
         // (RotomSelectWindow) + 0x70]): resolve it there (before this ran only when some later pass happened to re-type)
         if (MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-battleui) a read through a phi of field addresses whose objects meet in a parallel phi ([x9] with x9 = x22 + 0x18
+        // on every way into a loop head): read through the object phi instead, for the resolver
+        if (PhiAddressBaseRecovery.Run(this) > 0 && MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         if (SsaFieldAddressRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
@@ -1004,6 +1007,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
+        // (gap-battleui) an open generic body lifted from closed code whose parameter / return registers are not the open
+        // signature's (and could not be adopted): refused, never a body reading the wrong registers
+        if (AppContext.InstructionSet.CallingConventionResolver is Cpp2IL.Core.Utils.Arm64CallingConventionResolver arm64Abi
+            && arm64Abi.OpenAbiMismatch(this) is { } abiMismatch
+            && (ControlFlowGraph.EntryBlock.Successors.FirstOrDefault(b => b != ControlFlowGraph.ExitBlock && b.Instructions.Count > 0)
+                ?? ControlFlowGraph.Blocks.FirstOrDefault(b => b != ControlFlowGraph.EntryBlock && b != ControlFlowGraph.ExitBlock && b.Instructions.Count > 0)) is { } firstBlock)
+            firstBlock.Instructions.Insert(0, new Instruction(ControlFlowGraph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1,
+                OpCode.NotImplemented, new StringLiteral("Open generic body lifted from closed code with other registers: " + abiMismatch)));
         TraceAnalysis("final");
         UndefinedReadTrace.Run(this, "final");
         _prof?.Finish();

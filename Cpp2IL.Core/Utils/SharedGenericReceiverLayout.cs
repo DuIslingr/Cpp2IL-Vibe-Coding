@@ -64,6 +64,10 @@ public static class SharedGenericReceiverLayout
     private static bool SameRegisterAbi(MethodAnalysisContext open,ConcreteGenericMethodAnalysisContext closed)
     {
         if(open.Parameters.Count!=closed.Parameters.Count)return false;
+        // (gap-battleui) the open body's own parameters were placed where the closed code has them (every closed instantiation at
+        // the address agreeing on plain registers): Arm64CallingConventionResolver.ClosedInstanceRegisters
+        if(open.AppContext.InstructionSet.CallingConventionResolver is Arm64CallingConventionResolver arm64
+            && arm64.ClosedInstanceRegisters(open) is not null)return true;
         for(var i=0;i<open.Parameters.Count;i++)
             if(open.Parameters[i].ParameterType.HasAnyGenericParameters() && !IntegerRegister(closed.Parameters[i].ParameterType))return false;
         return !open.ReturnType.HasAnyGenericParameters() || IntegerRegister(closed.ReturnType);

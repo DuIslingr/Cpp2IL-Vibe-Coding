@@ -57,7 +57,8 @@ public static class MixedWidthStackLoadRecovery
                         && (instruction is not { OpCode: OpCode.Move, Operands: [Register address, AddressOf] }
                             || !Harmless(block, index + 1, address.Name, barrier, [], 0)))
                         escaped.Add(instruction is { OpCode: OpCode.Move, Operands: [Register receiver, AddressOf] }
-                            && (ReceiverExtent(method, block, index + 1, receiver.Name) ?? ResultBufferExtent(method, block, index + 1, receiver.Name)) is var (extent, site)
+                            && (ReceiverExtent(method, block, index + 1, receiver.Name) ?? ResultBufferExtent(method, block, index + 1, receiver.Name)
+                                ?? RefArgumentExtent(method, block, index + 1, receiver.Name)) is var (extent, site)
                             ? (taken, taken + extent, block, site) : (taken, int.MaxValue, null, 0));
                     else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mtaken)) escaped.Add((mtaken, int.MaxValue, null, 0));
                 if (CopyIntoSlot(block, index) is var (copyStart, copySize) && copySize > 0)
@@ -163,7 +164,9 @@ public static class MixedWidthStackLoadRecovery
         {
             var store = reaching[b].First();
             if (runs.Count > 0 && runs[^1].Store.Equals(store) && runs[^1].From + runs[^1].Count == b) runs[^1] = (store, runs[^1].From, runs[^1].Count + 1);
-            else if (runs.Any(r => r.Store.Equals(store))) return false;
+            // (gap-memory r22) a constant store may show through in several runs (the zero of `stp xzr` around byte stores of a struct
+            // built on the frame: BattleViewSystem.GetBallInfo's ballId at +0, isStrangeBall at +2) - its bits are the same in each
+            else if (runs.Any(r => r.Store.Equals(store)) && store.Instruction.Operands is not [_, Immediate]) return false;
             else runs.Add((store, b, 1));
         }
         // one store at the load's own start covering it: the plain read already names it
@@ -231,6 +234,41 @@ public static class MixedWidthStackLoadRecovery
     // of a non-generic value type T (a struct method called on a frame local: Nullable<T>.get_Value, Vector3's constructor): the
     // callee reaches [address, address + sizeof(T)) through it and nothing else - managed code writes inside its receiver. X0 dies
     // at that call (caller-saved). Null: any other use, an unknown callee, or candidates that disagree.
+    // (gap-memory r22) the address in `name` from `from` on is only a `ref` / `out` argument of the next call, a direct call whose every
+    // callee takes a ref to T there: the callee writes sizeof(T) bytes through it (a reference: 8) - BattleViewSystem.GetBallInfo's
+    // `ref sealData` (an AffixSealData[]) at sp+0 handed to GetBallDecoSeals left the struct built at sp+8 out of the analysis
+    private static (int Size, int Site)? RefArgumentExtent(MethodAnalysisContext method, Block block, int from, string name)
+    {
+        if (name.Length < 2 || name[0] != 'X' || !int.TryParse(name.AsSpan(1), out var number) || number > 7) return null;
+        for (var i = from; i < block.Instructions.Count; i++)
+        {
+            var instruction = block.Instructions[i];
+            if (instruction.IsCall)
+            {
+                var first = instruction.OpCode == OpCode.Call ? 2 : 1;
+                if (instruction.Operands.Count(o => o is Register { Name: var used } && used == name) != 1
+                    || instruction.Operands.Take(first).Any(o => o is Register { Name: var early } && early == name)
+                    || instruction.Operands[0] is not Immediate target
+                    || !method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var callees) || callees.Count == 0) return null;
+                int? size = null;
+                foreach (var callee in callees)
+                {
+                    var ordinal = number - (callee.IsStatic ? 0 : 1);
+                    if (ordinal < 0 || ordinal >= callee.Parameters.Count
+                        || callee.Parameters[ordinal].ParameterType is not ByRefTypeAnalysisContext { ElementType: { } referent }
+                        || referent.HasAnyGenericParameters() || referent is GenericInstanceTypeAnalysisContext { IsValueType: true }) return null;
+                    var n = referent.IsValueType ? (int)TypeSizes.UnboxedSize(referent.IsEnumType ? referent.EnumUnderlyingType ?? referent : referent, 8) : 8;
+                    if (n <= 0 || size != null && size != n) return null;
+                    size = n;
+                }
+                return size is { } known ? (known, i) : null;
+            }
+            if (Reads(instruction, name) || Writes(instruction, name)) return null;
+            if (instruction.OpCode is OpCode.Return or OpCode.IndirectJump or OpCode.IndirectCall) return null;
+        }
+        return null;
+    }
+
     private static (int Size, int Site)? ReceiverExtent(MethodAnalysisContext method, Block block, int from, string name)
     {
         if (name != "X0") return null;
