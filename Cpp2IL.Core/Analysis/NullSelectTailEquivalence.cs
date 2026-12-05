@@ -27,13 +27,19 @@ internal static class NullSelectTailEquivalence
     [System.ThreadStatic] private static HashSet<LocalVariable>? _skippedLoads;
     // (gap-battleui r4) value-side edges a decided branch never takes on the null path (the non-null arm of `R == null`)
     [System.ThreadStatic] private static HashSet<(Block, Block)>? _decidedAway;
+    [System.ThreadStatic] private static bool _tolerant;
 
     public static bool Same(ISILControlFlowGraph cfg, Block zero, Block value, LocalVariable selected, IReadOnlyCollection<Block> differing)
     {
+        // the strict comparison first (as before); only when it fails, the tolerant one (skipped loads, decided branches)
+        _tolerant = false;
+        if (SameCore(cfg, zero, value, selected, differing)) return true;
+        var strictMiss = MissLine;
         _skippedLoads = new HashSet<LocalVariable>();
         _decidedAway = new HashSet<(Block, Block)>();
-        try { return SameCore(cfg, zero, value, selected, differing); }
-        finally { _skippedLoads = null; _decidedAway = null; }
+        _tolerant = true;
+        try { if (SameCore(cfg, zero, value, selected, differing)) return true; MissLine = strictMiss; return false; }
+        finally { _skippedLoads = null; _decidedAway = null; _tolerant = false; }
     }
 
     private static bool SameCore(ISILControlFlowGraph cfg, Block zero, Block value, LocalVariable selected, IReadOnlyCollection<Block> differing)
@@ -58,7 +64,7 @@ internal static class NullSelectTailEquivalence
                 if (!Enqueue(cfg, x, y, pairs, zeroSide, valueSide, pending, differing)) return Fail();
         }
         if (zeroSide.Overlaps(valueSide)) return Fail();
-        if (_skippedLoads!.Count > 0 && zeroSide.Concat(valueSide).SelectMany(b => b.Instructions).Any(i => Reads(i).Any(o => _skippedLoads.Any(l => Uses(o, l))))) return Fail();
+        if (_skippedLoads is { Count: > 0 } && zeroSide.Concat(valueSide).SelectMany(b => b.Instructions).Any(i => Reads(i).Any(o => _skippedLoads.Any(l => Uses(o, l))))) return Fail();
         // names each side writes for itself never leave it
         foreach (var (x, y) in map)
             if (!ReferenceEquals(x, y) && (ReadOutside(cfg, x, zeroSide) || ReadOutside(cfg, y, valueSide))) return Fail();
@@ -70,7 +76,7 @@ internal static class NullSelectTailEquivalence
         if (valueSide.SelectMany(b => b.Instructions).Any(i => Reads(i).Any(o => changed.Any(l => Uses(o, l))))) return Fail();
         // the selected value read after the regions meet: the zero side must have set it to 0 itself, on entry
         var after = new HashSet<Block>();
-        var walk = new Queue<Block>(zeroSide.Concat(valueSide).SelectMany(b => b.Successors.Where(s => !_decidedAway!.Contains((b, s))))
+        var walk = new Queue<Block>(zeroSide.Concat(valueSide).SelectMany(b => b.Successors.Where(s => _decidedAway == null || !_decidedAway.Contains((b, s))))
             .Where(b => !zeroSide.Contains(b) && !valueSide.Contains(b)));
         while (walk.TryDequeue(out var reached))
             if (!zeroSide.Contains(reached) && !valueSide.Contains(reached) && after.Add(reached))
@@ -147,7 +153,7 @@ internal static class NullSelectTailEquivalence
             while (qa.Count > 0 && SkipZero(qa.Peek())) qa.Dequeue();
             // a value-side pure load into a local defined once, unmatched by the zero side's next instruction: skipped (checked unread
             // on both regions at the end)
-            while (qb.Count > 0 && qb.Peek() is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable loaded, FieldReference or MemoryOperand] } load
+            while (_tolerant && qb.Count > 0 && qb.Peek() is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable loaded, FieldReference or MemoryOperand] } load
                    && !ReferenceEquals(loaded, selected) && cfg.Instructions.Count(x => ReferenceEquals(x.Destination, loaded)) == 1
                    && !(qa.Count > 0 && qa.Peek() is { OpCode: OpCode.Move, Operands: [LocalVariable, var otherSource] } && Equals(otherSource.ToString(), load.Operands[1].ToString())))
             {
@@ -156,7 +162,7 @@ internal static class NullSelectTailEquivalence
             }
             // (gap-battleui r4) the value side's tests of the selected value against null (null here) and flags set to constants on
             // this path, read only by branches: known values, the branch they feed decided below
-            while (qb.Count > 0 && (qb.Peek() is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [LocalVariable testFlag, LocalVariable tested, Immediate { Value: 0 }] } nullTest
+            while (_tolerant && qb.Count > 0 && (qb.Peek() is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [LocalVariable testFlag, LocalVariable tested, Immediate { Value: 0 }] } nullTest
                        && ReferenceEquals(tested, selected) && OnlyBranchRead(cfg, testFlag)
                        ? valueConstants.TryAdd(testFlag, nullTest.OpCode == OpCode.CheckEqual ? 1 : 0) || true
                        : qb.Peek() is { OpCode: OpCode.Move, Operands: [LocalVariable constFlag, Immediate constant] } && constFlag.Type?.FullName == "System.Boolean"
