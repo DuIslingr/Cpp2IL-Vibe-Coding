@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -31,6 +32,7 @@ internal static class NullSelectTailEquivalence
 
     public static bool Same(ISILControlFlowGraph cfg, Block zero, Block value, LocalVariable selected, IReadOnlyCollection<Block> differing)
     {
+        if (NullFaultFirst(cfg, zero, value, selected)) return true;
         // the strict comparison first (as before); only when it fails, the tolerant one (skipped loads, decided branches)
         _tolerant = false;
         if (SameCore(cfg, zero, value, selected, differing)) return true;
@@ -101,6 +103,34 @@ internal static class NullSelectTailEquivalence
     }
 
     // a block holding nothing but a jump
+    // (gap-battleui r4) both sides fault with NullReferenceException before doing anything else: the zero side throws it (or loads
+    // through a local it has just set to 0, read nowhere else) and the value side's first act dereferences the selected value, null
+    // there (DebugMenuCell.ChangedControllerParameter: `(cell.value as Item).type` - the depth failure's copy of the consumer reads
+    // [0 + 0x10], the join reads [R + 0x10] first)
+    private static bool NullFaultFirst(ISILControlFlowGraph cfg, Block zero, Block value, LocalVariable selected)
+    {
+        var thrower = Follow(cfg, zero);
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_NULLTAIL") == "1")
+            System.Console.Error.WriteLine($"NULLFAULT b{zero.ID}->b{thrower.ID} [{string.Join("; ", thrower.Instructions.Take(3))}] vs b{value.ID} first {Follow(cfg, value).Instructions.FirstOrDefault(i => i.OpCode != OpCode.Nop)} selected {selected}");
+        var first = Follow(cfg, value).Instructions.FirstOrDefault(i => i.OpCode != OpCode.Nop);
+        if (!(first is { OpCode: OpCode.Move, Operands: [LocalVariable, var read] } && Dereferences(read, selected))) return false;
+        var real = thrower.Instructions.Where(i => i.OpCode is not (OpCode.Nop or OpCode.Jump)).ToList();
+        if (real is [{ OpCode: OpCode.Throw, Operands: [TypeAnalysisContext { FullName: "System.NullReferenceException" }] }]) return true;
+        var zeros = new HashSet<LocalVariable>();
+        foreach (var i in real)
+        {
+            if (i is { OpCode: OpCode.Move, Operands: [LocalVariable z, Immediate { Value: 0 }] }) { zeros.Add(z); continue; }
+            if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable, var load] } || !zeros.Any(z => Dereferences(load, z))) return false;
+            // the zeroed locals are this block's own
+            return zeros.All(z => cfg.Blocks.All(b => ReferenceEquals(b, thrower) || b.Instructions.All(x => !x.Operands.Any(o => Uses(o, z)))));
+        }
+        return false;
+    }
+
+    private static bool Dereferences(IOperand read, LocalVariable local)
+        => read is MemoryOperand { Base: LocalVariable b } && ReferenceEquals(b, local)
+           || read is FieldReference { Local: var l, Parent: null } && ReferenceEquals(l, local);
+
     private static Block Follow(ISILControlFlowGraph cfg, Block block)
     {
         for (var n = 0; n < 8 && !ReferenceEquals(block, cfg.ExitBlock) && block.Successors.Count == 1
