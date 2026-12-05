@@ -372,7 +372,20 @@ public static class FrameSlotOccupancy
                 }
                 if (Callee(call) is not { IsStatic: false, DeclaringType: { IsValueType: true } owner } callee || owner.IsEnumType
                     || TypeSizes.IsScalarValueType(owner) || owner.HasAnyGenericParameters() || position != first || register.Register.Name != "X0")
-                { ok = false; break; }
+                {
+                    // (gap-verify r8) or a `ref T` / `T*` argument of a direct call (BTL_SERVER.seq_TIMEUP_COMMAND: one slot is the
+                    // void* sendData of GenerateSendData(&data, ..) in one switch arm and the POKECON passed as `ref` to
+                    // CheckBattleResult in another): the callee reads / writes T there, the web around it holds a T
+                    if (Callee(call) is { } byRefCallee && position - first - (byRefCallee.IsStatic ? 0 : 1) is var p
+                        && p >= 0 && p < byRefCallee.Parameters.Count && byRefCallee.Parameters[p].ParameterType switch
+                        {
+                            ByRefTypeAnalysisContext { ElementType: { } e } => e,
+                            PointerTypeAnalysisContext { ElementType: { } e } => e,
+                            _ => null
+                        } is { } pointee && !pointee.HasAnyGenericParameters() && pointee is not GenericParameterTypeAnalysisContext)
+                    { consumers[take] = (call, false, pointee); continue; }
+                    ok = false; break;
+                }
                 consumers[take] = (call, callee.Name == ".ctor", owner);
             }
             if (!ok) continue;

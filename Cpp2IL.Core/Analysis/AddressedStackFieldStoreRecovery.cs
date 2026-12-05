@@ -229,7 +229,22 @@ public static class AddressedStackFieldStoreRecovery
             var spans=FieldSpans(root.Type);
             bool WholeLeaves(long start,int width)=>width is 1 or 2 or 4 or 8 or 16 && start>=0 && start+width<=size && spans!=null
                 && (spans.Any(f=>f.Offset==start && f.Size==width)
-                    || leaves.Where(l=>l.Offset<start+width && l.Offset+l.Size>start).ToList() is [var only] && only.Offset==start && only.Size<width);
+                    || leaves.Where(l=>l.Offset<start+width && l.Offset+l.Size>start).ToList() is [var only] && only.Offset==start && only.Size<width
+                    // (gap-verify r8) or an 8-byte piece holding two or more whole leaves (KinomiWork.PlantKinomi: `str x1, [sp, #8]`
+                    // of GetGrow's second return half over minutes / _wet / _selfPlant / padding, then set_selfPlant(&grow) and
+                    // `ldp x1, x2, [sp]` - the slot at sp+8 kept its own name and the read saw the stale x1)
+                    );
+            // (gap-verify r8) or an 8-byte piece holding two or more whole leaves (KinomiWork.PlantKinomi: `str x1, [sp, #8]` of
+            // GetGrow's second return half over minutes / _wet / _selfPlant / padding, then set_selfPlant(&grow) and `ldp x1, x2,
+            // [sp]` - the slot at sp+8 kept its own name and the read saw the stale x1). A write of such a piece is split into the
+            // leaves later (PackedLaneFieldStoreRecovery); a read only when it is the upper half of a pair argument the call site
+            // unpacks (PairArgumentWholeLocal passes the root whole) - any other use (a piecewise copy out: UpdateGrowTime's
+            // arr[i] = grow) is left to the copy passes, so the root is not rewritten
+            // (never a generic instance or a type nested in a framework type: List<T>.Enumerator's index / version pair)
+            bool SeveralLeaves(long start,int width)=>width==8 && start>=0 && start+width<=size && root.Type is not GenericInstanceTypeAnalysisContext
+                && !NestedInFramework(root.Type)
+                && leaves.Where(l=>l.Offset<start+width && l.Offset+l.Size>start).ToList() is {Count:>=2} several
+                && several.All(l=>l.Offset>=start && l.Offset+l.Size<=start+width && l.Size<8);
             var accesses=new List<(Instruction Instruction,int Slot,int At)>();
             var refused=false;
             foreach(var instruction in graph.Instructions)
@@ -243,7 +258,7 @@ public static class AddressedStackFieldStoreRecovery
                     // a plain store into the slot (operand 0) or a plain load from it (operand 1)
                     var width=k==0?instruction.NativeWriteSize:instruction.NativeReadSize;
                     if(instruction.OpCode!=OpCode.Move || instruction.Operands.Count!=2 || k==0 && instruction.Operands[1] is Register {} same && Inside(same,out _)
-                        || !WholeLeaves(at-basis,width)){refused=true;break;}
+                        || !WholeLeaves(at-basis,width) && !(SeveralLeaves(at-basis,width) && (k==0 ? PairResultHalfStore(graph,instruction) : PairHalfRead(graph,instruction)))){refused=true;break;}
                     accesses.Add((instruction,k,at));
                 }
                 if(refused)break;
@@ -258,6 +273,64 @@ public static class AddressedStackFieldStoreRecovery
             changed+=accesses.Count;
         }
         return changed;
+    }
+
+    // (gap-verify r8) a store of a register whose last definition (back through single predecessors) is the projection of a call's
+    // returned pair half (Arm64HfaRecovery's `X1 = pair_or_*`): GetGrow's upper half stored into the frame struct. Never an incoming
+    // parameter's register (those copies are PairParameterStoreRecovery's).
+    private static bool PairResultHalfStore(ISILControlFlowGraph graph,Instruction store)
+    {
+        if(store is not {OpCode:OpCode.Move,Operands:[_,Register {Name:var name}]})return false;
+        var block=graph.Blocks.FirstOrDefault(b=>b.Instructions.Contains(store));
+        var at=block?.Instructions.IndexOf(store)??-1;
+        for(var hops=0;block!=null && hops<4;hops++)
+        {
+            for(var k=at-1;k>=0;k--)
+            {
+                var i=block.Instructions[k];
+                if(i.IsCall)return false;
+                // (the projection follows the call it projects: its block's single predecessor ends with that call - an incoming
+                // pair parameter's projection opens the method instead)
+                if(i.Destination is Register {Name:var written} && written==name)
+                    return i is {OpCode:OpCode.Move,Operands:[_,Register {Name:var from}]} && from.StartsWith("pair_or_",StringComparison.Ordinal)
+                        && block.Predecessors is [var caller] && caller.Instructions.LastOrDefault(c=>c.OpCode is not (OpCode.Nop or OpCode.Jump)) is {IsCall:true};
+            }
+            if(block.Predecessors.Count!=1)return false;
+            block=block.Predecessors[0];at=block.Instructions.Count;
+        }
+        return false;
+    }
+
+    // (gap-verify r8) a type declared inside a System.* type (its own namespace is empty)
+    private static bool NestedInFramework(TypeAnalysisContext type)
+    {
+        var definition=type is GenericInstanceTypeAnalysisContext g ? g.GenericType : type;
+        for(var depth=0;definition!=null && depth<8;depth++,definition=definition.DeclaringType)
+            if(definition.Namespace is {} ns && (ns=="System" || ns.StartsWith("System.",StringComparison.Ordinal)))return true;
+        return false;
+    }
+
+    // (gap-verify r8) a load whose register is read, before it is written again in its block, only by the unpacking of a pair argument
+    // (Arm64HfaRecovery's `pair_bits_* = (ulong)X[n]`)
+    private static bool PairHalfRead(ISILControlFlowGraph graph,Instruction load)
+    {
+        if(load.Destination is not Register {Name:var name})return false;
+        var block=graph.Blocks.FirstOrDefault(b=>b.Instructions.Contains(load));
+        if(block==null)return false;
+        var uses=0;
+        for(var k=block.Instructions.IndexOf(load)+1;k<block.Instructions.Count;k++)
+        {
+            var i=block.Instructions[k];
+            var reads=i.Operands.Skip(i.Destination!=null?1:0).Any(o=>o is Register r && r.Name==name || o is MemoryOperand {Base:Register mb} && mb.Name==name
+                || o is MemoryOperand {Index:Register mi} && mi.Name==name);
+            if(reads)
+            {
+                if(i is not {OpCode:OpCode.NumericConvert,Destination:Register {Name:var bits}} || !bits.StartsWith("pair_bits_",StringComparison.Ordinal))return false;
+                uses++;
+            }
+            if(i.Destination is Register {Name:var written} && written==name)break;
+        }
+        return uses>0;
     }
 
     // (gap-misc) A plain load of a frame slot that lies inside a root's bytes reads the root's field, the same way the stores

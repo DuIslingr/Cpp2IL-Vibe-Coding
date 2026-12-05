@@ -65,8 +65,14 @@ public static class NullEdgeValueRecovery
                     if(ReferenceEquals(copy.Destination,source)||copy.IsCall&&copy.Operands[0] is not MethodAnalysisContext)break;
                     if(copy is not {OpCode:OpCode.Move,ImplicitDefinition:null,NativeReadSize:0,NativeWriteSize:0,NativeIntegerSourceView:false,
                         Operands:[LocalVariable output,LocalVariable input]}||!ReferenceEquals(input,source)||ReferenceEquals(output,source)
-                        ||!Integral(output.Type)&&!Word(output.Type))continue;
+                        )continue;
+                    // (gap-verify r8) or a local typed by this copy whose every other write is an integral constant / value and
+                    // every read takes that integral (SealIconButon.SetSealIcon: `iconImage.enabled = sealInfo != null` as w = 1 on
+                    // one edge and w = x1 (null) on the other, "stores I4 into a O local")
+                    var integral=Integral(output.Type)||Word(output.Type)?null:WordRetype(method,graph,output,copy,integral:true);
+                    if(!Integral(output.Type)&&!Word(output.Type)&&integral==null)continue;
                     copy.SetOperand(1,new Immediate(0));changed++;
+                    if(integral!=null)output.Type=integral;
                 }
             for(var n=0;n<guard.Instructions.Count-1;n++)
             {
@@ -94,12 +100,18 @@ public static class NullEdgeValueRecovery
     // (gap-rejects r9) the native-word type W of a reference-typed local all of whose other writes are W values and whose every
     // read is a plain W operand (a W call argument / return / copy into a W or untyped local / zero compare) - null otherwise.
     // Never when the local is dereferenced or passed where a reference is wanted: then the class type is the real one.
-    static TypeAnalysisContext? WordRetype(MethodAnalysisContext method,ISILControlFlowGraph graph,LocalVariable output,Instruction nullCopy)
+    // (gap-verify r8) integral: the same for one integral type (bool / integer / enum underlying); integer constants fit any
+    static TypeAnalysisContext? WordRetype(MethodAnalysisContext method,ISILControlFlowGraph graph,LocalVariable output,Instruction nullCopy,bool integral=false)
     {
         if(output.Type is not {IsValueType:false}||output.Type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext
             or RuntimeClassTypeAnalysisContext or GenericParameterTypeAnalysisContext||output.IsThis||output.ParameterIndex>=0||output.IsReturnBuffer)return null;
         TypeAnalysisContext? word=null;
-        bool Accept(TypeAnalysisContext? type){if(!Word(type))return false;if(word==null){word=type;return true;}return ReferenceEquals(word,type)||word!.FullName==type!.FullName;}
+        bool Accept(TypeAnalysisContext? type)
+        {
+            if(integral&&type?.IsEnumType==true)type=type.EnumUnderlyingType;
+            if(integral?!Integral(type):!Word(type))return false;
+            if(word==null){word=type;return true;}return ReferenceEquals(word,type)||word!.FullName==type!.FullName;
+        }
         foreach(var instruction in graph.Instructions)
         {
             if(ReferenceEquals(instruction,nullCopy))continue;
@@ -109,10 +121,11 @@ public static class NullEdgeValueRecovery
                 {
                     {OpCode:OpCode.Move,NativeReadSize:0 or 8,Operands:[_,FieldReference {Field.IsStatic:false} field]}=>field.Field.FieldType,
                     {OpCode:OpCode.Move,NativeReadSize:0,Operands:[_,LocalVariable {Type:var t}]}=>t,
+                    {OpCode:OpCode.Move,NativeReadSize:0,Operands:[_,Immediate]} when integral=>null,
                     {OpCode:OpCode.Call,Operands:[MethodAnalysisContext callee,..]}=>callee.ReturnType,
                     _=>null
                 };
-                if(!Accept(produced))return null;
+                if(!(integral&&instruction is {OpCode:OpCode.Move,Operands:[_,Immediate]})&&!Accept(produced))return null;
                 if(instruction.Operands.Skip(1).Any(o=>Contains(o,output)))return null;
                 continue;
             }
@@ -129,7 +142,7 @@ public static class NullEdgeValueRecovery
                         break;
                     case {OpCode:OpCode.Return}:
                         if(!Accept(method.ReturnType))return null;break;
-                    case {OpCode:OpCode.Move,Operands:[LocalVariable target,_]} when n==1&&Word(target.Type):
+                    case {OpCode:OpCode.Move,Operands:[LocalVariable target,_]} when n==1&&(integral?Integral(target.Type):Word(target.Type)):
                         if(!Accept(target.Type))return null;break;
                     case {OpCode:OpCode.CheckEqual or OpCode.CheckNotEqual,Operands:[_,var a,var b]} when n>0&&(a is Immediate {Value:0}||b is Immediate {Value:0}):
                         break;
