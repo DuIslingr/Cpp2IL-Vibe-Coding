@@ -110,6 +110,13 @@ public static class SelectClassTestRecovery
             foreach (var ancestor in depth.Successors.ToArray())
             {
                 var fail = Other(depth, ancestor);
+                // (gap-battleui r4) the depth failure already IS the self-select's null arm: only give the select its own result
+                if (ancestor.Predecessors.Count == 1 && ancestor.Successors.Count == 2 && ancestor.Successors.Distinct().Count() == 2
+                    && ancestor.Successors.Contains(fail))
+                {
+                    if (SplitSharedSelfSelect(method, cfg, depth, ancestor, fail)) changes++;
+                    continue;
+                }
                 if (ancestor.Predecessors.Count != 1 || ancestor.Successors.Count != 2 || ancestor.Successors.Distinct().Count() != 2
                     || ancestor.Successors.Contains(fail)) continue;
                 foreach (var nullArm in ancestor.Successors.ToArray())
@@ -168,6 +175,63 @@ public static class SelectClassTestRecovery
                 for (var n = 0; n < instruction.Operands.Count; n++)
                     if (!(n == 0 && ReferenceEquals(instruction.Operands[n], instruction.Destination)))
                         instruction.SetOperand(n, InlineClassCastRecovery.Replace(instruction.Operands[n], x, result));
+    }
+
+    // (gap-battleui r4) `x = x as T` where both failures share the null arm `x = 0` and x's own null test before the kernel jumps
+    // straight to the join (BoxWindow.MoveItem: x24 = userParam; cbz x24 -> join; depth fail / slot mismatch -> x24 = 0; match ->
+    // join). R of its own: the null arm writes R = 0, the match arm R = x, the null test's block R = 0 before its branch (x is null
+    // on that edge; the arms overwrite it on the other), and every read of x past the join (all dominated by it) reads R.
+    private static bool SplitSharedSelfSelect(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block depth, Block ancestor, Block nullArm)
+    {
+        var valueArm = Other(ancestor, nullArm);
+        var nullReal = Real(nullArm);
+        if (nullReal.Length == 2 && nullReal[1].OpCode == OpCode.Jump) nullReal = nullReal[..1];
+        if (nullReal is not [{ OpCode: OpCode.Move, Destination: LocalVariable x, Operands: [_, Immediate { Value: 0 }] } nullWrite]
+            || nullArm.Successors.Count != 1 || nullArm.Predecessors.Count != 2 || !nullArm.Predecessors.Contains(depth) || !nullArm.Predecessors.Contains(ancestor)
+            || valueArm.Predecessors.Count != 1 || valueArm.Successors.Count != 1 || !ReferenceEquals(valueArm.Successors[0], nullArm.Successors[0])
+            || Real(valueArm).Any(i => i.OpCode != OpCode.Jump)
+            || x.Type is not { IsValueType: false } || method.ParameterLocals.Contains(x) || depth.Predecessors.Count != 1) return false;
+        var join = valueArm.Successors[0];
+        var guard = depth.Predecessors[0];
+        var defs = Defs(cfg);
+        // the join's third way in: x's null test right before the kernel
+        if (ReferenceEquals(join, cfg.ExitBlock) || join.Predecessors.Count != 3 || !join.Predecessors.Contains(guard)
+            || guard.Successors.Count != 2 || !guard.Successors.Contains(depth)
+            || Condition(guard.Instructions[^1], defs) is not ({ OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable tested, Immediate { Value: 0 }] } nullTest, var whenTrue)
+            || !ReferenceEquals(tested, x) || guard.Instructions[^1].Operands[0] is not Block taken
+            || ((nullTest.OpCode == OpCode.CheckEqual) == whenTrue ? taken : Other(guard, taken)) is var onNull && !ReferenceEquals(onNull, join)) return false;
+        var writes = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, x)).ToArray();
+        if (writes.Length != 2) return false;
+        var dominance = new DominatorInfo(cfg);
+        var other = writes.Single(i => !ReferenceEquals(i, nullWrite));
+        var otherBlock = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(other));
+        if (otherBlock == null || !dominance.Dominates(otherBlock, guard)) return false;
+        var reached = new HashSet<Block>(); var pending = new Queue<Block>(); pending.Enqueue(join);
+        while (pending.TryDequeue(out var block))
+        {
+            if (!reached.Add(block) || ReferenceEquals(block, otherBlock)) continue;
+            foreach (var next in block.Successors) pending.Enqueue(next);
+        }
+        reached.Remove(otherBlock);
+        bool Reads(Instruction i) => i.Operands.Where((o, n) => !(n == 0 && ReferenceEquals(o, i.Destination))).Any(o => Uses(o, x));
+        if (reached.Contains(depth) || reached.Any(b => b.Instructions.Any(i => i.OpCode == OpCode.Phi && Reads(i))
+                || !dominance.Dominates(join, b) && b.Instructions.Any(Reads))) return false;
+        // R has the tested type (the slot compare's class), so its member reads resolve against T
+        var tested2 = Condition(ancestor.Instructions[^1], defs) is ({ Operands: [_, var l, var r] }, _) ? Class(r, defs) ?? Class(l, defs) : null;
+        if (tested2 == null || tested2.IsValueType) return false;
+        var result = new LocalVariable("select_" + ancestor.ID, new(null, "select_" + ancestor.ID), tested2);
+        method.Locals.Add(result);
+        nullWrite.SetOperand(0, result);
+        var copy = new Instruction(valueArm.Instructions.LastOrDefault()?.Index ?? nullWrite.Index, OpCode.Move, result, x);
+        if (valueArm.Instructions.LastOrDefault()?.OpCode == OpCode.Jump) valueArm.Instructions.Insert(valueArm.Instructions.Count - 1, copy);
+        else valueArm.Instructions.Add(copy);
+        guard.Instructions.Insert(guard.Instructions.Count - 1, new Instruction(guard.Instructions[^1].Index, OpCode.Move, result, new Immediate(0)));
+        foreach (var block in reached)
+            foreach (var instruction in block.Instructions)
+                for (var n = 0; n < instruction.Operands.Count; n++)
+                    if (!(n == 0 && ReferenceEquals(instruction.Operands[n], instruction.Destination)))
+                        instruction.SetOperand(n, InlineClassCastRecovery.Replace(instruction.Operands[n], x, result));
+        return true;
     }
 
     private static bool TryHierarchy(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block depth, Block ancestor, Block fail, Block nullArm)
