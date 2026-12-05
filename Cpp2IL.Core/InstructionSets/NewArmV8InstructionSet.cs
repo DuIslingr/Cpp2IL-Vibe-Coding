@@ -1845,7 +1845,15 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         break;
                     }
                     var temp = new Register(null, "TEMP");
-                    Add(address, OpCode.Not, temp, ConvertOperand(instruction, 2)).NativeBitwiseNot = true;
+                    var inverted = Add(address, OpCode.Not, temp, ConvertOperand(instruction, 2));
+                    inverted.NativeBitwiseNot = true;
+                    // (gap-verify r4) its width (orn x8, xzr, x9 = mvn x8, x9: Accessor.copyString's ~n of a 64-bit counter)
+                    inverted.NativeLogicalSize = instruction.Op0Reg switch
+                    {
+                        >= Arm64Register.X0 and <= Arm64Register.X30 => 8,
+                        >= Arm64Register.W0 and <= Arm64Register.W30 => 4,
+                        _ => 0,
+                    };
                     var opCode = instruction.Mnemonic switch
                     {
                         Arm64Mnemonic.ORN => OpCode.Or,
