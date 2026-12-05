@@ -232,6 +232,51 @@ public static class PhiMemoryLoadRecovery
     // ldsfld of each class's own field, which never faults (the type initializer runs first), so a predecessor that also branches
     // elsewhere (its class-init check) may read it ahead of its branch
     // Only for a phi of DIFFERENT classes: one class on every path is an exact pointer the metadata resolver already reads as is.
+    // (gap-battlelogic) a phi whose inputs became class constants by copy propagation (`Phi p, typeof(A), typeof(B)`) and whose
+    // result is read as [p + 0xB8] (static storage): each constant input moves back into a local set at the end of its predecessor,
+    // the shape StaticStorageRead accepts. Returns the number of inputs materialized.
+    // a phi read as [phi + 0xB8] (static storage) with a class constant among its inputs and nothing but locals / class constants
+    public static bool HasClassStoragePhi(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } cfg) return false;
+        var storageBases = cfg.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>()
+            .Where(m => m is { Addend: 0xB8, Index: null, Scale: 0 }).Select(m => m.Base).OfType<LocalVariable>().ToHashSet();
+        return cfg.Instructions.Any(phi => phi.OpCode == OpCode.Phi && phi.Operands[0] is LocalVariable result && storageBases.Contains(result)
+            && phi.Operands.Skip(1).Any(o => o is TypeAnalysisContext and not RuntimeClassTypeAnalysisContext)
+            && phi.Operands.Skip(1).All(o => o is LocalVariable || o is TypeAnalysisContext and not RuntimeClassTypeAnalysisContext));
+    }
+
+    public static int MaterializeClassPhiInputs(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } cfg) return 0;
+        var storageBases = cfg.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>()
+            .Where(m => m is { Addend: 0xB8, Index: null, Scale: 0 }).Select(m => m.Base).OfType<LocalVariable>().ToHashSet();
+        var count = 0;
+        foreach (var block in cfg.Blocks)
+        foreach (var phi in block.Instructions.Where(i => i.OpCode == OpCode.Phi).ToList())
+        {
+            if (phi.Operands[0] is not LocalVariable result || !storageBases.Contains(result) || phi.Operands.Count != block.Predecessors.Count + 1
+                || !phi.Operands.Skip(1).Any(o => o is TypeAnalysisContext and not RuntimeClassTypeAnalysisContext)
+                || phi.Operands.Skip(1).Any(o => o is not (LocalVariable or TypeAnalysisContext) || o is RuntimeClassTypeAnalysisContext)) continue;
+            for (var n = 0; n < block.Predecessors.Count; n++)
+            {
+                if (phi.Operands[n + 1] is not TypeAnalysisContext klass) continue;
+                var predecessor = block.Predecessors[n];
+                if (predecessor.Successors.Count(s => ReferenceEquals(s, block)) != 1) continue;
+                var name = "class_input_" + block.ID + "_" + n;
+                var local = new LocalVariable(name, new(null, name), new RuntimeClassTypeAnalysisContext(klass, klass.DeclaringAssembly));
+                method.Locals.Add(local);
+                var insertion = predecessor.Instructions.Count;
+                if (predecessor.Instructions.LastOrDefault()?.OpCode is OpCode.Jump or OpCode.ConditionalJump) insertion--;
+                var index = cfg.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+                predecessor.Instructions.Insert(insertion, new Instruction(index, OpCode.Move, local, klass));
+                phi.SetOperand(n + 1, local);
+                count++;
+            }
+        }
+        return count;
+    }
+
     private static bool StaticStorageRead(ISILControlFlowGraph cfg, Instruction phi, MemoryOperand memory)
     {
         var owners = new List<string>();

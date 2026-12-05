@@ -48,9 +48,14 @@ public static class PointerAccessRecovery
                 arithmetic.SetOperand(k, native);
             }
         }
+        // (gap-battlelogic) two sweeps: a copy folded a pointer load into a pointer store (`ldrb w17, [x11, x15]; strb w17, [x19, x10]`
+        // as one memory-to-memory move - BTL_CLIENT.sortPuttablePokemonList's swap): the first sweep takes the destination, the second
+        // the source
+        for (var sweep = 0; sweep < 2; sweep++)
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
         {
+            if (sweep == 1 && instruction is not { OpCode: OpCode.Move, Operands: [PointerAccess, MemoryOperand] }) continue;
             // (BDSP fork 2026-12-02) `return *(uint*)p` folded into the return: [p] of the method's scalar return type
             // (gap-memory r21) also with an integer index register (ServerCommandQueue.scque_read1byte: `ldrb w0, [x8, w9, uxtw]`,
             // return m_buffer[m_readPtr++])
@@ -82,6 +87,14 @@ public static class PointerAccessRecovery
                 && memory.Index is LocalVariable { Type: PointerTypeAnalysisContext } p && memory.Scale is 0 or 1)
             { pointer = p; index = n; scale = 1; }
             if (pointer == null) continue;
+            // (gap-battlelogic) an untyped loop counter every definition of which is a non-negative 31-bit constant or a mask with one
+            // (`for (byte i = 0; ...; i++)` as `mov w25, wzr` / `add w8, w25, #1; and w25, w8, #0xff`, read as `ldrb [x24, x25]`:
+            // BTL_CLIENT.storeMyChangePokePos / SubProc_AI_SelectPokemon / selectPokemonUI_Core over recvData[i + 1]): an Int32
+            if (index is LocalVariable { Type: null } untypedIndex && !method.ParameterLocals.Contains(untypedIndex)
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, untypedIndex)).ToList() is { Count: > 0 } indexDefinitions
+                && indexDefinitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and <= int.MaxValue }] }
+                    or { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: >= 0 and <= int.MaxValue }] }))
+                untypedIndex.Type = system.SystemInt32Type;
             if (index != null && index is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" or "System.Byte" or "System.UInt16" }) continue;
             if (index != null && scale == 0) scale = 1;
             var other = instruction.Operands[1 - slot];

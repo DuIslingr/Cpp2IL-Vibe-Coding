@@ -172,14 +172,35 @@ public static class HeapFieldAggregateRecovery
                 if (store.Operands[0] is MemoryOperand { Base: LocalVariable r, Index: null } m) { root = r; at = m.Addend; }
                 else if (store.Operands[0] is FieldReference f && Chain(f).Last() is { } top && !top.Field.IsStatic) { root = top.Local; at = Start(f); }
                 if (root == null || !ObjectRoot(root)) continue;
-                if (NativeSlotCopy(Word, store.NativeAddress, store.NativeWriteSize) is not { } sp) continue;
+                // (gap-battlelogic) the second store of one native STP: the earlier piece of the block at the same address is its first
+                var secondOfPair = pieces.Any(p => p.Store.NativeAddress == store.NativeAddress)
+                    || block.Instructions.TakeWhile(i => !ReferenceEquals(i, store)).Any(i => i.NativeAddress == store.NativeAddress
+                        && i.OpCode == OpCode.Move && i.Destination is not LocalVariable && i.NativeWriteSize == store.NativeWriteSize);
+                if (NativeSlotCopy(Word, store.NativeAddress, store.NativeWriteSize, secondOfPair) is not { } sp) continue;
                 pieces.Add((store, root, at, store.NativeWriteSize, sp));
             }
             if (pieces.Count < 2) continue;
+            var firstPiece = pieces.Min(p => block.Instructions.IndexOf(p.Store));
             foreach (var (slotName, locals) in bySlot)
             {
-                if (locals.Count != 1) continue;
-                var local = locals[0];
+                // (gap-battlelogic) the slot's value S: the local the block last defined in that slot before the pieces (a call's hidden
+                // return buffer, a copy), else the slot's one local when something defines it (or takes its address) at all - a split
+                // piece local of a wider buffer that nothing writes (stack_-D0 inside get_ugSaveData's buffer at stack_-120) is no S
+                LocalVariable? local = null;
+                for (var x = firstPiece - 1; x >= 0 && local == null; x--)
+                    if (block.Instructions[x].Destination is LocalVariable written && written.Register.Name == slotName)
+                    {
+                        if (!locals.Contains(written)) goto nextSlot;
+                        local = written;
+                    }
+                if (local == null)
+                {
+                    if (locals.Count != 1) continue;
+                    var only = locals[0];
+                    if (!graph.Instructions.Any(i => ReferenceEquals(i.Destination, only) || i.Operands.Any(o => o is AddressOf { Target: LocalVariable t } && ReferenceEquals(t, only))))
+                        continue;
+                    local = only;
+                }
                 var type = local.Type!;
                 var size = TypeSizes.UnboxedSize(type, 8);
                 if (size <= 8 || !long.TryParse(slotName.Substring("stack_-".Length), System.Globalization.NumberStyles.HexNumber, null, out var below)) continue;
@@ -190,10 +211,28 @@ public static class HeapFieldAggregateRecovery
                 var d0s = mine.Select(p => (p.Root, D0: p.At - (p.Sp - slot))).Distinct().ToList();
                 if (d0s.Count != 1) continue;
                 var (root, d0) = d0s[0];
+                // the copied value: S itself, or (gap-battlelogic) a struct field nested in S at R covering every piece
+                // (`UgFieldManager.Instance.nowBaseModel = PlayerWork.ugSaveData.ugRecord.myBase`: get_ugSaveData's hidden return
+                // buffer at sp+0x30, its 0x20-byte myBase at +0x50 copied to obj+0xA0 in four pieces - BattleProc.FinalizeCoroutine)
+                IOperand source = local; var copied = type; long r = 0;
                 if (NestedFieldAccess.FindAddress(root.Type!, root, d0, (int)size, method) is not { } target
-                    || Start(target) != d0 || !TrivialConstructorRecovery.SameType(target.Field.FieldType, type)) continue;
-                if (ConstantStoreLaneRecovery.LeafRanges(type) is not { } leaves
-                    || leaves.Any(l => !mine.Any(p => p.Sp - slot <= l.Offset && l.Offset + l.Size <= p.Sp - slot + p.Width))) continue;
+                    || Start(target) != d0 || !TrivialConstructorRecovery.SameType(target.Field.FieldType, type))
+                {
+                    var minRel = mine.Min(p => p.Sp - slot); var endRel = mine.Max(p => p.Sp - slot + p.Width);
+                    if (NestedFieldAccess.FindAddress(type, local, minRel, (int)(endRel - minRel), method) is not { } nested
+                        || nested.Field.FieldType is not { IsValueType: true, IsEnumType: false } nestedType || TypeSizes.IsScalarValueType(nestedType)
+                        || nestedType.HasAnyGenericParameters() || nestedType is GenericInstanceTypeAnalysisContext
+                        || Start(nested) > minRel || Start(nested) + TypeSizes.UnboxedSize(nestedType, 8) < endRel) continue;
+                    r = Start(nested);
+                    if (NestedFieldAccess.FindAddress(root.Type!, root, d0 + r, (int)TypeSizes.UnboxedSize(nestedType, 8), method) is not { } nestedTarget
+                        || Start(nestedTarget) != d0 + r || !TrivialConstructorRecovery.SameType(nestedTarget.Field.FieldType, nestedType)) continue;
+                    target = nestedTarget; source = nested; copied = nestedType;
+                }
+                if (ConstantStoreLaneRecovery.LeafRanges(copied) is not { } leaves
+                    || leaves.Any(l => !mine.Any(p => p.Sp - slot - r <= l.Offset && l.Offset + l.Size <= p.Sp - slot - r + p.Width))) continue;
+                // (a nested copy: every piece inside that field)
+                if (r != 0 || !ReferenceEquals(source, local))
+                    if (mine.Any(p => p.Sp - slot < r || p.Sp - slot + p.Width > r + TypeSizes.UnboxedSize(copied, 8))) continue;
                 // in IR order: nothing between the first and last piece calls, branches, writes the local or another piece of its slot,
                 // or touches the destination other than the pieces
                 var positions = mine.Select(p => block.Instructions.IndexOf(p.Store)).OrderBy(x => x).ToList();
@@ -210,10 +249,11 @@ public static class HeapFieldAggregateRecovery
                 if (!clean) continue;
                 var last = block.Instructions[positions[^1]];
                 foreach (var p in mine.Where(p => !ReferenceEquals(p.Store, last))) { p.Store.OpCode = OpCode.Nop; p.Store.SetOperands(); p.Store.NativeWriteSize = 0; }
-                last.SetOperands(target, local);
+                last.SetOperands(target, source);
                 last.NativeWriteSize = 0;
                 pieces.RemoveAll(p => set.Contains(p.Store));
                 count++;
+                nextSlot: ;
             }
         }
         return count;
@@ -239,28 +279,44 @@ public static class HeapFieldAggregateRecovery
 
     // a store [Xn, #imm] of register Rt (not xzr), the nearest earlier write of which (within 24 instructions, no call / branch /
     // store to sp between) loads it from [sp, #off] with the same width: off
-    private static long? NativeSlotCopy(System.Func<ulong, uint> word, ulong address, int width)
+    private static long? NativeSlotCopy(System.Func<ulong, uint> word, ulong address, int width, bool secondOfPair = false)
     {
         var w = word(address);
         int rt; int size;
         if ((w & 0x3FC00000) == 0x39000000) { size = 1 << (int)(w >> 30); rt = (int)(w & 31); }          // STR(B/H/W/X) unsigned imm
         else if ((w & 0x3FE00C00) == 0x38000000) { size = 1 << (int)(w >> 30); rt = (int)(w & 31); }     // STUR
+        // (gap-battlelogic) STR pre-index (str x11, [x19, #0xb0]!) and STP signed offset / pre-index of 32/64-bit registers (each
+        // half its own piece: the first IR store of the pair is Rt, the second Rt2)
+        else if ((w & 0x3FE00C00) == 0x38000C00 && ((w >> 5) & 31) != 31) { size = 1 << (int)(w >> 30); rt = (int)(w & 31); }
+        else if ((w & 0x7FC00000) is 0x29000000 or 0x29800000 && ((w >> 5) & 31) != 31)
+        { size = (w & 0x80000000) != 0 ? 8 : 4; rt = (int)(secondOfPair ? (w >> 10) & 31 : w & 31); }
         else return null;
         if (rt == 31 || size != width) return null;
+        var spStores = new List<(long Offset, long Size)>();
         for (var n = 1; n <= 24; n++)
         {
             var at = address - (ulong)(4 * n);
             var v = word(at);
             if ((v & 0xFC000000) is 0x94000000 or 0x14000000 || (v & 0xFF000010) == 0x54000000 || (v & 0x7E000000) == 0x34000000
                 || (v & 0x7E000000) == 0x36000000 || (v & 0xFFFFFC1F) == 0xD61F0000 || (v & 0xFFFFFC1F) == 0xD63F0000) return null;  // bl/b/b.cond/cbz/tbz/br/blr
-            // a store with base sp between the load and the store: the slot may have changed
+            // a store with base sp between the load and the store: the slot may have changed - (gap-battlelogic) unless it is a plain
+            // integer STR / STUR / STP at a known offset that does not touch the loaded bytes (checked once the load is found)
             if (((v & 0x3FC00000) == 0x39000000 || (v & 0x3FE00C00) == 0x38000000 || (v & 0x7FC00000) == 0x29000000 || (v & 0x7FC00000) == 0x29800000
-                    || (v & 0xFFC00000) == 0xA9000000 || (v & 0xFFC00000) == 0xA9800000) && ((v >> 5) & 31) == 31) return null;
+                    || (v & 0xFFC00000) == 0xA9000000 || (v & 0xFFC00000) == 0xA9800000) && ((v >> 5) & 31) == 31)
+            {
+                if ((v & 0x3FC00000) == 0x39000000) spStores.Add((((v >> 10) & 0xFFF) << (int)(v >> 30), 1L << (int)(v >> 30)));
+                else if ((v & 0x3FE00C00) == 0x38000000) spStores.Add((SignExtend((v >> 12) & 0x1FF, 9), 1L << (int)(v >> 30)));
+                else if ((v & 0x7FC00000) == 0x29000000) { var ps = (v & 0x80000000) != 0 ? 8 : 4; spStores.Add((SignExtend((v >> 15) & 0x7F, 7) * ps, 2 * ps)); }
+                else return null;   // a pre-indexed store moves sp
+                continue;
+            }
+            bool Untouched(long offset) => !spStores.Any(st => st.Offset < offset + size && offset < st.Offset + st.Size);
             // LDR (unsigned imm) / LDUR of rt
             if (((v & 0x3FC00000) == 0x39400000 || (v & 0x3FE00C00) == 0x38400000) && (v & 31) == rt)
             {
                 if (((v >> 5) & 31) != 31 || 1 << (int)(v >> 30) != size) return null;
-                return (v & 0x3FC00000) == 0x39400000 ? ((v >> 10) & 0xFFF) * size : SignExtend((v >> 12) & 0x1FF, 9);
+                var loaded = (v & 0x3FC00000) == 0x39400000 ? ((v >> 10) & 0xFFF) * size : SignExtend((v >> 12) & 0x1FF, 9);
+                return Untouched(loaded) ? loaded : null;
             }
             // LDP (signed offset) 32/64 with rt as either register
             if ((v & 0x7FC00000) == 0x29400000)
@@ -270,7 +326,8 @@ public static class HeapFieldAggregateRecovery
                 if (rt1 != rt && rt2 != rt) goto other;
                 if (((v >> 5) & 31) != 31 || pairSize != size) return null;
                 var offset = SignExtend((v >> 15) & 0x7F, 7) * pairSize;
-                return rt == rt1 ? offset : offset + pairSize;
+                var loaded = rt == rt1 ? offset : offset + pairSize;
+                return Untouched(loaded) ? loaded : null;
             }
             other:
             // any other instruction writing rt (data processing: Rd = bits 0-4 for most encodings) - refuse conservatively when the

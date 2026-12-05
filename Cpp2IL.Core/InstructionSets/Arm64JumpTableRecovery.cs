@@ -349,11 +349,28 @@ public static class Arm64JumpTableRecovery
                 if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.MOV
                     && i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
                     && i.Op1Kind==Arm64OperandKind.Register && i.Op1Reg==cmp.Op0Reg){copied=X(i.Op0Reg);copyIndex=at;continue;}
+                // (gap-battlelogic) or of a W register proven equal to the compared one (`mov w24, w0; cmp w0, #3; b.hi; mov w8, w24`
+                // - BattleStr.get_setStrID_Poke2 / mkstr_set_poke2): nothing between that alias's copy and here writes either
+                if(copied==Arm64Register.INVALID && i.Mnemonic==Arm64Mnemonic.MOV
+                    && i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30 && i.Op1Kind==Arm64OperandKind.Register
+                    && i.Op1Reg is >= Arm64Register.W0 and <= Arm64Register.W30 && i.Op1Reg!=cmp.Op0Reg
+                    && SelectorAlias(body,start,X(i.Op1Reg),cmp.Op0Reg)!=null
+                    && Enumerable.Range(start+1,at-start-1).All(n=>!Writes(body[n],X(i.Op1Reg)))){copied=X(i.Op0Reg);copyIndex=at;continue;}
             }
             if(baseAdr==null && i.Mnemonic==Arm64Mnemonic.ADR && i.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30){baseAdr=i;continue;}
             // (BDSP) a table base hoisted out of a loop: the base register's only writes in the function are ADRP + ADD #imm
             if(loadIndex<0 && page==null && i.Mnemonic is Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
                 && (HoistedBase(body,i.MemBase) ?? ReachingBase(body,at,i.MemBase)) is var (hoistedPage,hoistedAdd)){page=hoistedPage;address=hoistedAdd;}
+            // (gap-battlelogic) the index an X register a `mov wR, wSel` zero-extended before the CMP and nothing wrote since
+            // (`mov w21, w19` ahead of other code, then `cmp w19, #6; b.hi; ...; ldrb w10, [x8, x21]` - AiScript.CreateScriptBase)
+            if(loadIndex<0 && page!=null && address!=null && copied==Arm64Register.INVALID && i.Mnemonic is Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
+                && i.MemBase==page.Value.Op0Reg && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemOffset==0
+                && i.MemExtendOrShiftAmount==(i.Mnemonic==Arm64Mnemonic.LDRB?0:1)
+                && i.MemAddendReg is >= Arm64Register.X0 and <= Arm64Register.X30 && i.MemAddendReg!=selector
+                && i.Op0Reg is >= Arm64Register.W0 and <= Arm64Register.W30
+                && SelectorAlias(body,start,i.MemAddendReg,cmp.Op0Reg) is { } aliasAt
+                && Enumerable.Range(start+1,at-start-1).All(n=>!Writes(body[n],i.MemAddendReg)))
+            {copied=i.MemAddendReg;copyIndex=aliasAt;loadIndex=at;continue;}
             if(loadIndex<0 && page!=null && address!=null && i.Mnemonic is Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
                 && i.MemBase==page.Value.Op0Reg && i.MemIndexMode==Arm64MemoryIndexMode.Offset && i.MemOffset==0
                 && i.MemExtendOrShiftAmount==(i.Mnemonic==Arm64Mnemonic.LDRB?0:1)
@@ -495,6 +512,52 @@ public static class Arm64JumpTableRecovery
 
     // (2026-12-04 gap-boot) the index of `and wSel, wS, #imm` defining the compared W register, up to 12 straight-line
     // instructions before the CMP (nothing between writes wSel, nothing branches into the run after it); else null
+    // (gap-battlelogic) the index of `mov wR, wC` (wC the compared W register, R given as its X register) - the nearest write of R
+    // up to 64 instructions before the CMP at `start` - when nothing in between writes R or C (a call clobbers both when they
+    // are caller-saved) and nothing branches into the run after it from outside it: R then holds C zero-extended at the CMP
+    private static int? SelectorAlias(IReadOnlyList<Arm64Instruction> body,int start,Arm64Register alias,Arm64Register compared)
+    {
+        if(compared is not (>= Arm64Register.W0 and <= Arm64Register.W30) || alias is not (>= Arm64Register.X0 and <= Arm64Register.X30))return null;
+        var x=Arm64Register.X0+(compared-Arm64Register.W0);
+        if(alias==x)return null;
+        for(var n=start-1;n>=0 && n>=start-64;n--)
+        {
+            var i=body[n];
+            if(body[n+1].Address!=i.Address+4)return null;
+            if(i.Mnemonic is Arm64Mnemonic.BR or Arm64Mnemonic.RET)return null;
+            // a call clobbers the caller-saved registers only (x19-x28 survive it)
+            static bool Clobbers(Arm64Instruction c,Arm64Register r)=>c.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR
+                ? r is <= Arm64Register.X18 or Arm64Register.X30 : Writes(c,r);
+            if(i.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+            {
+                if(Clobbers(i,x) || Clobbers(i,alias))return null;
+                continue;
+            }
+            if(Writes(i,x) && !Writes(i,alias))return null;
+            if(!Writes(i,alias))continue;
+            if(i is not { Mnemonic: Arm64Mnemonic.MOV, Op1Kind: Arm64OperandKind.Register } || i.Op1Reg!=compared
+                || i.Op0Reg!=Arm64Register.W0+(alias-Arm64Register.X0))return null;
+            var from=i.Address;var to=body[start].Address;var first=body[n].Address;
+            foreach(var b in body)
+            {
+                if(b.Address>=first && b.Address<to)continue;   // branches inside the run stay inside it
+                ulong? t=b.Mnemonic switch
+                {
+                    Arm64Mnemonic.B=>b.BranchTarget,
+                    Arm64Mnemonic.BC=>b.Op0PcRelImm,
+                    Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ=>unchecked((ulong)((long)b.Address+b.Op1Imm)),
+                    Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)b.Address+b.Op2Imm)),
+                    _=>null
+                };
+                if(t>from && t<=to)return null;
+            }
+            // a branch inside the run may only go forward within it or leave it (a loop back into it would re-enter past the copy
+            // only from inside, which keeps both registers unwritten as checked above)
+            return n;
+        }
+        return null;
+    }
+
     private static int? MaskSeed(IReadOnlyList<Arm64Instruction> body,int start,Arm64Register compared)
     {
         if(compared is not (>= Arm64Register.W0 and <= Arm64Register.W30))return null;
