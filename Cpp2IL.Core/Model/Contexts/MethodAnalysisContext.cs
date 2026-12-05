@@ -987,6 +987,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
+        // (gap-battleui) an open generic body lifted from closed code whose parameter / return registers are not the open
+        // signature's (and could not be adopted): refused, never a body reading the wrong registers
+        if (AppContext.InstructionSet.CallingConventionResolver is Cpp2IL.Core.Utils.Arm64CallingConventionResolver arm64Abi
+            && arm64Abi.OpenAbiMismatch(this) is { } abiMismatch
+            && (ControlFlowGraph.EntryBlock.Successors.FirstOrDefault(b => b != ControlFlowGraph.ExitBlock && b.Instructions.Count > 0)
+                ?? ControlFlowGraph.Blocks.FirstOrDefault(b => b != ControlFlowGraph.EntryBlock && b != ControlFlowGraph.ExitBlock && b.Instructions.Count > 0)) is { } firstBlock)
+            firstBlock.Instructions.Insert(0, new Instruction(ControlFlowGraph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1,
+                OpCode.NotImplemented, new StringLiteral("Open generic body lifted from closed code with other registers: " + abiMismatch)));
         TraceAnalysis("final");
         UndefinedReadTrace.Run(this, "final");
         _prof?.Finish();
