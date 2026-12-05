@@ -2526,9 +2526,16 @@ public static class IlGenerator
                 return Cpp2IL.Core.Extensions.AccessibilityExtensions.IsAssignableTo(valueType, fieldType) ? head : null;
             case LocalVariable { Type: { IsValueType: true } valueType } when isInteger || isFloat:
                 var valueStorage = valueType.IsEnumType ? valueType.EnumUnderlyingType : valueType;
-                if (valueStorage == null || !TypeSizes.IsScalarValueType(valueStorage) || nativeWriteSize != fieldSize) return null;
+                if (valueStorage == null || !TypeSizes.IsScalarValueType(valueStorage)) return null;
                 var valueFloat = valueStorage.FullName is "System.Single" or "System.Double";
                 var valueSize = TypeSizes.UnboxedSize(valueStorage, pointerSize);
+                // (gap-verify r8) or a wider store whose extra bytes are padding after the field, of a value exactly as wide as the
+                // field (NexPlugin CppArray {int count; IntPtr ptr} copied piecewise: `ldr x8, [src]; str x8, [dst]` - the read was
+                // narrowed to count, the store also carried count's 4 padding bytes)
+                if (nativeWriteSize != fieldSize
+                    && !(nativeWriteSize > fieldSize && valueSize == fieldSize && !valueFloat
+                        && holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && !ReferenceEquals(f, head))
+                            .All(f => f.Offset >= nativeWriteSize) && TypeSizes.UnboxedSize(holder, pointerSize) >= nativeWriteSize)) return null;
                 if (isFloat) return valueFloat && valueSize == fieldSize ? head : null;
                 return !valueFloat && valueStorage.FullName is not ("System.IntPtr" or "System.UIntPtr")
                        && valueSize >= fieldSize && (valueSize <= 4) == (fieldSize <= 4) ? head : null;
