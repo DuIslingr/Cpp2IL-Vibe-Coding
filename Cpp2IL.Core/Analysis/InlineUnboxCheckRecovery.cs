@@ -61,6 +61,10 @@ public static class InlineUnboxCheckRecovery
                 if (i.OpCode == OpCode.Nop) return true;
                 if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable to, var from] } || operands.Contains(to)) return false;
                 if (ThisRead(from)) { derived.Add(to); return true; }
+                // (gap-memory r27) or a field read through any local, which may fault (ComparerKinomi.Compare's `(x as
+                // SheetData).ItemNo` scheduled after the guard of y's unbox): the type test stays where the guard made it, before
+                // the read, and Object::Unbox itself cannot throw - the native order of the two exceptions is kept
+                if (from is FieldReference { Local: not null }) return true;
                 return from is LocalVariable or Immediate;
             }
             if (unboxBlock.Instructions.Take(at).All(Allowed))

@@ -125,18 +125,23 @@ public static class UncheckedDepthClassTestRecovery
 
         var thisSource = !method.IsStatic && source.IsThis && !cfg.Instructions.Any(i => ReferenceEquals(i.Destination, source));
         var nullFaults = thisSource || DominatingReferenceGuardProof.NonNullAt(method, source, block);
+        // (gap-memory r27) where the null case is not proven the same, an explicit null check of x where the native kernel loads
+        // [x] (DataManager.ComparerKinomi.Compare: `(x as SheetData).ItemNo - (ItemNo)y` - the unbox test of y comes before the
+        // field read, so with x null IL would throw for y first where the native code faults on [x]): x.GetType() there
+        var needCheck = false;
         if (!nullFaults)
         {
             // the native fault on [x] comes first: nothing effectful may follow it in this block
             var from = block.Instructions.IndexOf(klassLoad);
-            if (block.Instructions.Skip(from + 1).Any(i => !kernel.Contains(i) && !Pure(i))) return false;
+            if (block.Instructions.Skip(from + 1).Any(i => !kernel.Contains(i) && !Pure(i))) needCheck = true;
         }
+        void InsertCheck() => block.Instructions.Insert(block.Instructions.IndexOf(klassLoad), new(klassLoad.Index, OpCode.ObjectNullCheck, source));
 
         if (diamond is { } dm)
         {
             // (gap-eh round 5) r = (slot == T) ? x : null stored before the join (`csel x9, x9, xzr, eq`): r = x isinst T, straight
             // to the join. x null: the native kernel faults on [x]; isinst gives null, which the join dereferences first
-            if (!nullFaults && !DereferencesFirst(dm.Join, dm.Selected)) return false;
+            if (!nullFaults && !DereferencesFirst(dm.Join, dm.Selected)) needCheck = true;
             // the blocks only the join reaches read the typed result (r may be x itself, coalesced): none of them writes r
             var outside = new HashSet<Block>(); var walk = new Queue<Block>(); walk.Enqueue(cfg.EntryBlock);
             while (walk.TryDequeue(out var b))
@@ -155,6 +160,7 @@ public static class UncheckedDepthClassTestRecovery
             var typed = new LocalVariable("isinst_" + block.ID, new(null, "isinst_" + block.ID), targetType);
             method.Locals.Add(typed);
             var at = jump.Index;
+            if (needCheck) InsertCheck();
             block.Instructions.RemoveAll(i => kernel.Contains(i));
             block.Instructions.Add(new(at, OpCode.IsInst, typed, targetType, source));
             // reads that bypass the join (a loop back to the kernel) still see r: keep it assigned
@@ -187,6 +193,7 @@ public static class UncheckedDepthClassTestRecovery
         method.Locals.Add(result); method.Locals.Add(flag);
         var index = jump.Index;
         var original = block.Instructions.ToList();
+        if (needCheck) InsertCheck();
         block.Instructions.RemoveAll(i => kernel.Contains(i));
         block.Instructions.Add(new(index, OpCode.IsInst, result, targetType, source));
         block.Instructions.Add(new(index, OpCode.CheckEqual, flag, result, new Immediate(0)));
@@ -212,13 +219,15 @@ public static class UncheckedDepthClassTestRecovery
 
         // the mismatch arm a copy of the match arm with null for r: one path
         var folded = NullSelectTailEquivalence.Same(cfg, mismatch, match, result, []);
-        if (!nullFaults && !(DereferencesFirst(match, result) && (folded || DereferencesFirst(mismatch, null))))
+        // the null case is not proven the same: the explicit check
+        if (!nullFaults && !needCheck && !(DereferencesFirst(match, result) && (folded || DereferencesFirst(mismatch, null))))
         {
-            // the null case is not proven the same: leave it all as it was
-            foreach (var (instruction, n, before) in replaced) instruction.SetOperand(n, before);
             block.Instructions = original;
-            method.Locals.Remove(result); method.Locals.Remove(flag);
-            return false;
+            InsertCheck();
+            block.Instructions.RemoveAll(i => kernel.Contains(i));
+            block.Instructions.Add(new(index, OpCode.IsInst, result, targetType, source));
+            block.Instructions.Add(new(index, OpCode.CheckEqual, flag, result, new Immediate(0)));
+            block.Instructions.Add(new(index, OpCode.ConditionalJump, mismatch, flag));
         }
         if (folded)
         {

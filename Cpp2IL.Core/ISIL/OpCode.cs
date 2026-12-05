@@ -156,5 +156,8 @@ public enum OpCode
     NewVirtualDelegate,
 
     /// <summary>Scalar IEEE absolute value: destination, source. Native floating width is mandatory.</summary>
-    Absolute
+    Absolute,
+
+    /// <summary>(gap-memory r27) Null-check a managed object reference at this site (NullReferenceException), no result.</summary>
+    ObjectNullCheck
 }
