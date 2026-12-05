@@ -30,10 +30,96 @@ public static class MixedWidthStackLoadRecovery
         if (graph == null) return 0;
         var barrier = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
         var failed = new HashSet<Instruction>();
-        var changed = 0;
+        var changed = AddressCopyRegions(method, graph);
         // one rewrite at a time (a split copy into a stack slot is a new mixed-width store a later load may need)
         for (var round = 0; round < 64 && RunOnce(method, graph, barrier, failed); round++) changed++;
         return changed;
+    }
+
+    // (gap-memory r25) a memcpy / memmove into a frame region followed by narrower stores into it and loads that read both
+    // (BtlTowerWork.Start: memmove(&buf, &class_data[mode], 64), `strb #1, [buf+1]`, `str x0, [buf+8]`, `&buf+0x20` handed to
+    // LotTrainer as a ref, then `ldp x9, x8, [buf]` ... copying the 64 bytes back out): the per-load rule below reads such a load
+    // through the region's address (the copy may be its latest writer) and loses the strb; the store and the ref argument stay
+    // separate slot locals SSA never connects to the memory reads. Here the region becomes memory as a whole from the copy on:
+    // every slot access the copy dominates reads / writes [&region + k], an address inside it is &region + k. Only where needed
+    // (a load that a later store into the region overlaps without being exactly it, or an address taken inside the region after
+    // the copy) and only when every access the copy can reach is one it dominates, of a known width inside the region.
+    private static int AddressCopyRegions(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        DominatorInfo? dominators = null;
+        var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var copyBlock in graph.Blocks.ToArray())
+            for (var copyIndex = 0; copyIndex < copyBlock.Instructions.Count; copyIndex++)
+            {
+                var (start, size) = CopyIntoSlot(copyBlock, copyIndex);
+                if (size <= 16) continue;
+                var copy = copyBlock.Instructions[copyIndex];
+                // blocks the copy reaches (through its successors; its own block after it counts separately)
+                var reached = new HashSet<Block>();
+                var work = new Stack<Block>(copyBlock.Successors);
+                while (work.Count > 0) { var b = work.Pop(); if (reached.Add(b)) foreach (var s in b.Successors) work.Push(s); }
+                dominators ??= new DominatorInfo(graph);
+                var accesses = new List<(Block Block, Instruction Instruction, int Operand, int Offset, int Width, bool Store, bool Address)>();
+                var ok = true;
+                foreach (var block in graph.Blocks)
+                {
+                    for (var index = 0; index < block.Instructions.Count && ok; index++)
+                    {
+                        var instruction = block.Instructions[index];
+                        if (ReferenceEquals(instruction, copy)) continue;
+                        var after = ReferenceEquals(block, copyBlock) ? index > copyIndex : dominators.Dominates(copyBlock, block);
+                        var reachable = ReferenceEquals(block, copyBlock) ? index > copyIndex || reached.Contains(block) : reached.Contains(block);
+                        for (var o = 0; o < instruction.Operands.Count && ok; o++)
+                        {
+                            var operand = instruction.Operands[o];
+                            int k, width; bool store = false, address = false;
+                            if (operand is Register r && Offset(r, out k) && k >= start && k < start + size)
+                            {
+                                store = o == 0 && instruction.Destination is Register;
+                                width = store ? instruction.NativeWriteSize : instruction.NativeReadSize;
+                            }
+                            else if (operand is AddressOf { Target: Register t } && Offset(t, out k) && k >= start && k < start + size)
+                            { address = true; width = 0; }
+                            else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mk) && mk >= start && mk < start + size)
+                            { if (reachable) ok = false; continue; }
+                            else continue;
+                            if (!reachable) continue;
+                            if (!after || !address && (width is not (1 or 2 or 4 or 8 or 16) || k + width > start + size
+                                    || instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2)
+                                || address && instruction is not { OpCode: OpCode.Move, Operands: [Register, AddressOf] })
+                            { ok = false; break; }
+                            accesses.Add((block, instruction, o, k, width, store, address));
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || accesses.Count == 0) continue;
+                // needed: an inner address, or a load some store overlaps without being exactly it
+                var stores = accesses.Where(a => a.Store).ToList();
+                var needed = accesses.Any(a => a.Address && a.Offset != start)
+                    || accesses.Any(l => !l.Store && !l.Address && stores.Any(s => s.Offset < l.Offset + l.Width && l.Offset < s.Offset + s.Width
+                        && !(s.Offset == l.Offset && s.Width == l.Width)));
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1")
+                    Console.Error.WriteLine($"MIXEDWIDTH copy region {method.FullName} {start}+{size}: {accesses.Count} accesses, needed {needed}");
+                if (!needed) continue;
+                foreach (var (block, instruction, operand, k, _, _, address) in accesses)
+                {
+                    var name = new Register(null, "copy_region_address_" + serial.ToString(CultureInfo.InvariantCulture));
+                    var at = block.Instructions.IndexOf(instruction);
+                    block.Instructions.Insert(at, new Instruction(serial++, OpCode.Move, name, new AddressOf(new Register(null, SlotName(start))))
+                        { NativeAddress = instruction.NativeAddress });
+                    if (address)
+                    {
+                        instruction.OpCode = OpCode.Add;
+                        instruction.SetOperands(instruction.Operands[0], name, new Immediate(k - start));
+                        continue;
+                    }
+                    instruction.SetOperand(operand, new MemoryOperand(name, null, k - start, 0));
+                }
+                count++;
+            }
+        return count;
     }
 
     private static bool RunOnce(MethodAnalysisContext method, ISILControlFlowGraph graph, ulong barrier, HashSet<Instruction> failed)

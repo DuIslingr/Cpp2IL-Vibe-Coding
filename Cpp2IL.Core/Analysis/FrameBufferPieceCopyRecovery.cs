@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -113,6 +114,15 @@ public static class FrameBufferPieceCopyRecovery
     // every buffer read is one load of k..k+w used by exactly one store of the same width at offset k of ONE destination element
     // arr[i] (either form, the same arr and index local), and the loads tile [0, size) exactly, this is `buf = arr2[j]` at the
     // call and `arr[i] = buf` at the last store (the other loads, stores and address copies go).
+    // (gap-memory r25) copy in and copy out are separate facts, and the buffer may be changed in between (BtlTowerWork.Start:
+    // `buf = class_data[mode]; buf.suspension_flag = true; buf.btl_play_rand_seed = seed; LotTrainer(..., buf.rank, ref
+    // buf.trainer_random); class_data[mode] = buf` - MixedWidthStackLoadRecovery.AddressCopyRegions made all of the region memory
+    // through its address). The element address may be scaled by a shift (`add x28, x26, x9, lsl #6`) and a destination piece
+    // may go through the element's data address (base + 0x20 kept in its own register). Every access of the buffer is through
+    // an address copy dominated by the call: a load / store [A + k] or an inner address A + k; the copy-out loads (if any) are
+    // in the block of their stores or its only predecessor with no call and no other memory write from the first load to the
+    // last store; every other access is exactly one leaf field of the element type (buf.field / &buf.field). Writes of the
+    // buffer's frame slots the call cannot reach (the zero-initialisation it overwrites) go.
     public static int RunAddressed(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
@@ -133,17 +143,24 @@ public static class FrameBufferPieceCopyRecovery
             }
         }
         Instruction? Single(LocalVariable l) => defs.TryGetValue(l, out var d) && d.Count == 1 ? d[0] : null;
-        // arr + idx*size (+ extra): (arr, idx) where idx is an index local or immediate, through one widening conversion
-        bool ElementBase(IOperand operand, long size, out LocalVariable? array, out IOperand? index)
+        // arr + idx*size (+ extra): (arr, idx) where idx is an index local or immediate, through one widening conversion; the
+        // scaling a multiply or (a power-of-two size) a left shift; or such a base plus a constant (`extra`, the data offset kept
+        // in its own register)
+        bool ElementBase(IOperand operand, long size, out LocalVariable? array, out IOperand? index, out long extra)
         {
-            array = null; index = null;
+            array = null; index = null; extra = 0;
             if (operand is not LocalVariable b || Single(b) is not { OpCode: OpCode.Add, Operands: [_, var x, var y] }) return false;
+            if (x is LocalVariable inner && y is Immediate { Value: var plus } && ElementBase(inner, size, out array, out index, out var deeper) && deeper == 0)
+            { extra = plus; return true; }
             foreach (var (a, m) in new[] { (x, y), (y, x) })
             {
                 if (a is not LocalVariable { Type: SzArrayTypeAnalysisContext } arr) continue;
                 IOperand? scaled = null;
                 if (m is LocalVariable ml && Single(ml) is { OpCode: OpCode.Multiply, Operands: [_, var f1, var f2] })
                     scaled = f2 is Immediate { Value: var s1 } && s1 == size ? f1 : f1 is Immediate { Value: var s2 } && s2 == size ? f2 : null;
+                else if (m is LocalVariable sh && Single(sh) is { OpCode: OpCode.ShiftLeft, Operands: [_, var shifted, Immediate { Value: >= 0 and < 32 } amount] }
+                         && 1L << (int)amount.Value == size)
+                    scaled = shifted;
                 if (scaled is LocalVariable sl && Single(sl) is { OpCode: OpCode.NumericConvert, Operands: [_, _, _, LocalVariable narrow] }
                     && sl.Type?.FullName is "System.Int64" or "System.UInt64" or null)
                     scaled = narrow;
@@ -154,8 +171,9 @@ public static class FrameBufferPieceCopyRecovery
         }
         static bool SameIndex(IOperand a, IOperand b) => a is LocalVariable la && b is LocalVariable lb ? ReferenceEquals(la, lb)
             : a is Immediate ia && b is Immediate ib && ia.Value == ib.Value;
+        DominatorInfo? dominators = null;
         var count = 0;
-        foreach (var block in graph.Blocks)
+        foreach (var block in graph.Blocks.ToArray())
         foreach (var call in block.Instructions.ToArray())
         {
             if (call is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [Immediate target, ..] } || !copies.Contains(target.UnsignedValue)) continue;
@@ -166,84 +184,174 @@ public static class FrameBufferPieceCopyRecovery
             var n = size.Value;
             // the source: arr2 + j*size + 0x20 (an element of a struct array of exactly n bytes)
             if (Single(source) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable sourceBase, Immediate { Value: 32 }] }
-                || !ElementBase(sourceBase, n, out var sourceArray, out var sourceIndex)
+                || !ElementBase(sourceBase, n, out var sourceArray, out var sourceIndex, out var sourceExtra) || sourceExtra != 0
                 || ((SzArrayTypeAnalysisContext)sourceArray!.Type!).ElementType is not { IsValueType: true } elementType
                 || elementType.IsEnumType || TypeSizes.UnboxedSize(elementType, 8) != n) { Trace($"source {call}"); continue; }
-            // every other mention of the buffer: an address copy A = &buf whose uses are all loads [A + k]
+            dominators ??= new DominatorInfo(graph);
+            var callAt = block.Instructions.IndexOf(call);
+            var reached = new HashSet<Cpp2IL.Core.Graphs.Block>();
+            var work = new Stack<Cpp2IL.Core.Graphs.Block>(block.Successors);
+            while (work.Count > 0) { var b = work.Pop(); if (reached.Add(b)) foreach (var s in b.Successors) work.Push(s); }
+            Cpp2IL.Core.Graphs.Block? Home(Instruction i) => graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(i));
+            bool After(Instruction i) => Home(i) is { } h && (ReferenceEquals(h, block) ? h.Instructions.IndexOf(i) > callAt : dominators.Dominates(block, h));
+            bool Reachable(Instruction i) => Home(i) is { } h && (reached.Contains(h) || ReferenceEquals(h, block) && h.Instructions.IndexOf(i) > callAt);
+            // every other mention of the buffer: an address copy A = &buf (or an inner address &buf + k) after the call; each use
+            // of A a load / store [A + k] or an inner address A + k
             var addressCopies = new List<Instruction>();
             var loads = new List<(Instruction Load, long Offset, int Width, LocalVariable Value)>();
+            var others = new List<(Instruction Access, long Offset, int Width, int Kind)>();   // 0 load, 1 store, 2 address
+            var deadInits = new List<Instruction>();
             var ok = true;
+            bool Access(Instruction use, LocalVariable address)
+            {
+                if (use is { OpCode: OpCode.Move, Operands: [LocalVariable value, MemoryOperand { Base: LocalVariable lb, Index: null } memory] } && ReferenceEquals(lb, address)
+                    && !ReferenceEquals(value, address) && use.NativeReadSize is 1 or 2 or 4 or 8 or 16 && memory.Addend >= 0 && memory.Addend + use.NativeReadSize <= n)
+                {
+                    if (Single(value) != null) loads.Add((use, memory.Addend, use.NativeReadSize, value));
+                    others.Add((use, memory.Addend, use.NativeReadSize, 0));
+                    return true;
+                }
+                if (use is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable sb, Index: null } stored, LocalVariable or Immediate] } && ReferenceEquals(sb, address)
+                    && !MentionedLocals(use.Operands[1]).Any(l => ReferenceEquals(l, address))
+                    && use.NativeWriteSize is 1 or 2 or 4 or 8 or 16 && stored.Addend >= 0 && stored.Addend + use.NativeWriteSize <= n)
+                { others.Add((use, stored.Addend, use.NativeWriteSize, 1)); return true; }
+                if (use is { OpCode: OpCode.Add, Operands: [LocalVariable inner, LocalVariable added, Immediate { Value: > 0 } k] } && ReferenceEquals(added, address)
+                    && !ReferenceEquals(inner, address) && k.Value < n)
+                { others.Add((use, k.Value, 0, 2)); return true; }
+                return false;
+            }
             foreach (var instruction in graph.Instructions)
             {
                 if (ReferenceEquals(instruction, call) || !instruction.Operands.Any(o => MentionedLocals(o).Any(l => ReferenceEquals(l, buffer)))) continue;
+                if (instruction is { OpCode: OpCode.Add, Operands: [LocalVariable, AddressOf { Target: LocalVariable direct }, Immediate { Value: > 0 } dk] }
+                    && ReferenceEquals(direct, buffer) && dk.Value < n && After(instruction))
+                { others.Add((instruction, dk.Value, 0, 2)); continue; }
+                // (a write of the slot itself the call cannot reach: the zero-initialisation it overwrites)
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable written, Immediate] } && ReferenceEquals(written, buffer) && !Reachable(instruction))
+                { deadInits.Add(instruction); continue; }
                 if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable address, AddressOf { Target: LocalVariable taken }] } || !ReferenceEquals(taken, buffer)
-                    || Single(address) == null || !uses.TryGetValue(address, out var addressUses)) { Trace($"buffer mention {instruction}"); ok = false; break; }
-                foreach (var load in addressUses)
-                {
-                    if (load is not { OpCode: OpCode.Move, Operands: [LocalVariable value, MemoryOperand { Base: LocalVariable lb, Index: null } memory] }
-                        || !ReferenceEquals(lb, address) || load.NativeReadSize is not (1 or 2 or 4 or 8) || Single(value) == null
-                        || memory.Addend < 0 || memory.Addend + load.NativeReadSize > n) { Trace($"load {load}"); ok = false; break; }
-                    loads.Add((load, memory.Addend, load.NativeReadSize, value));
-                }
+                    || Single(address) == null || !After(instruction) || !uses.TryGetValue(address, out var addressUses)) { Trace($"buffer mention {instruction}"); ok = false; break; }
+                foreach (var use in addressUses)
+                    if (!Access(use, address)) { Trace($"access {use}"); ok = false; break; }
                 if (!ok) break;
                 addressCopies.Add(instruction);
             }
-            if (!ok || loads.Count == 0) continue;
-            // each loaded value: one store of the same width at the same offset of one destination element
+            if (!ok || others.Count == 0) continue;
+            // the buffer's other frame slots: only writes the call cannot reach
+            if (!Offset(buffer, out var bufferAt)) continue;
+            foreach (var instruction in graph.Instructions)
+                foreach (var local in instruction.Operands.SelectMany(MentionedLocals).Distinct())
+                {
+                    if (ReferenceEquals(local, buffer) || !Offset(local, out var at) || at <= bufferAt || at >= bufferAt + n) continue;
+                    if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable w, Immediate] } && ReferenceEquals(w, local) && !Reachable(instruction))
+                    { if (!deadInits.Contains(instruction)) deadInits.Add(instruction); continue; }
+                    Trace($"frame slot {instruction}"); ok = false;
+                }
+            if (!ok) continue;
+            // copy out: loads each used by one store of the same width at the same offset of one destination element, tiling [0, n)
             LocalVariable? destinationArray = null; IOperand? destinationIndex = null;
-            var stores = new List<Instruction>();
+            var stores = new List<Instruction>(); var pieceLoads = new List<Instruction>();
+            var covered = new bool[n];
             foreach (var (load, offset, width, value) in loads)
             {
-                if (!uses.TryGetValue(value, out var valueUses) || valueUses.Count != 1) { ok = false; Trace($"value uses {load}"); break; }
+                if (!uses.TryGetValue(value, out var valueUses) || valueUses.Count != 1) continue;
                 var store = valueUses[0];
                 LocalVariable? array = null; IOperand? index = null; long at = -1;
                 if (store is { OpCode: OpCode.Move, Operands: [MemoryOperand { Index: null } dst, LocalVariable stored] } && ReferenceEquals(stored, value)
-                    && store.NativeWriteSize == width && ElementBase(dst.Base, n, out array, out index))
-                    at = dst.Addend - 32;
+                    && store.NativeWriteSize == width && ElementBase(dst.Base, n, out array, out index, out var extra))
+                    at = dst.Addend + extra - 32;
                 else if (store is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: var element } field, LocalVariable stored2] } && ReferenceEquals(stored2, value)
                     && store.NativeWriteSize == width && Single(element) is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: ArrayAccess access }] })
                 { array = access.Array; index = access.Index; at = field.Field.Offset; }
                 if (array == null || index == null || at != offset
-                    || destinationArray != null && (!ReferenceEquals(array, destinationArray) || !SameIndex(index, destinationIndex!)))
-                { Trace($"store {store}"); ok = false; break; }
+                    || destinationArray != null && (!ReferenceEquals(array, destinationArray) || !SameIndex(index, destinationIndex!))) continue;
+                var overlap = false;
+                for (var b = offset; b < offset + width; b++) if (covered[b]) overlap = true;
+                if (overlap) continue;
+                for (var b = offset; b < offset + width; b++) covered[b] = true;
                 destinationArray ??= array; destinationIndex ??= index;
-                stores.Add(store);
+                stores.Add(store); pieceLoads.Add(load);
             }
-            if (!ok || destinationArray?.Type is not SzArrayTypeAnalysisContext { ElementType: var destinationElement }
-                || !TrivialConstructorRecovery.SameType(destinationElement, elementType)) { Trace($"destination {call}"); continue; }
-            // the loads tile [0, n)
-            var covered = new bool[n];
-            foreach (var (_, offset, width, _) in loads)
-                for (var b = offset; b < offset + width; b++) { if (covered[b]) ok = false; covered[b] = true; }
-            if (!ok || covered.Any(c => !c)) { Trace("coverage"); continue; }
-            // all loads and stores in one block: the call's, after it, or its only successor; no call or other store between the
-            // first and last store, nothing but the pieces writes memory there
-            var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(stores[0]));
-            if (home == null || !ReferenceEquals(home, block) && !(home.Predecessors is [var only] && ReferenceEquals(only, block))
-                || loads.Any(l => !home.Instructions.Contains(l.Load)) || stores.Any(st => !home.Instructions.Contains(st))
-                || addressCopies.Any(a => !home.Instructions.Contains(a))) { Trace("blocks"); continue; }
-            var positions = stores.Select(st => home.Instructions.IndexOf(st)).ToList();
-            var lastStore = home.Instructions[positions.Max()];
-            var start = ReferenceEquals(home, block) ? block.Instructions.IndexOf(call) + 1 : 0;
-            for (var k = start; k <= positions.Max() && ok; k++)
+            var copyOut = destinationArray?.Type is SzArrayTypeAnalysisContext { ElementType: var destinationElement }
+                && TrivialConstructorRecovery.SameType(destinationElement, elementType) && covered.All(c => c);
+            Instruction? lastStore = null;
+            Cpp2IL.Core.Graphs.Block? home = null;
+            if (copyOut)
             {
-                var i = home.Instructions[k];
-                if (i.IsCall || i.OpCode is OpCode.IndirectCall or OpCode.IndirectJump) ok = false;
-                else if (k >= positions.Min() && !stores.Contains(i) && i.Destination is MemoryOperand or FieldReference or ArrayAccess) ok = false;
+                // the stores in one block, the loads there or in its only predecessor; from the first load to the last store no call,
+                // no write but the pieces, and from the first store no read of memory but the piece loads
+                home = Home(stores[0]);
+                var loadBlock = Home(pieceLoads[0]);
+                if (home == null || loadBlock == null || stores.Any(st => !home.Instructions.Contains(st))
+                    || pieceLoads.Any(l => !loadBlock.Instructions.Contains(l))
+                    || !ReferenceEquals(loadBlock, home) && !(home.Predecessors is [var only] && ReferenceEquals(only, loadBlock))) { Trace("blocks"); copyOut = false; }
+                else
+                {
+                    var sequence = ReferenceEquals(loadBlock, home) ? home.Instructions.ToList() : loadBlock.Instructions.Concat(home.Instructions).ToList();
+                    var firstLoad = pieceLoads.Min(l => sequence.IndexOf(l));
+                    var storePositions = stores.Select(st => sequence.IndexOf(st)).ToList();
+                    var last = storePositions.Max(); var firstStore = storePositions.Min();
+                    if (firstStore < firstLoad) copyOut = false;
+                    for (var k = firstLoad; k <= last && copyOut; k++)
+                    {
+                        var i = sequence[k];
+                        if (i.IsCall || i.OpCode is OpCode.IndirectCall or OpCode.IndirectJump) copyOut = false;
+                        else if (!stores.Contains(i) && i.Destination is MemoryOperand or FieldReference or ArrayAccess) copyOut = false;
+                        else if (k > firstStore && !pieceLoads.Contains(i) && !stores.Contains(i) && i.Sources.Any(o => o is MemoryOperand or FieldReference or ArrayAccess)) copyOut = false;
+                    }
+                    if (!copyOut) Trace("between");
+                    lastStore = sequence[last];
+                }
             }
-            if (!ok) { Trace("between"); continue; }
+            if (!copyOut) { stores.Clear(); pieceLoads.Clear(); }
+            // every other access one leaf field of the element
+            var fields = new List<(Instruction Access, FieldReference Field, int Kind)>();
+            foreach (var (access, offset, width, kind) in others)
+            {
+                if (pieceLoads.Contains(access)) continue;
+                // (an inner address: the field of the referent type its typed destination names - ref ulong[] for &buf.trainer_random)
+                FieldReference? field = null;
+                if (kind == 2)
+                {
+                    if (access.Operands[0] is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } })
+                    {
+                        var referentSize = referent.IsValueType ? (int)TypeSizes.UnboxedSize(referent.IsEnumType ? referent.EnumUnderlyingType ?? referent : referent, 8) : 8;
+                        field = referentSize > 0 ? NestedFieldAccess.FindAddress(elementType, buffer, offset, referentSize) : null;
+                        if (field != null && !TrivialConstructorRecovery.SameType(field.Field.FieldType, referent)) field = null;
+                    }
+                }
+                else if (SlotLeaf.Exact(elementType, offset, width)) field = NestedFieldAccess.Find(elementType, buffer, offset, width);
+                long fieldAt = 0;
+                for (var level = field; level != null; level = level.Parent) fieldAt += level.Offset;
+                if (field == null || fieldAt != offset) { Trace($"leaf {access}"); ok = false; break; }
+                fields.Add((access, field, kind));
+            }
+            if (!ok || !copyOut && fields.Count == 0) continue;
             buffer.Type = elementType;
             call.OpCode = OpCode.Move;
             call.SetOperands(buffer, new ArrayAccess(sourceArray, sourceIndex!));
             call.NativeReadSize = 0; call.NativeWriteSize = 0; call.ImplicitDefinition = null;
-            foreach (var dead in loads.Select(l => l.Load).Concat(stores).Concat(addressCopies))
+            foreach (var (access, field, kind) in fields)
+            {
+                switch (kind)
+                {
+                    case 0: access.SetOperands(access.Operands[0], field); break;
+                    case 1: access.SetOperands(field, access.Operands[1]); break;
+                    default: access.OpCode = OpCode.Move; access.SetOperands(access.Operands[0], new AddressOf(field)); break;
+                }
+                access.NativeReadSize = access.NativeWriteSize = 0;
+            }
+            foreach (var dead in pieceLoads.Concat(stores).Concat(addressCopies).Concat(deadInits))
             {
                 if (ReferenceEquals(dead, lastStore)) continue;
                 dead.OpCode = OpCode.Nop; dead.SetOperands(); dead.NativeReadSize = dead.NativeWriteSize = 0;
             }
-            lastStore.SetOperands(new ArrayAccess(destinationArray, destinationIndex!), buffer);
-            lastStore.NativeReadSize = lastStore.NativeWriteSize = 0;
-            block.CalculateBlockType(); home.CalculateBlockType();
+            if (lastStore != null)
+            {
+                lastStore.SetOperands(new ArrayAccess(destinationArray!, destinationIndex!), buffer);
+                lastStore.NativeReadSize = lastStore.NativeWriteSize = 0;
+            }
+            foreach (var b in graph.Blocks) b.CalculateBlockType();
             count++;
         }
         if (count > 0) DeadCodeEliminator.Run(method);
