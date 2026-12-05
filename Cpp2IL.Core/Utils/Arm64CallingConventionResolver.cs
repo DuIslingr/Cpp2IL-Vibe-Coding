@@ -82,6 +82,35 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
     public IOperand[]? ClosedInstanceRegisters(MethodAnalysisContext ctx) => ClosedInstanceRegisters(ctx, out _);
 
+    // (gap-battleui) an open body whose closed code at its address takes its parameters or returns its value elsewhere than
+    // the open signature's own resolution says, when that code's registers could not be adopted (an HFA / pair T, a struct
+    // return, instantiations that disagree): the lifted body reads the wrong registers - the reason, else null. The method's
+    // body is then refused (TaskValueControl<Vector3>-like code lifted as if T were a pointer).
+    public string? OpenAbiMismatch(MethodAnalysisContext ctx)
+    {
+        if (ClosedInstanceRegisters(ctx, out var why) != null || why == null || why == "refused:open-alias") return null;
+        var own = string.Join(",", Resolve(ctx, true).Select(o => o.ToString())) + "|" + ReturnKind(ctx);
+        foreach (var alias in ctx.AppContext.MethodsByAddress[ctx.UnderlyingPointer].OfType<ConcreteGenericMethodAnalysisContext>().Distinct())
+        {
+            if (!ReferenceEquals(alias.BaseMethodContext, ctx)) continue;
+            var closed = string.Join(",", Resolve(alias, true).Select(o => o.ToString())) + "|" + ReturnKind(alias);
+            if (closed != own) return $"{why}; open {own}, closed {alias.DeclaringType?.FullName} {closed}";
+        }
+        return null;
+    }
+
+    private string ReturnKind(MethodAnalysisContext method)
+    {
+        if (method.IsVoid) return "void";
+        if (ReturnsViaHiddenBuffer(method)) return "X8";
+        var type = method.ReturnType;
+        if (Arm64HfaLayout.Fields(type) is { } hfa) return "V0x" + hfa.Length;
+        if (type.IsValueType && !type.HasAnyGenericParameters() && !TypeSizes.IsScalarValueType(type) && !IsFloatingPoint(type)
+            && (TypeSizes.UnboxedSize(type, PtrSize) is var size and > 0 ? size : ClosedGenericValueLayout.TryGet(type, PtrSize)?.Size ?? 0) is > 8 and <= 16)
+            return "X0X1";
+        return ReturnRegister(method).Name;
+    }
+
     // (gap-battleui) an open generic definition has no code of its own: its body is the code of the closed instantiations
     // registered at its address (TaskValueControl`1..ctor is TaskValueControl<float>..ctor). Its T-typed parameters were given
     // integer registers (from/to in X1/X2, onUpdate in X3), but that code takes a float T in V registers (from/to in S0/S1,
