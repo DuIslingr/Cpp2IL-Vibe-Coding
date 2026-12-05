@@ -393,8 +393,13 @@ public static class InlineClassTestRecovery
             if(cfg.Instructions.Where(i=>!kernel.Contains(i)).Any(i=>kernelLocals.Any(l=>!ReferenceEquals(l,flag) && ReadsLocal(i,l))))continue;
             // the flag's uses: n = n - z / n = n + z / n = z + n in A only (identities at z = 0)
             var updates=new HashSet<Instruction>();var bad=false;
+            // (gap-memory r23) or `return z` closing A (`return x is T` lowered to cset: KinomiWork's Where lambda), `return 0` at z = 0
+            var returns=new HashSet<Instruction>();
             foreach(var i in cfg.Instructions.Where(i=>!kernel.Contains(i) && ReadsLocal(i,flag)))
             {
+                if(ancestor.Instructions.Contains(i) && i is {OpCode:OpCode.Return,Operands:[LocalVariable returned]} && ReferenceEquals(returned,flag)
+                   && ReferenceEquals(ancestor.Instructions.Last(),i))
+                {returns.Add(i);continue;}
                 if(ancestor.Instructions.Contains(i) && i is {OpCode:OpCode.Subtract,Destination:LocalVariable sd,Operands:[_,LocalVariable sa,LocalVariable sz]}
                    && ReferenceEquals(sd,sa) && ReferenceEquals(sz,flag)
                    || ancestor.Instructions.Contains(i) && i is {OpCode:OpCode.Add,Destination:LocalVariable ad,Operands:[_,LocalVariable a1,LocalVariable a2]}
@@ -402,8 +407,9 @@ public static class InlineClassTestRecovery
                     updates.Add(i);
                 else {bad=true;break;}
             }
-            if(bad || updates.Count==0){Trace(method,depth,"value test: flag used otherwise");continue;}
-            var rest=ancestor.Instructions.Where(i=>!kernel.Contains(i) && !updates.Contains(i) && i.OpCode!=OpCode.Nop).ToList();
+            if(bad || updates.Count==0 && returns.Count==0){Trace(method,depth,"value test: flag used otherwise");continue;}
+            var rest=ancestor.Instructions.Where(i=>!kernel.Contains(i) && !updates.Contains(i) && i.OpCode!=OpCode.Nop)
+                .Select(i=>returns.Contains(i)?new Instruction(i.Index,OpCode.Return,new Immediate(0)):i).ToList();
             var other=failure.Instructions.Where(i=>i.OpCode!=OpCode.Nop).ToList();
             if(!SameTail(cfg,rest,ancestor,other,failure)){Trace(method,depth,$"value test: b{ancestor.ID} at z = 0 is not b{failure.ID}: [{string.Join("; ",rest)}] -> {string.Join(",",ancestor.Successors.Select(x=>x.ID))} vs [{string.Join("; ",other)}] -> {string.Join(",",failure.Successors.Select(x=>x.ID))}");continue;}
             if(!DominatingReferenceGuardProof.NonNullAt(method,source,depth)){Trace(method,depth,"value test: source not proven non-null");continue;}
@@ -421,6 +427,7 @@ public static class InlineClassTestRecovery
             foreach(var u in updates)
                 for(var n=1;n<u.Operands.Count;n++)
                     if(ReferenceEquals(u.Operands[n],flag))u.SetOperand(n,test);
+            foreach(var r in returns)r.SetOperand(0,test);
             depth.CalculateBlockType();
             count++;
         }

@@ -150,7 +150,11 @@ public static class PackedLaneFieldStoreRecovery
                 // (gap-memory r22) or into the memory of a struct of more than 16 bytes - the hidden return buffer / an indirect
                 // parameter (BattleViewSystem.GetBallInfo: ballId | isStrangeBall << 16 stored as the first 8 bytes of the result)
                 || Owner(root) is not { } owner
-                || (rootType.IsValueType ? !(owner.IsValueType && ReferenceEquals(owner, rootType) && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(owner)) : o <= 0 || owner.IsValueType)
+                // (gap-memory r23) or through a `ref` to a struct (Dpr.Rendering.RadialBlur.Build: `resultRT = rt` copied as 8-byte pieces,
+                // m_MipLevel | m_CubeFace << 32 at +0x18)
+                || (rootType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } referenced }
+                    ? !(owner.IsValueType && ReferenceEquals(owner, referenced) && !TypeSizes.IsScalarValueType(owner))
+                    : rootType.IsValueType ? !(owner.IsValueType && ReferenceEquals(owner, rootType) && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(owner)) : o <= 0 || owner.IsValueType)
                 || value.Type is { } vt && vt.FullName is not ("System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")) continue;
             var fields = new List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>();
             var ok = true;

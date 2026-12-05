@@ -72,6 +72,9 @@ public static class PackedStructLaneRecovery
                 if (d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, var inner] }) { operand = inner; continue; }
                 if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" },
                         TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" }, var converted] }) { operand = converted; continue; }
+                // (gap-memory r23) a 32-bit view of a constant that fits it (tst w12, #0xffff lowered as (uint)0xffff)
+                if (d is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt32" or "System.Int32" } to32,
+                        _, Immediate { Value: >= 0 } small] } && small.Value <= (to32.FullName == "System.UInt32" ? uint.MaxValue : int.MaxValue)) { operand = small; continue; }
                 return null;
             }
             return null;
@@ -243,14 +246,21 @@ public static class PackedStructLaneRecovery
             {
                 for (var slot = 1; slot <= 2; slot++)
                 {
-                    if (StructOf(instruction.Operands[slot], views: true) is not { } masked || Constant(instruction.Operands[3 - slot]) is not { } mask
+                    // (gap-memory r23) or the (uint) view of a struct the register holds from its first byte (tst w12, #0xffff of an
+                    // 8-byte AffixSealData array element, lowered (uint)element & (uint)0xffff: SealId) - a mask within the low 4 bytes
+                    var low32 = !structResult && instruction.Operands[slot] is LocalVariable view32 && definitions.TryGetValue(view32, out var view32Definition)
+                        && view32Definition is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt32" or "System.Int32" }, _, LocalVariable viewed32] }
+                        && StructOf(viewed32) is { } struct32 && (Size(struct32.Type!) <= 8 || PrefixRegister(struct32))
+                        && Constant(instruction.Operands[3 - slot]) is { Value: > 0 and <= uint.MaxValue }
+                        ? struct32 : null;
+                    if ((low32 ?? StructOf(instruction.Operands[slot], views: true)) is not { } masked || Constant(instruction.Operands[3 - slot]) is not { } mask
                         || MaskLane(masked.Type, mask.Value, PrefixRegister(masked)) is not { } maskLane || !Accessible(maskLane.Field, method)
                         // a mask over the whole struct is the struct itself, not one field of it
                         || (ulong)mask.Value >= (Size(masked.Type!) >= 8 ? ulong.MaxValue : (1UL << (int)(8 * Size(masked.Type!))) - 1)) continue;
                     if (structResult && (Size(masked.Type!) > 4 || !ReferenceEquals(((LocalVariable)instruction.Destination!).Type, masked.Type))) continue;
                     var unsignedStorage = Unsigned(maskLane.Storage);
                     if (unsignedStorage == null) continue;
-                    var u64 = structResult ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemUInt64Type;
+                    var u64 = structResult || low32 != null ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemUInt64Type;
                     if (structResult) ((LocalVariable)instruction.Destination!).Type = u64;
                     var lane = Read(maskLane.Field, masked, maskLane.Storage);
                     var wide = Temp(u64);
@@ -264,7 +274,7 @@ public static class PackedStructLaneRecovery
                         && viewDefinition.OpCode == OpCode.NumericConvert && !graph.Instructions.Any(i => i.Sources.Any(o => ReferenceEquals(o, view))))
                     { viewDefinition.OpCode = OpCode.Nop; viewDefinition.SetOperands(); }
                     // the 64-bit mask applies to the 64-bit lane value
-                    if (instruction.NativeLogicalSize == 0 && instruction.NativeArithmeticSize == 0) instruction.NativeLogicalSize = structResult ? 4 : 8;
+                    if (instruction.NativeLogicalSize == 0 && instruction.NativeArithmeticSize == 0) instruction.NativeLogicalSize = structResult || low32 != null ? 4 : 8;
                     count++;
                     break;
                 }

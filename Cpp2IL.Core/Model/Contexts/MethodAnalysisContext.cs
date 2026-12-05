@@ -816,6 +816,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             LateReceiverVirtualCallRecovery.Run(this);
             // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
             ArrayRecovery.RecoverSplitAccesses(this);
+            // (gap-memory r23) a small struct element loaded whole into a register, typed only now, then masked / shifted to one
+            // field (ContestDataModel.CreateNPCBallInfo: `tst w12, #0xffff` of an AffixSealData element = its SealId)
+            PackedStructLaneRecovery.Run(this);
         }
         // (gap-memory r22) class references the split array accesses typed only now (a struct element's reference field read
         // after the type fixpoint: EvDataManager.PlaySe's _se_datas[i].AudioInstance): the fields read through them
@@ -823,6 +826,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         _prof?.Mark();
         // (gap-dispatch) constant-offset element / Length accesses of arrays typed after ArrayRecovery.Run (late field loads,
         // arrays read out of induction elements: pointer_element.tokusei[0..3])
+        // (gap-memory r23) a local widened by a use to an interface its value implements (IEnumerable<T> holding a T[] / List<T>)
+        // takes the value's type back where it is read raw: the reads resolve against it
+        // (a field read through it types its own destination, whose field reads resolve next - as after NarrowAsResults)
+        if (WidenedLocalNarrowing.Run(this) > 0)
+            for (var level = 0; level < 3; level++)
+            {
+                MetadataResolver.ResolveFieldOffsets(this);
+                LateFieldLoadTyping.Run(this);
+            }
         ArrayRecovery.RecoverLateConstantAccesses(this); _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
