@@ -398,8 +398,49 @@ public static class ArrayRecovery
             case {OpCode:OpCode.Add,Operands:[_,LocalVariable other,Immediate {Value:var k}]} when k%(1L<<32)==0:
                 return UpperLane(other,definitions,depth+1) is var (v2,c2,at2) && v2!=null && (k>>32) is >=int.MinValue and <=int.MaxValue
                     ? (v2,(int)unchecked((int)(c2+(k>>32))),at2) : (null,0,null);
+            // (gap-memory r25) (x + c) << 32 where the 64-bit add / or sits below the shift (an unrolled loop's lanes: BoxWork
+            // .GetTeamPokeCount `orr x9, x20, #1` / `add x9, x20, #2` then `lsl x9, x9, #32` and `asr #31` for teamPos[team * 6 + j]):
+            // the low half of a 64-bit add is the 32-bit add of the low halves; an or adds when the bits it sets are known zero in x
+            case {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable affine,Immediate {Value:32}]}
+                when LowAffine(affine,definitions,0) is ({ } low,var lowConstant) && lowConstant!=0
+                    && low is LocalVariable lowLocal && definitions.TryGetValue(lowLocal,out var lowDefinition) && lowDefinition!=null:
+                return (low,(int)unchecked((int)lowConstant),null);
         }
         return (null,0,null);
+    }
+
+    // x + c (x a 32-bit value Low32 names, c a constant) for a 64-bit integer: through same-width moves / conversions, Add of an
+    // immediate, Or of an immediate below the known-zero low bits of a left shift
+    private static (IOperand? Value,long Constant) LowAffine(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
+    {
+        if(depth>6 || !definitions.TryGetValue(local,out var definition) || definition==null) return (null,0);
+        static int ZeroLowBits(LocalVariable x,Dictionary<LocalVariable,Instruction?> definitions,int depth)
+        {
+            if(depth>6 || !definitions.TryGetValue(x,out var d) || d==null) return 0;
+            return d switch
+            {
+                {OpCode:OpCode.ShiftLeft,Operands:[_,_,Immediate {Value:>0 and <32} k]} => (int)k.Value,
+                {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32"},
+                    TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32"},LocalVariable inner]} => ZeroLowBits(inner,definitions,depth+1),
+                {OpCode:OpCode.Move,Operands:[_,LocalVariable inner]} => ZeroLowBits(inner,definitions,depth+1),
+                _ => 0,
+            };
+        }
+        switch(definition)
+        {
+            case {OpCode:OpCode.NumericConvert,Operands:[_,TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},
+                    TypeAnalysisContext {FullName:"System.Int64" or "System.UInt64"},LocalVariable source]}:
+                return LowAffine(source,definitions,depth+1);
+            case {OpCode:OpCode.Move,Operands:[_,LocalVariable source]}:
+                return LowAffine(source,definitions,depth+1);
+            case {OpCode:OpCode.Add,Operands:[_,LocalVariable x,Immediate {Value:>=-4096 and <=4096 and not 0} c]}
+                when Low32(x,definitions,0) is { } low:
+                return (low,c.Value);
+            case {OpCode:OpCode.Or,Operands:[_,LocalVariable x,Immediate {Value:>0 and <4096} c]}
+                when Low32(x,definitions,0) is { } low && ZeroLowBits(x,definitions,0) is var zero and >0 && c.Value<(1L<<zero):
+                return (low,c.Value);
+        }
+        return (null,0);
     }
 
     // the constant the index register's own definitions add (w12 = x9 + 1 used as [x10, w12, sxtw #2]): 0 when none, or unknown
