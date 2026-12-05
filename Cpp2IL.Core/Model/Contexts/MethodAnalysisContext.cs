@@ -786,6 +786,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SealedClassCastRecovery.Run(this); _prof?.Mark();
         // (gap-eh round 8) depth tests of one `x as T` on several ways into a shared hierarchy-slot block: one depth block
         SharedDepthTestMerge.Run(this); _prof?.Mark();
+        // (gap-battleui r4) the same class test of the same object twice in a row (two inlined casting getters): the second goes
+        RepeatedClassTestFold.Run(this); _prof?.Mark();
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
         UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();
@@ -799,6 +801,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             SelectClassTestRecovery.Run(this); _prof?.Mark();
             InlineClassTestRecovery.Run(this); _prof?.Mark();
         }
+        // (gap-battleui r4) a null bypass's dead copy into a class test's result; the result then has the tested type
+        OverwrittenCopyRetype.Run(this); _prof?.Mark();
         TraceAnalysis("class-tests"); _prof?.Mark();
         NullEdgeValueRecovery.Run(this); _prof?.Mark();
         MetadataResolver.ResolveLateFieldVirtualCalls(this); _prof?.Mark();
