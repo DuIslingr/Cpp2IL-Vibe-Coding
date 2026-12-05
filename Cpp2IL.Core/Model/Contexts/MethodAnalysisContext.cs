@@ -693,6 +693,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // sides each got a copy of the code after them - from the BDSP Cpp2IL fork, ClassInitGuardFolder
         ConstantBranchFolder.Run(this, prune: true);   // (BDSP) ClassInitFlagConstants leaves constant branches the guard folders must not see
         ClassInitGuardFolder.Run(this); _prof?.Mark();
+        // (gap-battlelogic r2) class-init flag loads the guard folder left (a has_cctor test carried as a boolean around a loop)
+        ClassInitFlagConstants.Run(this, relaxed: true); _prof?.Mark();
         TraceAnalysis("post-ssa-simplified"); _prof?.Mark();
         MethodInitFlagRecovery.Run(this); _prof?.Mark();
         // (gap-e2e) a flag test kept as a value that only the constant reaches now: its branch folded

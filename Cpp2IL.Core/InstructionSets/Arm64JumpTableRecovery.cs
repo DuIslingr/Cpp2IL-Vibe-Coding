@@ -86,7 +86,8 @@ public static class Arm64JumpTableRecovery
         for(var start=0;start<body.Count;start++)
             if((RecognizeContiguous(body,start,readOnlyData,false)
                 ?? RecognizeScheduled(body,start,readOnlyData,false)
-                ?? RecognizeCompressed(body,start,readOnlyData,false)) is { } table)tables.Add(table);
+                ?? RecognizeCompressed(body,start,readOnlyData,false)
+                ?? RecognizeOutOfLine(body,start,readOnlyData)) is { } table)tables.Add(table);
         if(tables.Count==0)return tables;
         // (2026-12-04 gap-boot r2) a virtual tail call (`ldp x29, x30, [sp, ..]` restoring the frame, the target loaded from a
         // vtable slot, `br x3`) leaves the method: no dispatch inside it (XMenuTop.<>c__DisplayClass40_0.<OpenItem>b__0's last case)
@@ -501,6 +502,75 @@ public static class Arm64JumpTableRecovery
             targets[n]=to;
         }
         return new(loadIndex,branchIndex,index,target,targets,addIndex,start);
+    }
+
+    // (gap-battlelogic r2) a compressed dispatch laid out away from its guard (a switch split into ranges: `sub x9, x8, #0xdd;
+    // cmp x9, #0x50; b.ls D` with D = `adrp p; add p, p, #lo; adr b; ldrb w, [p, x9]; add b, b, w, lsl #2; br b` after an
+    // unconditional branch - BtlAiDouble.DoubleAI_Enemy_Seq_301_sub4's second table). Proof: nothing falls into D, the only branch
+    // into D's six instructions is that b.ls to its first one, right after a 64-bit CMP of the index register (unsigned: 0..imm),
+    // and D's first two writes are neither the index nor each other's registers.
+    private static Table? RecognizeOutOfLine(IReadOnlyList<Arm64Instruction> body,int start,Func<ulong,int,byte[]?> readOnlyData)
+    {
+        if(start<1 || start+5>=body.Count)return null;
+        var page=body[start];var address=body[start+1];var baseAdr=body[start+2];var load=body[start+3];var add=body[start+4];var branch=body[start+5];
+        if(Enumerable.Range(1,5).Any(k=>body[start+k].Address!=page.Address+(ulong)(4*k)))return null;
+        static Arm64Register X(Arm64Register w)=>w is >= Arm64Register.W0 and <= Arm64Register.W30 ? Arm64Register.X0+(w-Arm64Register.W0) : w;
+        if(page.Mnemonic!=Arm64Mnemonic.ADRP || page.Op0Reg is < Arm64Register.X0 or > Arm64Register.X30
+            || address.Mnemonic!=Arm64Mnemonic.ADD || address.Op0Reg!=page.Op0Reg || address.Op1Reg!=page.Op0Reg
+            || address.Op2Kind!=Arm64OperandKind.Immediate || address.Op2Imm is < 0 or > 4095
+            || address.Op3Kind==Arm64OperandKind.Immediate && address.Op3Imm!=0
+            || baseAdr.Mnemonic!=Arm64Mnemonic.ADR || baseAdr.Op0Reg is < Arm64Register.X0 or > Arm64Register.X30
+            || load.Mnemonic is not (Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH) || load.MemBase!=page.Op0Reg
+            || load.MemIndexMode!=Arm64MemoryIndexMode.Offset || load.MemOffset!=0
+            || load.MemExtendOrShiftAmount!=(load.Mnemonic==Arm64Mnemonic.LDRB?0:1)
+            || load.MemAddendReg is < Arm64Register.X0 or > Arm64Register.X30
+            || load.Op0Reg is < Arm64Register.W0 or > Arm64Register.W30
+            || add.Mnemonic!=Arm64Mnemonic.ADD || add.Op0Reg!=baseAdr.Op0Reg || add.Op1Reg!=baseAdr.Op0Reg
+            || add.Op2Kind!=Arm64OperandKind.Register || add.Op2Reg!=X(load.Op0Reg)
+            || add.FinalOpExtendType!=Arm64ExtendType.NONE || add.FinalOpShiftType!=Arm64ShiftType.LSL
+            || add.Op3Kind!=Arm64OperandKind.Immediate || add.Op3Imm!=2
+            || branch.Mnemonic!=Arm64Mnemonic.BR || branch.Op0Reg!=baseAdr.Op0Reg)return null;
+        var index=load.MemAddendReg;
+        var registers=new[]{page.Op0Reg,baseAdr.Op0Reg,X(load.Op0Reg),index};
+        if(registers.Distinct().Count()!=registers.Length)return null;
+        // nothing falls into the dispatch
+        var before=body[start-1];
+        if(!(before.Mnemonic==Arm64Mnemonic.B && before.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL
+             || before.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.BR))return null;
+        int guardAt=-1;
+        for(var n=0;n<body.Count;n++)
+        {
+            var i=body[n];
+            ulong? into=i.Mnemonic switch
+            {
+                Arm64Mnemonic.B or Arm64Mnemonic.BL=>i.BranchTarget,
+                Arm64Mnemonic.BC=>i.Op0PcRelImm,
+                Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ=>unchecked((ulong)((long)i.Address+i.Op1Imm)),
+                Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)i.Address+i.Op2Imm)),
+                _=>null
+            };
+            if(into is not { } target || target<page.Address || target>branch.Address)continue;
+            if(target!=page.Address || guardAt>=0 || i.Mnemonic!=Arm64Mnemonic.B || i.MnemonicConditionCode!=Arm64ConditionCode.LS)return null;
+            guardAt=n;
+        }
+        if(guardAt<1 || body[guardAt-1] is not { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Immediate } cmp
+            || cmp.Address+4!=body[guardAt].Address || cmp.Op0Reg!=index || cmp.Op1Imm is < 1 or > 4095)return null;
+        var tableAddress=unchecked((ulong)((long)(page.Address&~0xfffUL)+page.Op1Imm+address.Op2Imm));
+        var baseAddress=unchecked((ulong)((long)baseAdr.Address+baseAdr.Op1Imm));
+        var width=load.Mnemonic==Arm64Mnemonic.LDRB?1:2;
+        var count=checked((int)cmp.Op1Imm+1);var bytes=readOnlyData(tableAddress,count*width);
+        if(bytes==null || bytes.Length!=count*width)return null;
+        var nativeAddresses=body.Select(i=>i.Address).ToHashSet();
+        var targets=new ulong[count];
+        for(var n=0;n<count;n++)
+        {
+            ulong entry=width==1?bytes[n]:BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(n*2,2));
+            var to=baseAddress+entry*4;
+            if(!nativeAddresses.Contains(to) || to>=page.Address && to<=branch.Address)return null;
+            targets[n]=to;
+        }
+        if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")Console.Error.WriteLine($"out-of-line @{page.Address:X}: guard {body[guardAt].Address:X}, {count} entries");
+        return new(start+3,start+5,index,baseAdr.Op0Reg,targets,start+4,start);
     }
 
     // (gap-calls) ldp sA, sB, [xN, #imm] (or D registers), no writeback: writes two FP registers only, never a dispatch register

@@ -31,6 +31,24 @@ public static class PointerAccessRecovery
                     && (ReferenceEquals(pointerOperand, x) ? y : x) is Immediate or LocalVariable { Type.FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64"
                         or "System.Byte" or "System.UInt16" })
                 { sumDest.Type = pointerType; grew = true; }
+            // (gap-battlelogic r2) a walking pointer: an untyped local whose every definition is a copy of a typed pointer or itself
+            // +/- a constant (calc.RandWaza's inlined is_include over `&pinned omitWazaTbl[0]`: `mov x9, x23` per pass, `add x9, x9, #4`
+            // per element, read as `ldr w11, [x9]`) is that pointer type
+            if (!grew)
+                foreach (var walker in graph.Instructions.Select(i => i.Destination).OfType<LocalVariable>().Where(l => l.Type == null).Distinct().ToList())
+                {
+                    if (method.ParameterLocals.Contains(walker)) continue;
+                    TypeAnalysisContext? walked = null; var walks = true;
+                    foreach (var d in graph.Instructions)
+                    {
+                        if (!ReferenceEquals(d.Destination, walker)) continue;
+                        if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: PointerTypeAnalysisContext copiedType }] }
+                            && (walked == null || walked.FullName == copiedType.FullName)) walked = copiedType;
+                        else if (d is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, LocalVariable self, Immediate] } && ReferenceEquals(self, walker)) { }
+                        else { walks = false; break; }
+                    }
+                    if (walks && walked != null) { walker.Type = walked; grew = true; }
+                }
         }
         // ... and a 64-bit integer operand of such a sum is converted to native int first (native int + int64 is no CIL)
         foreach (var block in graph.Blocks)
@@ -221,9 +239,13 @@ public static class PointerAccessRecovery
         foreach (var instruction in block.Instructions.ToArray())
         {
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2) continue;
-            var store = instruction.Operands[0] is MemoryOperand;
-            if (!store && instruction.Operands[1] is not MemoryOperand) continue;
-            var memory = (MemoryOperand)instruction.Operands[store ? 0 : 1];
+            // (gap-battlelogic r2) a coalesced memory-to-memory copy (`[dest + 8] = [src + 8]`: ServerSendData.CLIENT_LIMIT_TIME_Copy's
+            // last element of a 5-ushort fixed buffer, `ldrh w9, [x1, #8]; strh w9, [x0, #8]`) has a buffer element on each side
+            for (var side = 0; side < 2; side++)
+            {
+            var store = side == 0;
+            if (instruction.Operands[side] is not MemoryOperand) continue;
+            var memory = (MemoryOperand)instruction.Operands[side];
             var width = store ? instruction.NativeWriteSize : instruction.NativeReadSize;
             // (gap-memory r21) or an element picked by a register index: [O + (i << k) + off] through p = O + (i << k) defined once
             // (BTL_CLIENT.cmdLimit_Start: m_syncClientTime.limitTime[m_myID], `add x8, x0, w8, lsl #1; ldrh w2, [x8, #0xd8]`)
@@ -236,6 +258,19 @@ public static class PointerAccessRecovery
             {
                 memory = new MemoryOperand(addRoot, null, memory.Addend, 0);
                 elementIndex = shiftedIndex;
+            }
+            // (gap-battlelogic r2) or the index scaled inside the operand: [O + i*w + off] (BTL_CLIENT.SubProc_UI_SyncClientLimitTime's
+            // prevLimitTime.limitTime[clientID]: `ldrh w23, [x20, x8, lsl #1]` through a ref CLIENT_LIMIT_TIME)
+            // (a byte element: the index may stand first, [i + O] - SubProc_UI_RaidBossCapture_Result's isThrow[m_myID])
+            if (elementIndex == null && width == 1 && memory is { Base: LocalVariable { Type.FullName: "System.Byte" or "System.UInt16" or "System.Int32"
+                    or "System.UInt32" or "System.Int64" or "System.UInt64" } byteIndex, Index: LocalVariable { Type: ByRefTypeAnalysisContext or { IsValueType: false } } byteRoot }
+                && memory.Scale is 0 or 1)
+                memory = new MemoryOperand(byteRoot, byteIndex, memory.Addend, 1);
+            if (elementIndex == null && memory is { Base: LocalVariable, Index: LocalVariable { Type.FullName: "System.Byte" or "System.UInt16"
+                    or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" } scaledIndex } && (memory.Scale == width || width == 1 && memory.Scale == 0))
+            {
+                memory = new MemoryOperand(memory.Base, null, memory.Addend, 0);
+                elementIndex = scaledIndex;
             }
             if (memory is not { Base: LocalVariable { Type: { } rootType } root, Index: null, Addend: var offset } || width <= 0 || offset < 0) continue;
             TypeAnalysisContext? owner = rootType switch
@@ -255,7 +290,13 @@ public static class PointerAccessRecovery
             block.Instructions.Insert(block.Instructions.IndexOf(instruction), new Instruction(nextIndex++, OpCode.Move, address, new AddressOf(first)));
             instruction.SetOperand(store ? 0 : 1, new PointerAccess(address, elementIndex, elementIndex == null ? 0 : width, offset - bufferStart, element));
             if (store) instruction.NativeWriteSize = 0; else instruction.NativeReadSize = 0;
+            // (gap-battlelogic r2) an untyped register loaded from the element is of the element type (it was typed Object:
+            // SubProc_UI_SyncClientLimitTime's prevLimitTime.limitTime[clientID])
+            // (as the typed-pointer path below does for its loads)
+            if (!store && instruction.Operands[0] is LocalVariable { Type: null } loadedElement && !method.ParameterLocals.Contains(loadedElement))
+                loadedElement.Type = element;
             count++;
+            }
         }
         return count;
     }
