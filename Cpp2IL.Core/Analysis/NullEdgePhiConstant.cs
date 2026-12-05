@@ -50,8 +50,23 @@ public static class NullEdgePhiConstant
         var scalarReturn = method.ReturnType is { } returnType && (returnType.IsEnumType || returnType.FullName is "System.Boolean"
             or "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32"
             or "System.Int64" or "System.UInt64");
-        bool ReturnedAsScalar(Instruction phi) => scalarReturn && phi.Destination is LocalVariable merged
-            && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
+        // (gap-memory r22) also through further phis (BTL_CLIENT.main_Normal: `cbz x0, L` on the _m_viewCore just loaded into x0; L
+        // merges it with the other arms' w0 = 0 and that phi feeds the method's return phi: the null view is `return false`)
+        bool ReturnedAsScalar(Instruction phi)
+        {
+            if (!scalarReturn || phi.Destination is not LocalVariable merged) return false;
+            var reaching = new HashSet<LocalVariable> { merged };
+            for (var depth = 0; depth < 4; depth++)
+            {
+                if (graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && reaching.Contains(returned))) return true;
+                var grew = false;
+                foreach (var next in graph.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable
+                             && i.Operands.Skip(1).Any(o => o is LocalVariable l && reaching.Contains(l))))
+                    grew |= reaching.Add((LocalVariable)next.Destination!);
+                if (!grew) return false;
+            }
+            return false;
+        }
         bool ReturnedValue(Instruction phi) => phi.Destination is LocalVariable merged && method.ReturnType is { IsValueType: false }
             && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
         var count = 0;
