@@ -68,6 +68,11 @@ public static class GenericInstanceFieldLayout
                 result.Add(new(field,offset,layout.Size));
                 end = offset + layout.Size;
             }
+            // (gap-battleui) a non-generic level's fields sit at metadata offsets; the storage computed for them must also end
+            // inside the binary's instance size (proof for a closed generic struct field laid out above)
+            if (generic == null && definition.Definition?.RawSizes is { instance_size: > 0 } plain
+                && end > plain.instance_size)
+                return null;
         }
         return result;
     }
@@ -134,6 +139,12 @@ public static class GenericInstanceFieldLayout
             _ => null
         };
         if (primitive != null) return primitive;
+        // (gap-battleui) a closed generic struct (Nullable<BTLV_WAZA_INFO>, a field of BUIWazaButton under its generic base
+        // BUIButtonBase<BUIWazaButton>): IL2CPP lays it out field by field in declaration order; the definition's metadata offsets
+        // are all 0, so the instantiation is laid out from its substituted field types (every leaf closed, default packing)
+        if (fieldType is GenericInstanceTypeAnalysisContext && !fieldType.HasAnyGenericParameters()
+            && ClosedGenericValueLayout.StorageLayout(fieldType, pointerSize) is { } closedValue)
+            return closedValue;
 
         // Derive storage only from a closed, default-packed sequential metadata
         // layout. Validate every offset and the complete unboxed size; neither

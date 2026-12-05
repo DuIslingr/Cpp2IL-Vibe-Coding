@@ -143,12 +143,15 @@ public static class PackedLaneFieldStoreRecovery
                 store.SetOperand(0, new MemoryOperand(fieldRoot, addend: wholeField.Offset));
             }
             if (width is not (2 or 4 or 8) || store is not { OpCode: OpCode.Move,
-                    Operands: [MemoryOperand { Base: LocalVariable { Type: { IsValueType: false } } root, Index: null, Addend: > 0 and var o }, LocalVariable value] }
-                || Owner(root) is not { IsValueType: false } owner
+                    Operands: [MemoryOperand { Base: LocalVariable { Type: { } rootType } root, Index: null, Addend: >= 0 and var o }, LocalVariable value] }
+                // (gap-memory r22) or into the memory of a struct of more than 16 bytes - the hidden return buffer / an indirect
+                // parameter (BattleViewSystem.GetBallInfo: ballId | isStrangeBall << 16 stored as the first 8 bytes of the result)
+                || Owner(root) is not { } owner
+                || (rootType.IsValueType ? !(owner.IsValueType && ReferenceEquals(owner, rootType) && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(owner)) : o <= 0 || owner.IsValueType)
                 || value.Type is { } vt && vt.FullName is not ("System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")) continue;
             var fields = new List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>();
             var ok = true;
-            for (var t = owner; t != null && ok; t = t.BaseType)
+            for (var t = owner; t != null && ok; t = t.IsValueType ? null : t.BaseType)
                 foreach (var f in t.Fields)
                 {
                     if (f.IsStatic || (f.Attributes & System.Reflection.FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
@@ -191,7 +194,7 @@ public static class PackedLaneFieldStoreRecovery
                     replacement.Add(new Instruction(serial++, OpCode.ShiftRightUnsigned, shifted, bits, new Immediate(8 * (offset - o))));
                     part = shifted;
                 }
-                // (a bool is its byte: no numeric conversion targets Boolean)
+                // (gap-memory r22) a bool lane is its byte (IL stores the small integer into the bool field as it is)
                 var target = storage.FullName == "System.Boolean" ? system.SystemByteType : storage;
                 var narrow = Temp(target);
                 replacement.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, target, wide, part));

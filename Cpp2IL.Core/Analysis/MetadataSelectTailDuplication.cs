@@ -134,6 +134,28 @@ public static class MetadataSelectTailDuplication
             }
             return origins.Count >= 2;
         }) : null;
+        // (gap-battleui) or a virtual call whose slot the paths select: `if (c) OnShow(); else OnHide();` - clang loads each arm's
+        // vtable slot (`ldp x9, x1, [x8, #0x1e0]` / `[x8, #0x1f0]`) and shares one `blr x9` tail (BattleViewUICanvasBase's
+        // <PlayTransitionAnimation>b__0): the call target is a phi of two slot reads, which no dispatch resolver names. The tail's
+        // first call is indirect through a register it has not written, and on every incoming edge that register was last
+        // loaded from one base register plus a different immediate - each copy then dispatches through its own slot
+        // (Reads skips a call's operand 0, the target: the target register must just not be written before the call)
+        selector ??= FirstIndirectCallTarget(chain) is { } callTarget && !WrittenBeforeFirstCall(chain, callTarget) ? VirtualSlotSelector() : null;
+        string? VirtualSlotSelector()
+        {
+            var name = FirstIndirectCallTarget(chain)!;
+            var origins = new HashSet<long>();
+            string? slotBase = null;
+            foreach (var predecessor in head.Predecessors)
+            {
+                var origin = SlotOrigin(graph, predecessor, name);
+                if (tracing) System.Console.Error.WriteLine($"  {name} slot from {predecessor.ID}: {origin}");
+                if (origin is not var (baseName, addend) || slotBase != null && slotBase != baseName) return null;
+                slotBase = baseName;
+                origins.Add(addend);
+            }
+            return origins.Count >= 2 ? name : null;
+        }
         if (selector == null) return false;
         // every predecessor reaches the head by a plain jump, a conditional jump or falling through
         foreach (var predecessor in head.Predecessors)
@@ -261,6 +283,43 @@ public static class MetadataSelectTailDuplication
                 return instruction is { OpCode: OpCode.Add, Operands: [_, Register source, Immediate offset] } ? $"add:{source.Name}:{offset.Value}" : null;
             }
             if (block == graph.EntryBlock) return "entry";
+            if (block.Predecessors is not [var single]) return null;
+            block = single;
+        }
+        return null;
+    }
+
+    // (gap-battleui) the register the tail's first call branches through, when that call is indirect
+    private static string? FirstIndirectCallTarget(List<Block> chain)
+        => chain.SelectMany(b => b.Instructions).FirstOrDefault(i => i.IsCall || i.OpCode == OpCode.IndirectCall)
+            is { OpCode: OpCode.IndirectCall, Operands: [Register target, ..] } ? target.Name : null;
+
+    private static bool WrittenBeforeFirstCall(List<Block> chain, string name)
+    {
+        foreach (var instruction in chain.SelectMany(b => b.Instructions))
+        {
+            if (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall) return false;
+            if (instruction.Destination is Register written && written.Name == name) return true;
+        }
+        return true;
+    }
+
+    // (gap-battleui) the last write of `name` reaching the end of `block`, back through single-predecessor blocks, when it is a
+    // load `name = [B + k]` (B a register, no index, k >= 0): (B, k); null for anything else or a call that may clobber it
+    private static (string Base, long Addend)? SlotOrigin(ISILControlFlowGraph graph, Block block, string name)
+    {
+        for (var depth = 0; depth < 1024 && block != graph.EntryBlock; depth++)
+        {
+            for (var k = block.Instructions.Count - 1; k >= 0; k--)
+            {
+                var instruction = block.Instructions[k];
+                if ((instruction.IsCall || instruction.OpCode == OpCode.IndirectCall)
+                    && name is not ("X19" or "X20" or "X21" or "X22" or "X23" or "X24" or "X25" or "X26" or "X27" or "X28"))
+                    return null;
+                if (instruction.Destination is not Register destination || destination.Name != name) continue;
+                return instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: Register slotBase, Index: null, Scale: 0, Addend: >= 0 } slot] }
+                    ? (slotBase.Name, slot.Addend) : null;
+            }
             if (block.Predecessors is not [var single]) return null;
             block = single;
         }

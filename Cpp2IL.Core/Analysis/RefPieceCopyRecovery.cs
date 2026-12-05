@@ -81,6 +81,9 @@ public static class RefPieceCopyRecovery
             PointerTypeAnalysisContext p => p.ElementType is { IsValueType: true } e ? e : null,
             { IsValueType: false } t and not (SzArrayTypeAnalysisContext or RuntimeClassTypeAnalysisContext
                 or StaticFieldStorageTypeAnalysisContext) => t,
+            // (gap-memory r22) a struct of more than 16 bytes as a memory base: the address of a by-value parameter's caller copy or
+            // the hidden return buffer (BattleViewSystem.SetWazaParam: `return param` copied from param into X8's buffer in pieces)
+            { IsValueType: true, IsEnumType: false } indirect when NativeIndirectValueArgumentRecovery.IsIndirectAggregate(indirect) => indirect,
             _ => null,
         };
         return ValueOwner(type);
