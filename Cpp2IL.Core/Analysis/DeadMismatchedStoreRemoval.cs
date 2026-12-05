@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -59,6 +60,9 @@ public static class DeadMismatchedStoreRemoval
         // on any edge (SceneBrowser.Open: a foreach over a HashSet makes a try/finally)
         var tryRegions = method.NativeTryRegions is { Count: > 0 };
         var removed = 0;
+        HashSet<Instruction>? useful = null;
+        var reaches = new Dictionary<Instruction, List<Instruction>?>();
+        var removedCopies = new List<Instruction>();
         foreach (var block in graph.Blocks)
             for (var index = 0; index < block.Instructions.Count; index++)
             {
@@ -72,12 +76,78 @@ public static class DeadMismatchedStoreRemoval
                 // held `this` early and an int later, read nowhere - the search above gives up on the long loop)
                 if (!Mismatched(value, KindOf(slotType))
                     || !(NeverRead(graph, destination)
-                        || (tryRegions ? OnlyReadAfterOwnWrites(graph, destination, KindOf(slotType)) : HiddenBufferReturnRecovery.DeadAfter(block, index, destination)))) continue;
+                        || (tryRegions ? OnlyReadAfterOwnWrites(graph, destination, KindOf(slotType)) : HiddenBufferReturnRecovery.DeadAfter(block, index, destination))
+                        || !tryRegions && !(useful ??= UsefulDefinitions(graph, reaches)).Contains(instruction))) continue;
+                if (useful != null && !useful.Contains(instruction) && reaches.TryGetValue(instruction, out var downstream) && downstream != null)
+                    removedCopies.AddRange(downstream);
                 instruction.OpCode = OpCode.Nop;
                 instruction.SetOperands();
                 removed++;
             }
+        // (gap-verify r8) the copies a removed dead copy's value reached are dead too (nothing useful reads them): dropped with it, so
+        // none reads a local left unassigned on that path
+        for (var n = 0; n < removedCopies.Count; n++)
+        {
+            var copy = removedCopies[n];
+            if (copy.OpCode != OpCode.Move || useful!.Contains(copy) || copy.Operands is not [LocalVariable, LocalVariable]) continue;
+            if (reaches.TryGetValue(copy, out var further) && further != null) removedCopies.AddRange(further);
+            copy.OpCode = OpCode.Nop;
+            copy.SetOperands();
+            removed++;
+        }
         return removed;
+    }
+
+    // (gap-verify r8) definitions of locals whose value something other than a dead copy reads: a local-to-local copy's value counts
+    // only when the copy is itself useful (UGBaseState.StateUpdate: the coalesced register holding a System.Type is copied into the
+    // MoveType local on a phi edge and from there into another local, and no real use reads either before they are rewritten)
+    private static HashSet<Instruction> UsefulDefinitions(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Dictionary<Instruction, List<Instruction>?> reaches)
+    {
+        var useful = new HashSet<Instruction>();
+        var homes = new Dictionary<Instruction, (Cpp2IL.Core.Graphs.Block Block, int Index)>();
+        foreach (var b in graph.Blocks) for (var k = 0; k < b.Instructions.Count; k++) homes[b.Instructions[k]] = (b, k);
+        bool IsCopy(Instruction i) => i is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable] } && !ReferenceEquals(i.Operands[0], i.Operands[1]);
+        // the instructions each definition's value reaches (reads before the local is written again); null: gave up (all useful)
+        List<Instruction>? Reached(Instruction def, LocalVariable local)
+        {
+            var reached = new List<Instruction>();
+            var (start, index) = homes[def];
+            var work = new Stack<(Cpp2IL.Core.Graphs.Block Block, int From)>();
+            var visited = new HashSet<Cpp2IL.Core.Graphs.Block>();
+            work.Push((start, index + 1));
+            while (work.TryPop(out var item))
+            {
+                var (block, from) = item;
+                var killed = false;
+                for (var k = from; k < block.Instructions.Count; k++)
+                {
+                    var i = block.Instructions[k];
+                    var writes = ReferenceEquals(i.Destination, local);
+                    for (var o = 0; o < i.Operands.Count; o++)
+                    {
+                        if (o == (i.OpCode == OpCode.Call ? 1 : 0) && writes && i.Operands[o] is LocalVariable) continue;
+                        if (Uses(i.Operands[o], local)) { reached.Add(i); break; }
+                    }
+                    if (writes) { killed = true; break; }
+                }
+                if (killed) continue;
+                foreach (var next in block.Successors)
+                    if (visited.Add(next)) { if (visited.Count > 4096) return null; work.Push((next, 0)); }
+            }
+            return reached;
+        }
+        foreach (var i in graph.Instructions)
+            if (i.Destination is LocalVariable d && homes.ContainsKey(i)) reaches[i] = Reached(i, d);
+        // seeds: a definition reaching anything but a local-to-local copy
+        foreach (var (def, reached) in reaches)
+            if (reached == null || reached.Any(r => !IsCopy(r))) useful.Add(def);
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var (def, reached) in reaches)
+                if (!useful.Contains(def) && reached!.Any(r => useful.Contains(r))) { useful.Add(def); grew = true; }
+        }
+        return useful;
     }
 
     // no instruction uses `local` other than as the plain destination of a write
