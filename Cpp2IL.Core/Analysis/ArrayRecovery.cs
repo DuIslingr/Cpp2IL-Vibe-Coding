@@ -372,6 +372,35 @@ public static class ArrayRecovery
         return true;
     }
 
+    // (gap-battlelogic r2) a term that is a zero extension of another term's unsigned 32/16/8-bit local (or a same-type identity
+    // conversion of one) is that local's value: `add x9, x21, w21, uxtw #1` = i + ((ulong)(uint)i << 1) = 3*i
+    // (GShockEffectParam.IsNeedSummarize's 3-byte IsNeedSummarizeTableElem rows). Merged only into a term already present - an
+    // address that names the local once is left as it was.
+    private static void MergeZeroExtendedTerms(Dictionary<LocalVariable,long> terms,Dictionary<LocalVariable,Instruction?> definitions)
+    {
+        if(terms.Count<2) return;
+        foreach(var key in terms.Keys.ToArray())
+        {
+            if(!terms.TryGetValue(key,out var factor) || factor==0) continue;
+            var current=key;
+            for(var depth=0;depth<3;depth++)
+            {
+                if(!definitions.TryGetValue(current,out var d) || d is not {OpCode:OpCode.NumericConvert,Operands:[_,
+                        TypeAnalysisContext {FullName:"System.UInt64" or "System.Int64" or "System.UInt32"} to,
+                        TypeAnalysisContext {FullName:"System.UInt32" or "System.UInt16" or "System.Byte"} from,
+                        LocalVariable {Type.FullName:"System.UInt32" or "System.UInt16" or "System.Byte"} source]}
+                    || source.Type!.FullName!=from.FullName || to.FullName=="System.UInt32" && from.FullName!="System.UInt32") break;
+                current=source;
+                if(!ReferenceEquals(current,key) && terms.ContainsKey(current))
+                {
+                    terms[current]=checked(terms[current]+factor);
+                    terms.Remove(key);
+                    break;
+                }
+            }
+        }
+    }
+
     // (BDSP fork) x = (i + c) << 32 for a 32-bit integer i: (i, c); through same-width 64-bit reinterpretations
     private static (IOperand? Value,long Constant,Instruction? SnapshotAt) UpperLane(LocalVariable local,Dictionary<LocalVariable,Instruction?> definitions,int depth)
     {
@@ -856,6 +885,7 @@ public static class ArrayRecovery
                     bool LaneTerm(LocalVariable k) => laneIndices.Any(l => ReferenceEquals(l.Destination, k));
                     if (!AccumulateAddress(memory.Base, 1, terms, ref offset, definitions, 0, laneIndices, method)
                         || !AccumulateAddress(memory.Index, Math.Max(memory.Scale, 1), terms, ref offset, definitions, 0, laneIndices, method)) continue;
+                    MergeZeroExtendedTerms(terms, definitions);
                     var arrays = terms.Where(t => t.Value != 0 && t.Key.Type is SzArrayTypeAnalysisContext).ToArray();
                     if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_ARRAY") == method.UnderlyingPointer.ToString("X"))
                         Console.Error.WriteLine($"array component {instruction} terms={string.Join(";", terms.Select(t => t.Key + "*" + t.Value))} offset={offset:X} lanes={laneIndices.Count}");
@@ -1114,6 +1144,22 @@ public static class ArrayRecovery
                     var name = "arrayElementAddress" + nextIndex;
                     var address = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(element));
                     var field = NestedFieldAccess.FindInMemory(element, address, component, width);
+                    // (gap-battlelogic r2) a leaf read together with the padding after it straight into a field of the leaf's own type
+                    // (GShockMessageSummarizer.rank_GetDesc's pParam = RANK_EFFECT_DESC[i]: `ldr w8, [x8, #0x30]; str w8, [x19, #0x10]`
+                    // of the 2-byte message_summarized + 2 padding bytes, the store already typed as pParam.message_summarized): the
+                    // leaf alone - no other leaf in those bytes, the bytes inside the element, padding is never observable (also into a
+                    // local already typed as the leaf: the copy's register before the coalescer folds it into the store)
+                    if (field == null && slot == 1 && (instruction.Operands[0] switch { FieldReference f => f.Field.FieldType, LocalVariable l => l.Type, _ => null }) is { } paddedTargetType
+                        && ConstantStoreLaneRecovery.LeafRanges(element) is { } paddedLeaves
+                        && paddedLeaves.Where(r => r.Offset < component + width && component < r.Offset + r.Size).ToList() is [var paddedLeaf]
+                        && paddedLeaf.Offset == component && paddedLeaf.Size < width && component + width <= stride
+                        && NestedFieldAccess.FindInMemory(element, address, component, (int)paddedLeaf.Size) is { } paddedField
+                        && TypeSizes.IsScalarValueType(paddedField.Field.FieldType.IsEnumType ? paddedField.Field.FieldType.EnumUnderlyingType ?? paddedField.Field.FieldType : paddedField.Field.FieldType)
+                        && TrivialConstructorRecovery.SameType(paddedTargetType, paddedField.Field.FieldType))
+                    {
+                        field = paddedField;
+                        instruction.NativeReadSize = (int)paddedLeaf.Size;
+                    }
                     if (field == null)
                     {
                         if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_ARRAY") == method.UnderlyingPointer.ToString("X"))
@@ -1134,6 +1180,18 @@ public static class ArrayRecovery
                         || !target.IsValueType && !loaded.IsValueType && Extensions.AccessibilityExtensions.IsAssignableTo(loaded, target);
                     if (slot == 1 && instruction.Operands[0] is FieldReference targetField
                         && !Holds(targetField.Field.FieldType, field.Field.FieldType)) continue;
+                    // (gap-battlelogic r2) a register typed by a narrower use (a ushort call argument) that every definition loads at a wider
+                    // integer field's full width (Section_FieldEffect_Add.getDefaultSuccessMessage_Ground: `ldr w2, [x8, #0x28]!` of the int
+                    // strID_onBattleStart, its sign tested with `tbz w2, #31`, then passed to StrParam.Setup(.., ushort)): the field's type -
+                    // the IL passes an int32 for the narrower parameter as the native register does
+                    if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: { } narrowKnown } narrowLoaded && !Holds(narrowKnown, field.Field.FieldType)
+                        && Storage(narrowKnown) is "System.Byte" or "System.UInt16" or "System.Int16" or "System.SByte"
+                        && Storage(field.Field.FieldType) is "System.Int32" or "System.UInt32" && width == 4
+                        && !method.ParameterLocals.Contains(narrowLoaded)
+                        && cfg.Instructions.Where(d => ReferenceEquals(d.Destination, narrowLoaded)).All(d =>
+                            d is { OpCode: OpCode.Move, Operands: [_, MemoryOperand], NativeReadSize: 4 }
+                            || d is { OpCode: OpCode.Move, Operands: [_, FieldReference wideRead] } && Storage(wideRead.Field.FieldType) == Storage(field.Field.FieldType)))
+                        narrowLoaded.Type = field.Field.FieldType.IsEnumType ? field.Field.FieldType.EnumUnderlyingType ?? field.Field.FieldType : field.Field.FieldType;
                     if (slot == 1 && instruction.Operands[0] is LocalVariable { Type: { } known }
                         && !Holds(known, field.Field.FieldType)) continue;
                     var prefix = new Instruction(nextIndex++, OpCode.Move, address, new AddressOf(new ArrayAccess(array, index)));
