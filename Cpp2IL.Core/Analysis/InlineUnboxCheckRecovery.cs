@@ -44,6 +44,32 @@ public static class InlineUnboxCheckRecovery
     private static bool TryRecover(MethodAnalysisContext method, ISILControlFlowGraph graph, Block unboxBlock)
     {
         var call = unboxBlock.Instructions.FirstOrDefault(i => i.OpCode != OpCode.Nop);
+        // (gap-memory r23) clang may schedule other reads above the helper call (a lambda's closure loads: Viewer
+        // .<AddInstanceItem>b__28): Object::Unbox is pure (obj + 0x10), so it moves first when nothing before it writes one of its
+        // operands and those instructions are copies or reads through `this` only (nothing that can throw or call) - `unbox`
+        // then makes the type test where the guard made it, before anything else in the block
+        if (call is not { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_unbox" }, ..] }
+            && unboxBlock.Instructions.FirstOrDefault(i => i is { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_unbox" }, LocalVariable, ..] }) is { } later)
+        {
+            var at = unboxBlock.Instructions.IndexOf(later);
+            var operands = later.Operands.Skip(1).OfType<LocalVariable>().ToHashSet();
+            // (a read through `this` or through a local this block loaded from such a read: a closure chain)
+            var derived = new System.Collections.Generic.HashSet<LocalVariable>();
+            bool ThisRead(IOperand o) => o is FieldReference { Parent: null } f && (f.Local.IsThis || derived.Contains(f.Local)) || o is FieldReference { Parent: { } p } && ThisRead(p);
+            bool Allowed(Instruction i)
+            {
+                if (i.OpCode == OpCode.Nop) return true;
+                if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable to, var from] } || operands.Contains(to)) return false;
+                if (ThisRead(from)) { derived.Add(to); return true; }
+                return from is LocalVariable or Immediate;
+            }
+            if (unboxBlock.Instructions.Take(at).All(Allowed))
+            {
+                unboxBlock.Instructions.RemoveAt(at);
+                unboxBlock.Instructions.Insert(0, later);
+                call = later;
+            }
+        }
         if (call is not { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_unbox" }, LocalVariable result,
                 LocalVariable boxed, var classOperand, ..] }
             || unboxBlock.Predecessors is not [var guard] || guard.Successors.Count != 2) return false;
