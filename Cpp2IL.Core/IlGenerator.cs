@@ -2376,6 +2376,13 @@ public static class IlGenerator
             or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) && o is not GenericParameterTypeAnalysisContext;
         foreach (var local in context.Locals)
             if (local.Type is RuntimeClassTypeAnalysisContext && !local.IsThis) result.Add(local);
+        // (gap-verify r6) or an untyped / native-int register a class constant is copied into (`mov x9, x8` of a klass both arms of a
+        // csel compare: the sealed `asset as GameObject` re-test of the AppendLoad* callbacks - "stores O into a I local"): the
+        // same use check below decides
+        foreach (var instruction in graph.Instructions)
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: null or { FullName: "System.IntPtr" } } copy, var constant] }
+                && TypeConstant(constant) && !copy.IsThis && copy.ParameterIndex < 0)
+                result.Add(copy);
         bool changed = true;
         while (changed && result.Count > 0)
         {

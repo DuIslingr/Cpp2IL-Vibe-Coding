@@ -54,6 +54,20 @@ public static class NullEdgeValueRecovery
             if(defs.TryGetValue(source,out var sourceWrite)&&!snapshot.DefinitionDominates(sourceWrite,predicate))continue;
             var nullBranch=(predicate.OpCode==OpCode.CheckEqual)!=inverted;
             var nonnull=nullBranch?guard.Successors.Single(b=>!ReferenceEquals(b,target)):target;
+            // (gap-verify r6) a copy of the tested reference into a native-word / integer local made on the null edge itself (the
+            // edge block entered only from the test): there the reference IS null - the copy is 0 (AkSoundEngine.PostEventOnRoom:
+            // `pkg == null ? (IntPtr)0 : (IntPtr)pkg.GetHashCode()` copied x8 = pkg into the cookie register on the null edge,
+            // "stores O into a I local")
+            var nullEdge=nullBranch?target:nonnull==target?guard.Successors.Single(b=>!ReferenceEquals(b,target)):target;
+            if(!ReferenceEquals(nullEdge,nonnull)&&nullEdge.Predecessors is [var onlyGuard]&&ReferenceEquals(onlyGuard,guard))
+                foreach(var copy in nullEdge.Instructions)
+                {
+                    if(ReferenceEquals(copy.Destination,source)||copy.IsCall&&copy.Operands[0] is not MethodAnalysisContext)break;
+                    if(copy is not {OpCode:OpCode.Move,ImplicitDefinition:null,NativeReadSize:0,NativeWriteSize:0,NativeIntegerSourceView:false,
+                        Operands:[LocalVariable output,LocalVariable input]}||!ReferenceEquals(input,source)||ReferenceEquals(output,source)
+                        ||!Integral(output.Type)&&!Word(output.Type))continue;
+                    copy.SetOperand(1,new Immediate(0));changed++;
+                }
             for(var n=0;n<guard.Instructions.Count-1;n++)
             {
                 var copy=guard.Instructions[n];
