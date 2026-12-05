@@ -241,12 +241,61 @@ public static class ArrayElementAddressValueRecovery
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         foreach (var (local, defs) in writes)
         {
-            if (local.Type is not SzArrayTypeAnalysisContext arrayType || method.ParameterLocals.Contains(local) || defs.Count < 2) continue;
+            // (gap-memory r22) an UNTYPED local every definition of which is an element sum b + i of arrays of one scalar element type,
+            // read / written only as [L + 0x20 + k*size] of that width (ExPokePos.expandPos_single: `add x8, x9, w8, uxtb` on two paths,
+            // then one `strb w9, [x8, #0x20]` in the shared tail - result.pos[i] = pos): typed as that array, its accesses as L[k], for
+            // the merge below (each sum then sets A = b; I = i). Undone when the merge refuses.
+            List<(Instruction Instruction, int Slot, IOperand Old, int Width)>? retyped = null;
+            if (local.Type == null && !method.ParameterLocals.Contains(local) && defs.Count >= 2 && defs.All(d => d is { OpCode: OpCode.Add, Operands: [_, _, _] })
+                && defs.Select(d => d.Operands.Skip(1).OfType<LocalVariable>().Select(o => o.Type).OfType<SzArrayTypeAnalysisContext>().FirstOrDefault()).ToList() is var sumArrays
+                && sumArrays.All(a => a != null) && sumArrays[0]!.ElementType is var sumElement
+                && sumArrays.All(a => TrivialConstructorRecovery.SameType(a!.ElementType, sumElement))
+                && (sumElement.IsEnumType ? sumElement.EnumUnderlyingType : sumElement) is { } sumScalar && TypeSizes.IsScalarValueType(sumScalar)
+                && TypeSizes.UnboxedSize(sumScalar, 8) is var elementSize and > 0)
+            {
+                var accesses = new List<(Instruction Instruction, int Slot, IOperand Old, int Width)>();
+                var clean = true;
+                foreach (var i in graph.Instructions)
+                {
+                    if (defs.Contains(i)) continue;
+                    for (var slot = 0; slot < i.Operands.Count && clean; slot++)
+                    {
+                        var o = i.Operands[slot];
+                        if (o is MemoryOperand { Base: LocalVariable mb, Index: null } m && ReferenceEquals(mb, local) && i.OpCode == OpCode.Move && slot < 2
+                            && (slot == 0 ? i.NativeWriteSize : i.NativeReadSize) == elementSize && m.Addend >= 0x20 && (m.Addend - 0x20) % elementSize == 0)
+                            accesses.Add((i, slot, o, (int)elementSize));
+                        else if (o is LocalVariable l && ReferenceEquals(l, local) || o is MemoryOperand { Base: LocalVariable ob } && ReferenceEquals(ob, local)) clean = false;
+                    }
+                    if (!clean) break;
+                }
+                if (clean && accesses.Count > 0)
+                {
+                    local.Type = sumArrays[0];
+                    foreach (var (i, slot, old, _) in accesses)
+                    {
+                        i.SetOperand(slot, new ArrayAccess(local, new Immediate((((MemoryOperand)old).Addend - 0x20) / elementSize)));
+                        if (slot == 0) i.NativeWriteSize = 0; else i.NativeReadSize = 0;
+                    }
+                    retyped = accesses;
+                }
+            }
+            void Undo()
+            {
+                if (retyped == null) return;
+                local.Type = null;
+                foreach (var (i, slot, old, width) in retyped)
+                {
+                    i.SetOperand(slot, old);
+                    if (slot == 0) i.NativeWriteSize = width; else i.NativeReadSize = width;
+                }
+                retyped = null;
+            }
+            if (local.Type is not SzArrayTypeAnalysisContext arrayType || method.ParameterLocals.Contains(local) || defs.Count < 2) { Undo(); continue; }
             var element = arrayType.ElementType;
             // (element READS and writes only - ldelem / stelem, no ldelema - so any reference element type will do)
-            if (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext) continue;
+            if (element.HasAnyGenericParameters() || element is GenericInstanceTypeAnalysisContext) { Undo(); continue; }
             var size = element.IsValueType ? TypeSizes.UnboxedSize(element, 8) : 8;
-            if (size <= 0) continue;
+            if (size <= 0) { Undo(); continue; }
             // element sums: L = b + i*size (b an array of the same element type, i a whole element number)
             var sums = new Dictionary<Instruction, (LocalVariable Array, LocalVariable Index)>();
             var ok = true;
@@ -266,9 +315,9 @@ public static class ArrayElementAddressValueRecovery
                     || factor != size || ReferenceEquals(index, local)) { ok = false; break; }
                 sums[def] = (other, index);
             }
-            if (!ok || sums.Count == 0) continue;
+            if (!ok || sums.Count == 0) { Undo(); continue; }
             // the other definitions are plain array values (a load, a copy, a call result), never arithmetic
-            if (defs.Any(d => !sums.ContainsKey(d) && (d.OpCode is not (OpCode.Move or OpCode.Call or OpCode.NewArr or OpCode.CastClass or OpCode.IsInst) || d.Operands.Count < 2))) continue;
+            if (defs.Any(d => !sums.ContainsKey(d) && (d.OpCode is not (OpCode.Move or OpCode.Call or OpCode.NewArr or OpCode.CastClass or OpCode.IsInst) || d.Operands.Count < 2))) { Undo(); continue; }
             // every instruction reading the local on a path from an element sum (before the local is written again) reads an
             // element through it with a constant element number
             static bool ElementRead(IOperand o, LocalVariable l) => o is ArrayAccess { Index: Immediate } a && ReferenceEquals(a.Array, l);
@@ -302,7 +351,7 @@ public static class ArrayElementAddressValueRecovery
                 }
                 if (!Walk(home, home.Instructions.IndexOf(sum) + 1)) { ok = false; break; }
             }
-            if (!ok) continue;
+            if (!ok) { Undo(); continue; }
             var arrayLocal = new LocalVariable("merged_array_" + nextIndex, new Register(null, "merged_array_" + nextIndex), arrayType);
             var indexLocal = new LocalVariable("merged_index_" + nextIndex, new Register(null, "merged_index_" + nextIndex),
                 method.AppContext.SystemTypes.SystemInt32Type);
