@@ -1059,6 +1059,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         PairArgumentWholeLocal.Run(this); _prof?.Mark();
         // (gap-verify r8) a <= 8-byte struct where a narrower integer is wanted: the low bytes = its offset-0 field when exactly that wide
         HeadLaneScalarRead.Run(this); _prof?.Mark();
+        // (gap-verify r9) a <= 8-byte struct returned as the integer register holding its packed fields: a temp unpacked from it
+        PackedStructArgumentRecovery.RunReturns(this); _prof?.Mark();
         // (gap-verify r8) an untyped local holding one reference type or the null the compiler knew: that type
         // (gap-verify r9) a small packed struct read whole into a register, used whole and lane by lane (narrowings, shifts): the struct
         PackedStructRegisterTyping.Run(this); _prof?.Mark();

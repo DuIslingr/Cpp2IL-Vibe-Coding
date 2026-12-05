@@ -105,6 +105,40 @@ public static class PackedStructArgumentRecovery
         return prefix;
     }
 
+    // (gap-verify r9) The same packing returned: a method returning a struct of at most 8 bytes returns it in X0, its fields packed
+    // little-endian. When the return value is an integer register (POKETCH_DATA.PokeHistoryGetRecord: `ldrh w0, [x8, #0x20];
+    // ldrh w8, [x8, #0x22]; bfi x0, x8, #32, #16; ret` = ValueTuple<int, int>(monsno, iconPattern)) - lifted as `return
+    // (ulong)bits` ("returns I8 from a V:ValueTuple`2 method") - the struct returned is a temp unpacked from the register's low
+    // bytes, the same lane rule: each field = (field)(bits >> 8*offset). Every byte of the struct must be a field's; closed generic
+    // structs use their per-instantiation layout.
+    public static int RunReturns(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8
+            || method.ReturnType is not { IsValueType: true, IsEnumType: false } type || TypeSizes.IsScalarValueType(type)
+            || type.HasAnyGenericParameters() || type is not GenericInstanceTypeAnalysisContext && Arm64HfaLayout.Fields(type) != null
+            || PackedStructLaneRecovery.FullLanes(type) is not { Count: > 0 } lanes) return 0;
+        var size = lanes.Max(l => l.Offset + TypeSizes.UnboxedSize(l.Storage, 8));
+        if (size is <= 0 or > 8 || lanes.Any(l => l.Storage.FullName is not ("System.SByte" or "System.Byte" or "System.Boolean" or "System.Int16"
+                or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32"))) return 0;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var ret in block.Instructions.ToArray())
+        {
+            if (ret is not { OpCode: OpCode.Return, Operands: [LocalVariable source] } || source.IsReturnBuffer) continue;
+            long width = source.Type?.FullName switch { "System.Int64" or "System.UInt64" => 8, "System.Int32" or "System.UInt32" => 4, _ => 0 };
+            if (width < size) continue;
+            var prefix = Unpack(method, source, type, lanes, width, ref nextIndex, out var temp);
+            block.Instructions.InsertRange(block.Instructions.IndexOf(ret), prefix);
+            foreach (var branch in graph.Instructions)
+            for (var slot = 0; slot < branch.Operands.Count; slot++)
+                if (ReferenceEquals(branch.Operands[slot], ret)) branch.SetOperand(slot, prefix[0]);
+            ret.SetOperand(0, temp);
+            count++;
+        }
+        return count;
+    }
+
     // (gap-verify) The same packing stored: one native store of exactly the struct's size into a field of that struct type
     // whose value is an integer register (`str x8, [x20, #0xd8]` with x8 = (ulong)index << 32: currentCancelModel = new
     // CancelModel { reason = 0, fromStationIndex = index }) - lifted as `field = (ulong)bits` (verify: stores I8 into a
