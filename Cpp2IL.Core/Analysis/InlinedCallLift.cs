@@ -840,7 +840,8 @@ public static class InlinedCallLift
         var removed = new HashSet<CilInstruction>(plan.Replace.Concat(plan.Delete).Where(i => !ReferenceEquals(i, first)), ReferenceEqualityComparer.Instance);
         // a removed instruction a surviving branch or handler still names becomes a nop (the label stays valid, the flow falls on)
         var named = new HashSet<CilInstruction>(ReferenceEqualityComparer.Instance);
-        foreach (var i in instrs) if (!removed.Contains(i)) foreach (var t in Targets(i)) named.Add(t);
+        // (the anchor's own old operand does not count: the anchor is rewritten)
+        foreach (var i in instrs) if (!removed.Contains(i) && !ReferenceEquals(i, first)) foreach (var t in Targets(i)) named.Add(t);
         foreach (var eh in cil.ExceptionHandlers)
             foreach (var l in new[] { eh.TryStart, eh.TryEnd, eh.HandlerStart, eh.HandlerEnd, eh.FilterStart })
                 if (l is CilInstructionLabel { Instruction: { } e }) named.Add(e);
@@ -916,7 +917,20 @@ public static class InlinedCallLift
                 }
                 if (best == null) break;
                 var offset = best.Replace[0].Offset;
+                var saved = body.Cil.Instructions.Select(i => (I: i, Op: i.OpCode, Operand: i.Operand)).ToList();
+                var savedLocals = body.Cil.LocalVariables.Count;
                 Apply(best, body);
+                // the rewritten body must still parse (balanced stack per block) and never fall off its end; else restore it
+                var lastOp = body.Cil.Instructions.Count > 0 ? body.Cil.Instructions[^1].OpCode.FlowControl : CilFlowControl.Next;
+                if (Parse(caller) == null || lastOp is not (CilFlowControl.Branch or CilFlowControl.Return or CilFlowControl.Throw))
+                {
+                    body.Cil.Instructions.Clear();
+                    foreach (var (i, op, operand) in saved) { i.ReplaceWith(op, operand); body.Cil.Instructions.Add(i); }
+                    while (body.Cil.LocalVariables.Count > savedLocals) body.Cil.LocalVariables.RemoveAt(body.Cil.LocalVariables.Count - 1);
+                    found.Add(new(best.Template.Key, callerKey, "refused", "rewrite failed validation (restored)", offset));
+                    candidates.Remove(best.Template);
+                    continue;
+                }
                 body.Cil.Instructions.CalculateOffsets();
                 refusedHere.Remove(best.Template.Key);
                 found.Add(new(best.Template.Key, callerKey, best.Whole ? "lifted-whole" : "lifted",
