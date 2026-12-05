@@ -1017,6 +1017,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-verify r6) a two-4-byte-field struct (Vector2) joined by a phi in one X register, taken apart with fmov / lsr #32: the
         // register is the struct, its halves the fields (EvDataManager.CanContact2)
         PackedFloatPairWebRecovery.Run(this); _prof?.Mark();
+        // (gap-verify r7) an untyped slot only passed as T& and only zeroed otherwise (an `out float` the prologue clears): T
+        ByRefOnlyLocalTyping.Run(this); _prof?.Mark();
         // (gap-dispatch r5) integers written into / read from a local of a one-integer-field struct: its field
         SingleFieldStructIntegerRecovery.Run(this); _prof?.Mark();
         // (gap-misc) an argument register the method never wrote, handed to a callee that ignores it: the type's zero
