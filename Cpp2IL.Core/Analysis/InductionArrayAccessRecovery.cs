@@ -56,6 +56,8 @@ public static class InductionArrayAccessRecovery
         if (inductions.Count == 0)
         {
             var biasedOnly = BiasedIndexAccesses(method, ref nextIndex);
+            // (gap-battlelogic r2) offsets stepped beside a counter without a constant start: proven by relations, last
+            biasedOnly += RelationalOffsetAccessRecovery.Run(method, ref nextIndex);
             if (count > 0 || biasedOnly > 0) DeadCodeEliminator.Run(method);
             return count + biasedOnly;
         }
@@ -80,15 +82,33 @@ public static class InductionArrayAccessRecovery
                 // [arr + off + A], or [P + A] with P = arr + off (one definition)
                 LocalVariable? array = null, offset = null;
                 Instruction? addressDefinition = null;
+                // (gap-battlelogic r2) the induction may stand first, [i + Q] (storePokeSelResult's odd-count tail `ldr x9, [x11, x9]`)
+                if (memory0 is { Base: LocalVariable swappedInduction, Index: LocalVariable swappedQ, Scale: 0 or 1 } && swappedQ.Type == null
+                    && swappedInduction.Type is not SzArrayTypeAnalysisContext && inductions.ContainsKey(swappedInduction) && !inductions.ContainsKey(swappedQ))
+                    memory0 = new MemoryOperand(swappedQ, swappedInduction, memory0.Addend, 1);
                 if (memory0 is { Base: LocalVariable { Type: SzArrayTypeAnalysisContext } b1, Index: LocalVariable i1 }) { array = b1; offset = i1; }
                 // (gap-memory r22) [Q + i*k + A] with Q = arr + c (one definition; the array defined at most once): [arr + i*k + c + A]
                 // (ServerCommandQueue.Read's args[i + 1] = ..: `add x9, x19, #0x24` before the loop, `str w11, [x9, x10, lsl #2]`)
                 else if (memory0 is { Base: LocalVariable q0, Index: LocalVariable qi } && q0.Type is null or { IsValueType: true }
                     && defs.TryGetValue(q0, out var q0Defs) && q0Defs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } qArray, Immediate { Value: >= 0 and < 1 << 20 } qOffset] }]
-                    && (defs.GetValueOrDefault(qArray)?.Count ?? 0) <= 1 && inductions.ContainsKey(qi))
+                    && (defs.GetValueOrDefault(qArray) is not { } qArrayDefs || qArrayDefs.Count <= 1 || NotRedefinedAfter(graph, q0Defs, qArrayDefs))
+                    && inductions.ContainsKey(qi))
                 {
                     array = qArray; offset = qi;
                     memory0 = new MemoryOperand(qArray, qi, memory0.Addend + qOffset.Value, memory0.Scale);
+                }
+                // (gap-battlelogic r2) ... or [P + A] with P = Q + i / i + Q (one definition), and the array may be defined several times
+                // when no definition of it is reachable from Q's (BTL_CLIENT.storePokeSelResult's inlined storeActionSelectSendData:
+                // `add x9, x9, #0x20` before an unrolled copy loop, `add x13, x9, x11; ldr x14, [x13]; ...; ldr x13, [x13, #8]`)
+                else if (memory0 is { Base: LocalVariable pq, Index: null, Scale: 0 } && pq.Type == null
+                    && defs.TryGetValue(pq, out var pqDefs) && pqDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable pqLeft, LocalVariable pqRight] } pqDef]
+                    && (inductions.ContainsKey(pqRight) ? (pqLeft, pqRight) : inductions.ContainsKey(pqLeft) ? (pqRight, pqLeft) : (null, null)) is ({ } q1, { } i2)
+                    && q1.Type == null && !ReferenceEquals(q1, pq)
+                    && defs.TryGetValue(q1, out var q1Defs) && q1Defs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } q1Array, Immediate { Value: >= 0 and < 1 << 20 } q1Offset] } q1Def]
+                    && (defs.GetValueOrDefault(q1Array) is not { } q1ArrayDefs || q1ArrayDefs.Count <= 1 || NotRedefinedAfter(graph, [q1Def], q1ArrayDefs)))
+                {
+                    array = q1Array; offset = i2; addressDefinition = pqDef;
+                    memory0 = new MemoryOperand(q1Array, i2, memory0.Addend + q1Offset.Value, 1);
                 }
                 else if (memory0 is { Base: LocalVariable p0, Index: null, Scale: 0 } && defs.TryGetValue(p0, out var p0Defs)
                     && ConstantStep(p0Defs, defs, ref memory0) is { } pDefs
@@ -122,13 +142,19 @@ public static class InductionArrayAccessRecovery
                 LocalVariable? nestedRef = null; FieldReference? nested = null;
                 List<FieldAnalysisContext>? prefixFields = null;
                 var genericElement = element is GenericInstanceTypeAnalysisContext;
-                long size;
+                long size; long? unrolledDivisor = null;
                 if (scalar != null && element.IsValueType && !element.IsEnumType && !TypeSizes.IsScalarValueType(scalar)
                     && !element.HasAnyGenericParameters())
                 {
                     size = genericElement ? ClosedGenericValueLayout.LayoutFields(element, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(element, 8);
                     var rel = induction.Start * k + memory.Addend - 0x20;
-                    if (size <= 0 || induction.Step * k != size || rel < 0) continue;
+                    if (size <= 0 || rel < 0) continue;
+                    // (gap-battlelogic r2) an unrolled loop: the offset steps several elements
+                    if (induction.Step * k != size)
+                    {
+                        if ((induction.Step * k) % size != 0 || size % k != 0 || genericElement) continue;
+                        unrolledDivisor = size / k;
+                    }
                     fieldOffset = rel % size;
                     var candidates = genericElement ? [] : element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
                         && f.Offset == fieldOffset).ToList();
@@ -183,7 +209,10 @@ public static class InductionArrayAccessRecovery
                     if (scalar == null || !(TypeSizes.IsScalarValueType(scalar) || !element.IsValueType)) continue;
                     if (returned != 0 && element.IsValueType != method.ReturnType.IsValueType) continue;
                     size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
-                    if (width != size || induction.Step * k != size) continue;
+                    // (gap-battlelogic r2) or a loop unrolled m times (`add x11, x11, #0x10` over 8-byte elements read at +0 and +8:
+                    // BTL_CLIENT.storePokeSelResult's inlined storeActionSelectSendData): the offset steps m elements, (off - I0)*k/size
+                    if (width != size || induction.Step * k != size && ((induction.Step * k) % size != 0 || size % k != 0)) continue;
+                    if (induction.Step * k != size) unrolledDivisor = size / k;
                 }
                 var bias = induction.Start * k + memory.Addend - 0x20 - fieldOffset;
                 // (gap-e2e) a reference / scalar element BEFORE the induction's own (arr[i - 44] with i the loop counter the offset
@@ -209,10 +238,10 @@ public static class InductionArrayAccessRecovery
                     prefix.Add(new Instruction(nextIndex++, OpCode.Subtract, t, value, new Immediate(induction.Start)));
                     value = t;
                 }
-                if (induction.Step != 1)
+                if ((unrolledDivisor ?? induction.Step) != 1)
                 {
                     var t = Temp(system.SystemInt64Type);
-                    prefix.Add(new Instruction(nextIndex++, OpCode.Divide, t, value, new Immediate(induction.Step)));
+                    prefix.Add(new Instruction(nextIndex++, OpCode.Divide, t, value, new Immediate(unrolledDivisor ?? induction.Step)));
                     value = t;
                 }
                 var index = Temp(system.SystemInt32Type);
@@ -285,6 +314,8 @@ public static class InductionArrayAccessRecovery
         count += ElementPieceStores(method, defs, inductions, ref nextIndex);
         count += ElementAddresses(method, defs, inductions, ref nextIndex);
         count += BiasedIndexAccesses(method, ref nextIndex);
+        // (gap-battlelogic r2) offsets stepped beside a counter without a constant start (PokeSet.Remove): proven by relations, last
+        count += RelationalOffsetAccessRecovery.Run(method, ref nextIndex);
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
     }
@@ -746,6 +777,8 @@ public static class InductionArrayAccessRecovery
             var copies = new Dictionary<Instruction, (LocalVariable Source, List<(long Offset, long Size)> Leaves)>();
             var throughField = new HashSet<Instruction>();
             var nestedLeaves = new Dictionary<Instruction, (long Inner, int Width)>();
+            // (gap-battlelogic r2) narrow zero-extending loads inside one integral leaf: the leaf and its bytes at the load's offset
+            var narrowLeaves = new Dictionary<Instruction, (FieldAnalysisContext Leaf, long Inner, int Width)>();
             foreach (var instruction in graph.Instructions)
             {
                 if (list.Contains(instruction) || steppers.Contains(instruction)) continue;
@@ -803,6 +836,24 @@ public static class InductionArrayAccessRecovery
                             && (nestedProof.Field.FieldType.IsEnumType ? nestedProof.Field.FieldType.EnumUnderlyingType : nestedProof.Field.FieldType) is { } nestedStorage
                             && (!nestedStorage.IsValueType || TypeSizes.IsScalarValueType(nestedStorage)))
                         { structUses.Add((instruction, slot, null, sm.Addend + inner0 - inner)); nestedLeaves[instruction] = (inner, width); continue; }
+                        // (gap-battlelogic r2) a narrow zero-extending load inside one integral leaf (Section_G_Start.resetForm's
+                        // (byte)table[i].formno_after as `ldrb w2, [x22]` of a ushort): the leaf read whole, then its bytes
+                        // (TypeTailRecovery.NarrowFieldLoad - the conditions it checks are checked here first)
+                        if (!structLocal && slot == 1 && width is 1 or 2 or 4 && instruction.Operands[0] is LocalVariable narrowDestination
+                            && ConstantStoreLaneRecovery.LeafRanges(element) is { } narrowLeavesOfElement
+                            && narrowLeavesOfElement.Where(l => l.Offset < inner + width && l.Offset + l.Size > inner).ToList() is [var narrowRange]
+                            && narrowRange.Offset <= inner && inner + width <= narrowRange.Offset + narrowRange.Size && width < narrowRange.Size
+                            && element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == narrowRange.Offset).ToList() is [var narrowLeaf]
+                            && (narrowLeaf.FieldType.IsEnumType ? narrowLeaf.FieldType.EnumUnderlyingType : narrowLeaf.FieldType)?.FullName
+                                is "System.Int16" or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                            && (narrowDestination.Type == null || narrowDestination.Type.FullName is "System.Byte" or "System.UInt16" or "System.UInt32"
+                                or "System.Int32" or "System.Int64" or "System.UInt64" or "System.SByte" or "System.Int16" or "System.Boolean")
+                            && TypeTailRecovery.UnsignedLoad(method.AppContext, instruction.NativeAddress))
+                        {
+                            structUses.Add((instruction, slot, null, sm.Addend + inner0 - inner));
+                            narrowLeaves[instruction] = (narrowLeaf, inner - narrowRange.Offset, width);
+                            continue;
+                        }
                         if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INDUCTION") == method.UnderlyingPointer.ToString("X"))
                             System.Console.Error.WriteLine($"induction pointer {pointer} refused struct use {instruction} width {width} inner {inner}");
                         ok = false; break;
@@ -905,6 +956,17 @@ public static class InductionArrayAccessRecovery
                 }
                 else if (throughField.Contains(instruction))
                     instruction.SetOperand(slot, InlineClassCastRecovery.Replace(instruction.Operands[slot], pointer, elementRef));
+                else if (narrowLeaves.TryGetValue(instruction, out var narrowAt))
+                {
+                    var leafRef = new FieldReference(narrowAt.Leaf, elementRef, narrowAt.Leaf.Offset);
+                    if (TypeTailRecovery.NarrowFieldLoad(method, instruction, leafRef, narrowAt.Inner, narrowAt.Width, ref nextIndex,
+                            out var narrowPart, out var narrowPartType) is { } narrowPrefix && narrowPart != null && narrowPartType != null)
+                    {
+                        home.Instructions.InsertRange(home.Instructions.IndexOf(instruction), narrowPrefix);
+                        TypeTailRecovery.ConvertLoad(method, instruction, narrowPart, narrowPartType);
+                    }
+                    else instruction.SetOperand(slot, new MemoryOperand(elementRef, null, narrowAt.Leaf.Offset + narrowAt.Inner, 0));
+                }
                 else if (nestedLeaves.TryGetValue(instruction, out var nestedAt)
                     && NestedFieldAccess.FindInMemory(element, elementRef, nestedAt.Inner, nestedAt.Width, method) is { } nestedLeaf)
                 {
@@ -1779,7 +1841,19 @@ public static class InductionArrayAccessRecovery
                     if (ft == null || !TypeSizes.IsScalarValueType(ft) || TypeSizes.UnboxedSize(ft, 8) != width) continue;
                     structField = only;
                 }
-                if (ScaledRoot(addBlock, addAt, offset) is not var (root, factor, readAt) || factor != size
+                var scaled = ScaledRoot(addBlock, addAt, offset);
+                // (gap-battlelogic r2) a byte-sized element: the offset is the index itself, read at the add (RaidBoss.SelectTargetPos's
+                // `return posList[k]` over a BtlPokePos[] with k a constant set on each way in: `add x8, x19, x8; ldrb w0, [x8, #0x20]`)
+                if (scaled == null && size == 1 && ReferenceEquals(addBlock, block))
+                {
+                    // (an untyped index set only from small constants is an Int32)
+                    if (offset.Type == null && !method.ParameterLocals.Contains(offset)
+                        && graph.Instructions.Where(d => ReferenceEquals(d.Destination, offset)).ToList() is { Count: > 0 } offsetDefinitions
+                        && offsetDefinitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and <= int.MaxValue }] }))
+                        offset.Type = system.SystemInt32Type;
+                    scaled = (offset, 1, add);
+                }
+                if (scaled is not var (root, factor, readAt) || factor != size
                     || root.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) continue;
                 var stem = "addressed_" + nextIndex + "_"; var temps = 0;
                 LocalVariable Temp(TypeAnalysisContext type) { var n = stem + temps++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }

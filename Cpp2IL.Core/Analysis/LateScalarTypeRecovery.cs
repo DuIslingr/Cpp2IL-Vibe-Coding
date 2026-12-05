@@ -381,6 +381,14 @@ public static class LateScalarTypeRecovery
                         type = source.Type;
                     else if (write is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [_, ArrayLength] } && write.NativeReadSize is 0 or 4 or 8)
                         type = system.SystemInt32Type;
+                    // (gap-verify r8) the loop's step through an untyped temporary: v = t where t's only definitions are integer
+                    // arithmetic over v itself and constants (GMSPointDataModel.AddHistoryData: n = len & 0xFFFFFFFF; t = n - 1; n = t)
+                    // - neutral, t is typed from v right after
+                    else if (write is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable { Type: null } step] }
+                        && definitions.TryGetValue(step, out var stepWrites) && stepWrites.Length > 0
+                        && stepWrites.All(d => d.OpCode is OpCode.Add or OpCode.Subtract && d.NativeFloatingPointSize == 0
+                            && d.Operands is [_, var a, var b] && (Self(a) && b is Immediate || Self(b) && a is Immediate)))
+                        neutral = true;
                     else if (write is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [_, FieldReference field] }
                         && Copyable(field.Field.FieldType) && write.NativeReadSize == TypeSizes.UnboxedSize(field.Field.FieldType, pointerSize))
                         type = field.Field.FieldType;
