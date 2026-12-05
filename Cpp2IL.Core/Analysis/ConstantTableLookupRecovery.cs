@@ -278,9 +278,15 @@ public static class ConstantTableLookupRecovery
     private static HashSet<long>? ProvenIndexValues(ISILControlFlowGraph graph, Block block, Instruction access, LocalVariable index,
         Dictionary<LocalVariable, Instruction?> definitions, MethodAnalysisContext method)
     {
-        if (Guard(graph, block) is var (condition, polarity) && condition != null
-            && IndexValues(index, condition, polarity, definitions, method) is { } first) return first;
         HashSet<long>? result = null;
+        if (Guard(graph, block) is var (condition, polarity) && condition != null
+            && IndexValues(index, condition, polarity, definitions, method) is { } first)
+        {
+            // (gap-memory r23) a guard that alone leaves indices outside any table (a case-set bit test after the range check):
+            // narrowed by the dominating guards below
+            if (first.Count == 0 || first.Min() >= 0 && first.Max() < 4096) return first;
+            result = first;
+        }
         var simplified = LaneSimplified(definitions);
         var chain = new List<Block> { block };
         var current = block;
@@ -295,7 +301,10 @@ public static class ConstantTableLookupRecovery
             {
                 var taken = target switch { Block b => b, Instruction i => graph.FindBlockByInstruction(i), _ => null };
                 if (taken == null || predecessor.Successors.Count != 2 || predecessor.Successors.Distinct().Count() != 2) break;
-                var values = IndexValues(index, guard, ReferenceEquals(taken, current), ChainReachingDefinitions(simplified, chain, access), method,
+                // (gap-memory r23) first as the access block's own guard is proven (one root defined once or a parameter: the same
+                // value at every guard); the intersection of the per-guard index sets holds every index reachable through all of them
+                var values = IndexValues(index, guard, ReferenceEquals(taken, current), definitions, method)
+                    ?? IndexValues(index, guard, ReferenceEquals(taken, current), ChainReachingDefinitions(simplified, chain, access), method,
                     (root, nodes) => RootValuesOutside(graph, root, nodes, chain, definitions, method));
                 if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE_CHAIN") == "1")
                     Console.Error.WriteLine($"  chain guard {guard} in {predecessor.ID}: {(values == null ? "null" : string.Join(",", values.OrderBy(v => v).Take(12)))}");
@@ -747,6 +756,15 @@ public static class ConstantTableLookupRecovery
             }
             case OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
             {
+                // (gap-memory r23) a 32-bit shift by a register (lsr w10, w10, w9: the count taken mod 32, as the native code and
+                // IL's 32-bit shr do - PoffinData.GetPoffineType's `0b11011 >> (MstID - 25)` case-set bit test, any count)
+                if (d.Operands[1] is LocalVariable { Type: { } shiftedType } && Width(shiftedType) == 32 && d.Operands[2] is LocalVariable
+                    && Arg(1) is { } a32 && Arg(2) is { } b32)
+                {
+                    var count32 = (int)(b32 & 31);
+                    result = d.OpCode == OpCode.ShiftRight ? (int)a32 >> count32 : (long)((uint)a32 >> count32);
+                    break;
+                }
                 if (Arg(1) is not { } a || Arg(2) is not { } b || b is < 0 or >= 32) return null;
                 // only where the 32- and 64-bit views agree
                 long r64 = d.OpCode == OpCode.ShiftRight ? a >> (int)b : (long)((ulong)a >> (int)b);

@@ -50,6 +50,10 @@ public static class PackedStructLaneRecovery
             }
             return null;
         }
+        // (gap-memory r23) the struct a (uint) / (int) conversion views (its low 4 bytes)
+        LocalVariable? View32Struct(IOperand operand) => operand is LocalVariable view && definitions.TryGetValue(view, out var viewDefinition)
+            && viewDefinition is { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.UInt32" or "System.Int32" }, _, LocalVariable viewed] }
+            ? StructOf(viewed) : null;
         // a constant that does not fit 32 bits, directly or through single-definition copies (mov x8, #-0x100000001; cmp x20, x8)
         Immediate? Wide(IOperand operand)
         {
@@ -187,8 +191,9 @@ public static class PackedStructLaneRecovery
                 }
                 // (2026-12-04 gap-boot) a 32-bit and of a struct with a mask no 4-byte lane takes goes on to the mask rule below
                 // (and w9, w8, #0xffff of PLAYTIME {ushort hour; byte minute; byte second}: hour)
+                // (gap-memory r23) or of the struct's (uint) view (tst w12, #0xffff lowered (uint)element & (uint)0xffff)
                 if (firstLane || instruction.OpCode != OpCode.And
-                    || !instruction.Operands.Skip(1).Any(o => StructOf(o) is { Type: { } t } && AllLanes(t, Size(t)) is { Count: >= 2 })) continue;
+                    || !instruction.Operands.Skip(1).Any(o => (StructOf(o) ?? View32Struct(o)) is { Type: { } t } && AllLanes(t, Size(t)) is { Count: >= 2 })) continue;
             }
             // (gap-calls r4) a 64-bit compare / subtract of a fully packed 8-byte struct against a constant that does not fit 32 bits
             // (CancelModel {reason, fromStationIndex}: cmp x20, #0xFFFFFFFEFFFFFFFF; b.ls - fromStationIndex != -1): the struct's

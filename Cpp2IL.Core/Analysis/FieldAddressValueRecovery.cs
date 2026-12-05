@@ -134,7 +134,11 @@ public static class FieldAddressValueRecovery
                     foreach (var copy in sunk) sinks.Add((copy, field, LeafAt(owner, root, offset.Value, method)));
                 continue;
             }
-            if (field != null) cands[add] = (field, LeafAt(owner, root, offset.Value, method));
+            // (gap-memory r23) a scalar field is its own first leaf (FieldTobariGymWallEntity.ApplySaveData: `p = c ? &this.pos.x :
+            // &this.angle` - a Vector3's x and a float field selected into one address)
+            if (field != null) cands[add] = (field, LeafAt(owner, root, offset.Value, method)
+                ?? (field.Parent == null && (field.Field.FieldType.IsEnumType ? field.Field.FieldType.EnumUnderlyingType : field.Field.FieldType) is { } own
+                    && TypeSizes.IsScalarValueType(own) ? field : null));
         }
         foreach (var (copy, field, leaf) in sinks) cands[copy] = (field, leaf);
         if (cands.Count == 0) return 0;

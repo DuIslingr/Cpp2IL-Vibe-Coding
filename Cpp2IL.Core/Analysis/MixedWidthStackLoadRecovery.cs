@@ -128,7 +128,11 @@ public static class MixedWidthStackLoadRecovery
                     return true;
                 }
                 // only loads some store of another start offset reaches into
-                if (!stores.Any(s => s.Offset != start && s.Offset < start + width && s.Offset + s.Width > start)) continue;
+                // (gap-memory r23) or a NARROWER store at the same start (ContestDataModel.CreateNPCBallInfo: `stp xzr, xzr, [sp, #8]`,
+                // `strb w8, [sp, #8]` of an int, then `ldr x8, [sp, #8]`: SSA hands the 8-byte load the whole int register - the
+                // native bytes 1..7 are still the zeros)
+                if (!stores.Any(s => s.Offset != start && s.Offset < start + width && s.Offset + s.Width > start)
+                    && !stores.Any(s => s.Offset == start && s.Width < width && !s.Instruction.IsCall)) continue;
                 failed.Add(load);
                 var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1";
                 if (unknown.Any(u => u.Start < start + width && start < u.End) || escaped.Any(a => a.Start < start + width && start < a.End && Precedes(a.Site, a.SiteIndex, block, index, reach)))
@@ -146,7 +150,7 @@ public static class MixedWidthStackLoadRecovery
                     return true;
                 }
                 if (width == 8 && SplitCopy(graph, block, index, target, start, reaching, ref serial)) return true;
-                if (Composed(block, index, target, start, width, reaching, failed, ref serial)) return true;
+                if (Composed(method, block, index, target, start, width, reaching, failed, ref serial)) return true;
             }
         return false;
     }
@@ -156,7 +160,7 @@ public static class MixedWidthStackLoadRecovery
     // b__2: tonarihoriList[0] copied out as `str x9, [sp+0x10]; str w8, [sp+0x18]` (12-byte ValueTuple<int, Vector2Int>), Item2
     // read back as `ldur x0, [sp+0x14]` for DigPos.op_Implicit(Vector2Int) - the read of stack_14 named no store and was never
     // assigned: (0, 0) sent). Bit for bit the native load; a struct wanted there unpacks the integer (PackedStructArgumentRecovery)
-    private static bool Composed(Block block, int index, Register target, int start, int width, HashSet<Store>[] reaching, HashSet<Instruction> failed, ref int serial)
+    private static bool Composed(MethodAnalysisContext method, Block block, int index, Register target, int start, int width, HashSet<Store>[] reaching, HashSet<Instruction> failed, ref int serial)
     {
         if (reaching.Any(r => r.Count != 1)) return false;
         var runs = new List<(Store Store, int From, int Count)>();
@@ -202,11 +206,25 @@ public static class MixedWidthStackLoadRecovery
                     added.Add(new Instruction(next++, OpCode.ShiftRightUnsigned, down, value, new Immediate(8 * shift)) { NativeAddress = address });
                     value = down;
                 }
-                if (shift + count < store.Width)
+                // (gap-memory r23) a byte / halfword store leaves only its own bytes of the W register it stored
+                // (strb w8 of an int), so its slot read is masked to the run even when the run is the whole store
+                if (shift + count < store.Width || store.Width < 4 && shift == 0 && count == store.Width && store.Instruction.Operands is [_, not Immediate])
                 {
                     var masked = Next("mask");
                     added.Add(new Instruction(next++, OpCode.And, masked, value, new Immediate(unchecked((long)((1UL << (8 * count)) - 1)))) { NativeAddress = address });
                     value = masked;
+                }
+                // (gap-memory r23) a run of at most 4 bytes moved to byte 4 or above: zero-extended to 64 bits first, or the IL's
+                // 32-bit shl by >= 32 (its type comes from the 32-bit read) loses it (NexInitParam.GetNexInitParam: autoLogin /
+                // autoLogout bytes at +4 / +5 above the 4-byte dispatchFlag)
+                // ... and in an 8-byte load every run of at most 4 bytes, zero-extended (a 4-byte run at byte 0 read as an int32 was
+                // sign-extended by the IL's or with the upper runs: a negative dispatchFlag set autoLogin / autoLogout)
+                if (width == 8 && count <= 4)
+                {
+                    var wide = Next("wide");
+                    added.Add(new Instruction(next++, OpCode.NumericConvert, wide, method.AppContext.SystemTypes.SystemUInt64Type,
+                        method.AppContext.SystemTypes.SystemUInt32Type, value) { NativeAddress = address });
+                    value = wide;
                 }
                 if (from > 0)
                 {
