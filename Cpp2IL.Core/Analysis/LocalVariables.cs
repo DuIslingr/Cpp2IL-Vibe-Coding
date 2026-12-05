@@ -268,7 +268,10 @@ public static class LocalVariables
         // fills a previously-unknown type - so the loop converges.
         var changed = true;
         var loopCount = 0;
-
+        var savedPostponed = postponedHolder; var savedFinal = holderFinal;
+        postponedHolder = false; holderFinal = false; holderDepth++;
+        try
+        {
         while (changed)
         {
             if (MaxTypePropagationLoopCount != -1 && ++loopCount > MaxTypePropagationLoopCount)
@@ -305,7 +308,12 @@ public static class LocalVariables
             if (!changed) changed = ArrayIndexInductionRecovery.Run(method); AnalysisProfiler.Here();
             if (!changed) changed = BooleanConstantPhiRecovery.Run(method) > 0; AnalysisProfiler.Here();
             if (!changed) changed = ArrayRecovery.RecoverStructComponents(method, soleFieldOfUntyped: true); AnalysisProfiler.Here();
+            // (gap-verify r10) locals whose holder struct waited for the other side of a whole memcpy (see WholeStructCopied):
+            // once nothing else changes, type them from their own uses
+            if (!changed && postponedHolder && !holderFinal) { holderFinal = true; changed = true; }
         }
+        }
+        finally { postponedHolder = savedPostponed; holderFinal = savedFinal; holderDepth--; }
     }
 
     // A type-metadata global load (Move local, typeof(T)) puts the runtime class pointer for T into
@@ -445,8 +453,7 @@ public static class LocalVariables
             if (!calledMethod.IsStatic && firstArg < instruction.Operands.Count
                 && instruction.Operands[firstArg] is AddressOf { Target: LocalVariable receiver }
                 && calledMethod.DeclaringType is { IsValueType: true } declaringType)
-                changed |= SetTypeIfUnknown(receiver, receiver.Type == null && WholeStructHeld(method, receiver) is { } receiverHolder
-                    && FirstFieldIs(receiverHolder, declaringType) ? receiverHolder : declaringType);
+                changed |= SetTypeIfUnknown(receiver, AddressedType(method, receiver, declaringType, null));
 
             var paramOffset = firstArg + (calledMethod.IsStatic ? 0 : 1);
 
@@ -461,10 +468,8 @@ public static class LocalVariables
                 {
                     // (gap-calls r15) a local that also holds a whole struct (a pair parameter spilled whole into its frame slot) whose
                     // first field is the referent: the ref is to that field (IlGenerator's ldflda), the local is the struct
-                    if (referenced.Type == null && WholeStructHeld(method, referenced) is { } holderType && FirstFieldIs(holderType, referencedType))
-                        changed |= SetTypeIfUnknown(referenced, holderType);
-                    else
-                        changed |= SetTypeIfUnknown(referenced, referencedType);
+                    // (gap-verify r10) or copied into whole by a memcpy of the larger struct (see WholeStructCopied)
+                    changed |= SetTypeIfUnknown(referenced, AddressedType(method, referenced, referencedType, null));
                 }
             }
         }
@@ -484,6 +489,79 @@ public static class LocalVariables
                 found = held;
             }
         return found;
+    }
+
+    [System.ThreadStatic] private static bool postponedHolder, holderFinal;
+    [System.ThreadStatic] private static int holderDepth;
+
+    // (gap-calls r15 / gap-verify r10) the type an address use of `local` as a `referent` (a ref argument, a struct method's receiver)
+    // gives it: the whole struct it holds when that struct's offset-0 field is the referent, else the referent itself. null: not yet
+    // (inside the type fixpoint, a whole copy whose other side is still untyped - see WholeStructCopied)
+    private static TypeAnalysisContext? AddressedType(MethodAnalysisContext method, LocalVariable local, TypeAnalysisContext referent, System.Func<IOperand, LocalVariable?>? addressed)
+    {
+        if (local.Type != null) return referent;
+        if (WholeStructHeld(method, local) is { } held && FirstFieldIs(held, referent)) return held;
+        if (WholeStructCopied(method, local, referent, addressed, out var wait) is { } copied) return copied;
+        if (wait && holderDepth > 0 && !holderFinal) { postponedHolder = true; return null; }
+        return referent;
+    }
+
+    // (gap-verify r10) a local that a libc memcpy/memmove copies WHOLE from or to storage of a struct type U (n = sizeof(U) bytes,
+    // more than the referent's) whose offset-0 field is the referent: the local is a U, its address that field's address
+    // (SoftwareKeyboard.OpenInternal: memcpy(&arg, &_showKeyboardArg, 184), then Swkbd.MakePreset(&arg, ..) = ref arg.keyboardConfig;
+    // typed as the 136-byte KeyboardConfig, the copy into ShowKeyboard's by-value ShowKeyboardArg lost the 48 bytes after it).
+    // wait: such a copy whose other side is not typed yet. Copies naming two different U: none.
+    private static TypeAnalysisContext? WholeStructCopied(MethodAnalysisContext method, LocalVariable local, TypeAnalysisContext referent, System.Func<IOperand, LocalVariable?>? addressed, out bool wait)
+    {
+        wait = false;
+        var copies = NativeStructCopyRecovery.CopyAddresses();
+        if (copies.Count == 0) return null;
+        var referentSize = referent.IsValueType ? TypeSizes.UnboxedSize(referent, 8) : 8;
+        if (referentSize <= 0) return null;
+        bool Points(IOperand operand) => operand is AddressOf { Target: LocalVariable direct } ? ReferenceEquals(direct, local)
+            : addressed?.Invoke(operand) is { } indirect && ReferenceEquals(indirect, local);
+        TypeAnalysisContext? found = null;
+        var waiting = false;
+        foreach (var call in method.ControlFlowGraph!.Instructions)
+        {
+            if (call.OpCode is not (OpCode.Call or OpCode.CallVoid) || call.Operands.Count < 4
+                || call.Operands[0] is not Immediate target || !copies.Contains(target.UnsignedValue)) continue;
+            var first = call.OpCode == OpCode.Call ? 2 : 1;
+            if (call.Operands.Count < first + 3) continue;
+            IOperand other;
+            if (Points(call.Operands[first])) other = call.Operands[first + 1];
+            else if (Points(call.Operands[first + 1])) other = call.Operands[first];
+            else continue;
+            if (ConstantSize(method, call.Operands[first + 2]) is not { } size || size <= referentSize) continue;
+            var otherLocal = other is AddressOf { Target: LocalVariable direct } ? direct : addressed?.Invoke(other);
+            TypeAnalysisContext? type;
+            if (otherLocal != null) type = otherLocal.Type;
+            else if (other is LocalVariable { Type: null }) type = null;
+            else if (other is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: var byRef } }) type = byRef;
+            else if (other is LocalVariable { Type: PointerTypeAnalysisContext { ElementType: var pointee } }) type = pointee;
+            else return null;
+            if (type == null) { waiting = true; continue; }
+            if (!type.IsValueType || type.IsEnumType || TypeSizes.UnboxedSize(type, 8) != size || !FirstFieldIs(type, referent)) return null;
+            if (found != null && !TrivialConstructorRecovery.SameType(found, type)) return null;
+            found = type;
+        }
+        if (waiting) { wait = true; return null; }
+        return found;
+    }
+
+    // an immediate, or a local defined once as one
+    private static long? ConstantSize(MethodAnalysisContext method, IOperand operand)
+    {
+        if (operand is Immediate immediate) return immediate.Value;
+        if (operand is not LocalVariable local) return null;
+        long? value = null;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction.Destination is LocalVariable defined && ReferenceEquals(defined, local))
+            {
+                if (value != null || instruction is not { OpCode: OpCode.Move, Operands: [_, Immediate constant] }) return null;
+                value = constant.Value;
+            }
+        return value;
     }
 
     private static bool FirstFieldIs(TypeAnalysisContext holder, TypeAnalysisContext referent)
@@ -1022,6 +1100,15 @@ public static class LocalVariables
                 && instruction.Operands[1] is AddressOf { Target: LocalVariable pointee })
                 addressesOf[pointer] = pointee;
         }
+        // (gap-verify r10) the address plus 0 is the address (a frame region read as memory: `x0 = &region + 0` for a ref argument)
+        for (var grewAdd = addressesOf.Count > 0; grewAdd;)
+        {
+            grewAdd = false;
+            foreach (var instruction in method.ControlFlowGraph.Instructions)
+                if (instruction is { OpCode: OpCode.Add, Operands: [LocalVariable sum, LocalVariable based, Immediate { Value: 0 }] }
+                    && !addressesOf.ContainsKey(sum) && addressesOf.TryGetValue(based, out var basePointee))
+                { addressesOf[sum] = basePointee; grewAdd = true; }
+        }
         // (gap-verify r3) a phi whose every input is the address of one and the same local carries that address too: several
         // paths each build the same stack temporary and join at one constructor call (get_currentPeriodOfDayEx: five arms zero
         // the ValueTuple`3 slot, set X0 = &slot and jump to the shared .ctor(X0, ..) - the slot stayed untyped, so object)
@@ -1115,8 +1202,7 @@ public static class LocalVariables
                 && calledMethod.DeclaringType is { IsValueType: true } valueType)
             {
                 // (gap-calls r15) a local holding a whole struct whose first field is the receiver: the struct (see TypeAddressedLocals)
-                changed |= SetTypeIfUnknown(addressedReceiver, addressedReceiver.Type == null && WholeStructHeld(method, addressedReceiver) is { } receiverHolder
-                    && FirstFieldIs(receiverHolder, valueType) ? receiverHolder : valueType);
+                changed |= SetTypeIfUnknown(addressedReceiver, AddressedType(method, addressedReceiver, valueType, Addressed));
             }
 
             // Remaining arguments map positionally onto the callee's declared parameters.
@@ -1136,8 +1222,7 @@ public static class LocalVariables
                     && Addressed(instruction.Operands[i]) is { } referenced)
                 {
                     // (gap-calls r15) the whole struct the local holds, when the ref is to its first field (see TypeAddressedLocals)
-                    changed |= SetTypeIfUnknown(referenced, referenced.Type == null && WholeStructHeld(method, referenced) is { } holderType
-                        && FirstFieldIs(holderType, referencedType) ? holderType : referencedType);
+                    changed |= SetTypeIfUnknown(referenced, AddressedType(method, referenced, referencedType, Addressed));
                     continue;
                 }
                 if (parameterType is ByRefTypeAnalysisContext { ElementType: { } setReferent }

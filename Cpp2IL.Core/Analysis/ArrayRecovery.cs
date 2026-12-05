@@ -1253,9 +1253,10 @@ public static class ArrayRecovery
         return lanes;
     }
 
-    private static void RecoverAccesses(MethodAnalysisContext method)
+    internal static void RecoverAccesses(MethodAnalysisContext method)
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var pending = new List<(Instruction Instruction, int Operand, LocalVariable Array, LocalVariable Index, long Bias)>();
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -1275,8 +1276,34 @@ public static class ArrayRecovery
 
                 if (ElementIndex(memory, arrayType, pointerSize) is { } index)
                     instruction.SetOperand(i, new ArrayAccess(array, index));
+                // (gap-verify r10) a strength-reduced index that already counts the array header: [arr + j*s] with j = i + 0x20/s
+                // (SoftwareKeyboard.OpenInternal's `for (; i < 8; i++) separateTextPos[i] = -1` as x8 = i + 8, str w9, [x10, x8,
+                // lsl #2]) is arr[j - 0x20/s] - the same address, and the same bound (the native check was on i)
+                else if (BiasedElementIndex(memory, arrayType, pointerSize) is { } bias && memory.Index is LocalVariable biased)
+                    pending.Add((instruction, i, array, biased, bias));
             }
         }
+        foreach (var (instruction, i, array, biased, bias) in pending)
+        {
+            var block = method.ControlFlowGraph.Blocks.FirstOrDefault(b => b.Instructions.Contains(instruction));
+            if (block == null) continue;
+            var name = $"array_index_{instruction.Index}_{i}";
+            var index = new LocalVariable(name, new Register(null, name), biased.Type);
+            method.Locals.Add(index);
+            block.Instructions.Insert(block.Instructions.IndexOf(instruction), new Instruction(instruction.Index, OpCode.Subtract, index, biased, new Immediate(bias)) { NativeAddress = instruction.NativeAddress });
+            instruction.SetOperand(i, new ArrayAccess(array, index));
+        }
+    }
+
+    // the number of elements an index register runs ahead of the element it addresses (scaled by the element size, no addend
+    // past the header): 0x20 - addend, in whole elements
+    private static long? BiasedElementIndex(MemoryOperand memory, SzArrayTypeAnalysisContext arrayType, int pointerSize)
+    {
+        var elementSize = ElementSize(arrayType.ElementType, pointerSize);
+        var ahead = ElementsOffset(pointerSize) - memory.Addend;
+        if (memory.Index is not LocalVariable { Type: { } indexType } || !TypeSizes.IsScalarValueType(indexType) || elementSize == 0
+            || memory.Scale != elementSize || ahead <= 0 || ahead % elementSize != 0 || memory.Addend < 0) return null;
+        return ahead / elementSize;
     }
 
     // Group initializers after an array allocation together so ILSpy decompiles them better
