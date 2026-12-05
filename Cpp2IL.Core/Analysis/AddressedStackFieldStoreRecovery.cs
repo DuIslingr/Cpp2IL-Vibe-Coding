@@ -230,6 +230,10 @@ public static class AddressedStackFieldStoreRecovery
             bool WholeLeaves(long start,int width)=>width is 1 or 2 or 4 or 8 or 16 && start>=0 && start+width<=size && spans!=null
                 && (spans.Any(f=>f.Offset==start && f.Size==width)
                     || leaves.Where(l=>l.Offset<start+width && l.Offset+l.Size>start).ToList() is [var only] && only.Offset==start && only.Size<width
+                    // (gap-battlelogic r4) or one element of a fixed buffer field on its element grid (BTL_CLIENT
+                    // .SubProc_UI_SyncClientLimitTime: prevLimitTime zeroed, passed as ref to CLIENT_LIMIT_TIME_Copy, then read as
+                    // `ldrh w8, [sp, #2]` - limitTime[1]; only element 0 is a declared leaf)
+                    || FixedBufferElementSpan(root.Type,start,width)
                     // (gap-verify r8) or an 8-byte piece holding two or more whole leaves (KinomiWork.PlantKinomi: `str x1, [sp, #8]`
                     // of GetGrow's second return half over minutes / _wet / _selfPlant / padding, then set_selfPlant(&grow) and
                     // `ldp x1, x2, [sp]` - the slot at sp+8 kept its own name and the read saw the stale x1)
@@ -273,6 +277,25 @@ public static class AddressedStackFieldStoreRecovery
             changed+=accesses.Count;
         }
         return changed;
+    }
+
+    // (gap-battlelogic r4) [start, start + width) is one element of a `<x>e__FixedBuffer` field of the struct (directly or through nested
+    // value-type fields), on the buffer's element grid, of exactly the element's size
+    private static bool FixedBufferElementSpan(TypeAnalysisContext owner,long start,int width,int depth=0)
+    {
+        if(depth>4 || owner.HasAnyGenericParameters() || owner is GenericInstanceTypeAnalysisContext)return false;
+        foreach(var field in owner.Fields.Where(f=>!f.IsStatic && (f.Attributes&System.Reflection.FieldAttributes.Literal)==0 && f.Offset>=0))
+        {
+            var type=field.FieldType;
+            if(!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type))continue;
+            var size=TypeSizes.UnboxedSize(type,8);
+            if(start<field.Offset || start+width>field.Offset+size)continue;
+            if(type.Name.Contains("e__FixedBuffer") && type.Fields.Where(f=>!f.IsStatic).ToList() is [var element]
+                && element.FieldType is { } et && (et.IsEnumType ? et.EnumUnderlyingType : et) is { } scalar && TypeSizes.IsScalarValueType(scalar)
+                && TypeSizes.UnboxedSize(scalar,8)==width && (start-field.Offset)%width==0)return true;
+            return FixedBufferElementSpan(type,start-field.Offset,width,depth+1);
+        }
+        return false;
     }
 
     // (gap-verify r8) a store of a register whose last definition (back through single predecessors) is the projection of a call's

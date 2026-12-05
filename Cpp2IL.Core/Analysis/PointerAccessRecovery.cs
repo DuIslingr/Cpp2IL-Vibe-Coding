@@ -301,6 +301,9 @@ public static class PointerAccessRecovery
             TypeAnalysisContext? owner = rootType switch
             {
                 ByRefTypeAnalysisContext { ElementType: { IsValueType: true } e } => e,
+                // (gap-battlelogic r4) a frame struct local itself ([root + k] of an escaped root's fixed buffer element)
+                { IsValueType: true, IsEnumType: false } v when !TypeSizes.IsScalarValueType(v) && !v.HasAnyGenericParameters()
+                    && v is not GenericInstanceTypeAnalysisContext => v,
                 { IsValueType: false } t when t is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or PointerTypeAnalysisContext
                     or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) && !t.HasAnyGenericParameters()
                     && t is not GenericInstanceTypeAnalysisContext && t.FullName != "System.Object" => t,
