@@ -612,6 +612,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-eh round 6) copy propagation can move a still-raw access onto a better typed base ([v101 (UIWindow) + 0x70] -> [v64
         // (RotomSelectWindow) + 0x70]): resolve it there (before this ran only when some later pass happened to re-type)
         if (MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-battleui) a read through a phi of field addresses whose objects meet in a parallel phi ([x9] with x9 = x22 + 0x18
+        // on every way into a loop head): read through the object phi instead, for the resolver
+        if (PhiAddressBaseRecovery.Run(this) > 0 && MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
 
         if (SsaFieldAddressRecovery.Run(this) > 0)
             LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
