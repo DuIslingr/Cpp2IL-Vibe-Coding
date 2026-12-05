@@ -150,6 +150,83 @@ public static class PackedStructArgumentRecovery
         return count;
     }
 
+    // (gap-verify r5) A packed struct read whole from a frame region whose fields the method wrote as separate slots, in SSA:
+    // `learnResult.Result = LearnNewWazaOnCurrentLevel(.., ref learnResult.WazaNo); list.Add(learnResult)` is `str w0, [sp, #0x24];
+    // ldr x1, [sp, #0x20]` - the 8-byte read names only the slot at sp+0x20 (typed WazaNo by the ref), the 4-byte store to sp+0x24
+    // is a sibling slot nothing reads (dropped as dead), and the struct argument is "the WazaNo" (verify: I4 where
+    // V:LearnWazaResult is wanted). The read becomes a temp of the struct built lane by lane: the lane at offset 0 is the slot read
+    // when its own type is exactly that lane's width; every other lane the value last written, by a store of exactly its width,
+    // to the slot at S + its offset in the read's block with no call in between and no other write overlapping its bytes. Only
+    // when every byte of the struct is a field's, and no slot inside the region has its address taken.
+    public static int RunFrameReads(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary.PointerSizeBytes != 8) return 0;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        var count = 0;
+        static long Width(Instruction i) => i.NativeWriteSize > 0 ? i.NativeWriteSize : 0;
+        foreach (var block in graph.Blocks)
+        foreach (var read in block.Instructions.ToArray())
+        {
+            if (read is not { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { } type } holder, LocalVariable slot] }
+                || ReferenceEquals(holder, slot) || !FrameSlotAggregateArgument.TrySlot(slot.Register.Name, out var start)
+                || slot.Type is not { } slotType || TrivialConstructorRecovery.SameType(slotType, type)) continue;
+            if (!type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
+                || type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) != null) continue;
+            var size = TypeSizes.UnboxedSize(type, 8);
+            if (size is <= 0 or > 8 || read.NativeReadSize != size || Lanes(type, size) is not { Count: >= 2 } lanes) continue;
+            var covered = new bool[size];
+            foreach (var lane in lanes)
+                for (var b = lane.Offset; b < lane.Offset + TypeSizes.UnboxedSize(lane.Storage, 8) && b < size; b++) covered[b] = true;
+            if (covered.Any(c => !c)) continue;
+            // no slot strictly inside the region addressed (a callee could write any of its bytes)
+            if (graph.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: var t } && (t is LocalVariable tl ? tl.Register.Name : t is Register tr ? tr.Name : null) is { } n
+                    && FrameSlotAggregateArgument.TrySlot(n, out var ao) && ao > start && ao < start + size))) continue;
+            var at = block.Instructions.IndexOf(read);
+            var values = new List<IOperand>();
+            foreach (var (field, offset, storage) in lanes)
+            {
+                var width = TypeSizes.UnboxedSize(storage, 8);
+                if (offset == 0)
+                {
+                    if (TypeSizes.UnboxedSize(slotType.IsEnumType ? slotType.EnumUnderlyingType ?? slotType : slotType, 8) != width
+                        || !TypeSizes.IsScalarValueType(slotType) && !slotType.IsEnumType) break;
+                    values.Add(slot);
+                    continue;
+                }
+                IOperand? found = null;
+                for (var k = at - 1; k >= 0 && found == null; k--)
+                {
+                    var i = block.Instructions[k];
+                    if (i.IsCall) break;
+                    if (i.Destination is not LocalVariable { Register.Name: var written } writtenLocal
+                        || !FrameSlotAggregateArgument.TrySlot(written, out var wo)) continue;
+                    var ww = Width(i);
+                    var overlaps = wo < start + offset + width && start + offset < wo + System.Math.Max(ww, 1);
+                    if (!overlaps) continue;
+                    if (wo == start + offset && ww == width && i.OpCode == OpCode.Move) found = writtenLocal;
+                    else break;
+                }
+                if (found == null) break;
+                values.Add(found);
+            }
+            if (values.Count != lanes.Count) continue;
+            var name = "frame_struct_" + nextIndex;
+            var temp = new LocalVariable(name, new Register(null, name), type);
+            method.Locals.Add(temp);
+            var prefix = new List<Instruction> { new(nextIndex++, OpCode.Move, temp, new DefaultStructValue(type)) };
+            for (var l = 0; l < lanes.Count; l++)
+                prefix.Add(new Instruction(nextIndex++, OpCode.Move, new FieldReference(lanes[l].Field, temp, (int)lanes[l].Offset), values[l]));
+            block.Instructions.InsertRange(at, prefix);
+            foreach (var branch in graph.Instructions)
+            for (var s = 0; s < branch.Operands.Count; s++)
+                if (ReferenceEquals(branch.Operands[s], read)) branch.SetOperand(s, prefix[0]);
+            read.SetOperand(1, temp);
+            read.NativeReadSize = 0;
+            count++;
+        }
+        return count;
+    }
+
     // every instance field an integral/Boolean/enum scalar inside the struct (its storage type); null otherwise
     internal static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? Lanes(TypeAnalysisContext type, long size)
     {

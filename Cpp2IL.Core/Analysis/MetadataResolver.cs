@@ -1220,7 +1220,7 @@ public static class MetadataResolver
     private static void RebindFloatResult(MethodAnalysisContext method, Instruction call, LocalVariable preCall)
     {
         if (method.ControlFlowGraph is not { } cfg || method.DominatorInfo is not { } dominators || call.Operands[1] is not LocalVariable result) return;
-        if (cfg.Instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => Mentions(o, result)))) return;
+        if (!OnlyCallArguments(cfg, call, result)) return;
         var callBlock = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
         if (callBlock == null) return;
         bool After(Block b) => !ReferenceEquals(b, callBlock) && dominators.Dominates(callBlock, b);
@@ -1247,6 +1247,37 @@ public static class MetadataResolver
         if (uses.Count == 0) return;
         foreach (var (i, n) in uses) i.SetOperand(n, result);
         result.Type ??= ((MethodAnalysisContext)call.Operands[0]).ReturnType;
+    }
+
+    // (gap-verify r5) X0 after a call returning a float is natively whatever the callee left there: a read of it is a stale register
+    // only an argument slot can carry (LevelUpPokemonPanel.LevelUp: get_value's X0 reaches, through the join's X0 phi, the unused
+    // `this` of GetAddExpText - the callee never reads X0, DeadArgumentDefaulting settles it). Uses through phis that end only in
+    // argument slots of calls do not count as reading the call as an integer; any other use does
+    private static bool OnlyCallArguments(ISILControlFlowGraph cfg, Instruction call, LocalVariable result)
+    {
+        var work = new Stack<LocalVariable>();
+        work.Push(result);
+        var seen = new HashSet<LocalVariable>();
+        while (work.Count > 0)
+        {
+            var value = work.Pop();
+            if (!seen.Add(value)) continue;
+            foreach (var i in cfg.Instructions)
+            {
+                if (ReferenceEquals(i, call)) continue;
+                for (var n = 0; n < i.Operands.Count; n++)
+                {
+                    if (!Mentions(i.Operands[n], value)) continue;
+                    if (n == 0 && ReferenceEquals(i.Destination, value)) continue;
+                    if (i.OpCode == OpCode.Phi && n > 0 && i.Operands[n] is LocalVariable && i.Operands[0] is LocalVariable joined)
+                    { work.Push(joined); continue; }
+                    if (i.Operands[n] is LocalVariable && (i.OpCode is OpCode.Call or OpCode.IndirectCall && n >= 2 || i.OpCode == OpCode.CallVoid && n >= 1))
+                        continue;
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // Every float lane the target's parameters take (V0.. in the raw snapshot `operands` of an IndirectJump/IndirectCall:
