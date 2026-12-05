@@ -288,15 +288,29 @@ public static class PackedStructLaneRecovery
             if (instruction is { OpCode: OpCode.NumericConvert, Operands: [LocalVariable converted, TypeAnalysisContext { FullName: "System.UInt64" or "System.Int64" or "System.UInt32" or "System.Int32" } topView, _, LocalVariable copyOrStruct] }
                 && StructOf(copyOrStruct) is { } structValue
                 && uses.TryGetValue(converted, out var convertedUses) && convertedUses.Count == 1
-                && convertedUses[0] is { OpCode: OpCode.ShiftRightUnsigned or OpCode.ShiftLeft, Operands: [LocalVariable shifted, LocalVariable shiftInput, Immediate { Value: > 0 and < 64 } amount] } shift
+                && convertedUses[0] is { OpCode: OpCode.ShiftRightUnsigned or OpCode.ShiftLeft or OpCode.ShiftRight, Operands: [LocalVariable shifted, LocalVariable shiftInput, Immediate { Value: > 0 and < 64 } amount] } shift
                 && ReferenceEquals(shiftInput, converted) && amount.Value % 8 == 0
                 && (topView.FullName is "System.UInt64" or "System.Int64" ? 8 : 4) is var bytes && amount.Value < 8 * bytes
                 && structValue.Type is { } type && (bytes == 8 ? Size(type) >= 8 : Size(type) == 4)
                 // lsr #k: the field filling bytes k/8..7 of the register; lsl #k: the field filling bytes 0..(64-k)/8-1, whose
                 // upper bits the shift discards
-                && (shift.OpCode == OpCode.ShiftRightUnsigned ? Lane(type, amount.Value / 8, bytes - amount.Value / 8)
+                && (shift.OpCode is OpCode.ShiftRightUnsigned or OpCode.ShiftRight ? Lane(type, amount.Value / 8, bytes - amount.Value / 8)
                     : Lane(type, 0, (8 * bytes - amount.Value) / 8)) is { } top)
             {
+                // (gap-verify r5) asr #k of the (long) view: the field ending the struct, SIGN-extended - only for a signed field
+                // (BattleViewSystem.CheckWazaDataPath_Particle: effects[(long)m_attrEffParam >> 32] = streamLineEffectID, an int enum)
+                if (shift.OpCode == OpCode.ShiftRight)
+                {
+                    if (bytes != 8 || TypeSizes.UnboxedSize(top.Storage, 8) == 8
+                        || top.Storage.FullName is not ("System.SByte" or "System.Int16" or "System.Int32")) continue;
+                    instruction.SetOperand(2, top.Storage);
+                    instruction.SetOperand(3, Read(top.Field, structValue, top.Storage));
+                    shift.OpCode = OpCode.Move;
+                    shift.SetOperands(shifted, converted);
+                    shift.NativeArithmeticSize = 0;
+                    count++;
+                    continue;
+                }
                 if (shift.OpCode == OpCode.ShiftLeft)
                 {
                     instruction.SetOperand(2, top.Storage);

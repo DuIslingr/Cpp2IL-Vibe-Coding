@@ -121,7 +121,7 @@ public static class DeadArgumentDefaulting
                         continue;
                     }
                     if (System.Environment.GetEnvironmentVariable("CPP2IL_STALE_REPORT") == "1")
-                        System.Console.Error.WriteLine($"STALE-ACROSS-CALL {method.DeclaringType?.FullName}::{method.Name} {method.UnderlyingPointer:X} arg {p} {registerName} of {target.DeclaringType?.Name}.{target.Name}");
+                        System.Console.Error.WriteLine($"STALE-ACROSS-CALL {method.DeclaringType?.FullName}::{method.Name} {method.UnderlyingPointer:X} arg {p} {registerName} of {target.DeclaringType?.Name}.{target.Name} at {call.NativeAddress:X}");
                 }
                 // (gap-rejects r9) an unset register, or a leftover of another kind than the parameter (check_current_waza_hinsi(handle,
                 // (int)args[0]) with W1 still holding `args`; CreateClientObject(input, server, ..) with X1 holding an enum): invalid IL
