@@ -581,9 +581,27 @@ public static class IlGenerator
         return all.Skip(before).ToList();
     }
 
+    // (gap-verify r6) report-only CPP2IL_SIGNEXT_REPORT=<file>: every sign-extending widening (conv.i8 / conv.i) of a SIGNED
+    // narrower integer the generator emits, with the native address of the instruction and of each definition of the widened
+    // local - natively a W-register write zero-extends, so a widened value whose definitions are all 32-bit writes (no ldrsw /
+    // sxtw / sbfx) is (long)(uint)x, and conv.i8 is wrong once it reaches 2^31 (analysis script gapwork/verify/r6/signext.py)
+    [System.ThreadStatic] private static (MethodAnalysisContext Context, Instruction Instruction)? _signExtendSite;
+    private static readonly string? SignExtendReport = System.Environment.GetEnvironmentVariable("CPP2IL_SIGNEXT_REPORT");
+    private static readonly object SignExtendLock = new();
+    private static void ReportSignExtension(IOperand operand, string via)
+    {
+        if (SignExtendReport == null || _signExtendSite is not { } site) return;
+        var definitions = operand is LocalVariable local && site.Context.ControlFlowGraph is { } graph
+            ? string.Join(",", graph.Instructions.Where(i => i.Destination is LocalVariable d && ReferenceEquals(d, local)).Select(i => i.NativeAddress.ToString("X") + "=" + i.ToString().Replace("\t", " ").Replace(",", ";")))
+            : operand is Immediate immediate ? "imm:" + immediate.Value : "?";
+        lock (SignExtendLock)
+            System.IO.File.AppendAllText(SignExtendReport, $"{site.Context.UnderlyingPointer:X}\t{site.Context.FullName}\t{site.Instruction.NativeAddress:X}\t{via}\t{operand}\t{definitions}\n");
+    }
+
     private static List<CilInstruction> GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
         MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
+        if (SignExtendReport != null) _signExtendSite = (context, instruction);
         var body = method.CilMethodBody!;
         BindParameterIdentities(context);
         var instructions = body.Instructions;
@@ -627,6 +645,9 @@ public static class IlGenerator
                     ? underlyingSource.FullName : numericSource.FullName;
                 if (numericSourceName is "System.UInt32" or "System.UInt16" or "System.Byte" or "System.Char" or "System.Boolean")
                     numericTargetName = numericTargetName switch { "System.Int64" => "System.UInt64", "System.IntPtr" => "System.UIntPtr", var same => same };
+                else if (SignExtendReport != null && numericSourceName is "System.Int32" or "System.Int16" or "System.SByte"
+                         && numericTargetName is "System.Int64" or "System.IntPtr")
+                    ReportSignExtension(numericValue, "convert");
                 instructions.Add(numericTargetName switch
                 {
                     "System.SByte" => CilOpCodes.Conv_I1,
@@ -2247,7 +2268,10 @@ public static class IlGenerator
                 break;
         }
         if(coerceIntegral && IntegralLoadConversion(operand,expectedType) is {} integralConversion)
+        {
+            if(SignExtendReport!=null && integralConversion==CilOpCodes.Conv_I8)ReportSignExtension(operand,"load");
             instructions.Add(integralConversion);
+        }
     }
     
     private static bool TryEmitExactTypeComparison(Instruction instruction, MethodDefinition method,

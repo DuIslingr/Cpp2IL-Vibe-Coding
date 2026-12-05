@@ -1293,7 +1293,12 @@ public static class ArrayRecovery
                 continue;
 
             if (MatchElementAddress(instruction.Operands[1], pointerSize, definitions) is { } address)
-                instruction.SetOperand(1, address);
+                // (gap-verify r6) a destination typed as the element VALUE (an AAPCS64 stack-passed HFA argument copied out of the
+                // array: TaskCameraMoveBezier.OnUpdate's CubicBezier(.., _points[2], _points[3], t) reads the two Vector3 with ldr x /
+                // ldr s into the outgoing area, "stores M into a V local") is the load: arr[i], not &arr[i]
+                instruction.SetOperand(1, destination.Type is { IsValueType: true } valueType and not ByRefTypeAnalysisContext and not PointerTypeAnalysisContext
+                    && address.Target is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var element } }
+                    && TrivialConstructorRecovery.SameType(element, valueType) ? address.Target : address);
         }
     }
 
