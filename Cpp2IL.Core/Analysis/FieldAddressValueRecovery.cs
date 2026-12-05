@@ -38,6 +38,7 @@ public static class FieldAddressValueRecovery
         // field address candidates, per add instruction (a select lowers to `a = this+0x40; if (c) a = b`: a local may have
         // several definitions, each a candidate add or a copy of another member)
         var cands = new Dictionary<Instruction, (FieldReference Field, FieldReference? Leaf)>();
+        var sinks = new List<(Instruction Copy, FieldReference Field, FieldReference? Leaf)>();
         var folded = false;
         foreach (var add in graph.Instructions)
         {
@@ -114,9 +115,18 @@ public static class FieldAddressValueRecovery
             // BEFORE `if (data != null)` (Array.Find's result) must not become ldflda there - only for a root that is
             // provably non-null at the add (this, a new object, or one this block already dereferenced) when the method itself
             // tests it against null (the native code expects a null there)
-            if (field != null && NullTested(root, graph) && !NonNullAt(root, add, graph, defs) && !FaultsFirstThroughAddress(add, graph)) continue;
+            if (field != null && NullTested(root, graph) && !NonNullAt(root, add, graph, defs) && !FaultsFirstThroughAddress(add, graph))
+            {
+                // (gap-memory r23) ... unless the address is only COPIED, behind that test, into the local it is selected into
+                // (BtlvUtility.GetUniqueWazaDataTurnType: `p = &closure.turnType; data = Array.Find(..); q = data + 0x20;
+                // if (data != null) p = q; return *p` - clang computes q before the test): the add moves to each such copy
+                if (SinkBehindNullTest(add, local, root, graph, defs) is { } sunk)
+                    foreach (var copy in sunk) sinks.Add((copy, field, LeafAt(owner, root, offset.Value, method)));
+                continue;
+            }
             if (field != null) cands[add] = (field, LeafAt(owner, root, offset.Value, method));
         }
+        foreach (var (copy, field, leaf) in sinks) cands[copy] = (field, leaf);
         if (cands.Count == 0) return 0;
         static bool IsCopy(Instruction d) => d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable] };
         // members: every definition a candidate add or a copy of a member (at least one candidate somewhere in the set)
@@ -190,6 +200,8 @@ public static class FieldAddressValueRecovery
             count++;
             // (BDSP gap-classmeta) a static field's address no longer reads the storage pointer: let its class reads die
             staticRoots |= adds.Any(a => a.Field?.Field.IsStatic == true);
+            // (gap-memory r23) the address computed before the null test is no longer read
+            staticRoots |= adds.Any(a => sinks.Any(sink => ReferenceEquals(sink.Copy, a.Add)));
         }
         if (staticRoots || folded && count > 0) DeadCodeEliminator.Run(method);
         return count;
@@ -228,6 +240,39 @@ public static class FieldAddressValueRecovery
             position = 0;
         }
         return false;
+    }
+
+    // (gap-memory r23) the copies `m = q` of an address `q = root + k` (defined only there, used only by such copies), each in a
+    // block the add dominates and where the root is proven non-null; the root defined at most once, so it holds the same object
+    // at the add and at every copy - the address may be taken (ldflda) at the copies instead. Null when any use differs.
+    private static List<Instruction>? SinkBehindNullTest(Instruction add, LocalVariable address, LocalVariable root,
+        Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Dictionary<LocalVariable, List<Instruction>> defs)
+    {
+        if (defs.GetValueOrDefault(address)?.Count != 1 || defs.GetValueOrDefault(root)?.Count > 1) return null;
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(add));
+        if (home == null) return null;
+        Cpp2IL.Core.Graphs.DominatorInfo? dominance = null;
+        var copies = new List<Instruction>();
+        foreach (var block in graph.Blocks)
+            foreach (var instruction in block.Instructions)
+            {
+                if (ReferenceEquals(instruction, add)) continue;
+                bool Mentions(IOperand o) => o is LocalVariable l && ReferenceEquals(l, address)
+                    || o is MemoryOperand m && (m.Base is { } b && Mentions(b) || m.Index is { } x && Mentions(x))
+                    || o is FieldReference f && ReferenceEquals(f.Local, address) || o is AddressOf a && Mentions(a.Target)
+                    || o is ArrayAccess aa && (Mentions(aa.Array) || Mentions(aa.Index));
+                if (!instruction.Operands.Any(Mentions)) continue;
+                if (instruction is not { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable { Type: null or ByRefTypeAnalysisContext } into, LocalVariable from] }
+                    || !ReferenceEquals(from, address) || ReferenceEquals(into, address) || ReferenceEquals(into, root)) return null;
+                if (ReferenceEquals(block, home))
+                {
+                    if (block.Instructions.IndexOf(instruction) < block.Instructions.IndexOf(add)) return null;
+                }
+                else if (!(dominance ??= new Cpp2IL.Core.Graphs.DominatorInfo(graph)).Dominates(home, block)) return null;
+                if (!NonNullAt(root, instruction, graph, defs)) return null;
+                copies.Add(instruction);
+            }
+        return copies.Count > 0 ? copies : null;
     }
 
     private static bool NullTested(LocalVariable root, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
