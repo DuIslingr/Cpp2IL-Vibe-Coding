@@ -42,6 +42,11 @@ public static class OverwrittenCopyRetype
                 var i = block.Instructions[n];
                 if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable r, LocalVariable y] } || r.Type is not { IsValueType: false } || y.Type is not { IsValueType: false }
                     || block.Instructions.Take(n).Any(e => ReferenceEquals(e.Destination, y)) || !NullSide(guard, block, taken, flag, y)) continue;
+                // only a web of references: every write of r copies a reference-typed local, a null, or is a call / load of a
+                // reference (SealIconButon.SetSealIcon: a bool flag sharing the register with a null-checked object is no such web)
+                if (cfg.Instructions.Where(w => ReferenceEquals(w.Destination, r)).Any(w => w is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: not 0 }] }
+                        || w is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { IsValueType: true } }] }
+                        || w.OpCode is not (OpCode.Move or OpCode.Call or OpCode.IsInst or OpCode.Newobj))) continue;
                 i.SetOperand(1, new Immediate(0));
                 touched.Add(r);
             }
