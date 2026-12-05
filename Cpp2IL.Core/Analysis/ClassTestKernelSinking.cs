@@ -41,7 +41,10 @@ public static class ClassTestKernelSinking
                 foreach (var o in d.Operands.Skip(d.Destination != null ? 1 : 0))
                     foreach (var l in Locals(o)) work.Push(l);
             }
-            if (!kernel.Any(IsClassTestRead)) continue;
+            // (gap-battleui r4) a slot read [x - 8] only next to the class's hierarchy table read [klass + 0xC8] (SimpleCamera
+            // .ComputeBoundingSphereFast: a float compare whose slice reads an array element at -8 is no class test)
+            if (!kernel.Any(IsDepthRead) && !(kernel.Any(IsSlotRead) && (block.Instructions.Any(IsHierarchyTableRead)
+                || block.Predecessors is [var depthBlock] && depthBlock.Instructions.Any(IsHierarchyTableRead)))) continue;
             var moving = new List<Instruction>();
             for (var n = 0; n < block.Instructions.Count - 1; n++)
             {
@@ -96,8 +99,10 @@ public static class ClassTestKernelSinking
         return count;
 
         // a read of the class's hierarchy depth or of a hierarchy slot (the kernel this pass makes room for)
-        bool IsClassTestRead(Instruction i) => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Index: null } m
-            && (m.Addend == RuntimeMetadataLayout.HierarchyDepth && m.Base is LocalVariable { Type: RuntimeClassTypeAnalysisContext } || m.Addend == -8);
+        bool IsDepthRead(Instruction i) => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Index: null } m
+            && m.Addend == RuntimeMetadataLayout.HierarchyDepth && m.Base is LocalVariable { Type: RuntimeClassTypeAnalysisContext };
+        bool IsSlotRead(Instruction i) => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Index: null, Addend: -8 };
+        bool IsHierarchyTableRead(Instruction i) => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Index: null, Addend: 0xC8, Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext } };
     }
 
     // the moved instructions at the head of `meet`, which ends in a test of a select against null: into the non-null successor
