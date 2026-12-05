@@ -428,6 +428,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
         NativeScalarStoreRecovery.Run(this); _prof?.Mark();
         Arm64HfaRecovery.Run(this); _prof?.Mark();
+        // (gap-battleui r4) a pair-returned struct spilled whole to the frame and read back by field: the call result's fields
+        CallPairResultFieldForward.Run(this); _prof?.Mark();
         // (gap-battleui r4) a 9..16-byte non-HFA struct returned in X0:X1: both registers kept (resolved after typing)
         PairRegisterReturnRecovery.Prepare(this); _prof?.Mark();
         Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
