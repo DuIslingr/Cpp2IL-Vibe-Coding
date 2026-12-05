@@ -32,13 +32,29 @@ public static class OverwrittenCopyRetype
                 break;
             }
         }
+        // (gap-battleui r4) a copy `r = y` in the null side of y's own null test (the block entered only from there, y unchanged
+        // before the copy): r = null (EvCmd_OJIGI: each source's null bypass copies its null into the cast's result)
+        foreach (var block in cfg.Blocks)
+        {
+            if (block.Predecessors is not [var guard] || guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Cpp2IL.Core.Graphs.Block taken, LocalVariable flag] }) continue;
+            for (var n = 0; n < block.Instructions.Count; n++)
+            {
+                var i = block.Instructions[n];
+                if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable r, LocalVariable y] } || r.Type is not { IsValueType: false } || y.Type is not { IsValueType: false }
+                    || block.Instructions.Take(n).Any(e => ReferenceEquals(e.Destination, y)) || !NullSide(guard, block, taken, flag, y)) continue;
+                i.SetOperand(1, new Immediate(0));
+                touched.Add(r);
+            }
+        }
         var retyped = 0;
         foreach (var r in touched)
         {
             var defs = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, r)).ToArray();
             if (defs.Length == 0 || r.Type is not { IsValueType: false } declared) continue;
-            var sources = defs.Select(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } t }] } ? t : null).ToArray();
-            if (sources.Any(t => t == null) || sources.Select(t => t!.FullName).Distinct().Count() != 1) continue;
+            // null constants fit any reference type
+            var sources = defs.Where(d => d is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] })
+                .Select(d => d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { } t }] } ? t : null).ToArray();
+            if (sources.Length == 0 || sources.Any(t => t == null) || sources.Select(t => t!.FullName).Distinct().Count() != 1) continue;
             var narrow = sources[0]!;
             if (narrow.FullName == declared.FullName || !Derives(narrow, declared)) continue;
             r.Type = narrow;
@@ -46,6 +62,24 @@ public static class OverwrittenCopyRetype
         }
         if (retyped > 0) { MetadataResolver.ResolveFieldOffsets(method); LocalVariables.ResolveTypesAndFields(method); }
         return touched.Count;
+    }
+
+    // `block` is the side of guard's branch taken when y is null (CheckEqual / CheckNotEqual y, 0 through Not chains, all in guard)
+    private static bool NullSide(Cpp2IL.Core.Graphs.Block guard, Cpp2IL.Core.Graphs.Block block, Cpp2IL.Core.Graphs.Block taken, LocalVariable flag, LocalVariable y)
+    {
+        var inverted = false; var condition = flag;
+        for (var hop = 0; hop < 8; hop++)
+        {
+            var d = guard.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, condition));
+            if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) { inverted = !inverted; condition = inner; continue; }
+            if (d is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable tested, Immediate { Value: 0 }] } || !ReferenceEquals(tested, y)) return false;
+            var at = guard.Instructions.IndexOf(d);
+            if (guard.Instructions.Skip(at + 1).Any(i => ReferenceEquals(i.Destination, y))) return false;
+            var jumpsOnNull = (d.OpCode == OpCode.CheckEqual) != inverted;
+            var nullSide = jumpsOnNull ? taken : guard.Successors.First(b => !ReferenceEquals(b, taken));
+            return ReferenceEquals(nullSide, block) && !ReferenceEquals(guard.Successors[0], guard.Successors[1]);
+        }
+        return false;
     }
 
     private static bool Derives(TypeAnalysisContext type, TypeAnalysisContext ancestor)
