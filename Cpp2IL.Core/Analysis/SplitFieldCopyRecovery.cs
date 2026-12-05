@@ -121,6 +121,86 @@ public static class SplitFieldCopyRecovery
                 }
             }
         }
+        count += LeafPieceCopies(method, graph);
+        return count;
+    }
+
+    // (gap-memory r22) A W-byte piece of a struct copied memory to memory through a register that no single field takes: the last
+    // 8 bytes of a MsgOpenParam (EndType + PlayTextFeedSe + padding) loaded from the by-ref parameter and stored into the iterator's
+    // msgparam (EvDataManager.OpenTalk: `ldp x10, x11, [x20, #0x20]` ... `stp x12, x11, [x21, #0x48]`). When the load [A + a] and the
+    // store [B + b] (both in memory: a ref / class root) both lie at the same offset inside a value of the same struct type, the
+    // value is used by that store only, and the struct's leaves in those bytes lie wholly inside them (the rest padding): one copy per
+    // leaf - each read where the load was, written where the store was.
+    private static int LeafPieceCopies(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        // (a struct parameter of more than 16 bytes arrives as the address of the caller's copy: [param + k] is its memory)
+        TypeAnalysisContext? Owner(LocalVariable root) => root.Type switch
+        {
+            ByRefTypeAnalysisContext { ElementType: { IsValueType: true } referent } => referent,
+            { IsValueType: true, IsEnumType: false } indirect when method.ParameterLocals.Contains(root) && !TypeSizes.IsScalarValueType(indirect)
+                && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(indirect) => indirect,
+            { IsValueType: false } t and not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) => t,
+            _ => null,
+        };
+        // the leaf starting at `at` in memory: its container struct (the innermost value type holding it) and its offset there
+        // (a leaf of the root struct itself has no parent link: the root's type is its container)
+        (FieldReference Leaf, TypeAnalysisContext Container)? LeafAt(TypeAnalysisContext owner, LocalVariable root, long at)
+        {
+            foreach (var width in new[] { 8, 4, 2, 1 })
+                if (NestedFieldAccess.FindInMemory(owner, root, at, width, method) is { } leaf
+                    && (leaf.Parent?.Field.FieldType ?? (owner.IsValueType ? owner : null)) is { IsValueType: true } container) return (leaf, container);
+            return null;
+        }
+        foreach (var block in graph.Blocks)
+        foreach (var store in block.Instructions.ToArray())
+        {
+            if (store is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable targetRoot, Index: null } target, LocalVariable value], NativeWriteSize: 2 or 4 or 8 }
+                || Owner(targetRoot) is not { } targetOwner) continue;
+            var width = store.NativeWriteSize;
+            var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList();
+            if (definitions is not [{ OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable sourceRoot, Index: null } source] } load]
+                || load.NativeReadSize != width || Owner(sourceRoot) is not { } sourceOwner
+                || graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, value))) != 2) continue;
+            var loadBlock = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(load));
+            if (loadBlock == null || LeafAt(sourceOwner, sourceRoot, source.Addend) is not var (firstSource, container)
+                || LeafAt(targetOwner, targetRoot, target.Addend) is not var (firstTarget, targetContainer)) continue;
+            var inner = (long)firstSource.Offset;
+            if (!TrivialConstructorRecovery.SameType(container, targetContainer) || firstTarget.Offset != inner
+                || container.IsEnumType || TypeSizes.IsScalarValueType(container) || container is GenericInstanceTypeAnalysisContext
+                || inner + width > TypeSizes.UnboxedSize(container, 8)
+                || ConstantStoreLaneRecovery.LeafRanges(container) is not { } ranges) continue;
+            var inside = ranges.Where(r => r.Offset < inner + width && r.Offset + r.Size > inner).OrderBy(r => r.Offset).ToList();
+            if (inside.Count == 0 || inside.Any(r => r.Offset < inner || r.Offset + r.Size > inner + width)) continue;
+            var reads = new List<Instruction>(); var writes = new List<Instruction>(); var ok = true;
+            foreach (var (offset, size) in inside)
+            {
+                var from = NestedFieldAccess.FindInMemory(sourceOwner, sourceRoot, source.Addend + offset - inner, (int)size, method);
+                var to = NestedFieldAccess.FindInMemory(targetOwner, targetRoot, target.Addend + offset - inner, (int)size, method);
+                if (from == null || to == null || !TrivialConstructorRecovery.SameType(from.Field.FieldType, to.Field.FieldType)
+                    || (from.Parent?.Field.FieldType ?? sourceOwner) is not { } fc || !TrivialConstructorRecovery.SameType(fc, container)
+                    || (to.Parent?.Field.FieldType ?? targetOwner) is not { } tc || !TrivialConstructorRecovery.SameType(tc, container)) { ok = false; break; }
+                var name = "leaf_copy_" + load.Index + "_" + offset;
+                var piece = new LocalVariable(name, new Register(null, name), from.Field.FieldType);
+                method.Locals.Add(piece);
+                reads.Add(new Instruction(load.Index, OpCode.Move, piece, from) { NativeAddress = load.NativeAddress });
+                writes.Add(new Instruction(store.Index, OpCode.Move, to, piece) { NativeAddress = store.NativeAddress });
+            }
+            if (!ok) continue;
+            var at = loadBlock.Instructions.IndexOf(load);
+            loadBlock.Instructions.RemoveAt(at);
+            loadBlock.Instructions.InsertRange(at, reads);
+            var storeAt = block.Instructions.IndexOf(store);
+            block.Instructions.RemoveAt(storeAt);
+            block.Instructions.InsertRange(storeAt, writes);
+            foreach (var branch in graph.Instructions)
+            for (var k = 0; k < branch.Operands.Count; k++)
+            {
+                if (ReferenceEquals(branch.Operands[k], load)) branch.SetOperand(k, reads[0]);
+                if (ReferenceEquals(branch.Operands[k], store)) branch.SetOperand(k, writes[0]);
+            }
+            count++;
+        }
         return count;
     }
 

@@ -109,7 +109,22 @@ public static class WholeStructInitializationRecovery
                 // into the copy, then stores of its tail fields - independent slots, dropped as dead, without this)
                 else if(NativeIndirectValueArgumentRecovery.IsIndirectAggregate(callee.Parameters[p].ParameterType))
                     AddTarget(p+(callee.IsStatic?0:1),callee.Parameters[p].ParameterType,true);
+                // (gap-memory r22) a struct of at most 8 bytes passed by value travels packed in ONE X register; read WHOLE from a frame
+                // slot right before the call (`ldr x1, [sp, #0x20]; bl List<LearnWazaResult>.Add`), that slot is storage of the
+                // parameter's type like a `ref` argument's referent: its zero run is default(T), its inner slots its fields
+                // (LevelUpPokemonPanel.<AddExpCoroutine>: new LearnWazaResult() at sp+0x20, .Result stored at +4)
+                else if(!raw && callee.Parameters[p].ParameterType is {IsValueType:true,IsEnumType:false} packed && !TypeSizes.IsScalarValueType(packed)
+                    && !packed.HasAnyGenericParameters() && packed is not GenericInstanceTypeAnalysisContext
+                    && TypeSizes.UnboxedSize(packed,8) is var packedSize and >0 and <=8 && Arm64HfaLayout.Fields(packed)==null
+                    && first+p+(callee.IsStatic?0:1)<call.Operands.Count && call.Operands[first+p+(callee.IsStatic?0:1)] is Register argument
+                    && WholeSlotRead(block,block.Instructions.IndexOf(call),argument,(int)packedSize) is { } packedSlot)
+                    targets.Add((packedSlot,packed,block,call));
         }
+        // (gap-memory r22) a slot that is such a packed struct AND the referent of a `ref` to its first field's own type (&s.WazaNo
+        // handed to LearnNewWazaOnCurrentLevel): the struct, not the field's enum / scalar, is the slot's type
+        targets.RemoveAll(t=>(t.Type.IsEnumType || TypeSizes.IsScalarValueType(t.Type)) && targets.Any(o=>o.Storage.Name==t.Storage.Name
+            && o.Type is {IsValueType:true,IsEnumType:false} wider && !TypeSizes.IsScalarValueType(wider)
+            && wider.Fields.Any(f=>!f.IsStatic && f.Offset==0 && TrivialConstructorRecovery.SameType(f.FieldType,t.Type))));
         foreach(var (joinBlock,joinCall,pointer,slot) in joinedAddresses)
             if(joinBlock.Instructions.IndexOf(joinCall) is var at and >=0
                 && !(at>0 && joinBlock.Instructions[at-1] is {OpCode:OpCode.Move,Operands:[Register {Name:var already},AddressOf {Target:Register {Name:var same}}]}
@@ -251,6 +266,20 @@ public static class WholeStructInitializationRecovery
         join.Predecessors.Clear();join.Successors.Clear();
         graph.Blocks.Remove(join);
         return arms;
+    }
+
+    // (gap-memory r22) the frame slot an argument register was loaded from WHOLE (width bytes) earlier in the call's block, the register
+    // not written again before the call
+    private static Register? WholeSlotRead(Block block,int callAt,Register argument,int width)
+    {
+        for(var k=callAt-1;k>=0;k--)
+        {
+            var i=block.Instructions[k];
+            if(i.Destination is Register d && d.Name==argument.Name)
+                return i is {OpCode:OpCode.Move,Operands:[_,Register slot]} && i.NativeReadSize==width && Offset(slot,out _) ? slot : null;
+            if(i.IsCall) return null;
+        }
+        return null;
     }
 
     // the predecessors' own copies behind a call's by-value argument register: the call's block does not write the register,
