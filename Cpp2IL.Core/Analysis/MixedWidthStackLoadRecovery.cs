@@ -43,7 +43,7 @@ public static class MixedWidthStackLoadRecovery
     // separate slot locals SSA never connects to the memory reads. Here the region becomes memory as a whole from the copy on:
     // every slot access the copy dominates reads / writes [&region + k], an address inside it is &region + k. Only where needed
     // (a load that a later store into the region overlaps without being exactly it, or an address taken inside the region after
-    // the copy) and only when every access the copy can reach is one it dominates, of a known width inside the region.
+    // the copy beside loads of it) and only when every access the copy can reach is one it dominates, of a known width inside the region.
     private static int AddressCopyRegions(MethodAnalysisContext method, ISILControlFlowGraph graph)
     {
         var count = 0;
@@ -95,9 +95,11 @@ public static class MixedWidthStackLoadRecovery
                     if (!ok) break;
                 }
                 if (!ok || accesses.Count == 0) continue;
-                // needed: an inner address, or a load some store overlaps without being exactly it
+                // needed: a load some store overlaps without being exactly it, or an inner address beside loads of the region (a
+                // callee writing a field the loads then read: LotTrainer's `ref classData.trainer_random`); an inner address with no
+                // load is a later pass's (UgFieldManager.IsHaveSecretBase lost its body when that alone triggered)
                 var stores = accesses.Where(a => a.Store).ToList();
-                var needed = accesses.Any(a => a.Address && a.Offset != start)
+                var needed = accesses.Any(a => a.Address && a.Offset != start) && accesses.Any(a => !a.Store && !a.Address)
                     || accesses.Any(l => !l.Store && !l.Address && stores.Any(s => s.Offset < l.Offset + l.Width && l.Offset < s.Offset + s.Width
                         && !(s.Offset == l.Offset && s.Width == l.Width)));
                 if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1")
