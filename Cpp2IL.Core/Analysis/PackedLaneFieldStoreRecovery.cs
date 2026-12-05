@@ -110,6 +110,7 @@ public static class PackedLaneFieldStoreRecovery
             count++;
         }
         count += SplitIntegralStores(method, graph);
+        count += SplitComposedHalves(method, graph);
         if (count > 0) DeadCodeEliminator.Run(graph);
         return count;
     }
@@ -208,6 +209,58 @@ public static class PackedLaneFieldStoreRecovery
             count++;
         }
         return count;
+    }
+
+    // (gap-battleui r3, TrainerSimpleParam.Factory) an 8-byte store of `lo | hi << 32` - two 4-byte frame fields read whole and
+    // composed by MixedWidthStackLoadRecovery (loseLoopTime: float, trainerAge: enum, copied into the return buffer as one x
+    // register) - into memory whose bytes [o, o + 4) and [o + 4, o + 8) are each exactly one 4-byte field: two field stores, lo
+    // and hi as they are, when each value's type is that field's storage (a float lane only into a float field)
+    private static int SplitComposedHalves(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        for (var n = 0; n < block.Instructions.Count; n++)
+        {
+            var store = block.Instructions[n];
+            if (store is not { OpCode: OpCode.Move, NativeWriteSize: 8, Operands: [MemoryOperand { Base: LocalVariable root, Index: null, Addend: >= 0 and var o }, LocalVariable value] }
+                || Owner(root) is not { } owner
+                || graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList() is not [{ OpCode: OpCode.Or, Operands: [_, LocalVariable lo, LocalVariable up] }]
+                || graph.Instructions.Where(i => ReferenceEquals(i.Destination, up)).ToList() is not [{ OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable hi, Immediate { Value: 32 }] }]
+                || graph.Instructions.Count(i => i.Operands.Skip(1).Any(x => ReferenceEquals(x, value) || ReferenceEquals(x, up))) != 2
+                || Lane(owner, root, o) is not var (low, lowWidth) || Lane(owner, root, o + 4) is not var (high, highWidth)
+                || !LaneFits(lo, low.Field.FieldType, lowWidth) || !LaneFits(hi, high.Field.FieldType, highWidth)) continue;
+            block.Instructions.RemoveAt(n);
+            block.Instructions.InsertRange(n,
+            [
+                new Instruction(store.Index, OpCode.Move, low, lo) { NativeAddress = store.NativeAddress, NativeWriteSize = lowWidth },
+                new Instruction(store.Index, OpCode.Move, high, hi) { NativeAddress = store.NativeAddress, NativeWriteSize = highWidth },
+            ]);
+            n++;
+            count++;
+        }
+        return count;
+
+        // the one field starting the 4-byte lane at `at` (4, 2 or 1 bytes wide; a narrower one only with nothing else in the lane:
+        // padding - TrainerSimpleParam.trainerAge, a byte enum at 0x24 before blinkIntervalMin at 0x28)
+        (FieldReference Field, int Width)? Lane(TypeAnalysisContext owner, LocalVariable root, long at)
+        {
+            foreach (var width in new[] { 4, 2, 1 })
+            {
+                if (NestedFieldAccess.Find(owner, root, at, width, method) is not { } field || ThroughGeneric(field)) continue;
+                if (width < 4 && field.Parent == null
+                    && owner.Fields.Any(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset > at && f.Offset < at + 4))
+                    return null;
+                if (width < 4 && field.Parent != null) return null;
+                return (field, width);
+            }
+            return null;
+        }
+
+        // a value of exactly the field's storage: the same type, or the same scalar storage (an enum and its underlying integer)
+        static bool LaneFits(LocalVariable lane, TypeAnalysisContext fieldType, int width)
+            => lane.Type is { } laneType && FieldStorage(fieldType) is { } storage && TypeSizes.UnboxedSize(storage, 8) == width
+               && (TrivialConstructorRecovery.SameType(laneType, fieldType)
+                   || FieldStorage(laneType) is { } laneStorage && laneStorage.FullName == storage.FullName);
     }
 
     // every definition of `value` (out of SSA) a move of an integer constant or of an integer-typed local, its type the struct
