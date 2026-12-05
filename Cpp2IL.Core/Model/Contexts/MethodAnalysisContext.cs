@@ -905,6 +905,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SingleFieldStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
+        // (gap-battleui r2) `cond ? obj._a : obj._b` read through a selected field offset ([obj + I], I one of two constants)
+        if (FieldSelectLoadSplit.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("pre-struct-copy");
         // (gap-misc r2) whole-T memcpy copies and RGCTX calls taking T in a generic definition whose body is a value instantiation
         GenericValueCopyRecovery.Run(this); _prof?.Mark();
