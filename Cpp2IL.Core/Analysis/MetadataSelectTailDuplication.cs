@@ -294,12 +294,16 @@ public static class MetadataSelectTailDuplication
     // (gap-verify r4) at most four instructions straight to a return, no call, no store, no merge carried along
     private static bool TinyLoadTail(List<Block> chain, int total, int sharedFrom)
     {
-        if (total > 4 || sharedFrom >= 0 || chain[^1].Instructions.LastOrDefault() is not { OpCode: OpCode.Return } ret) return false;
+        if (total > 4 || chain[^1].Instructions.LastOrDefault() is not { OpCode: OpCode.Return } ret) return false;
+        // (gap-verify r8) the load may also jump straight into a return block other paths share (NexPlugin.RankingStats.GetValue:
+        // `ldr d0, [x9]` with x9 = this + 8 * case, then the method's one `ret`): that block is carried along (sharedFrom), the
+        // jump ending a block before it is the chain's own straight edge
+        var straightJumps = chain.Take(chain.Count - 1).Select(b => b.Instructions.LastOrDefault()).Where(j => j is { OpCode: OpCode.Jump }).ToHashSet();
         foreach (var instruction in chain.SelectMany(b => b.Instructions))
-            if (instruction != ret && (instruction.IsCall || instruction.Destination is MemoryOperand
+            if (instruction != ret && !straightJumps.Contains(instruction) && (instruction.IsCall || instruction.Destination is MemoryOperand
                     || instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Return or OpCode.IndirectJump))
                 return false;
-        return true;
+        return sharedFrom < 0 || chain.Skip(sharedFrom).SelectMany(b => b.Instructions).All(i => i == ret || i.OpCode is OpCode.Nop or OpCode.Jump);
     }
 
     // the tail reads memory through `name` (as the base) before it writes `name`
