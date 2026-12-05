@@ -137,7 +137,9 @@ public static class PackedLaneFieldStoreRecovery
                 && wholeField.Offset > 0 && IntegerDefined(graph, wholeValue, wholeType) && Owner(fieldRoot) is { } fieldOwner
                 && NativeStructCopyRecovery.Leaves(fieldOwner, fieldRoot, wholeField.Offset, width, method) is { Length: >= 2 } wholeLeaves
                 && wholeLeaves.All(l => FieldStorage(l.Type) is { } ls && TypeSizes.IsScalarValueType(ls)
-                    && ls.FullName is not ("System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr")))
+                    && ls.FullName is not ("System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr")
+                    // (the split below must succeed: each leaf named, never through a closed generic / framework struct)
+                    && NestedFieldAccess.Find(fieldOwner, fieldRoot, wholeField.Offset + l.Offset, l.Width, method) is { } lr && !ThroughGeneric(lr)))
             {
                 wholeValue.Type = width == 8 ? system.SystemUInt64Type : width == 4 ? system.SystemUInt32Type : system.SystemUInt16Type;
                 store.SetOperand(0, new MemoryOperand(fieldRoot, addend: wholeField.Offset));

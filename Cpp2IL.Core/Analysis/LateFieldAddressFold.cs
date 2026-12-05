@@ -73,6 +73,11 @@ public static class BoxedSlotSplit
         {
             if (block.Instructions[k] is not { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext boxed, AddressOf { Target: LocalVariable { Type: { } slotType } slot }] } box
                 || !boxed.IsValueType || TrivialConstructorRecovery.SameType(slotType, boxed) || !TypeSizes.IsScalarValueType(boxed) && !boxed.IsEnumType) continue;
+            // (an integer / enum slot of the box's own width already holds the value exactly: nothing to split)
+            static TypeAnalysisContext Under(TypeAnalysisContext t) => t.IsEnumType ? t.EnumUnderlyingType ?? t : t;
+            static bool Integer(TypeAnalysisContext t) => Under(t).FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
+            if (Integer(slotType) && Integer(boxed) && TypeSizes.UnboxedSize(Under(slotType), 8) == TypeSizes.UnboxedSize(Under(boxed), 8)) continue;
             var p = k - 1;
             while (p >= 0 && block.Instructions[p].OpCode == OpCode.Nop) p--;
             if (p < 0 || block.Instructions[p] is not { OpCode: OpCode.Move, Operands: [LocalVariable written, LocalVariable value] } store
