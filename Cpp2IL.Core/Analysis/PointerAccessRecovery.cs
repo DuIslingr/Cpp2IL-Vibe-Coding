@@ -134,6 +134,9 @@ public static class PointerAccessRecovery
             if (pointee != null && pointee.IsValueType && pointeeScalar == null && pointee.FullName != "System.Void"
                 && FieldElement(pointee, memory.Addend, width) is { } fieldElement) { pointee = fieldElement; pointeeScalar = Scalar(fieldElement); }
             if (otherType != null && Scalar(otherType) is { } s && Size(s) == width) element = otherType.IsEnumType ? s : otherType;
+            // (gap-battlelogic r4) a pointer moved through memory as itself: the other side's pointer type before the pointee's scalar
+            // (Net.Client.sendToClientCore read a byte* out of a ulong* slot as ldobj UInt64 into its byte* local - "stores I8 into I")
+            else if (otherType is PointerTypeAnalysisContext && width == 8) element = otherType;
             else if (pointeeScalar != null && Size(pointeeScalar) == width
                 && (slot == 1 ? other is LocalVariable dest && graph.Instructions.Count(i => ReferenceEquals(i.Destination, dest)) == 1
                     : other is Immediate || otherType == null || Scalar(otherType) != null))

@@ -966,6 +966,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MixedValueLocalSplit.Run(this); _prof?.Mark();
         // (gap-eh verify r3) the first-8-bytes register piece of a struct copy whose rest is copied field by field: the whole copy
         StructPieceCopyTyping.Run(this); _prof?.Mark();
+        // (gap-battlelogic r4) a small struct local set from one packed integer constant: default(T) + one store per non-zero leaf
+        PackedConstantStructLocal.Run(this); _prof?.Mark();
+        PackedConstantStructLocal.PointerFromInteger(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
