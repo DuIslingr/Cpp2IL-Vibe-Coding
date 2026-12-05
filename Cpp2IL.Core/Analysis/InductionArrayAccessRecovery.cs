@@ -24,6 +24,7 @@ public static class InductionArrayAccessRecovery
         foreach (var (local, list) in defs)
         {
             long? start = null, step = null; var ok = list.Count >= 2;
+            var multiples = new List<long>();
             foreach (var d in list)
             {
                 if (d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and < 1 << 20 } init] })
@@ -33,8 +34,15 @@ public static class InductionArrayAccessRecovery
                 // (gap-dispatch) the step through a temporary (`add x8, x26, #1; ...; mov x26, x8`)
                 else if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable via] } && StepThrough(graph, d, via, local, defs) is { } viaStep)
                 { if (step != null && step != viaStep) { ok = false; break; } step = viaStep; }
+                // (gap-memory r26) a start computed as a multiple of a local (SecretBaseSaveDataWork.Save's second loop carries on
+                // from count: `add x8, x21, x21, lsl #2; lsl x23, x8, #2` = count * 20 over 20-byte elements)
+                else if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable from] } && StartMultiple(graph, d, from, defs) is { } factor)
+                    multiples.Add(factor);
                 else { ok = false; break; }
             }
+            // every value then a multiple of the step: start 0 for the index arithmetic (only without a constant start)
+            if (ok && start == null && step != null && multiples.Count > 0 && multiples.All(f => f % step.Value == 0)) start = 0;
+            else if (multiples.Count > 0) ok = false;
             if (ok && start != null && step != null) inductions[local] = (start.Value, step.Value);
         }
         Classes(defs, inductions);
@@ -52,6 +60,12 @@ public static class InductionArrayAccessRecovery
             biasedOnly += RelationalOffsetAccessRecovery.Run(method, ref nextIndex);
             if (count > 0 || biasedOnly > 0) DeadCodeEliminator.Run(method);
             return count + biasedOnly;
+        }
+        if (ElementPieceCopies(method, defs, inductions, ref nextIndex) is > 0 and var copied)
+        {
+            count += copied;
+            defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+                .ToDictionary(g => g.Key, g => g.ToList());
         }
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
@@ -467,6 +481,137 @@ public static class InductionArrayAccessRecovery
         definition.SetOperand(1, found);
         definition.NativeReadSize = 0;
         value.Type = leaf.FieldType;
+    }
+
+    // (gap-memory r26) `b[i] = a[j]` of a struct element copied register-wise in raw pieces that cut its fields
+    // (SecretBaseSaveDataWork.Save: the 20-byte UgStoneStatue as `ldp x10, x11, [P]; ldr w9, [P, #0x10]`, a bounds check of b,
+    // then `str w9, [Q, #0x10]; stp x10, x11, [Q]` with P = a + off, Q = b + off). Q = b + off (one definition, off an induction
+    // over b's struct elements) used only by stores [Q + c] in Q's block; each store's value a local defined once, by a load
+    // [P + c] of the same width, and used by that store only; all loads through ONE P = a + off2 (one definition, a an array of
+    // the same element type, off2 an induction of that element size) used by those loads only, in P's block; Q's block is P's
+    // block or has P's block as its only predecessor. The pieces tile every field byte, none overlapping;
+    // from the first load to the last store no call, no other memory write, no write of a, b, off or off2 after their address.
+    // The first load becomes tmp = a[idx(off2)], the last store b[idx(off)] = tmp; the other loads and stores go.
+    private static int ElementPieceCopies(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs,
+        Dictionary<LocalVariable, (long Start, long Step)> inductions, ref int nextIndex)
+    {
+        var graph = method.ControlFlowGraph!;
+        var system = method.AppContext.SystemTypes;
+        var count = 0;
+        Block? HomeOf(Instruction i) => graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(i));
+        (LocalVariable Array, LocalVariable Offset, TypeAnalysisContext Element, long Size, (long Start, long Step) Induction)? Element(Instruction add)
+        {
+            if (add is not { OpCode: OpCode.Add, Operands: [LocalVariable address, LocalVariable x, LocalVariable y] }
+                || defs.GetValueOrDefault(address)?.Count != 1) return null;
+            var (array, offset) = x.Type is SzArrayTypeAnalysisContext ? (x, y) : y.Type is SzArrayTypeAnalysisContext ? (y, x) : (null, null);
+            if (array == null || offset == null || !inductions.TryGetValue(offset, out var induction)) return null;
+            var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+            if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()
+                || element is GenericInstanceTypeAnalysisContext) return null;
+            var size = TypeSizes.UnboxedSize(element, 8);
+            var bias = induction.Start - 0x20;
+            if (size <= 8 || induction.Step != size || bias < 0 || bias % size != 0) return null;
+            return (array, offset, element, size, induction);
+        }
+        foreach (var storeBlock in graph.Blocks.ToArray())
+        foreach (var storeAdd in storeBlock.Instructions.ToArray())
+        {
+            if (Element(storeAdd) is not var (dstArray, dstOffset, element, size, dstInduction)) continue;
+            var q = (LocalVariable)storeAdd.Destination!;
+            var qUses = graph.Instructions.Where(i => !ReferenceEquals(i, storeAdd) && i.Operands.Any(o => Mentions(o, q))).ToList();
+            var at = storeBlock.Instructions.IndexOf(storeAdd);
+            var pieces = new List<(Instruction Store, Instruction Load, long C, int Width)>();
+            Instruction? loadAdd = null;
+            foreach (var use in qUses)
+            {
+                if (use is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable b, Index: null, Addend: var c }, LocalVariable value] }
+                    || !ReferenceEquals(b, q) || use.NativeWriteSize is not (1 or 2 or 4 or 8) || c < 0 || c + use.NativeWriteSize > size
+                    || storeBlock.Instructions.IndexOf(use) <= at
+                    || defs.GetValueOrDefault(value) is not [{ OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable p, Index: null, Addend: var lc }] } load]
+                    || lc != c || load.NativeReadSize != use.NativeWriteSize
+                    || graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, value)) && !ReferenceEquals(i, load)) != 1
+                    || defs.GetValueOrDefault(p) is not [var pAdd] || loadAdd != null && !ReferenceEquals(loadAdd, pAdd))
+                { pieces.Clear(); break; }
+                loadAdd = pAdd;
+                pieces.Add((use, load, c, use.NativeWriteSize));
+            }
+            if (pieces.Count < 2 || loadAdd == null || ReferenceEquals(loadAdd, storeAdd)
+                || Element(loadAdd) is not var (srcArray, srcOffset, srcElement, _, srcInduction)
+                || !TrivialConstructorRecovery.SameType(srcElement, element)) continue;
+            var p0 = (LocalVariable)loadAdd.Destination!;
+            var loadBlock = HomeOf(loadAdd)!;
+            if (pieces.Any(x => !ReferenceEquals(HomeOf(x.Load), loadBlock) || loadBlock.Instructions.IndexOf(x.Load) <= loadBlock.Instructions.IndexOf(loadAdd))) continue;
+            if (graph.Instructions.Count(i => !ReferenceEquals(i, loadAdd) && i.Operands.Any(o => Mentions(o, p0))) != pieces.Count) continue;
+            if (!ReferenceEquals(loadBlock, storeBlock) && (storeBlock.Predecessors is not [var only] || !ReferenceEquals(only, loadBlock))) continue;
+            var covered = new int[size];
+            foreach (var x in pieces) for (var k = x.C; k < x.C + x.Width; k++) covered[k]++;
+            if (covered.Any(n => n > 1)) continue;
+            var fieldBytes = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset >= 0)
+                .SelectMany(f => Enumerable.Range(f.Offset, (int)(f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8)));
+            if (fieldBytes.Any(k => k >= size || covered[k] == 0)) continue;
+            // the window: P's add .. the last store (through P's block's tail when the stores are in its successor)
+            var loadAt = loadBlock.Instructions.IndexOf(loadAdd);
+            var firstLoad = pieces.Select(x => loadBlock.Instructions.IndexOf(x.Load)).Min();
+            var lastStore = pieces.Select(x => storeBlock.Instructions.IndexOf(x.Store)).Max();
+            var window = ReferenceEquals(loadBlock, storeBlock)
+                ? loadBlock.Instructions.Skip(loadAt + 1).Take(lastStore - loadAt).Select((i, n) => (i, n + loadAt + 1 >= firstLoad)).ToList()
+                : loadBlock.Instructions.Skip(loadAt + 1).Select((i, n) => (i, n + loadAt + 1 >= firstLoad))
+                    .Concat(storeBlock.Instructions.Take(lastStore + 1).Select(i => (i, true))).ToList();
+            var ok = true;
+            foreach (var (i, copying) in window)
+            {
+                if (i.Destination is LocalVariable d && (ReferenceEquals(d, srcArray) || ReferenceEquals(d, srcOffset)
+                    || storeBlock.Instructions.IndexOf(i) is var si && si >= 0 && si > at && (ReferenceEquals(d, dstArray) || ReferenceEquals(d, dstOffset))))
+                { ok = false; break; }
+                if (!copying || pieces.Any(x => ReferenceEquals(x.Store, i) || ReferenceEquals(x.Load, i))) continue;
+                if (i.IsCall || i.Destination is MemoryOperand or FieldReference or ArrayAccess
+                    || i.OpCode is not (OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.CheckLess or OpCode.CheckEqual or OpCode.CheckNotEqual
+                        or OpCode.CheckGreater or OpCode.Not or OpCode.ConditionalJump or OpCode.Jump or OpCode.Nop or OpCode.NumericConvert or OpCode.Multiply)
+                    || i.OpCode == OpCode.Move && i.Destination is not LocalVariable)
+                { ok = false; break; }
+            }
+            if (!ok) continue;
+            var serial = nextIndex;
+            LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + serial++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+            List<Instruction> IndexPrefix(LocalVariable offset, (long Start, long Step) induction, ref int next, out IOperand final)
+            {
+                var prefix = new List<Instruction>();
+                if (offset.Type == null) offset.Type = system.SystemInt64Type;
+                IOperand indexValue = offset;
+                if (induction.Start != 0) { var t = Temp(system.SystemInt64Type); prefix.Add(new Instruction(next++, OpCode.Subtract, t, indexValue, new Immediate(induction.Start))); indexValue = t; }
+                if (induction.Step != 1) { var t = Temp(system.SystemInt64Type); prefix.Add(new Instruction(next++, OpCode.Divide, t, indexValue, new Immediate(induction.Step))); indexValue = t; }
+                var index = Temp(system.SystemInt32Type);
+                prefix.Add(new Instruction(next++, OpCode.NumericConvert, index, system.SystemInt32Type, system.SystemInt64Type, indexValue));
+                final = index;
+                var bias = induction.Start - 0x20;
+                if (bias != 0) { var t = Temp(system.SystemInt32Type); prefix.Add(new Instruction(next++, OpCode.Add, t, index, new Immediate(bias / size))); final = t; }
+                return prefix;
+            }
+            var srcPrefix = IndexPrefix(srcOffset, srcInduction, ref nextIndex, out var srcIndex);
+            var dstPrefix = IndexPrefix(dstOffset, dstInduction, ref nextIndex, out var dstIndex);
+            nextIndex = System.Math.Max(nextIndex, serial) + 1;
+            var tmp = Temp(element);
+            nextIndex = System.Math.Max(nextIndex, serial) + 1;
+            var firstLoadInstruction = loadBlock.Instructions[firstLoad];
+            var lastStoreInstruction = storeBlock.Instructions[lastStore];
+            foreach (var x in pieces)
+            {
+                if (!ReferenceEquals(x.Load, firstLoadInstruction)) { x.Load.OpCode = OpCode.Nop; x.Load.SetOperands(); x.Load.NativeReadSize = 0; }
+                if (!ReferenceEquals(x.Store, lastStoreInstruction)) { x.Store.OpCode = OpCode.Nop; x.Store.SetOperands(); x.Store.NativeWriteSize = 0; }
+            }
+            firstLoadInstruction.SetOperands(tmp, new ArrayAccess(srcArray, srcIndex)); firstLoadInstruction.NativeReadSize = 0;
+            lastStoreInstruction.SetOperands(new ArrayAccess(dstArray, dstIndex), tmp); lastStoreInstruction.NativeWriteSize = 0;
+            storeBlock.Instructions.InsertRange(storeBlock.Instructions.IndexOf(storeAdd), dstPrefix);
+            loadBlock.Instructions.InsertRange(loadBlock.Instructions.IndexOf(loadAdd), srcPrefix);
+            foreach (var branch in graph.Instructions)
+            for (var k = 0; k < branch.Operands.Count; k++)
+            {
+                if (ReferenceEquals(branch.Operands[k], storeAdd)) branch.SetOperand(k, dstPrefix[0]);
+                else if (ReferenceEquals(branch.Operands[k], loadAdd)) branch.SetOperand(k, srcPrefix[0]);
+            }
+            count++;
+        }
+        return count;
     }
 
     // writes S (as a whole, a field of it, memory based on it) or hands its address on
@@ -1365,17 +1510,63 @@ public static class InductionArrayAccessRecovery
     private static long? StepThrough(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, Instruction copy, LocalVariable via, LocalVariable local,
         Dictionary<LocalVariable, List<Instruction>> defs)
     {
-        if (ReferenceEquals(via, local) || !defs.TryGetValue(via, out var viaDefs)
-            || viaDefs is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } add]
-            || !ReferenceEquals(self, local))
-            return null;
+        if (ReferenceEquals(via, local) || !defs.ContainsKey(via)) return null;
         var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(copy));
         if (block == null) return null;
-        int a = block.Instructions.IndexOf(add), c = block.Instructions.IndexOf(copy);
-        if (a < 0 || a >= c) return null;
-        for (var k = a + 1; k < c; k++)
-            if (ReferenceEquals(block.Instructions[k].Destination, local)) return null;
-        return by.Value;
+        // (gap-memory r26) via's definition reaching the copy (via may have others: the loop's start, elsewhere): in the copy's block
+        // before it, else at the end of its only predecessor (the phi copy on the edge after the step's block), and so on; local not
+        // written between that definition and the copy
+        var c = block.Instructions.IndexOf(copy);
+        for (var hops = 0; hops < 4; hops++)
+        {
+            var a = block.Instructions.FindLastIndex(System.Math.Max(c - 1, 0), System.Math.Max(c, 0), i => ReferenceEquals(i.Destination, via));
+            if (a < 0)
+            {
+                if (block.Instructions.Take(c).Any(i => ReferenceEquals(i.Destination, local)) || block.Predecessors.Count != 1) return null;
+                block = block.Predecessors[0]; c = block.Instructions.Count;
+                continue;
+            }
+            if (block.Instructions[a] is not { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] }
+                || !ReferenceEquals(self, local))
+                return null;
+            for (var k = a + 1; k < c; k++)
+                if (ReferenceEquals(block.Instructions[k].Destination, local)) return null;
+            return by.Value;
+        }
+        return null;
+    }
+
+    // (gap-memory r26) the value `from` holds at `copy` as k * x (x one local not written in the copy's block before it): through the
+    // definitions reaching it in that block (or its only definition), 64-bit to 64-bit conversions, copies, left shifts, constant
+    // multiplies and sums of terms of the same x; k when that works out, else null
+    private static long? StartMultiple(ISILControlFlowGraph graph, Instruction copy, LocalVariable from, Dictionary<LocalVariable, List<Instruction>> defs)
+    {
+        var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(copy));
+        if (block == null) return null;
+        var at = block.Instructions.IndexOf(copy);
+        static bool Wide(IOperand t) => t is TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" };
+        (LocalVariable Base, long K)? Term(IOperand operand, int before, int depth)
+        {
+            if (operand is not LocalVariable l || depth > 10) return null;
+            var d = block.Instructions.FindLastIndex(System.Math.Max(before - 1, 0), System.Math.Max(before, 0), i => ReferenceEquals(i.Destination, l));
+            var def = d >= 0 ? block.Instructions[d] : defs.TryGetValue(l, out var ds) && ds.Count == 1 ? ds[0] : null;
+            var pos = d >= 0 ? d : 0;
+            switch (def)
+            {
+                case { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }: return d >= 0 ? Term(source, pos, depth + 1) : Opaque(l);
+                case { OpCode: OpCode.NumericConvert, Operands: [_, var to, var fromType, LocalVariable source] } when Wide(to) && Wide(fromType):
+                    return d >= 0 ? Term(source, pos, depth + 1) : Opaque(l);
+                case { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable source, Immediate { Value: >= 0 and < 32 } n] } when d >= 0:
+                    return Term(source, pos, depth + 1) is var (b, k) ? (b, k << (int)n.Value) : null;
+                case { OpCode: OpCode.Multiply, Operands: [_, LocalVariable source, Immediate { Value: > 0 and < 1 << 20 } m] } when d >= 0:
+                    return Term(source, pos, depth + 1) is var (b2, k2) ? (b2, k2 * m.Value) : null;
+                case { OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] } when d >= 0:
+                    return Term(x, pos, depth + 1) is var (bx, kx) && Term(y, pos, depth + 1) is var (by, ky) && ReferenceEquals(bx, by) ? (bx, kx + ky) : null;
+                default: return Opaque(l);
+            }
+        }
+        (LocalVariable, long)? Opaque(LocalVariable l) => block.Instructions.Take(at).Any(i => ReferenceEquals(i.Destination, l)) ? null : (l, 1);
+        return Term(from, at, 0) is var (_, factor) && factor > 1 ? factor : null;
     }
 
     // (gap-boot r3) a loop-invariant base B = arr + c (one definition, arr an array local defined once) used as [B + X*s + A]:
