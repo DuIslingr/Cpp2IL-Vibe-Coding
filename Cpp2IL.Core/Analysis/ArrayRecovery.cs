@@ -182,6 +182,31 @@ public static class ArrayRecovery
                         index=next;
                     }
                     else continue;
+                    // (gap-battleui r4) a multi-definition index (a loop counter) read by the address chain and written again before
+                    // the access (`add x8, x8, x9, lsl #2; add x9, x9, #1; str wzr, [x8, #0x20]` - Mem.DelAry<T>'s p[i] = default): the
+                    // access is at the value the chain read - a snapshot taken right after that read; unprovable: refused
+                    if(index is LocalVariable counter && !ReferenceEquals(counter,array) && !lanes.Any(l=>ReferenceEquals(l.Destination,counter))
+                        && (!definitions.TryGetValue(counter,out var counterDefinition) || counterDefinition==null) && !method.ParameterLocals.Contains(counter))
+                    {
+                        var chain=ChainInstructions(memory,definitions);
+                        var at=block.Instructions.IndexOf(instruction);
+                        var writtenBetween=false;Instruction? reader=null;
+                        for(var j=at-1;j>=0 && reader==null;j--)
+                        {
+                            var candidate=block.Instructions[j];
+                            if(chain.Contains(candidate) && candidate.Operands.Skip(1).Any(o=>o is LocalVariable read && ReferenceEquals(read,counter))) reader=candidate;
+                            else if(ReferenceEquals(candidate.Destination,counter)) writtenBetween=true;
+                        }
+                        if(writtenBetween)
+                        {
+                            if(reader==null) continue;
+                            var snapshotName="element_counter_"+nextIndex;
+                            var snapshot=new LocalVariable(snapshotName,new Register(null,snapshotName),counter.Type);
+                            method.Locals.Add(snapshot);
+                            block.Instructions.Insert(block.Instructions.IndexOf(reader)+1,new Instruction(nextIndex++,OpCode.Move,snapshot,counter){NativeAddress=reader.NativeAddress});
+                            index=snapshot;
+                        }
+                    }
                     // (BDSP fork) an index the address computed in the upper 32-bit lane (i + c): materialised before the access
                     var laned=false;
                     var placedAfter=new Dictionary<Instruction,Instruction>();
@@ -207,6 +232,22 @@ public static class ArrayRecovery
         }
         if(deadLaneRoots.Count>0) RemoveDeadAddressChains(cfg,deadLaneRoots);
         return changed;
+    }
+
+    // (gap-battleui r4) the single-definition instructions an address is computed by (adds, shifts, multiplies, copies, conversions)
+    private static HashSet<Instruction> ChainInstructions(MemoryOperand memory,Dictionary<LocalVariable,Instruction?> definitions)
+    {
+        var chain=new HashSet<Instruction>();
+        var work=new Stack<LocalVariable>(new[]{memory.Base,memory.Index}.OfType<LocalVariable>());
+        while(work.Count>0 && chain.Count<32)
+        {
+            var local=work.Pop();
+            if(!definitions.TryGetValue(local,out var definition) || definition==null
+                || definition.OpCode is not (OpCode.Add or OpCode.ShiftLeft or OpCode.Multiply or OpCode.Move or OpCode.NumericConvert)
+                || !chain.Add(definition)) continue;
+            foreach(var operand in definition.Operands.Skip(1)) if(operand is LocalVariable next) work.Push(next);
+        }
+        return chain;
     }
 
     // (BDSP fork) the lane arithmetic an access no longer reads (lsl/add/asr of the upper-lane index, the pointer add): pure integer
