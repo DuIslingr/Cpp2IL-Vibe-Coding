@@ -29,6 +29,52 @@ public static class MetadataSelectTailDuplication
         return count;
     }
 
+    // (gap-verify r6) the same select for a STORE that opens a merge block: `if (a) { ...; x8 = this + 0x2d4; } else { ...; x8 = this
+    // + 0x284; } [x8] = 0` (FieldPlayerEntity.OnLateUpdate clears _crossInputVectol or another 8-byte field through one shared
+    // `str xzr, [x8]`): one address web would be a phi of two field addresses, which no field names (the store became a marker;
+    // before r5 it was lowered as `x8 = 0` - silently dropped). When the merge block's first instruction (after nops) is a store
+    // through a register that every predecessor - each entering by a plain jump or falling through, the merge its only successor -
+    // last set to S + k with a different k, the store moves to the end of each predecessor (nothing runs in between, so every
+    // register holds the same value there); each copy then stores through its own field address.
+    public static int HoistSelectedAddressStores(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary is not LibCpp2IL.NintendoSwitch.NsoFile) return 0;
+        var count = 0;
+        var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var head in graph.Blocks.ToArray())
+        {
+            if (head == graph.EntryBlock || head == graph.ExitBlock || head.Predecessors.Count is < 2 or > MaxPredecessors
+                || head.Predecessors.Distinct().Count() != head.Predecessors.Count || head.Predecessors.Contains(head)) continue;
+            var at = head.Instructions.FindIndex(i => i.OpCode != OpCode.Nop);
+            if (at < 0 || head.Instructions[at] is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: Register address, Index: null } , var value] } store
+                || value is MemoryOperand || store.NativeWriteSize == 0) continue;
+            var origins = new HashSet<string>();
+            var ok = true;
+            foreach (var predecessor in head.Predecessors)
+            {
+                var last = predecessor.Instructions.LastOrDefault();
+                if (predecessor == graph.EntryBlock || predecessor.Successors is not [var only] || only != head
+                    || last is { OpCode: OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Return } || last?.IsCall == true
+                    || AddressOrigin(graph, predecessor, address.Name ?? "") is not { } origin || !origin.StartsWith("add:", System.StringComparison.Ordinal))
+                { ok = false; break; }
+                origins.Add(origin);
+            }
+            if (!ok || origins.Count < 2) continue;
+            foreach (var predecessor in head.Predecessors)
+            {
+                var copy = store.CloneWithIndex(nextIndex++);
+                var end = predecessor.Instructions.Count;
+                if (end > 0 && predecessor.Instructions[end - 1].OpCode == OpCode.Jump) end--;
+                predecessor.Instructions.Insert(end, copy);
+                predecessor.CalculateBlockType();
+            }
+            head.Instructions.RemoveAt(at);
+            head.CalculateBlockType();
+            count++;
+        }
+        return count;
+    }
+
     private static bool Duplicate(MethodAnalysisContext method, ISILControlFlowGraph graph, Block head)
     {
         if (head == graph.EntryBlock || head == graph.ExitBlock || head.Predecessors.Count is < 2 or > MaxPredecessors

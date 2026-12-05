@@ -598,10 +598,30 @@ public static class IlGenerator
             System.IO.File.AppendAllText(SignExtendReport, $"{site.Context.UnderlyingPointer:X}\t{site.Context.FullName}\t{site.Instruction.NativeAddress:X}\t{via}\t{operand}\t{definitions}\n");
     }
 
+    // (gap-verify r6) an Int32-typed local whose every definition is a 32-bit native add / sub / mul / logic op with an unsigned
+    // 32-bit operand (`subs w20, w0, w8` of two uints; native W results zero-extend), read where a 64-bit integer is expected
+    // with no conversion of its own (an explicit sxtw is a NumericConvert and keeps conv.i8): (long)(uint)x, conv.u8 - conv.i8
+    // turned a difference >= 2^31 negative (LevelUpPokemonPanel.LevelUp's addExp into the Int64 coroutine field)
+    private static bool UnsignedWordValue(IOperand operand)
+    {
+        if (operand is not LocalVariable { Type.FullName: "System.Int32" } local || _signExtendSite is not { Context.ControlFlowGraph: { } graph }) return false;
+        var any = false;
+        foreach (var definition in graph.Instructions)
+        {
+            if (definition.Destination is not LocalVariable d || !ReferenceEquals(d, local)) continue;
+            if (!(definition.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply && definition.NativeArithmeticSize == 4
+                    || definition.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && definition.NativeLogicalSize == 4)
+                || !definition.Operands.Skip(1).Any(o => o is LocalVariable { Type: { } t }
+                    && (t.IsEnumType ? t.EnumUnderlyingType?.FullName : t.FullName) == "System.UInt32")) return false;
+            any = true;
+        }
+        return any;
+    }
+
     private static List<CilInstruction> GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
         MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
-        if (SignExtendReport != null) _signExtendSite = (context, instruction);
+        _signExtendSite = (context, instruction);
         var body = method.CilMethodBody!;
         BindParameterIdentities(context);
         var instructions = body.Instructions;
@@ -2269,6 +2289,7 @@ public static class IlGenerator
         }
         if(coerceIntegral && IntegralLoadConversion(operand,expectedType) is {} integralConversion)
         {
+            if(integralConversion==CilOpCodes.Conv_I8 && UnsignedWordValue(operand))integralConversion=CilOpCodes.Conv_U8;
             if(SignExtendReport!=null && integralConversion==CilOpCodes.Conv_I8)ReportSignExtension(operand,"load");
             instructions.Add(integralConversion);
         }

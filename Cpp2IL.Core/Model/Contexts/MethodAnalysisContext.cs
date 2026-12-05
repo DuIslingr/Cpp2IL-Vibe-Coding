@@ -441,6 +441,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         BoxAddressRecovery.Run(this); _prof?.Mark();
         // (gap-calls r3) a returning tail shared by switch cases that each select a MethodInfo: one copy per case
         MetadataSelectTailDuplication.Run(this); _prof?.Mark();
+        // (gap-verify r6) a store opening a merge block through a register each path set to a different field address: per path
+        MetadataSelectTailDuplication.HoistSelectedAddressStores(this); _prof?.Mark();
         StackAddressStoreRecovery.Run(this); _prof?.Mark();
         // (gap-memory r9) loads of stack bytes written by stores of other widths / start offsets (struct built field-wise, copied
         // out in 8-byte pieces): constants or 4-byte halves, before SSA names the slots by start offset only
@@ -765,6 +767,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.RecoverLateSplitLoads(this); _prof?.Mark();
         // (gap-misc r2) a struct copied through a frame buffer (memmove in, pieces out): whole n-byte moves for the induction pass
         FrameBufferPieceCopyRecovery.Run(this); _prof?.Mark();
+        // (gap-verify r6) the same copy read through the buffer's address, destination pieces partly named as element fields
+        FrameBufferPieceCopyRecovery.RunAddressed(this); _prof?.Mark();
         // (gap-memory r18) split array accesses again, over arrays the class-test passes typed only now: `(asset as T).Data` walked
         // as [arr + 0x20 + i*8] (DataManager.<>c.<Load>b__34_0; LateFieldLoadTyping runs inside InlineClassTestRecovery)
         // (the address arithmetic a rewritten access no longer reads goes too: Lotto's (i - 1) << 3 chain)
