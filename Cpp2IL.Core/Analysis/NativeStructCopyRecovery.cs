@@ -261,6 +261,99 @@ public static class NativeStructCopyRecovery
         return total;
     }
 
+    // (gap-verify r5) &arr[c] through a strength-reduced byte offset that runs beside a counter (BattleShadowCastSystem.OnLateUpdate:
+    // `for (i = n - 1; i >= 0; i--) _castObjects[i]...` is o = (n - 1) * 40 + 0x20, c = (long)(n - 1); o -= 40, c -= 1 at the loop
+    // end; memmove(&tmp, _items + o, 40)). Out of SSA: pointer = arr + o (one Add), o defined by one start k * size + 0x20 and steps
+    // o -/+= size, c by one start (long)k / k and steps c -/+= 1 - each o step beside one c step of the same sign in its block, and
+    // the start pair in one block, with nothing reading o or c between the two halves of a pair (o == c * size + 0x20 wherever both
+    // are read), the pointer computed outside the pairs. Then &arr[c].
+    private static ArrayAccess? ParallelCounterElement(MethodAnalysisContext method, LocalVariable pointer, Dictionary<LocalVariable, Instruction> definitions,
+        LocalVariable array, TypeAnalysisContext elementType)
+    {
+        if (method.ControlFlowGraph is not { } graph || !definitions.TryGetValue(pointer, out var pointerDef)
+            || pointerDef is not { OpCode: OpCode.Add, Operands: [_, LocalVariable px, LocalVariable py] }) return null;
+        var offset = ReferenceEquals(px, array) ? py : ReferenceEquals(py, array) ? px : null;
+        if (offset == null) return null;
+        var size = elementType is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.TryGet(elementType, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(elementType, 8);
+        if (size <= 0) return null;
+        var all = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        long? Step(Instruction d, LocalVariable self) => d switch
+        {
+            { OpCode: OpCode.Add, Operands: [_, LocalVariable s, Immediate { Value: var v }] } when ReferenceEquals(s, self) => v,
+            { OpCode: OpCode.Subtract, Operands: [_, LocalVariable s, Immediate { Value: var v }] } when ReferenceEquals(s, self) => -v,
+            _ => null,
+        };
+        if (!all.TryGetValue(offset, out var offsetDefs)) return null;
+        var offsetSteps = offsetDefs.Where(d => Step(d, offset) is { } v && (v == size || v == -size)).ToList();
+        var offsetStarts = offsetDefs.Except(offsetSteps).ToList();
+        if (offsetSteps.Count == 0 || offsetStarts is not [{ OpCode: OpCode.Add, Operands: [_, var sa, var sb] } offsetStart]) return null;
+        var (product, bias) = sa is LocalVariable sl && sb is Immediate si ? (sl, si.Value) : sb is LocalVariable sl2 && sa is Immediate si2 ? (sl2, si2.Value) : (null, 0L);
+        if (product == null || bias != 0x20 || !all.TryGetValue(product, out var productDefs) || productDefs.Count != 1) return null;
+        LocalVariable? k = productDefs[0] switch
+        {
+            { OpCode: OpCode.Multiply, Operands: [_, LocalVariable a, Immediate { Value: var f }] } when f == size => a,
+            { OpCode: OpCode.Multiply, Operands: [_, Immediate { Value: var f }, LocalVariable a] } when f == size => a,
+            { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable a, Immediate { Value: >= 0 and < 16 } sh] } when 1L << (int)sh.Value == size => a,
+            _ => null,
+        };
+        if (k == null || (k.Type?.IsEnumType == true ? k.Type.EnumUnderlyingType : k.Type)?.FullName is not ("System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte")) return null;
+        // the start value of a counter is k itself, or k through integer conversions of single-definition locals
+        bool IsK(IOperand o, int depth = 0)
+        {
+            if (ReferenceEquals(o, k)) return true;
+            if (depth > 3 || o is not LocalVariable l || !all.TryGetValue(l, out var ld) || ld.Count != 1) return false;
+            return ld[0] switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, var src] } => IsK(src, depth + 1),
+                { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int32" or "System.Int64" }, _, var src] } => IsK(src, depth + 1),
+                _ => false,
+            };
+        }
+        var homes = new Dictionary<Instruction, Graphs.Block>(ReferenceEqualityComparer.Instance);
+        foreach (var b in graph.Blocks) foreach (var i in b.Instructions) homes[i] = b;
+        bool Reads(Instruction i, LocalVariable l) => i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => Mentions(o, l));
+        // the two halves of a pair in one block, nothing reading either local between them
+        bool Paired(Instruction a, Instruction b, LocalVariable c)
+        {
+            if (!homes.TryGetValue(a, out var ba) || !homes.TryGetValue(b, out var bb) || !ReferenceEquals(ba, bb)) return false;
+            var (x, y) = (ba.Instructions.IndexOf(a), ba.Instructions.IndexOf(b));
+            for (var at = Math.Min(x, y) + 1; at < Math.Max(x, y); at++)
+                if (Reads(ba.Instructions[at], offset) || Reads(ba.Instructions[at], c)) return false;
+            return true;
+        }
+        foreach (var (counter, counterDefs) in all)
+        {
+            if (ReferenceEquals(counter, offset) || counter.Type?.FullName is not ("System.Int64" or "System.Int32")) continue;
+            var counterSteps = counterDefs.Where(d => Step(d, counter) is 1 or -1).ToList();
+            var counterStarts = counterDefs.Except(counterSteps).ToList();
+            if (counterSteps.Count != offsetSteps.Count || counterStarts is not [{ } counterStart]) continue;
+            IOperand? cs = counterStart switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, var moved] } => moved,
+                { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.Int32" }, _, var converted] } => converted,
+                _ => null,
+            };
+            if (cs == null || !IsK(cs) || !Paired(offsetStart, counterStart, counter)) continue;
+            var unpaired = new List<Instruction>(counterSteps);
+            var ok = true;
+            foreach (var os in offsetSteps)
+            {
+                var partner = unpaired.FirstOrDefault(cst => Step(cst, counter) * size == Step(os, offset) && Paired(os, cst, counter));
+                if (partner == null) { ok = false; break; }
+                unpaired.Remove(partner);
+            }
+            if (!ok) continue;
+            // the pointer is computed outside every pair
+            if (!homes.TryGetValue(pointerDef, out var pb)) continue;
+            var pAt = pb.Instructions.IndexOf(pointerDef);
+            bool Inside(Instruction a, Instruction b) => homes[a] == pb && homes[b] == pb
+                && Math.Min(pb.Instructions.IndexOf(a), pb.Instructions.IndexOf(b)) < pAt && pAt < Math.Max(pb.Instructions.IndexOf(a), pb.Instructions.IndexOf(b));
+            if (Inside(offsetStart, counterStart) || offsetSteps.Any(os => counterSteps.Any(cst => Inside(os, cst)))) continue;
+            return new ArrayAccess(array, counter);
+        }
+        return null;
+    }
+
     // (gap-verify r5) every use of `local` but the copy `call`: a plain load [local + k] of w bytes that is exactly a scalar /
     // reference leaf of `type` at k inside the copied size; null when any use is something else (or there is none)
     private static List<(Instruction Reader, FieldReference Field)>? ReadOnlyPieces(ISILControlFlowGraph graph, Instruction call, LocalVariable local,
@@ -337,6 +430,7 @@ public static class NativeStructCopyRecovery
             var nullable = definitions.ToDictionary(p => p.Key, p => (Instruction?)p.Value);
             var elementType = ((SzArrayTypeAnalysisContext)arrays.First().Type!).ElementType;
             if (ArrayRecovery.MatchFullStructPointer(pointer, elementType, 8, nullable) is { } access) return (access, elementType);
+            if (ParallelCounterElement(method, pointer, definitions, arrays.First(), elementType) is { } counted) return (counted, elementType);
             // arr + 0x20 + i * n in any order of the two adds, the product i * n of a 32-bit index (smaddl / madd: the array's bounds
             // check before it keeps i * n inside the array, so no wrap); MatchFullStructPointer keeps 32-bit products atomic
             var array = arrays.First();
