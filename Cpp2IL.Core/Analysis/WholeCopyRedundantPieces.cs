@@ -17,7 +17,18 @@ namespace Cpp2IL.Core.Analysis;
 // reads writing memory or calling, the piece stores write what the whole copy writes: they go. Anything else stays.
 public static class WholeCopyRedundantPieces
 {
-    public static int Run(MethodAnalysisContext method)
+    // (gap-memory r29) only the first part (pieces next to `D = W` for a local D), before the packed-lane split: the field-copy parts
+    // stay late - there a "whole" field copy can still be the narrow native store of its first lanes (UnionWork.<StartHeight>:
+    // targetPos = v's 8-byte store beside the z piece) that the passes between split into lane stores
+    public static int RunLocals(MethodAnalysisContext method)
+    {
+        var count = Run(method, localsOnly: true);
+        return count;
+    }
+
+    public static int Run(MethodAnalysisContext method) => Run(method, localsOnly: false);
+
+    private static int Run(MethodAnalysisContext method, bool localsOnly)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
         var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
@@ -66,6 +77,7 @@ public static class WholeCopyRedundantPieces
                 count++;
             }
         }
+        if (localsOnly) { if (count > 0) DeadCodeEliminator.Run(method); return count; }
         count += SplitWholeValueStores(graph, defs);
         count += FieldCopyPieces(graph);
         count += FrameSlotPieceCopies(method, graph);
@@ -106,8 +118,11 @@ public static class WholeCopyRedundantPieces
         foreach (var block in graph.Blocks)
         foreach (var whole in block.Instructions.ToArray())
         {
-            if (whole is not { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: { Type: { IsValueType: false } } owner } field, LocalVariable { Type: { } wType } source] }
-                || field.Field.IsStatic || !field.Field.FieldType.IsValueType || field.Field.FieldType.IsEnumType || TypeSizes.IsScalarValueType(field.Field.FieldType)
+            if (whole is not { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: { Type: { IsValueType: false } } owner } field, LocalVariable source] }
+                // (gap-memory r29) W untyped (a register copy of a typed struct local, one definition): that local's type
+                || (source.Type ?? (defs.GetValueOrDefault(source) is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: { IsValueType: true } copiedType }] }] ? copiedType : null)) is not { } wType
+                // (gap-memory r29) a static field through its class's static storage local too (pieces at [storage + off + k])
+                || field.Field.IsStatic && owner.Type is not StaticFieldStorageTypeAnalysisContext || !field.Field.FieldType.IsValueType || field.Field.FieldType.IsEnumType || TypeSizes.IsScalarValueType(field.Field.FieldType)
                 || !TrivialConstructorRecovery.SameType(wType, field.Field.FieldType)) continue;
             var size = field.Field.FieldType is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.TryGet(field.Field.FieldType, 8)?.Size ?? 0
                 : TypeSizes.UnboxedSize(field.Field.FieldType, 8);
@@ -207,6 +222,21 @@ public static class WholeCopyRedundantPieces
                         && TypeSizes.UnboxedSize(toType, 8) >= TypeSizes.UnboxedSize(fromType, 8)) { pieceValue = narrower; continue; }
                     if (chainDef is { OpCode: OpCode.Move, Operands: [_, var moved] } && moved is LocalVariable or FieldReference) { pieceValue = moved; continue; }
                     break;
+                }
+                // (gap-memory r29) or a local read as [R + at] of the piece's width where W is a copy of the struct local R made in the
+                // same block as that read, nothing between the two writing R (IlcaNetSession.UpdateDispatchWorkerTh: `ldp x9, x8, [sp,
+                // #0x48]` - W = root whole, x8 = [root + 8] - then static Result = W and [static + off + 8] = x8): the piece is W's bytes
+                if (at >= 0 && width > 0 && at + width <= size && pieceValue is LocalVariable rawLocal
+                    && defs.GetValueOrDefault(rawLocal) is [{ OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable rawBase, Index: null } rawMemory] } rawDefinition]
+                    && rawMemory.Addend == at && rawDefinition.NativeReadSize == width && rawBase.Type is { IsValueType: true }
+                    && defs.GetValueOrDefault(source) is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable copied] } sourceDefinition] && ReferenceEquals(copied, rawBase)
+                    && homes.TryGetValue(rawDefinition, out var rawHome) && homes.TryGetValue(sourceDefinition, out var sourceHome) && ReferenceEquals(rawHome, sourceHome)
+                    && rawHome.Instructions.IndexOf(rawDefinition) is var ra && rawHome.Instructions.IndexOf(sourceDefinition) is var sa
+                    && !rawHome.Instructions.Skip(Math.Min(ra, sa) + 1).Take(Math.Abs(ra - sa) - 1).Any(x => x.IsCall || WritesW(x, rawBase)))
+                {
+                    piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeWriteSize = 0; piece.NativeReadSize = 0;
+                    count++;
+                    continue;
                 }
                 // (a direct W.f read stands for the native load of W's own bytes at that offset: no padding condition)
                 var paddingOk = pieceValue is FieldReference pv && Width(pv.Field.FieldType) is var pw && pw > 0
