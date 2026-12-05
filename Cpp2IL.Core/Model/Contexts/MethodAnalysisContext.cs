@@ -686,8 +686,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // (gap-memory r22) a load through a typed pointer folded into its store: split again, one memory side each for the array passes
         PointerAccessRecovery.SplitPointerSourceCopies(this); _prof?.Mark();
+        // (gap-battleui r2) an array local typed after an interface it is passed as (ICollection<T>): T[] for the array passes
+        var arraysRetyped = ArrayDefinitionRetype.Run(this) > 0; _prof?.Mark();
         // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
         ArrayRecovery.Run(this); _prof?.Mark();
+        if (arraysRetyped)
+        {
+            MetadataResolver.ResolveFieldOffsets(this);
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        }
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-memory r20) elements and bounds lengths of multi-dimensional arrays: A.Get(i, j) / A.Set(i, j, v) / A.GetLength(k)
