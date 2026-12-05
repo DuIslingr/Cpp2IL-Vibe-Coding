@@ -308,6 +308,7 @@ public class Instruction : IOperand
 
             OpCode.Box or OpCode.IsInst or OpCode.CastClass or OpCode.Unbox or OpCode.UnboxAny => [_operands[2]],
             OpCode.ArrayNullCheck => [_operands[0]],
+            OpCode.ObjectNullCheck => [_operands[0]],
             OpCode.NumericConvert => [_operands[3]],
             OpCode.LoadVirtualFunction => [_operands[2]],
             OpCode.NewVirtualDelegate => [_operands[3]],

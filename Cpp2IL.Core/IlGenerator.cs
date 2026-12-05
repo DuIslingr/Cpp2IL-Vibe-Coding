@@ -1029,6 +1029,20 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Pop);
                 break;
 
+            // (gap-memory r27) x.GetType() through callvirt: NullReferenceException when x is null, nothing otherwise
+            case OpCode.ObjectNullCheck:
+                if(instruction.Operands is not [LocalVariable {Type:{IsValueType:false}} checkedObject])
+                    throw new DecompilerException("Managed object null-check type is unproven");
+                LoadOperand(checkedObject,method,locals,writeLine,context.AppContext.SystemTypes.SystemObjectType);
+                {
+                    var corLib=method.DeclaringModule!.CorLibTypeFactory;
+                    var getType=corLib.Object.Type.CreateMemberReference("GetType",
+                        MethodSignature.CreateInstance(corLib.CorLibScope.CreateTypeReference("System","Type").ToTypeSignature(false)));
+                    instructions.Add(CilOpCodes.Callvirt,getType);
+                }
+                instructions.Add(CilOpCodes.Pop);
+                break;
+
             case OpCode.Unbox:
                 if (instruction.Operands is not [_, TypeAnalysisContext unboxedType, var boxedObject]
                     || !unboxedType.IsValueType || unboxedType.HasAnyGenericParameters()

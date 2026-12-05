@@ -61,7 +61,12 @@ public static class InductionArrayAccessRecovery
             if (count > 0 || biasedOnly > 0) DeadCodeEliminator.Run(method);
             return count + biasedOnly;
         }
-        if (ElementPieceCopies(method, defs, inductions, ref nextIndex) is > 0 and var copied)
+        var copied = ElementPieceCopies(method, defs, inductions, ref nextIndex);
+        if (copied > 0) defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        // (gap-memory r27) and the copies between an element and a struct local
+        copied += LocalPieceCopies(method, defs, inductions, ref nextIndex);
+        if (copied > 0)
         {
             count += copied;
             defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
@@ -610,6 +615,138 @@ public static class InductionArrayAccessRecovery
                 else if (ReferenceEquals(branch.Operands[k], loadAdd)) branch.SetOperand(k, srcPrefix[0]);
             }
             count++;
+        }
+        return count;
+    }
+
+    // (gap-memory r27) the same piecewise copy between a struct element and a struct LOCAL of the element type, in either direction
+    // (KinomiWork.SetDefault: `grow = arr[i]` as `ldp x9, x8, [P]; stp x9, x8, [sp]`, then grow's fields and set_wet(&grow), then
+    // `arr2[i] = grow` as `ldp x25, x23, [sp]` ... `stp x25, x23, [Q]`). The local's side of a piece is its first w bytes (the
+    // local itself, read / written with a native width below its size) or [S + c] (AddressedStackFieldStoreRecovery's form of a
+    // frame struct whose address is taken). E = arr + off (one definition, off an induction over arr's struct elements) is used
+    // only by pieces, all loads (E the source) or all stores (E the destination), in E's block; each piece's value a local
+    // defined once and used once, by the other side's access of the same width at the same offset; the pieces tile every field
+    // byte of the element, none overlapping. The loads lie in one block and the stores in one block (each the block of the
+    // side's first access); from the first to the last load and from the first to the last store nothing but register
+    // arithmetic / compares / reads; nothing writes the source between its loads and nothing reads or writes S between the
+    // stores into it. The first load becomes tmp = arr[idx] / tmp = S, the last store S = tmp / arr[idx] = tmp; the rest go.
+    private static int LocalPieceCopies(MethodAnalysisContext method, Dictionary<LocalVariable, List<Instruction>> defs,
+        Dictionary<LocalVariable, (long Start, long Step)> inductions, ref int nextIndex)
+    {
+        var graph = method.ControlFlowGraph!;
+        var system = method.AppContext.SystemTypes;
+        var count = 0;
+        Block? HomeOf(Instruction i) => graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(i));
+        int UseCount(LocalVariable v) => graph.Instructions.Count(i => i.Operands.Any(o => Mentions(o, v)) && !(i.Destination is LocalVariable d && ReferenceEquals(d, v)));
+        // the local's side of a piece: (S, c, width) for `S` with a narrow native width or [S + c]
+        (LocalVariable Local, long C, int Width)? LocalSide(Instruction i, int operand, long size)
+        {
+            var width = operand == 0 ? i.NativeWriteSize : i.NativeReadSize;
+            if (width is not (1 or 2 or 4 or 8)) return null;
+            return i.Operands[operand] switch
+            {
+                LocalVariable { Type: { IsValueType: true } } s when width < size => (s, 0, width),
+                MemoryOperand { Base: LocalVariable { Type: { IsValueType: true } } s, Index: null, Addend: var c } when c >= 0 && c + width <= size => (s, c, width),
+                _ => null,
+            };
+        }
+        foreach (var eBlock in graph.Blocks.ToArray())
+        foreach (var eAdd in eBlock.Instructions.ToArray())
+        {
+            if (eAdd is not { OpCode: OpCode.Add, Operands: [LocalVariable address, LocalVariable x, LocalVariable y] }
+                || defs.GetValueOrDefault(address)?.Count != 1) continue;
+            var (array, offset) = x.Type is SzArrayTypeAnalysisContext ? (x, y) : y.Type is SzArrayTypeAnalysisContext ? (y, x) : (null, null);
+            if (array == null || offset == null || !inductions.TryGetValue(offset, out var induction)) continue;
+            var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
+            if (!element.IsValueType || element.IsEnumType || TypeSizes.IsScalarValueType(element) || element.HasAnyGenericParameters()
+                || element is GenericInstanceTypeAnalysisContext) continue;
+            var size = TypeSizes.UnboxedSize(element, 8);
+            var bias = induction.Start - 0x20;
+            if (size <= 8 || induction.Step != size || bias < 0 || bias % size != 0) continue;
+            var at = eBlock.Instructions.IndexOf(eAdd);
+            var uses = graph.Instructions.Where(i => !ReferenceEquals(i, eAdd) && i.Operands.Any(o => Mentions(o, address))).ToList();
+            if (uses.Count < 2) continue;
+            bool? elementIsSource = null;
+            LocalVariable? local = null;
+            var pieces = new List<(Instruction Load, Instruction Store, long C, int Width)>();
+            foreach (var use in uses)
+            {
+                var asLoad = use is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable lb, Index: null }] } && ReferenceEquals(lb, address);
+                var asStore = use is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable sb, Index: null }, LocalVariable] } && ReferenceEquals(sb, address);
+                if (asLoad == asStore || elementIsSource != null && elementIsSource != asLoad || !ReferenceEquals(HomeOf(use), eBlock)
+                    || eBlock.Instructions.IndexOf(use) <= at) { pieces.Clear(); break; }
+                elementIsSource = asLoad;
+                var memory = (MemoryOperand)use.Operands[asLoad ? 1 : 0];
+                var width = asLoad ? use.NativeReadSize : use.NativeWriteSize;
+                var value = (LocalVariable)use.Operands[asLoad ? 0 : 1];
+                if (width is not (1 or 2 or 4 or 8) || memory.Addend < 0 || memory.Addend + width > size
+                    || defs.GetValueOrDefault(value)?.Count != 1 || UseCount(value) != 1) { pieces.Clear(); break; }
+                // the other side: the one use of the loaded value (a store into S) / the one definition of the stored value (a load of S)
+                var other = asLoad ? graph.Instructions.FirstOrDefault(i => !ReferenceEquals(i, use) && i.Operands.Any(o => Mentions(o, value)))
+                    : defs[value][0];
+                if (other is not { OpCode: OpCode.Move, Operands.Count: 2 } || asLoad && !(other.Operands[1] is LocalVariable ov && ReferenceEquals(ov, value))
+                    || LocalSide(other, asLoad ? 0 : 1, size) is not var (s, c, w) || c != memory.Addend || w != width
+                    || local != null && !ReferenceEquals(local, s) || !TrivialConstructorRecovery.SameType(s.Type, element)) { pieces.Clear(); break; }
+                local = s;
+                pieces.Add(asLoad ? (use, other, c, w) : (other, use, c, w));
+            }
+            if (pieces.Count < 2 || local == null || elementIsSource == null) continue;
+            var covered = new int[size];
+            foreach (var p in pieces) for (var k = p.C; k < p.C + p.Width; k++) covered[k]++;
+            if (covered.Any(n => n > 1)) continue;
+            var fieldBytes = element.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset >= 0)
+                .SelectMany(f => Enumerable.Range(f.Offset, (int)(f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8)));
+            if (fieldBytes.Any(k => k >= size || covered[k] == 0)) continue;
+            var loadBlock = HomeOf(pieces[0].Load)!;
+            var storeBlock = HomeOf(pieces[0].Store)!;
+            if (pieces.Any(p => !ReferenceEquals(HomeOf(p.Load), loadBlock) || !ReferenceEquals(HomeOf(p.Store), storeBlock))) continue;
+            var firstLoad = pieces.Select(p => loadBlock.Instructions.IndexOf(p.Load)).Min();
+            var lastLoad = pieces.Select(p => loadBlock.Instructions.IndexOf(p.Load)).Max();
+            var firstStore = pieces.Select(p => storeBlock.Instructions.IndexOf(p.Store)).Min();
+            var lastStore = pieces.Select(p => storeBlock.Instructions.IndexOf(p.Store)).Max();
+            if (ReferenceEquals(loadBlock, storeBlock) && firstStore < lastLoad) continue;
+            var pieceSet = pieces.SelectMany(p => new[] { p.Load, p.Store }).ToHashSet();
+            var s0 = local;
+            bool Pure(Instruction i) => pieceSet.Contains(i) || !i.IsCall && i.Destination is not (MemoryOperand or FieldReference or ArrayAccess)
+                && i.OpCode is OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.CheckLess or OpCode.CheckEqual or OpCode.CheckNotEqual
+                    or OpCode.CheckGreater or OpCode.Not or OpCode.ConditionalJump or OpCode.Jump or OpCode.Nop or OpCode.NumericConvert or OpCode.Multiply
+                && !(i.OpCode == OpCode.Move && i.Destination is not LocalVariable)
+                && !i.Operands.Any(o => Mentions(o, s0) || o is AddressOf a && Mentions(a.Target, s0));
+            if (!loadBlock.Instructions.Skip(firstLoad).Take(lastLoad - firstLoad + 1).All(Pure)
+                || !storeBlock.Instructions.Skip(firstStore).Take(lastStore - firstStore + 1).All(Pure)) continue;
+            // E's array is not redefined between E's add and its last access (the index is computed at the add: a step of the
+            // offset after it, `add x27, x27, #0x10` before the stores, does not matter)
+            var eLast = pieces.Select(p => eBlock.Instructions.IndexOf(elementIsSource.Value ? p.Load : p.Store)).Max();
+            if (eBlock.Instructions.Skip(at + 1).Take(eLast - at).Any(i => i.Destination is LocalVariable d && ReferenceEquals(d, array))) continue;
+            var serial = nextIndex;
+            LocalVariable Temp(TypeAnalysisContext type) { var n = "induction_" + serial++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+            var prefix = new List<Instruction>();
+            if (offset.Type == null) offset.Type = system.SystemInt64Type;
+            IOperand indexValue = offset;
+            if (induction.Start != 0) { var t = Temp(system.SystemInt64Type); prefix.Add(new Instruction(serial++, OpCode.Subtract, t, indexValue, new Immediate(induction.Start))); indexValue = t; }
+            if (induction.Step != 1) { var t = Temp(system.SystemInt64Type); prefix.Add(new Instruction(serial++, OpCode.Divide, t, indexValue, new Immediate(induction.Step))); indexValue = t; }
+            var index = Temp(system.SystemInt32Type);
+            prefix.Add(new Instruction(serial++, OpCode.NumericConvert, index, system.SystemInt32Type, system.SystemInt64Type, indexValue));
+            IOperand final = index;
+            if (bias != 0) { var t = Temp(system.SystemInt32Type); prefix.Add(new Instruction(serial++, OpCode.Add, t, index, new Immediate(bias / size))); final = t; }
+            var tmp = Temp(element);
+            nextIndex = System.Math.Max(nextIndex, serial) + 1;
+            var firstLoadInstruction = loadBlock.Instructions[firstLoad];
+            var lastStoreInstruction = storeBlock.Instructions[lastStore];
+            foreach (var p in pieces)
+            {
+                if (!ReferenceEquals(p.Load, firstLoadInstruction)) { p.Load.OpCode = OpCode.Nop; p.Load.SetOperands(); p.Load.NativeReadSize = 0; }
+                if (!ReferenceEquals(p.Store, lastStoreInstruction)) { p.Store.OpCode = OpCode.Nop; p.Store.SetOperands(); p.Store.NativeWriteSize = 0; }
+            }
+            var arrayAccess = new ArrayAccess(array, final);
+            firstLoadInstruction.SetOperands(tmp, elementIsSource.Value ? arrayAccess : local); firstLoadInstruction.NativeReadSize = 0;
+            lastStoreInstruction.SetOperands(elementIsSource.Value ? local : arrayAccess, tmp); lastStoreInstruction.NativeWriteSize = 0;
+            eBlock.Instructions.InsertRange(eBlock.Instructions.IndexOf(eAdd), prefix);
+            foreach (var branch in graph.Instructions)
+            for (var k = 0; k < branch.Operands.Count; k++)
+                if (ReferenceEquals(branch.Operands[k], eAdd)) branch.SetOperand(k, prefix[0]);
+            count++;
+            defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
         }
         return count;
     }

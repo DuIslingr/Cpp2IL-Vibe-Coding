@@ -146,6 +146,16 @@ public static class InlineClassTestRecovery
             if(!thisSource && !InlineClassCastRecovery.HasNullBypass(match,defs)
                 && !DominatingReferenceGuardProof.NonNullAt(method,source,depth)
                 && !(nullFaultsFirst=NullArmFaultsFirst(match,source) || FailureFaultsOnSource(match,source))){Trace(method,depth,$"no null bypass: failure b{match.Failure.ID} [{string.Join("; ",match.Failure.Instructions.Take(3))}] success b{match.Success.ID} [{string.Join("; ",match.Success.Instructions.Take(3))}] -> b{string.Join(",",match.Success.Successors.Select(b=>b.ID))} [{string.Join("; ",match.Success.Successors.FirstOrDefault()?.Instructions.Take(2) ?? [])}]");continue;}
+            // (gap-battleui r4) a castclass whose match joins other ways in (EvCmd_OJIGI: the null bypasses of each source meet the
+            // cast's match at `entity == null`): the slot block's copies of x for that join (r = x, the join's phi copy) get an
+            // edge block of their own, the match's own success, where they read the cast's result
+            if(match.Success.Predecessors.Count>1 && SplitMatchCopies(cfg,match,source))
+            {
+                defs=cfg.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1)
+                    .ToDictionary(g=>g.Key,g=>g.Single());
+                if(InlineClassCastRecovery.TryMatch(depth,defs) is not { } rematched){Trace(method,depth,"rematch");continue;}
+                match=rematched;
+            }
             var insertion=CheckInsertionBlock(method,match,source);
             if(insertion==null){Trace(method,depth,"insertion");continue;}
             SinkEdgeCopies(match,source);
@@ -626,6 +636,40 @@ public static class InlineClassTestRecovery
     // success, so it moves to success's start when the failure blocks never read r, nothing after it in the slot block reads or
     // writes r or x, and every other way into success ends with the same copy (r = x, neither written after it) - then success
     // sets r to the value it already had on those ways, and the slot block holds only the kernel.
+    // the slot block's trailing copies `r = x` (after its compare, read by no kernel instruction) when the failure only throws (the copy
+    // is dead there): moved into a new block on the match edge
+    private static bool SplitMatchCopies(ISILControlFlowGraph cfg,InlineClassCastRecovery.Match match,LocalVariable source)
+    {
+        var slot=match.Ancestor;
+        if(match.Failure.Instructions.Where(i=>i.OpCode is not (OpCode.Nop or OpCode.Jump)).LastOrDefault() is not {OpCode:OpCode.Throw}
+           || match.Failure.Instructions.Any(i=>i.IsCall) || slot.Successors.Count!=2 || !slot.Successors.Contains(match.Success)
+           || slot.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump} jump)return false;
+        var copies=new List<Instruction>();
+        for(var n=slot.Instructions.Count-2;n>=0;n--)
+        {
+            var i=slot.Instructions[n];
+            if(i is not {OpCode:OpCode.Move,Operands:[LocalVariable r,LocalVariable x]} || !ReferenceEquals(x,source) || ReferenceEquals(r,source))break;
+            if(slot.Instructions.Any(other=>!ReferenceEquals(other,i) && other.Operands.Any(o=>Contains(o,r))))break;
+            copies.Insert(0,i);
+        }
+        if(copies.Count==0)return false;
+        var edge=new Block{ID=cfg.Blocks.Max(b=>b.ID)+1,BlockType=BlockType.Fall};
+        foreach(var c in copies)slot.Instructions.Remove(c);
+        edge.Instructions.AddRange(copies);
+        var success=match.Success;
+        for(var k=0;k<slot.Successors.Count;k++)if(ReferenceEquals(slot.Successors[k],success))slot.Successors[k]=edge;
+        var at=success.Predecessors.IndexOf(slot);success.Predecessors[at]=edge;
+        edge.Predecessors.Add(slot);edge.Successors.Add(success);
+        if(ReferenceEquals(jump.Operands[0],success))
+        {
+            jump.SetOperand(0,edge);
+            edge.Instructions.Add(new Instruction(copies[^1].Index,OpCode.Jump,success));
+        }
+        else edge.Instructions.Add(new Instruction(copies[^1].Index,OpCode.Jump,success));
+        cfg.Blocks.Add(edge);
+        return true;
+    }
+
     // (gap-battleui r4) a csel's constant copy repeated in the hierarchy-slot block: both test blocks set `r = c` for the shared failure
     // edge (BoxWindow.SetCursor: `v = 4f` before the depth branch and again before the slot branch). The slot block, entered only from
     // the depth block, sets r to the value it already holds when nothing between writes r: the repeat goes, and the depth block's copy
