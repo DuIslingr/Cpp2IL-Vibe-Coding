@@ -1257,6 +1257,7 @@ public static class ArrayRecovery
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         var pending = new List<(Instruction Instruction, int Operand, LocalVariable Array, LocalVariable Index, long Bias)>();
+        HashSet<LocalVariable>? allocated = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -1278,8 +1279,13 @@ public static class ArrayRecovery
                     instruction.SetOperand(i, new ArrayAccess(array, index));
                 // (gap-verify r10) a strength-reduced index that already counts the array header: [arr + j*s] with j = i + 0x20/s
                 // (SoftwareKeyboard.OpenInternal's `for (; i < 8; i++) separateTextPos[i] = -1` as x8 = i + 8, str w9, [x10, x8,
-                // lsl #2]) is arr[j - 0x20/s] - the same address, and the same bound (the native check was on i)
-                else if (BiasedElementIndex(memory, arrayType, pointerSize) is { } bias && memory.Index is LocalVariable biased)
+                // lsl #2]) is arr[j - 0x20/s] - the same address, and the same bound (the native check was on i). Never for an
+                // array allocated here: an alloca'd int buffer modelled as int[] (FindAllocaArrays) has its base register at
+                // element 0, and an access the alloca scan did not tag is [buf + i*4], not a biased index
+                // (ContestViewSystem.__UpdateSequence__'s `str w8, [x21, w22, sxtw #2]`)
+                else if (BiasedElementIndex(memory, arrayType, pointerSize) is { } bias && memory.Index is LocalVariable biased
+                         && !(allocated ??= method.ControlFlowGraph.Instructions.Where(a => a.OpCode == OpCode.NewArr && a.Operands.Count > 0 && a.Operands[0] is LocalVariable)
+                             .Select(a => (LocalVariable)a.Operands[0]).ToHashSet()).Contains(array))
                     pending.Add((instruction, i, array, biased, bias));
             }
         }
