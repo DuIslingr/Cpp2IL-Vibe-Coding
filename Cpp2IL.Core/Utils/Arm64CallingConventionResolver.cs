@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 
@@ -67,7 +68,57 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
     // (gap-e2e) the method's OWN incoming parameters: closed generic pairs too (PairSize generic). Call sites keep the old
     // resolution - their argument assembly does not project generic pairs (27 accepted callers lost when it was global).
-    public IOperand[] ResolveForOwnParameters(MethodAnalysisContext ctx) => Resolve(ctx, true);
+    public IOperand[] ResolveForOwnParameters(MethodAnalysisContext ctx)
+    {
+        var closed = ClosedInstanceRegisters(ctx, out var why);
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_CLOSEDABI") == "1" && why != null)
+        {
+            var own = string.Join(",", Resolve(ctx, true).Select(o => o.ToString()));
+            var used = closed == null ? null : string.Join(",", closed.Select(o => o.ToString()));
+            if (used != own) System.Console.Error.WriteLine($"CLOSEDABI\t{ctx.UnderlyingPointer:X}\t{ctx.FullName}\t{why}\t{own}\t{used}");
+        }
+        return closed ?? Resolve(ctx, true);
+    }
+
+    public IOperand[]? ClosedInstanceRegisters(MethodAnalysisContext ctx) => ClosedInstanceRegisters(ctx, out _);
+
+    // (gap-battleui) an open generic definition has no code of its own: its body is the code of the closed instantiations
+    // registered at its address (TaskValueControl`1..ctor is TaskValueControl<float>..ctor). Its T-typed parameters were given
+    // integer registers (from/to in X1/X2, onUpdate in X3), but that code takes a float T in V registers (from/to in S0/S1,
+    // onUpdate in X1). When every such instantiation at the address resolves its parameters to the same plain registers (X/V
+    // or stack - no HFA / pair aggregates, whose projection needs the closed type) and agrees on the return register and on
+    // the hidden return buffer, the open body's parameters live where that code has them. Shared (__Canon) bodies have no
+    // closed instantiation at their address and keep their own resolution.
+    // why: null when no closed instantiation of ctx is at its address, else "adopted" or the refusal (with the first closed ABI)
+    private IOperand[]? ClosedInstanceRegisters(MethodAnalysisContext ctx, out string? why)
+    {
+        why = null;
+        if (ctx is ConcreteGenericMethodAnalysisContext || ctx.UnderlyingPointer == 0
+            || !(ctx.ReturnType.HasAnyGenericParameters() || ctx.Parameters.Any(p => p.ParameterType.HasAnyGenericParameters()))
+            || !ctx.AppContext.MethodsByAddress.TryGetValue(ctx.UnderlyingPointer, out var aliases)) return null;
+        string? agreed = null;
+        IOperand[]? chosen = null;
+        foreach (var alias in aliases.OfType<ConcreteGenericMethodAnalysisContext>().Distinct())
+        {
+            if (!ReferenceEquals(alias.BaseMethodContext, ctx)) continue;
+            if (alias.ReturnType.HasAnyGenericParameters() || alias.Parameters.Any(p => p.ParameterType.HasAnyGenericParameters())
+                || alias.Parameters.Count != ctx.Parameters.Count || alias.IsStatic != ctx.IsStatic) { why = "refused:open-alias"; return null; }
+            var resolved = Resolve(alias, true);
+            var key = string.Join(",", resolved.Select(o => o.ToString())) + "|" + ReturnRegister(alias).Name;
+            if (resolved.Any(o => o is Register { Name: var name } && !(name.Length == 2 && name[0] is 'X' or 'V' && char.IsDigit(name[1]))
+                    || o is not (Register or StackOffset))) { why = "refused:aggregate " + key; return null; }
+            if (!alias.IsVoid && alias.ReturnType.IsValueType && !IsFloatingPoint(alias.ReturnType) && !TypeSizes.IsScalarValueType(alias.ReturnType))
+            { why = "refused:struct-return " + key; return null; }   // a struct return (pair / HFA / hidden buffer) needs the closed type
+            if (agreed != null && agreed != key) { why = "refused:disagree " + key; return null; }
+            agreed = key;
+            chosen = resolved;
+        }
+        if (chosen == null) return null;
+        // the open return register must be the closed one too (an open T return is X0 by its own resolution)
+        if (!ctx.IsVoid && agreed!.Split('|')[1] != ReturnRegister(ctx).Name) { why = "refused:return-register " + agreed; return null; }
+        why = "adopted " + agreed;
+        return chosen;
+    }
 
     private IOperand[] Resolve(MethodAnalysisContext ctx, bool genericPairs)
     {
