@@ -113,6 +113,7 @@ public static class PackedLaneFieldStoreRecovery
         count += SplitComposedHalves(method, graph);
         count += SplitPartialZeroStores(method, graph);
         if (count > 0) DeadCodeEliminator.Run(graph);
+        RefuseWidenedFloats(graph);
         return count;
     }
 
@@ -216,10 +217,20 @@ public static class PackedLaneFieldStoreRecovery
         return count;
     }
 
-    // (gap-battleui r3, TrainerSimpleParam.Factory) an 8-byte store of `lo | hi << 32` - two 4-byte frame fields read whole and
-    // composed by MixedWidthStackLoadRecovery (loseLoopTime: float, trainerAge: enum, copied into the return buffer as one x
-    // register) - into memory whose bytes [o, o + 4) and [o + 4, o + 8) are each exactly one 4-byte field: two field stores, lo
-    // and hi as they are, when each value's type is that field's storage (a float lane only into a float field)
+    // (gap-memory r23) a run Composed zero-extended that typing found to be a float (its bits came through an X register): the
+    // numeric conv.u8 would change it - wherever no field split took the composition, the body is refused
+    private static void RefuseWidenedFloats(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        foreach (var i in graph.Instructions)
+            if (i is { OpCode: OpCode.NumericConvert, Destination: LocalVariable { Name: var name }, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" },
+                    TypeAnalysisContext { FullName: "System.UInt32" }, LocalVariable { Type.FullName: "System.Single" or "System.Double" }] }
+                && name.StartsWith("mixed_wide_"))
+            {
+                i.OpCode = OpCode.NotImplemented;
+                i.SetOperands(new StringLiteral("Composed frame load: a float run zero-extended as an integer"));
+            }
+    }
+
     private static int SplitComposedHalves(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
     {
         // (r4) any composition the byte lanes take apart (since MixedWidthStackLoadRecovery widens and masks each lane:
