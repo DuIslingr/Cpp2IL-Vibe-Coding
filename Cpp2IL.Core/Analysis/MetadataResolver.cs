@@ -1249,6 +1249,18 @@ public static class MetadataResolver
         result.Type ??= ((MethodAnalysisContext)call.Operands[0]).ReturnType;
     }
 
+    internal static void ReportUnusedFloatResults(MethodAnalysisContext method)
+    {
+        if (Environment.GetEnvironmentVariable("CPP2IL_FLOAT_RETURN_REPORT") != "1" || method.ControlFlowGraph is not { } cfg) return;
+        foreach (var call in cfg.Instructions)
+        {
+            if (call is not { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] }
+                || !BaseCallingConventionResolver.IsFloatingPoint(target.ReturnType)) continue;
+            if (cfg.Instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => Mentions(o, result)))) continue;
+            Console.Error.WriteLine($"FLOAT-RESULT-UNUSED {method.DeclaringType?.FullName}::{method.Name} {method.UnderlyingPointer:X} {call.NativeAddress:X} {target.DeclaringType?.Name}.{target.Name} virtual={call.NativeVirtualDispatch}");
+        }
+    }
+
     // (gap-verify r5) X0 after a call returning a float is natively whatever the callee left there: a read of it is a stale register
     // only an argument slot can carry (LevelUpPokemonPanel.LevelUp: get_value's X0 reaches, through the join's X0 phi, the unused
     // `this` of GetAddExpText - the callee never reads X0, DeadArgumentDefaulting settles it). Uses through phis that end only in
