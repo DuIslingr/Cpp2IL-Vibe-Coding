@@ -802,6 +802,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-e2e) the storage pointer itself passed to a ref/out parameter: &the static field at offset 0
         StaticStorageRefArgumentRecovery.Run(this); _prof?.Mark();
         FieldAddressValueRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r22) a tail shared by class-test arms that reads a same-offset field each class declares itself: one copy per arm
+        ClassTestTailDuplication.Run(this); _prof?.Mark();
         // (gap-classmeta) Mono's private Nullable<T> fields read inline: the public members (.NET has other field names)
         // (gap-classmeta r5) a struct field copied to another object's field in register-sized pieces: one field copy
         SplitFieldCopyRecovery.Run(this); _prof?.Mark();
