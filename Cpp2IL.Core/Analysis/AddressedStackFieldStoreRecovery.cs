@@ -20,6 +20,38 @@ public static class AddressedStackFieldStoreRecovery
             && method.AppContext.Binary.PointerSizeBytes==8
             ? Recover(method.ControlFlowGraph!)+EscapedRootSlots(method.ControlFlowGraph!,ReceiverRoots(method)):0;
 
+    // (gap-memory r27) a read of the slot at `at` (width bytes inside the root) that some path reaches from a write SSA does not
+    // connect to it - an instruction taking &root (a callee writes through it), a store [root + k] over its bytes, or a store of
+    // another slot name over them - with no store of the slot itself covering the bytes on the way (backward from the read)
+    private static bool StaleRead(ISILControlFlowGraph graph,Register root,int basis,Instruction read,int at,int width)
+    {
+        // null: not a writer of the read's bytes; true: a writer SSA misses; false: the slot's own covering store
+        bool? Writer(Instruction i)
+        {
+            if(i.Operands.Any(o=>o is AddressOf {Target:Register a} && a.Name==root.Name))return true;
+            if(i.OpCode!=OpCode.Move || i.Operands.Count!=2)return i.IsCall && i.Destination is Register d0 && Offset(d0,out var c0) && c0<at+width && c0>=basis ? true : null;
+            if(i.Operands[0] is MemoryOperand {Base:Register mb} m && mb.Name==root.Name)
+                return basis+m.Addend<at+width && basis+m.Addend+System.Math.Max(i.NativeWriteSize,1)>at ? true : null;
+            if(i.Operands[0] is Register d && Offset(d,out var o) && o<at+width && o+System.Math.Max(i.NativeWriteSize,1)>at)
+                return o==at && i.NativeWriteSize>=width ? false : true;
+            return null;
+        }
+        var home=graph.Blocks.First(b=>b.Instructions.Contains(read));
+        var seen=new HashSet<Block>();
+        var work=new Stack<(Block Block,int From)>();
+        work.Push((home,home.Instructions.IndexOf(read)-1));
+        while(work.Count>0)
+        {
+            var (block,from)=work.Pop();
+            var stopped=false;
+            for(var n=from;n>=0 && !stopped;n--)
+                switch(Writer(block.Instructions[n])){case true:return true;case false:stopped=true;break;}
+            if(stopped)continue;
+            foreach(var p in block.Predecessors)if(seen.Add(p))work.Push((p,p.Instructions.Count-1));
+        }
+        return false;
+    }
+
     // whether one of `targets` can run after an instruction that takes &root (forward over the CFG from each such instruction)
     private static bool ReachedFromEscape(ISILControlFlowGraph graph,Register root,HashSet<Instruction> targets)
     {
@@ -249,7 +281,11 @@ public static class AddressedStackFieldStoreRecovery
                 && leaves.Where(l=>l.Offset<start+width && l.Offset+l.Size>start).ToList() is {Count:>=2} several
                 && several.All(l=>l.Offset>=start && l.Offset+l.Size<=start+width && l.Size<8);
             var accesses=new List<(Instruction Instruction,int Slot,int At)>();
-            var refused=false;
+            // (gap-memory r27) pieces gap-verify r8 did not take (several leaves, not a pair half) and the root's own narrow accesses:
+            // taken only where a several-leaves read is provably stale (StaleRead)
+            var wide=new List<(Instruction Instruction,int Slot,int At)>();
+            var owned=new List<(Instruction Instruction,int Slot,int At)>();
+            var refused=false; var ownBad=false;
             foreach(var instruction in graph.Instructions)
             {
                 for(var k=0;k<instruction.Operands.Count && !refused;k++)
@@ -264,8 +300,8 @@ public static class AddressedStackFieldStoreRecovery
                         && (k==0?instruction.NativeWriteSize:instruction.NativeReadSize) is var ownWidth and >0 && ownWidth<size)
                     {
                         if(instruction.Operands[1-k] is Register {} otherSlot && Offset(otherSlot,out _)
-                            || !WholeLeaves(0,ownWidth) && !SeveralLeaves(0,ownWidth)){refused=true;break;}
-                        accesses.Add((instruction,k,basis));
+                            || !WholeLeaves(0,ownWidth) && !SeveralLeaves(0,ownWidth) || k==1 && RegisterPairHalf(graph,instruction))ownBad=true;
+                        else owned.Add((instruction,k,basis));
                         continue;
                     }
                     if(operand is not Register r || !Inside(r,out var at))continue;
@@ -273,6 +309,11 @@ public static class AddressedStackFieldStoreRecovery
                     var width=k==0?instruction.NativeWriteSize:instruction.NativeReadSize;
                     if(instruction.OpCode!=OpCode.Move || instruction.Operands.Count!=2 || k==0 && instruction.Operands[1] is Register {} same && Inside(same,out _)
                         || !WholeLeaves(at-basis,width) && !SeveralLeaves(at-basis,width)){refused=true;break;}
+                    if(!WholeLeaves(at-basis,width) && !(k==0 ? PairResultHalfStore(graph,instruction) : PairHalfRead(graph,instruction)))
+                    {
+                        if(k==1 && (RegisterPairHalf(graph,instruction) || StoredInBlock(graph,instruction))){refused=true;break;}
+                        wide.Add((instruction,k,at));
+                    }
                     accesses.Add((instruction,k,at));
                 }
                 if(refused)break;
@@ -280,6 +321,11 @@ public static class AddressedStackFieldStoreRecovery
             if(refused || accesses.Count==0)continue;
             // only where the hazard is real: a read of such a slot reachable from a point that takes the root's address (a callee
             // may write the root there, which the slot's SSA name never sees)
+            if(wide.Count>0)
+            {
+                if(ownBad || !wide.Any(a=>a.Slot==1 && StaleRead(graph,root.Slot,basis,a.Instruction,a.At,a.Instruction.NativeReadSize)))continue;
+                accesses.AddRange(owned);
+            }
             var reads=accesses.Where(a=>a.Slot==1 && a.At!=basis).Select(a=>a.Instruction).ToHashSet();
             if(reads.Count==0 || !ReachedFromEscape(graph,root.Slot,reads))continue;
             foreach(var (instruction,slot,at) in accesses)
@@ -326,6 +372,42 @@ public static class AddressedStackFieldStoreRecovery
 
     // (gap-verify r8) a load whose register is read, before it is written again in its block, only by the unpacking of a pair argument
     // (Arm64HfaRecovery's `pair_bits_* = (ulong)X[n]`)
+    // (gap-memory r27) a load into an argument / return register whose first reader in its block is the Return or a call (the
+    // struct returned or passed whole in registers: GetStatueRect's `ldp x0, x1, [sp]; ret` of a RectInt) - the pair passes
+    // take those as the whole local; its root stays as it was
+    private static bool RegisterPairHalf(ISILControlFlowGraph graph,Instruction load)
+    {
+        if(load.Destination is not Register {Name:var name} || name.Length!=2 || name[0]!='X' || name[1]<'0' || name[1]>'7')return false;
+        var block=graph.Blocks.FirstOrDefault(b=>b.Instructions.Contains(load));
+        if(block==null)return false;
+        for(var k=block.Instructions.IndexOf(load)+1;k<block.Instructions.Count;k++)
+        {
+            var i=block.Instructions[k];
+            if(i.OpCode==OpCode.Return || i.IsCall)return true;
+            if(i.Operands.Skip(i.Destination!=null?1:0).Any(o=>o is Register r && r.Name==name || o is MemoryOperand m && (m.Base is Register {Name:var b} && b==name || m.Index is Register {Name:var x} && x==name)))return false;
+            if(i.Destination is Register {Name:var written} && written==name)return false;
+        }
+        return false;
+    }
+
+    // (gap-memory r27) a load whose register is next read, in its block, by a store of it to memory (`ldp x11, x10, [sp]; stp x11,
+    // x10, [x19, #0x90]`: LevelUpPokemonPanel.AddExp's this.status = status): the slot-form copy passes reassemble such a copy
+    // from the whole local (read after the ref call), so its root stays as it was; only a copy out that leaves the block (the
+    // element store after a class-init check in SetDefault) is left to [root + k]
+    private static bool StoredInBlock(ISILControlFlowGraph graph,Instruction load)
+    {
+        if(load.Destination is not Register {Name:var name})return false;
+        var block=graph.Blocks.FirstOrDefault(b=>b.Instructions.Contains(load));
+        if(block==null)return false;
+        for(var k=block.Instructions.IndexOf(load)+1;k<block.Instructions.Count;k++)
+        {
+            var i=block.Instructions[k];
+            if(i is {OpCode:OpCode.Move,Operands:[MemoryOperand {Base:Register mb},Register v]} && v.Name==name && !Offset(mb,out _))return true;
+            if(i.Destination is Register {Name:var written} && written==name)return false;
+        }
+        return false;
+    }
+
     private static bool PairHalfRead(ISILControlFlowGraph graph,Instruction load)
     {
         if(load.Destination is not Register {Name:var name})return false;
