@@ -427,9 +427,10 @@ public static class AddressedStackFieldStoreRecovery
         {
             var i=block.Instructions[k];
             if(i is {OpCode:OpCode.Move,Operands:[MemoryOperand {Base:Register mb},Register v]} && v.Name==name && !Offset(mb,out _))return true;
-            // (gap-memory r28) or by a store of it into another frame slot (`ldp x9, x8, [x29, #-0x50]; stp x9, x8, [sp, #0x50]`:
-            // IlcaNetSession.GameState_JoinProcessAll's Result copy): the frame-copy passes reassemble it the same way
-            if(i is {OpCode:OpCode.Move,Operands:[Register dst,Register v2]} && v2.Name==name && dst.Name!=name && Offset(dst,out _))return true;
+            // (gap-memory r29: r28's "or by a store of it into another frame slot" is gone - it left the root's pieces as slots whose
+            // reads after the &root call saw the stale pre-call values: BattleMatchingManager.SendSelectPokemonData's capsule copy (zeros),
+            // IlcaNetSession.UpdateDispatchWorkerTh's static Result (sdkViewerResult = default). GameState_JoinProcessAll's copy-in
+            // pieces, the case r28 was for, now go with WholeCopyRedundantPieces before the packed-lane split)
             if(i.Destination is Register {Name:var written} && written==name)return false;
         }
         return false;

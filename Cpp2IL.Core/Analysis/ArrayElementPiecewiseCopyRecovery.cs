@@ -90,6 +90,17 @@ public static class ArrayElementPiecewiseCopyRecovery
                         group.Reads.Add(fieldDefinition);
                         continue;
                     }
+                    // (gap-memory r29) bytes of a wrapper struct local W whose instance field at offset 0 is of the element's type
+                    // (capsuleDatas[i] = capsuleComm.capsule: `ldp x8, x10, [sp, #0x20]; ldr x9, [sp, #0x30]` - W read whole for its
+                    // first 8 bytes, [W + 8], and W.capsule.AffixSealDatas): the source is the field W.f, copied by FieldSourceCopy
+                    if (instruction.Operands[1] is LocalVariable wrapperRead && offset + width <= stride
+                        && WrapperBytes(wrapperRead, definitions, element, offset, width) is var (wrapperField, wrapperDefinition) && wrapperField != null)
+                    {
+                        BindField(group, wrapperField);
+                        group.Bytes.Add((offset, offset + width));
+                        group.Reads.Add(wrapperDefinition!);
+                        continue;
+                    }
                     switch (instruction.Operands[1])
                     {
                         // the first bytes of the whole value
@@ -646,8 +657,13 @@ public static class ArrayElementPiecewiseCopyRecovery
         if (fields.Count == 0 || fields.Any(f => !group.Fields.Contains(f)
                 && !group.Bytes.Any(r => r.Start <= f.Offset && f.Offset + FieldWidth(f) <= r.End))) return 0;
         var positions = group.Pieces.Concat(group.Reads).Select(i => block.Instructions.IndexOf(i)).ToList();
-        if (positions.Any(p => p < 0)) return 0;
-        var first = positions.Min();
+        // (gap-memory r29) reads in the sole predecessor, ending in the array's bounds check (ldr w8, [arr, #0x18]; cmp; b.hs throw):
+        // nothing there from the first read on writes memory, calls or writes the source
+        var outside = group.Reads.Where(i => block.Instructions.IndexOf(i) < 0).ToList();
+        if (outside.Count > 0 && !ReadsInGuardPredecessor(block, outside, source.Local)) return 0;
+        if (group.Pieces.Any(i => block.Instructions.IndexOf(i) < 0)) return 0;
+        positions = positions.Where(p => p >= 0).ToList();
+        var first = outside.Count > 0 ? 0 : positions.Min();
         var last = group.Pieces.Select(i => block.Instructions.IndexOf(i)).Max();
         var addresses = elementAddresses.Where(p => p.Value == (array, indexLocal, index)).Select(p => p.Key).ToHashSet();
         for (var n = first; n <= last; n++)
@@ -665,6 +681,46 @@ public static class ArrayElementPiecewiseCopyRecovery
         copy.NativeWriteSize = 0;
         foreach (var piece in group.Pieces.Where(p => !ReferenceEquals(p, copy))) { piece.OpCode = OpCode.Nop; piece.SetOperands(); }
         return 1;
+    }
+
+    // (gap-memory r29) `value` holds the bytes [offset, offset + width) of W.f, f the instance field at offset 0 of the struct local W's type
+    // whose type is the element's: value = W (offset 0, the whole local read narrower) or value = [W + offset] of exactly width bytes
+    private static (FieldReference? Field, Instruction? Definition) WrapperBytes(LocalVariable value, Dictionary<LocalVariable, Instruction?> definitions,
+        TypeAnalysisContext element, long offset, int width)
+    {
+        if (definitions.GetValueOrDefault(value) is not { OpCode: OpCode.Move, Operands: [_, var read] } definition) return (null, null);
+        LocalVariable? wrapper = read switch
+        {
+            LocalVariable w when offset == 0 => w,
+            MemoryOperand { Base: LocalVariable w, Index: null } m when m.Addend == offset && definition.NativeReadSize == width => w,
+            _ => null,
+        };
+        if (wrapper?.Type is not { IsValueType: true, IsEnumType: false } wrapperType || wrapperType is ByRefTypeAnalysisContext
+            || TrivialConstructorRecovery.SameType(wrapperType, element)) return (null, null);
+        var leading = wrapperType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == 0
+            && TrivialConstructorRecovery.SameType(f.FieldType, element)).ToList();
+        if (leading is not [var field] || offset + width > TypeSizes.UnboxedSize(element, 8)) return (null, null);
+        return (new FieldReference(field, wrapper, 0), definition);
+    }
+
+    // (gap-memory r29) every read sits in the block's sole predecessor, which falls into it through a final conditional jump (the
+    // bounds check's throw edge leaves); from the first read to the end nothing calls, stores to memory or writes the source local
+    private static bool ReadsInGuardPredecessor(Cpp2IL.Core.Graphs.Block block, List<Instruction> reads, LocalVariable source)
+    {
+        if (block.Predecessors is not [var predecessor] || predecessor.Instructions.Count == 0) return false;
+        var at = reads.Select(r => predecessor.Instructions.IndexOf(r)).ToList();
+        if (at.Any(p => p < 0)) return false;
+        for (var n = at.Min(); n < predecessor.Instructions.Count; n++)
+        {
+            var i = predecessor.Instructions[n];
+            if (reads.Contains(i) || i.OpCode == OpCode.Nop) continue;
+            if (i.OpCode == OpCode.ConditionalJump && n == predecessor.Instructions.Count - 1) continue;
+            if (i.IsCall || i.OpCode is OpCode.Return or OpCode.Jump or OpCode.ConditionalJump) return false;
+            if (i.Destination is not (null or LocalVariable)) return false;
+            if (i.Operands.Count > 0 && i.Operands[0] is MemoryOperand or FieldReference or ArrayAccess && i.OpCode == OpCode.Move) return false;
+            if (i.Destination is LocalVariable d && ReferenceEquals(d, source)) return false;
+        }
+        return true;
     }
 
     private static long FieldWidth(FieldAnalysisContext field)

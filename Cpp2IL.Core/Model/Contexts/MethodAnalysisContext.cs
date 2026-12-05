@@ -1059,6 +1059,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WordResultZeroExtension.Run(this); _prof?.Mark();
         // (gap-memory r17) a raw store of a register packed from field-sized lanes (a frame struct copied out in one 8-byte piece):
         // the field stores (last: a lane's own type - a generic call's int result - settles only in the late typing passes)
+        // (gap-memory r29) piece stores beside a whole struct copy, dropped BEFORE the packed-lane split turns them into lane stores: a
+        // frame root rewritten to [root + k] by EscapedRootSlots keeps its copy-in pieces (IlcaNetSession.GameState_JoinProcessAll's
+        // Result = PiaPlugin.ProgrammingErrorResult: [root + 8] = [static + 0x24] next to root = ProgrammingErrorResult)
+        WholeCopyRedundantPieces.Run(this); _prof?.Mark();
         PackedLaneFieldStoreRecovery.Run(this); _prof?.Mark();
         // (gap-verify r9) one wide load of neighbouring byte[] / short[] elements (bounds proven) into a struct of element-wide lanes:
         // a lane store per element
