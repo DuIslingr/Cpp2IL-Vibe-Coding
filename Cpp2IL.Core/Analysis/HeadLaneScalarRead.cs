@@ -39,8 +39,12 @@ public static class HeadLaneScalarRead
         {
             switch (instruction)
             {
-                case { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [var target, LocalVariable source] } when !ReferenceEquals(target, source):
+                case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [var target, LocalVariable source] } when !ReferenceEquals(target, source):
                     var wantedType = target switch { LocalVariable { Type: { } lt } => lt, FieldReference { Field.FieldType: { } ft } => ft, _ => null };
+                    // (gap-verify r9) or a native store exactly the target's width (`str w22, [x21, #0x38]` of a ValueTuple<int, int>
+                    // register into an int field: its low four bytes - PoketchAppPokeHistory.OnOpen)
+                    if (instruction.NativeWriteSize != 0 && (wantedType is null || (wantedType.IsEnumType ? wantedType.EnumUnderlyingType : wantedType) is not { } ws
+                            || TypeSizes.UnboxedSize(ws, 8) != instruction.NativeWriteSize)) break;
                     if (wantedType != null && Head(method, source, wantedType) is { } h1) { Set(instruction, 1, h1, source); count++; }
                     break;
                 case { OpCode: OpCode.Return, Operands: [LocalVariable returned] } when method.ReturnType is { } r && Head(method, returned, r) is { } h3:
