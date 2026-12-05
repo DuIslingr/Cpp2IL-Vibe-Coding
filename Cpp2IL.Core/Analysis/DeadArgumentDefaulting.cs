@@ -70,7 +70,7 @@ public static class DeadArgumentDefaulting
                     && type is not PointerTypeAnalysisContext
                     && abi.Length > receiver + p && abi[receiver + p] is Register { Name: var handleRegister })
                 {
-                    if (DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, handleRegister)
+                    if (DeadInEveryImplementation(nso, method.AppContext, target, handleRegister)
                         && (type is ByRefTypeAnalysisContext || !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type)))
                     {
                         if (type is ByRefTypeAnalysisContext { ElementType: { } handleElement })
@@ -105,7 +105,7 @@ public static class DeadArgumentDefaulting
                     && CrossesCall(graph, call, stale)
                     && !(type is GenericParameterTypeAnalysisContext || type.HasAnyGenericParameters()))
                 {
-                    if (DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName))
+                    if (DeadInEveryImplementation(nso, method.AppContext, target, registerName))
                     {
                         if (type is ByRefTypeAnalysisContext { ElementType: { } crossedElement })
                         {
@@ -147,7 +147,7 @@ public static class DeadArgumentDefaulting
                     var name = "dead_ref_arg_" + method.Locals.Count;
                     var local = new LocalVariable(name, new Register(null, name), element);
                     value = new AddressOf(local);
-                    if (!DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName)) continue;
+                    if (!DeadInEveryImplementation(nso, method.AppContext, target, registerName)) continue;
                     method.Locals.Add(local);
                     call.SetOperand(first + p, value);
                     count++;
@@ -155,7 +155,7 @@ public static class DeadArgumentDefaulting
                 }
                 value = !type.IsValueType || type.IsEnumType || TypeSizes.IsScalarValueType(type) ? new Immediate(0)
                     : null;
-                if (value == null || !DeadOnEntry(nso, method.AppContext, target.UnderlyingPointer, registerName)) continue;
+                if (value == null || !DeadInEveryImplementation(nso, method.AppContext, target, registerName)) continue;
                 call.SetOperand(first + p, value);
                 count++;
             }
@@ -328,6 +328,58 @@ public static class DeadArgumentDefaulting
     // On every native path from `entry` the register is written before it is read (or the function returns)
     // (gap-classmeta r6) per (function, register): the proofs of direct callees, reused across call sites
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<(ulong, string), bool>> Proofs = new();
+
+    // (gap-battleui r2) a callvirt of an overridable method runs the receiver's override: the argument is dead only when it is dead
+    // on entry to EVERY implementation of the slot in the classes deriving from the declaring one (BattleViewBase.CMD_TokWin_*
+    // are empty virtuals that never read the position; BattleViewSystem's overrides do - BTL_CLIENT.scProc_ACTOP_SwapTokusei
+    // passed 0 for pos1 / pos2)
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(MethodAnalysisContext, string), bool> EveryImplementation = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, Dictionary<TypeAnalysisContext, List<TypeAnalysisContext>>> Derived = new();
+
+    internal static bool DeadInEveryImplementation(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, MethodAnalysisContext target, string registerName)
+    {
+        // an interface method or a delegate's Invoke runs code the call site cannot name: never proven dead here
+        if (target.DeclaringType is { } owner && (owner.IsInterface || owner.IsDelegate)) return false;
+        if (!target.IsVirtual || (target.Attributes & System.Reflection.MethodAttributes.Final) != 0
+            || target.DeclaringType is not { } declaring || (declaring.Attributes & System.Reflection.TypeAttributes.Sealed) != 0
+            || target.Definition is not { } definition)
+            return DeadOnEntry(nso, app, target.UnderlyingPointer, registerName);
+        return EveryImplementation.GetOrAdd((target, registerName), _ =>
+        {
+            if (!DeadOnEntry(nso, app, target.UnderlyingPointer, registerName)) return false;
+            var open = (declaring as GenericInstanceTypeAnalysisContext)?.GenericType ?? declaring;
+            var subclasses = Derived.GetValue(app, BuildDerived);
+            lock (subclasses)
+            {
+                if (!subclasses.TryGetValue(open, out var below)) return true;
+                foreach (var type in below)
+                {
+                    if (MetadataResolver.ResolveVTableSlot(app, type, definition.slot) is not { } implementation) return false;
+                    var pointer = implementation is ConcreteGenericMethodAnalysisContext concrete ? concrete.BaseMethodContext.UnderlyingPointer : implementation.UnderlyingPointer;
+                    if (pointer == 0 || !DeadOnEntry(nso, app, pointer, registerName)) return false;
+                }
+            }
+            return true;
+        });
+    }
+
+    // every class below each class (open definitions of generic bases)
+    private static Dictionary<TypeAnalysisContext, List<TypeAnalysisContext>> BuildDerived(ApplicationAnalysisContext app)
+    {
+        var result = new Dictionary<TypeAnalysisContext, List<TypeAnalysisContext>>();
+        foreach (var type in app.AllTypes)
+        {
+            if (type.IsInterface || type.IsValueType) continue;
+            var seen = 0;
+            for (var b = type.BaseType; b != null && seen++ < 64; b = b.BaseType)
+            {
+                var key = (b as GenericInstanceTypeAnalysisContext)?.GenericType ?? b;
+                if (!result.TryGetValue(key, out var list)) result[key] = list = new();
+                list.Add(type);
+            }
+        }
+        return result;
+    }
 
     internal static bool DeadOnEntry(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName)
         => DeadOnEntry(nso, app, entry, registerName, 0);
