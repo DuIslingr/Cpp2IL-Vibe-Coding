@@ -219,7 +219,8 @@ public static class MixedWidthStackLoadRecovery
                 // autoLogout bytes at +4 / +5 above the 4-byte dispatchFlag)
                 // ... and in an 8-byte load every run of at most 4 bytes, zero-extended (a 4-byte run at byte 0 read as an int32 was
                 // sign-extended by the IL's or with the upper runs: a negative dispatchFlag set autoLogin / autoLogout)
-                if (width == 8 && count <= 4)
+                // (never a SIMD register's run - a float - which only a later field split may take: a numeric conv.u8 would change it)
+                if (width == 8 && count <= 4 && store.Instruction.Operands is [_, not Register { Name: ['V', ..] }])
                 {
                     var wide = Next("wide");
                     added.Add(new Instruction(next++, OpCode.NumericConvert, wide, method.AppContext.SystemTypes.SystemUInt64Type,
