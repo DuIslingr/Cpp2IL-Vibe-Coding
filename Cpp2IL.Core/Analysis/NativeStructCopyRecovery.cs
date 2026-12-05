@@ -45,6 +45,15 @@ public static class NativeStructCopyRecovery
                 untypedCopy.Type = source.Value.Type;
                 retypedCopies.Add(untypedCopy);
             }
+            // (gap-verify r5) an untyped frame slot copied into whole and otherwise only READ, piece by piece, at offsets that are
+            // whole leaves of the source's type (RandomGroupWork.Copy: memmove(&tmp, &group[from], 56), then tmp's 8-byte pieces
+            // stored into group[to]): it is a local of that type, each piece its field
+            else if (source != null && call.Operands[first] is AddressOf { Target: LocalVariable { Type: null } readBuffer }
+                && ReadOnlyPieces(graph, call, readBuffer, source.Value.Type, size.Value, method) is { } pieces)
+            {
+                readBuffer.Type = source.Value.Type;
+                foreach (var (reader, field) in pieces) reader.SetOperand(1, field);
+            }
             var destination = Storage(call.Operands[first], definitions, method, size.Value);
             if (destination == null || source == null
                 || !TrivialConstructorRecovery.SameType(destination.Value.Type, source.Value.Type))
@@ -252,6 +261,28 @@ public static class NativeStructCopyRecovery
         return total;
     }
 
+    // (gap-verify r5) every use of `local` but the copy `call`: a plain load [local + k] of w bytes that is exactly a scalar /
+    // reference leaf of `type` at k inside the copied size; null when any use is something else (or there is none)
+    private static List<(Instruction Reader, FieldReference Field)>? ReadOnlyPieces(ISILControlFlowGraph graph, Instruction call, LocalVariable local,
+        TypeAnalysisContext type, long size, MethodAnalysisContext method)
+    {
+        if (type is not { IsValueType: true } || type.IsEnumType || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()) return null;
+        var pieces = new List<(Instruction, FieldReference)>();
+        foreach (var instruction in graph.Instructions)
+        {
+            if (ReferenceEquals(instruction, call) || !instruction.Operands.Any(o => Mentions(o, local))) continue;
+            if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable target, MemoryOperand { Base: LocalVariable b, Index: null } m], NativeReadSize: 1 or 2 or 4 or 8 }
+                || !ReferenceEquals(b, local) || Mentions(target, local) || m.Addend < 0 || m.Addend + instruction.NativeReadSize > size
+                || NestedFieldAccess.Find(type, local, m.Addend, instruction.NativeReadSize, method) is not { } field
+                || ChainOffset(field) != m.Addend
+                || !(TypeSizes.IsScalarValueType(field.Field.FieldType) || field.Field.FieldType.IsEnumType || !field.Field.FieldType.IsValueType)
+                || (field.Field.FieldType.IsValueType ? TypeSizes.UnboxedSize(field.Field.FieldType, 8) != instruction.NativeReadSize : instruction.NativeReadSize != 8))
+                return null;
+            pieces.Add((instruction, field));
+        }
+        return pieces.Count > 0 ? pieces : null;
+    }
+
     // (gap-calls r10) every use of `local` but the copy `call` itself: an address handed to a call as a by-value parameter of `type`
     private static bool ByValueCopyOnly(ISILControlFlowGraph graph, Instruction call, LocalVariable local, TypeAnalysisContext type)
     {
@@ -287,10 +318,66 @@ public static class NativeStructCopyRecovery
     private static (IOperand Operand, TypeAnalysisContext Type)? Storage(IOperand operand,
         Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method, long size)
     {
+        // the struct arrays the address is built from (through adds, multiplies, shifts and copies), each tried as the element's array
+        (IOperand, TypeAnalysisContext)? ElementAccess(LocalVariable pointer)
+        {
+            var arrays = new HashSet<LocalVariable>();
+            var seen = new HashSet<LocalVariable>();
+            var work = new Stack<(LocalVariable, int)>();
+            work.Push((pointer, 0));
+            while (work.Count > 0)
+            {
+                var (local, depth) = work.Pop();
+                if (!seen.Add(local) || depth > 8) continue;
+                if (local.Type is SzArrayTypeAnalysisContext { ElementType: { } arrayElement } && Fits(arrayElement)) { arrays.Add(local); continue; }
+                if (!definitions.TryGetValue(local, out var d) || d.OpCode is not (OpCode.Add or OpCode.Multiply or OpCode.ShiftLeft or OpCode.Move)) continue;
+                foreach (var o in d.Operands.Skip(1).OfType<LocalVariable>()) work.Push((o, depth + 1));
+            }
+            if (arrays.Count != 1) return null;
+            var nullable = definitions.ToDictionary(p => p.Key, p => (Instruction?)p.Value);
+            var elementType = ((SzArrayTypeAnalysisContext)arrays.First().Type!).ElementType;
+            if (ArrayRecovery.MatchFullStructPointer(pointer, elementType, 8, nullable) is { } access) return (access, elementType);
+            // arr + 0x20 + i * n in any order of the two adds, the product i * n of a 32-bit index (smaddl / madd: the array's bounds
+            // check before it keeps i * n inside the array, so no wrap); MatchFullStructPointer keeps 32-bit products atomic
+            var array = arrays.First();
+            long constant = 0; LocalVariable? product = null; var sawArray = false;
+            var pending = new Stack<IOperand>(); pending.Push(pointer);
+            for (var steps = 0; pending.Count > 0 && steps < 8; steps++)
+            {
+                var term = pending.Pop();
+                if (term is Immediate k) { constant += k.Value; continue; }
+                if (term is not LocalVariable t) return null;
+                if (ReferenceEquals(t, array)) { if (sawArray) return null; sawArray = true; continue; }
+                if (!definitions.TryGetValue(t, out var td)) return null;
+                if (td is { OpCode: OpCode.Add, Operands: [_, var l, var r] }) { pending.Push(l); pending.Push(r); continue; }
+                if (td.OpCode is OpCode.Multiply or OpCode.ShiftLeft && product == null) { product = t; continue; }
+                return null;
+            }
+            if (!sawArray || pending.Count > 0 || product == null || constant != 0x20 || !definitions.TryGetValue(product, out var pd)) return null;
+            var elementSize = elementType is GenericInstanceTypeAnalysisContext ? ClosedGenericValueLayout.TryGet(elementType, 8)?.Size ?? 0 : TypeSizes.UnboxedSize(elementType, 8);
+            IOperand? index = pd switch
+            {
+                { OpCode: OpCode.Multiply, Operands: [_, var a, Immediate { Value: var f }] } when f == elementSize => a,
+                { OpCode: OpCode.Multiply, Operands: [_, Immediate { Value: var f }, var a] } when f == elementSize => a,
+                { OpCode: OpCode.ShiftLeft, Operands: [_, var a, Immediate { Value: >= 0 and < 16 } sh] } when 1L << (int)sh.Value == elementSize => a,
+                _ => null,
+            };
+            // the index a 32-bit integer (an enum of one too), or its sign / zero extension
+            if (index is LocalVariable wide && wide.Type?.FullName is "System.Int64" or "System.UInt64" && definitions.TryGetValue(wide, out var widening)
+                && widening is { OpCode: OpCode.NumericConvert, Operands: [_, _, _, LocalVariable narrow] }) index = narrow;
+            if (index is not LocalVariable { Type: { } indexType } || (indexType.IsEnumType ? indexType.EnumUnderlyingType : indexType)?.FullName
+                    is not ("System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte")) return null;
+            return (new ArrayAccess(array, index), elementType);
+        }
+
         bool Fits(TypeAnalysisContext? type) => type is { IsValueType: true } && !type.IsEnumType
             && !TypeSizes.IsScalarValueType(type) && !type.HasAnyGenericParameters()
             && (type is GenericInstanceTypeAnalysisContext
                 ? ClosedGenericValueLayout.TryGet(type, 8)?.Size : TypeSizes.UnboxedSize(type, 8)) == size;
+        // (gap-verify r5) &arr[i] of a struct array: arr + 0x20 + i * n with n the element's size (an inlined List<T>.this[i] /
+        // array element assignment of a large struct: memmove(&tmp, &_items[i], 40), RandomGroupWork.Copy's group[to] = group[from])
+        if (operand is LocalVariable elementPointer && definitions.ContainsKey(elementPointer) && ElementAccess(elementPointer) is { } arrayElementStorage)
+            return arrayElementStorage;
         switch (operand)
         {
             case AddressOf { Target: LocalVariable local } when Fits(local.Type):
