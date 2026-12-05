@@ -1141,13 +1141,16 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             var borrow = Add(address, OpCode.CheckLess, flagC, op0, op1);
             // CMP/SUB carry means no unsigned borrow. CMN/conditional compare
             // need their own carry/flag proofs; don't silently reinterpret them.
-            borrow.UnsignedComparison = instruction.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS;
+            // (gap-verify r7) CCMP is exactly CMP when its condition holds (the other arm sets the flags from the nzcv immediate):
+            // its carry is the same unsigned no-borrow - as a signed compare, `ccmp w8, #3, #0, eq; b.lo` (EncountTools
+            // .OnPostBattle's `(competitor - 2) < 3u`) took every wild/trainer competitor as in range
+            borrow.UnsignedComparison = instruction.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS or Arm64Mnemonic.CCMP;
             Add(address, OpCode.Not, flagC, flagC);
             // This subtraction computes the flags rather than the architectural
             // destination. Preserve its decoded W/X width too: a TEMP register
             // must not erase the width used to prove an unsigned bounds test.
             var flagDifference = Add(address, OpCode.Subtract, temp1, op0, op1);
-            if (instruction.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS)
+            if (instruction.Mnemonic is Arm64Mnemonic.CMP or Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS or Arm64Mnemonic.CCMP)
                 flagDifference.NativeArithmeticSize = instruction.Op0Reg switch
                 {
                     >= Arm64Register.W0 and <= Arm64Register.W31 => 4,
