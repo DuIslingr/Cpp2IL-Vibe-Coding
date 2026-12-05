@@ -676,6 +676,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         FloatLiteralRecovery.Run(this); _prof?.Mark();
         PackedConstantFieldStoreRecovery.Run(this); _prof?.Mark();
 
+        // (gap-memory r22) a load through a typed pointer folded into its store: split again, one memory side each for the array passes
+        PointerAccessRecovery.SplitPointerSourceCopies(this); _prof?.Mark();
         // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
         ArrayRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
