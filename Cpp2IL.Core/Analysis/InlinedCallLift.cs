@@ -461,6 +461,7 @@ public static class InlinedCallLift
     {
         public CilInstruction? Anchor;            // the instruction replaced by the call sequence (default: Replace[0])
         public List<Node> Foreign = [];           // caller statements interleaved with a reordered copy (stay in place)
+        public CilInstruction? ContinueAt;        // mid-block continuation (the target's single return block opened a caller block)
     }
 
     // one-block target: its statements inside one caller block, in order or (bounded) reordered: the copy's ordered statements
@@ -556,6 +557,9 @@ public static class InlinedCallLift
         var region = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         var exitStores = new List<Node>();
         Block? cont = null; CilLocalVariable? result = null; bool? tail = null;
+        // the target's only return block whose statements open a caller block that then goes on (the call continues mid-block)
+        Block? partialExit = null; List<Node>? partialStmts = null; CilInstruction? continueAt = null;
+        var returnBlocks = tbody.Blocks.Count(b => b.IsReturn);
         var returnsValue = tp.Method.Signature!.ReturnsValue;
         var queue = new Queue<(Block T, Block C, int Start)>();
         queue.Enqueue((tEntry, entry, start));
@@ -619,6 +623,23 @@ public static class InlinedCallLift
                         if (cont != null && !ReferenceEquals(cont, cs.Succ[0])) { x.Fail("returns continue at different caller blocks"); return null; }
                         cont = cs.Succ[0]; tail = false;
                     }
+                    else if (returnBlocks == 1 && cont == null && tail == null)
+                    {
+                        var k0 = 0;
+                        if (returnsValue)
+                        {
+                            if (after.Count > 0 && Norm(after[0].I.OpCode.Code) == CilCode.Stloc && after[0].Kids.Length == 1 && Local(cb, after[0].I) is { } pl
+                                && !x.M.C2T.ContainsKey(pl) && x.Eq(rstmt.Kids[0], after[0].Kids[0])) { result = pl; k0 = 1; }
+                            else if (RetLocal(tbody, rstmt) is { } prl && x.M.T2C.TryGetValue(prl, out var prv)) result = prv;
+                            else { x.Fail("return path shape"); return null; }
+                        }
+                        if (k0 >= after.Count) { x.Fail("return path shape"); return null; }
+                        partialExit = cs; partialStmts = cs.Stmts.Take(pre + k0).ToList();
+                        continueAt = InstructionsOf(cs, [after[k0]])[0];
+                        tail = false;
+                        map[ts] = cs;
+                        continue;
+                    }
                     else { x.Fail("return path shape"); return null; }
                     map[ts] = cs; region.Add(cs);
                     continue;
@@ -630,16 +651,18 @@ public static class InlinedCallLift
             }
         }
         if (cont != null && region.Contains(cont)) { x.Fail("continuation inside the copy"); return null; }
-        foreach (var b in region)
+        foreach (var b in partialExit == null ? region : region.Append(partialExit))
             if (b.Pred.Any(p => !region.Contains(p) && !ReferenceEquals(p, entry))) { x.Fail("copy region entered from outside"); return null; }
+        if (partialExit != null && (region.Contains(partialExit) || ReferenceEquals(partialExit, entry))) { x.Fail("continuation inside the copy"); return null; }
         var replace = InstructionsOf(entry, entry.Stmts.Skip(start).ToList());
         replace.AddRange(entry.Instrs.Skip(RefIndexOf(entry.Instrs, replace[^1]) + 1));
         var delete = region.OrderBy(b => b.Index).SelectMany(b => b.Instrs).ToList();
+        if (partialExit != null && partialStmts!.Count > 0) delete.AddRange(InstructionsOf(partialExit, partialStmts));
         var rest = cb.Blocks.Where(b => !region.Contains(b) && !ReferenceEquals(b, entry) && b.Stmts.Count > 0).ToList();
         var whole = start == 0 && entry.Index == 0 && (rest.Count == 0 || rest.Count == 1 && ReferenceEquals(rest[0], cont) && PlainReturn(cb, cont!, result));
         if (returnsValue && result == null && tail != true) { x.Fail("value return not found"); return null; }
-        if (tail != true && cont == null) { x.Fail("no continuation"); return null; }
-        return new Plan(tp, replace, delete, result, tail == true, cont, whole, x.M);
+        if (tail != true && cont == null && continueAt == null) { x.Fail("no continuation"); return null; }
+        return new Plan(tp, replace, delete, result, tail == true, cont, whole, x.M) { ContinueAt = continueAt };
     }
 
     static int RefIndexOf(IList<CilInstruction> list, CilInstruction x)
@@ -809,6 +832,7 @@ public static class InlinedCallLift
             if (plan.Result != null) seq.Add(new CilInstruction(CilOpCodes.Stloc, plan.Result));
             else if (target.Signature!.ReturnsValue) seq.Add(new CilInstruction(CilOpCodes.Pop));
             if (plan.Continuation != null) seq.Add(new CilInstruction(CilOpCodes.Br, plan.Continuation.Instrs[0].CreateLabel()));
+            else if (plan.ContinueAt != null) seq.Add(new CilInstruction(CilOpCodes.Br, plan.ContinueAt.CreateLabel()));
         }
         var instrs = cil.Instructions;
         var first = plan.Anchor ?? plan.Replace[0];
@@ -881,6 +905,7 @@ public static class InlinedCallLift
                             }
                             var why = CheckPlan(plan, body);
                             if (why == null && plan.Whole && !applyWhole) why = "whole caller body (wrapper or twin; CPP2IL_INLINE_LIFT_WHOLE=1 lifts it)";
+                            if (why == null && Excluded.Value.Contains(tp.Key + "\t" + callerKey)) why = "excluded (CPP2IL_INLINE_LIFT_EXCLUDE: a hand-written twin, not an inlined call)";
                             if (why != null) { refusedHere[tp.Key] = (why, int.MaxValue); continue; }
                             best = plan;
                         }
@@ -905,6 +930,14 @@ public static class InlinedCallLift
 
     static HashSet<string> MembersOfMethod(MethodDefinition m) => m.CilMethodBody!.Instructions.Select(i => i.Operand)
         .Where(o => o is IMethodDescriptor or IFieldDescriptor).Cast<IMemberDescriptor>().Select(d => d.FullName).ToHashSet();
+
+    // CPP2IL_INLINE_LIFT_EXCLUDE=<file>: "target<TAB>caller" pairs the edit layer found to be hand-written twins (equal code, no call in
+    // the source) - the binary cannot tell them from an inlined call, so the lift there would make the target's hook apply too
+    static readonly Lazy<HashSet<string>> Excluded = new(() =>
+        Environment.GetEnvironmentVariable("CPP2IL_INLINE_LIFT_EXCLUDE") is { Length: > 0 } path && File.Exists(path)
+            ? File.ReadLines(path).Where(l => !l.StartsWith('#')).Select(l => l.Split('\t')).Where(f => f.Length >= 2)
+                .Select(f => f[0].Trim() + "\t" + f[1].Trim()).ToHashSet()
+            : []);
 
     public static HashSet<string>? TargetsFromEnvironment()
         => Environment.GetEnvironmentVariable("CPP2IL_INLINE_TARGETS") is { Length: > 0 } path && File.Exists(path)
