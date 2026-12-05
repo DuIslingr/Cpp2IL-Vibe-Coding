@@ -428,6 +428,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
         NativeScalarStoreRecovery.Run(this); _prof?.Mark();
         Arm64HfaRecovery.Run(this); _prof?.Mark();
+        // (gap-battleui r4) a pair-returned struct spilled whole to the frame and read back by field: the call result's fields
+        CallPairResultFieldForward.Run(this); _prof?.Mark();
         // (gap-battleui r4) a 9..16-byte non-HFA struct returned in X0:X1: both registers kept (resolved after typing)
         PairRegisterReturnRecovery.Prepare(this); _prof?.Mark();
         Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
@@ -786,6 +788,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SealedClassCastRecovery.Run(this); _prof?.Mark();
         // (gap-eh round 8) depth tests of one `x as T` on several ways into a shared hierarchy-slot block: one depth block
         SharedDepthTestMerge.Run(this); _prof?.Mark();
+        // (gap-battleui r4) the same class test of the same object twice in a row (two inlined casting getters): the second goes
+        RepeatedClassTestFold.Run(this); _prof?.Mark();
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
         UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();
@@ -799,6 +803,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             SelectClassTestRecovery.Run(this); _prof?.Mark();
             InlineClassTestRecovery.Run(this); _prof?.Mark();
         }
+        // (gap-battleui r4) a null bypass's dead copy into a class test's result; the result then has the tested type
+        OverwrittenCopyRetype.Run(this); _prof?.Mark();
         TraceAnalysis("class-tests"); _prof?.Mark();
         NullEdgeValueRecovery.Run(this); _prof?.Mark();
         MetadataResolver.ResolveLateFieldVirtualCalls(this); _prof?.Mark();
@@ -966,6 +972,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MixedValueLocalSplit.Run(this); _prof?.Mark();
         // (gap-eh verify r3) the first-8-bytes register piece of a struct copy whose rest is copied field by field: the whole copy
         StructPieceCopyTyping.Run(this); _prof?.Mark();
+        // (gap-battlelogic r4) a small struct local set from one packed integer constant: default(T) + one store per non-zero leaf
+        PackedConstantStructLocal.Run(this); _prof?.Mark();
+        PackedConstantStructLocal.PointerFromInteger(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
@@ -1051,12 +1060,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-memory r17) a raw store of a register packed from field-sized lanes (a frame struct copied out in one 8-byte piece):
         // the field stores (last: a lane's own type - a generic call's int result - settles only in the late typing passes)
         PackedLaneFieldStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-verify r9) one wide load of neighbouring byte[] / short[] elements (bounds proven) into a struct of element-wide lanes:
+        // a lane store per element
+        WideArrayLaneRead.Run(this); _prof?.Mark();
         // (gap-verify r8) a pair argument rebuilt field by field from two register halves both read from one struct local of its
         // type, untouched until the call: that local, whole
         PairArgumentWholeLocal.Run(this); _prof?.Mark();
         // (gap-verify r8) a <= 8-byte struct where a narrower integer is wanted: the low bytes = its offset-0 field when exactly that wide
         HeadLaneScalarRead.Run(this); _prof?.Mark();
+        // (gap-verify r9) a <= 8-byte struct returned as the integer register holding its packed fields: a temp unpacked from it
+        PackedStructArgumentRecovery.RunReturns(this); _prof?.Mark();
         // (gap-verify r8) an untyped local holding one reference type or the null the compiler knew: that type
+        // (gap-verify r9) a small packed struct read whole into a register, used whole and lane by lane (narrowings, shifts): the struct
+        PackedStructRegisterTyping.Run(this); _prof?.Mark();
         LateReferenceWebTyping.Run(this); _prof?.Mark();
         // (gap-verify r8) once more: by-value struct arguments (> 16 bytes, passed through a copy's address) whose local got its type
         // only in the late passes

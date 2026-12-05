@@ -84,6 +84,18 @@ public static class RelationalOffsetAccessRecovery
                 if (System.Math.Abs(bias) > 1 << 20) continue;
                 if (best == null || System.Math.Abs(bias) < System.Math.Abs(bestBias)) { best = fact; bestBias = bias; }
             }
+            // (gap-battlelogic r4) O a constant at the address: a constant element
+            if (best == null && facts.FirstOrDefault(f => ReferenceEquals(f.X, offset) && f.Y == null) is { X: not null } constantFact
+                && unchecked(constantFact.C + addend - 0x20) is var constantRel and >= 0 and < 1 << 24 && constantRel % size == 0)
+            {
+                access.SetOperand(slot, new ArrayAccess(array, new Immediate(constantRel / size)));
+                if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
+                if (slot == 1 && access.Operands[0] is LocalVariable { Type: null } constLoaded && !method.ParameterLocals.Contains(constLoaded)
+                    && graph.Instructions.Count(d => ReferenceEquals(d.Destination, constLoaded)) == 1)
+                { constLoaded.Type = element; InductionArrayAccessRecovery.LateTyped(method, constLoaded); }
+                count++;
+                continue;
+            }
             if (best is not { Y: { } root }) continue;
             var stem = "relational_" + nextIndex + "_"; var temps = 0;
             LocalVariable Temp(TypeAnalysisContext type) { var n = stem + temps++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
@@ -187,6 +199,18 @@ public static class RelationalOffsetAccessRecovery
                     && tracked.Contains(offset))
                 {
                     result.Add(new Candidate(block, access, slot, array, offset, memory.Addend, null));
+                    continue;
+                }
+                // (gap-battlelogic r4) [Q + O] with Q = arr + c hoisted (one definition of Q, the array defined once): [arr + O + c + A]
+                // (Net.Client.isServerVersionReady's peeled first iteration reads [stations + 0x20 + 0])
+                if (memory is { Base: LocalVariable { Type: null } hoisted, Index: LocalVariable hoistedOffset, Scale: 0 or 1 } && tracked.Contains(hoistedOffset))
+                {
+                    defCount ??= graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+                        .ToDictionary(g => g.Key, g => g.Count(), (IEqualityComparer<LocalVariable>)ReferenceEqualityComparer.Instance);
+                    if (defCount.GetValueOrDefault(hoisted) == 1
+                        && graph.Instructions.First(i => ReferenceEquals(i.Destination, hoisted)) is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } hoistedArray, Immediate { Value: >= 0 and < 0x10000 } hoistedBy] }
+                        && defCount.GetValueOrDefault(hoistedArray) <= 1)
+                        result.Add(new Candidate(block, access, slot, hoistedArray, hoistedOffset, memory.Addend + hoistedBy.Value, null));
                     continue;
                 }
                 if (memory is not { Base: LocalVariable { Type: null } p, Index: null, Scale: 0 } || tracked.Contains(p)) continue;

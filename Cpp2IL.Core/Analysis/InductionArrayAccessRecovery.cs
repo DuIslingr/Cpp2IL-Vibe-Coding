@@ -869,8 +869,16 @@ public static class InductionArrayAccessRecovery
             if (list.Count < 2) continue;
             LocalVariable? array = null; long start = -1, step = 0; var ok = true;
             var steppers = new List<Instruction>();   // the t = P + S of copy-form steps: they read P, which is fine
+            // (gap-battlelogic r4) the start through a copy of a data address hoisted out of the loop (`add x23, x19, #0x20` once,
+            // `mov x9, x23` before each walk, `add x9, x9, #4`: calc.RandWaza's inlined is_include) - the copy is a start like
+            // `P = arr + c` itself; the hoisted address's own definition is where the array is read
+            var startDefinitions = new Dictionary<Instruction, Instruction>();
             foreach (var d in list)
             {
+                if (d is { OpCode: OpCode.Move, Operands: [_, LocalVariable hoisted] } && !ReferenceEquals(hoisted, pointer)
+                    && defs.TryGetValue(hoisted, out var hoistedDefs)
+                    && hoistedDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } ha, Immediate { Value: >= 0x18 and < 1 << 24 } hInit] } hoistedDefinition])
+                { if (array != null && !ReferenceEquals(array, ha) || start >= 0 && start != hInit.Value) { ok = false; break; } array = ha; start = hInit.Value; startDefinitions[d] = hoistedDefinition; continue; }
                 if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } a, Immediate { Value: >= 0x18 and < 1 << 24 } init] })
                 { if (array != null && !ReferenceEquals(array, a) || start >= 0 && start != init.Value) { ok = false; break; } array = a; start = init.Value; }
                 else if (d is { OpCode: OpCode.Add, Operands: [_, LocalVariable self, Immediate { Value: > 0 and <= 4096 } by] } && ReferenceEquals(self, pointer))
@@ -886,7 +894,7 @@ public static class InductionArrayAccessRecovery
             if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_INDUCTION") == method.UnderlyingPointer.ToString("X"))
                 System.Console.Error.WriteLine($"induction pointer {pointer} ok={ok} array={array} start={start} step={step} defs={list.Count}");
             if (!ok || array == null || step == 0 || defs.TryGetValue(array, out var arrayDefs) && arrayDefs.Count != 1
-                    && !NotRedefinedAfter(graph, list.Where(d => d.Operands[1] is LocalVariable { Type: SzArrayTypeAnalysisContext }), arrayDefs)) continue;
+                    && !NotRedefinedAfter(graph, list.Where(d => d.Operands[1] is LocalVariable { Type: SzArrayTypeAnalysisContext }).Concat(startDefinitions.Values), arrayDefs)) continue;
             var element = ((SzArrayTypeAnalysisContext)array.Type!).ElementType;
             var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
             // (BDSP fork) struct elements too: P as the element's address (receiver / ref / in argument) or [P + A] on one field
@@ -1024,7 +1032,7 @@ public static class InductionArrayAccessRecovery
             foreach (var d in list)
             {
                 var home = graph.Blocks.First(b => b.Instructions.Contains(d));
-                var update = d.Operands[1] is LocalVariable { Type: SzArrayTypeAnalysisContext }
+                var update = d.Operands[1] is LocalVariable { Type: SzArrayTypeAnalysisContext } || startDefinitions.ContainsKey(d)
                     ? new Instruction(nextIndex++, OpCode.Move, counter, new Immediate((start - 0x20 - inner0) / size))
                     : new Instruction(nextIndex++, OpCode.Add, counter, counter, new Immediate(1));
                 home.Instructions.Insert(home.Instructions.IndexOf(d) + 1, update);

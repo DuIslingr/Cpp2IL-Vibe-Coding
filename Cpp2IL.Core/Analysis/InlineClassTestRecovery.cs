@@ -149,6 +149,7 @@ public static class InlineClassTestRecovery
             var insertion=CheckInsertionBlock(method,match,source);
             if(insertion==null){Trace(method,depth,"insertion");continue;}
             SinkEdgeCopies(match,source);
+            DropRepeatedConstantCopies(depth,match.Ancestor);
             var kernel=new HashSet<Block>{depth,match.Ancestor};
             // (BDSP fork) clang may schedule unrelated work into the depth block (`x._entity = this` before the test): the
             // kernel is the backward slice of the two conditional jumps; the rest stays in place, independent of it
@@ -181,6 +182,16 @@ public static class InlineClassTestRecovery
                     defined=defined.Where(l=>!ReferenceEquals(l,depthLoad!.Destination)).ToArray();
                     extras.Insert(1,depthLoad!);
                 }
+            }
+            // (gap-battleui r4) T's class handle (`k_T = typeof(T)`) shared with a later test of the same type (two castclass kernels
+            // in a row: ReturnState.StateUpdate's inlined `model` getters): a constant, its load stays in place for the other test
+            foreach(var handle in slice.Concat(match.Ancestor.Instructions).Where(i=>i is {OpCode:OpCode.Move,Operands:[LocalVariable {Type:RuntimeClassTypeAnalysisContext},TypeAnalysisContext]}).ToArray())
+            {
+                var local=(LocalVariable)handle.Destination!;
+                if(!cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).Any(i=>i.Operands.Any(o=>Contains(o,local))))continue;
+                if(!slice.Contains(handle))continue;
+                defined=defined.Where(l=>!ReferenceEquals(l,local)).ToArray();
+                extras.Insert(0,handle);
             }
             if(cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).Concat(extras).SelectMany(i=>i.Operands)
                 .Any(o=>defined.Any(l=>Contains(o,l))))
@@ -615,6 +626,25 @@ public static class InlineClassTestRecovery
     // success, so it moves to success's start when the failure blocks never read r, nothing after it in the slot block reads or
     // writes r or x, and every other way into success ends with the same copy (r = x, neither written after it) - then success
     // sets r to the value it already had on those ways, and the slot block holds only the kernel.
+    // (gap-battleui r4) a csel's constant copy repeated in the hierarchy-slot block: both test blocks set `r = c` for the shared failure
+    // edge (BoxWindow.SetCursor: `v = 4f` before the depth branch and again before the slot branch). The slot block, entered only from
+    // the depth block, sets r to the value it already holds when nothing between writes r: the repeat goes, and the depth block's copy
+    // stays an extra beside the kernel
+    private static void DropRepeatedConstantCopies(Block depth,Block slot)
+    {
+        if(slot.Predecessors is not [var only] || !ReferenceEquals(only,depth))return;
+        for(var n=slot.Instructions.Count-2;n>=0;n--)
+        {
+            var repeat=slot.Instructions[n];
+            if(repeat is not {OpCode:OpCode.Move,Destination:LocalVariable r,Operands:[_,var value]}
+                || value is not (Immediate or FloatLiteral or DoubleLiteral or StringLiteral))continue;
+            if(slot.Instructions.Take(n).Any(i=>ReferenceEquals(i.Destination,r)))continue;
+            var last=depth.Instructions.FindLastIndex(i=>ReferenceEquals(i.Destination,r));
+            if(last<0 || depth.Instructions[last] is not {OpCode:OpCode.Move,Operands:[_,var earlier]} || !earlier.Equals(value))continue;
+            slot.Instructions.RemoveAt(n);
+        }
+    }
+
     private static void SinkEdgeCopies(InlineClassCastRecovery.Match match,LocalVariable source)
     {
         var ancestor=match.Ancestor.Instructions;
