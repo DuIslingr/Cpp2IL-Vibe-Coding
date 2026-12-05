@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -31,6 +32,18 @@ public static class BitCastValueRecovery
             if (move.NativeBitCast == 4 && source.Type == types.SystemSingleType || move.NativeBitCast == 8 && source.Type == types.SystemDoubleType)
             {
                 move.NativeBitCast = 0;
+                continue;
+            }
+            // (gap-verify r8) a struct exactly as wide whose field at offset 0 is that float (FloatBits { [0] float fp; [0] int bits; ..}
+            // .op_Implicit(FloatBits): `fmov s0, w0` of the struct passed in w0): the bits are that field
+            if (source.Type is { IsValueType: true, IsEnumType: false } wrapper && !TypeSizes.IsScalarValueType(wrapper) && !wrapper.HasAnyGenericParameters()
+                && TypeSizes.UnboxedSize(wrapper, 8) == move.NativeBitCast
+                && wrapper.Fields.FirstOrDefault(f => !f.IsStatic && f.Offset == 0
+                    && f.FieldType.FullName == (move.NativeBitCast == 4 ? "System.Single" : "System.Double")) is { } floatField)
+            {
+                move.SetOperands(target, new FieldReference(floatField, source, 0));
+                move.NativeBitCast = 0;
+                count++;
                 continue;
             }
             // only an integer source is reinterpreted (an untyped one counts as the integer register it is natively)
@@ -189,6 +202,9 @@ public static class BitCastValueRecovery
                                 or OpCode.CheckLessOrEqual or OpCode.CheckGreaterOrEqual && instruction.NativeComparisonSize == width
                             || instruction.OpCode is OpCode.Subtract or OpCode.Add && instruction.NativeArithmeticSize == width
                             || instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.NativeLogicalSize == width))
+                    { reads++; continue; }
+                    // (gap-verify r8) the method's integer result (FloatBits.ToInt / ToUInt: `fmov w0, s0; ret` returns the bits)
+                    if (instruction is { OpCode: OpCode.Return } && operand is LocalVariable && method.ReturnType is { } returned && IntegerParameter(returned))
                     { reads++; continue; }
                     if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_BITCAST") == "1")
                         System.Console.Error.WriteLine($"bitcast-read {method.FullName}: {instruction} (n {n}, cmp {instruction.NativeComparisonSize}, arith {instruction.NativeArithmeticSize}, logic {instruction.NativeLogicalSize})");
