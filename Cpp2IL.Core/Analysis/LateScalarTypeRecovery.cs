@@ -280,9 +280,12 @@ public static class LateScalarTypeRecovery
                 }
                 // (gap-verify r3) a bitwise not / negation of an integer typed late: the same stack width (`~len` of a W value
                 // in CheckMessageWidth, `~n` of an Int64 in copyString were object locals). Booleans keep their own rule.
+                // (gap-verify r4) the operand's own definitions need not agree (copyString's `~n` of a loop counter with two definitions):
+                // the result's width is the native operation's when known (a W-form mvn is 32 bits), else the operand's stack width
                 else if (instruction is {OpCode: OpCode.Not or OpCode.Negate, NativeFloatingPointSize: 0, Operands: [_, LocalVariable negated]}
-                    && Scalar(negated.Type) && negated.Type!.FullName != "System.Boolean" && StableAt(negated, instruction))
-                    type = StackWidth(negated.Type) == 8
+                    && Scalar(negated.Type) && negated.Type!.FullName != "System.Boolean"
+                    && (StableAt(negated, instruction) || !Clobbered(negated) && instruction.NativeLogicalSize is 4 or 8))
+                    type = (instruction.NativeLogicalSize is 4 or 8 ? instruction.NativeLogicalSize : StackWidth(negated.Type)) == 8
                         ? method.AppContext.SystemTypes.SystemInt64Type : method.AppContext.SystemTypes.SystemUInt32Type;
                 // (gap-verify r3) a scalar read through a managed pointer typed late (`v = *(int*)unboxed` of an unbox's Int32&)
                 else if (instruction is {OpCode: OpCode.Move, NativeWriteSize: 0,

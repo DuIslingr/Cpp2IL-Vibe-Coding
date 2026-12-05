@@ -41,6 +41,8 @@ public static class MixedValueLocalSplit
     {
         switch (i)
         {
+            // (gap-verify r4) a field store of a struct local: that struct (whatever the field's value)
+            case { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local.Type: { } written }, _] }: return KindOf(written);
             case { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }: return (Kind.Zero, null);
             case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, Immediate] }: return (Kind.Integer, null);
             case { OpCode: OpCode.Move, Operands: [_, FloatLiteral] }: return (Kind.Float, method.AppContext.SystemTypes.SystemSingleType);
@@ -107,6 +109,14 @@ public static class MixedValueLocalSplit
                 if (!definitions.TryGetValue(d, out var list)) definitions[d] = list = [];
                 list.Add(i);
             }
+            // (gap-verify r4) a store into a field of a struct local (the zeroing of a `new Vector4(..)` built in place) writes that
+            // struct: a definition of its own kind too (struct webs all keep the local - only webs of other kinds move out)
+            else if (i is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: { Type: { IsValueType: true } structType } owner }, _] }
+                     && KindOf(structType).Kind == Kind.Struct)
+            {
+                if (!definitions.TryGetValue(owner, out var list)) definitions[owner] = list = [];
+                list.Add(i);
+            }
         var implicitWrites = all.Where(i => i.ImplicitDefinition != null)
             .Select(i => (i.ImplicitDefinition!.Value.Number, i.ImplicitDefinition.Value.Name)).ToHashSet();
         var split = 0;
@@ -116,6 +126,15 @@ public static class MixedValueLocalSplit
                 || method.ParameterLocals.Contains(local) || implicitWrites.Contains((local.Register.Number, local.Register.Name))) continue;
             var own = KindOf(local.Type);
             var values = defs.Select(d => ValueOf(d, method)).ToList();
+            // (gap-verify r4) in a struct local, a scalar written exactly as wide as the struct's offset-0 leaf is that field's store
+            // (IlGenerator emits it so: BicycleJump.FastGear's `v.x = 1f` as `Move v, 0x3F800000` [w4]) - the struct's kind; a
+            // wider or narrower one (a spilled double over a Vector4's slot) stays a value of its own
+            if (own.Kind == Kind.Struct && HeadLeafSize(local.Type!) is { } headSize)
+                for (var k = 0; k < values.Count; k++)
+                    if (values[k].Kind is Kind.Integer or Kind.Float or Kind.Reference or Kind.Pointer && defs[k] is { OpCode: OpCode.Move } scalar
+                        && (scalar.NativeWriteSize > 0 ? scalar.NativeWriteSize
+                            : values[k].Kind is Kind.Reference or Kind.Pointer ? 8 : values[k].Type is { } vt ? TypeSizes.UnboxedSize(vt, 8) : 0) == headSize)
+                        values[k] = own;
             var known = values.Where(v => v.Kind is not (Kind.None or Kind.Zero)).Select(Key).ToHashSet();
             // mixed: two kinds of value, or a value of another kind than the local's own type
             if (!(known.Count > 1 || own.Kind != Kind.None && known.Any(k => k != Key(own)))) continue;
@@ -125,7 +144,8 @@ public static class MixedValueLocalSplit
             // the value there and then, like any read (the IL boxes it by value)
             if (all.Any(i => i.Operands.Any(o => o is AddressOf a && Contains(a, local))
                     && !(i is { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext, AddressOf { Target: LocalVariable boxed }] } && ReferenceEquals(boxed, local)
-                        && i.Operands.Take(2).All(o => !Contains(o, local))))) { if (trace) System.Console.Error.WriteLine(" address taken"); continue; }
+                        && i.Operands.Take(2).All(o => !Contains(o, local)))
+                    && !ReceiverOnly(i, local))) { if (trace) System.Console.Error.WriteLine(" address taken"); continue; }
             // (a float register's phi typed by an integer bit move the bit-cast recovery later turned into Int32BitsToSingle: every
             // value written is that float type, every read takes it as one - the local is that float type)
             if (own.Kind == Kind.Integer && known.Count == 1 && known.Single() == nameof(Kind.Float)
@@ -147,8 +167,12 @@ public static class MixedValueLocalSplit
             // that edge then counts as a definition of 0 of its own (materialized as `local' = 0` before the test, when the web it
             // joins gets another local than the tested value and is dead on the test's other edges). Tried only when the plain
             // webs fail, so bodies split before keep their split.
-            var outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, false, trace);
-            if (outcome == null) outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, true, trace);
+            // (gap-verify r4) with the address used as a struct receiver, only webs of scalar values may move out (a spilled double):
+            // a web of another struct type there is not proven apart from the receiver's (GiftContentsPanel.SetReceiveDateText's
+            // DateTimeOffset local turned into DateTime reads of DateTimeOffset.m_dateTime)
+            var receiverAddressed = all.Any(i => i.Operands.Any(o => o is AddressOf a && Contains(a, local)) && ReceiverOnly(i, local));
+            var outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, false, trace, receiverAddressed);
+            if (outcome == null) outcome = SplitWebs(method, graph, all, local, defs, values, own, handlerFeeds, true, trace, receiverAddressed);
             if (outcome == true) split++;
         }
         if (split > 0) DeadCodeEliminator.Run(method);
@@ -175,7 +199,7 @@ public static class MixedValueLocalSplit
     // zero edges)
     private static bool? SplitWebs(MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph, List<Instruction> all, LocalVariable local,
         List<Instruction> defs, List<(Kind Kind, TypeAnalysisContext? Type)> realValues, (Kind Kind, TypeAnalysisContext? Type) own,
-        List<(Graphs.Block Handler, List<Graphs.Block> Try)> handlerFeeds, bool zeroEdges, bool trace)
+        List<(Graphs.Block Handler, List<Graphs.Block> Try)> handlerFeeds, bool zeroEdges, bool trace, bool scalarWebsOnly = false)
     {
         static int DestinationIndex(Instruction i) => i.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
         var defId = defs.Select((d, k) => (d, k)).ToDictionary(p => p.d, p => p.k);
@@ -224,10 +248,10 @@ public static class MixedValueLocalSplit
             var current = new HashSet<int>(inSets[block]);
             foreach (var i in block.Instructions)
             {
-                var destination = i.Destination is LocalVariable ? DestinationIndex(i) : -1;
+                var destination = i.Destination is LocalVariable || FieldStore(i, local) ? DestinationIndex(i) : -1;
                 if (i.Operands.Where((o, k) => k != destination).Any(o => Contains(o, local)))
                 {
-                    if (current.Count == 0) { if (trace) System.Console.Error.WriteLine(" a read no definition reaches"); return false; }
+                    if (current.Count == 0) { if (trace) System.Console.Error.WriteLine($" a read no definition reaches: {i}"); return false; }
                     uses.Add((i, new HashSet<int>(current)));
                     var first = current.First();
                     foreach (var other in current) parent[Find(other)] = Find(first);
@@ -254,7 +278,9 @@ public static class MixedValueLocalSplit
             if (kinds[0].Kind == Kind.Integer && kinds.Any(v => v.Type != null && v.Type.FullName != type!.FullName)) type = null;
             replacement[web.Key] = new LocalVariable(local.Name + "_s" + ++n, local.Register, type);
         }
-        if (n == 0) return false;
+        if (scalarWebsOnly && webs.Any(w => !ReferenceEquals(replacement[w.Key], local) && webKinds[w.Key].Any(v => v.Kind is not (Kind.Integer or Kind.Float))))
+        { if (trace) System.Console.Error.WriteLine(" receiver-addressed: a non-scalar web would move"); return false; }
+        if (n == 0) { if (trace) System.Console.Error.WriteLine($" no web of another kind ({webs.Count} webs)"); return false; }
         // (zero edges) an untyped integer web read only by returns (the result of a bool method kept in the finally's register)
         // has the method's return type
         if (zeroEdges && method.ReturnType is { } returned && (Integral(returned) || returned is { IsEnumType: true }))
@@ -282,6 +308,8 @@ public static class MixedValueLocalSplit
                 { if (trace) System.Console.Error.WriteLine($" zero edge: {target} live on the other edge"); return false; }
             materialize.Add((compare, target));
         }
+        // (a field store moving to another local: never - struct webs keep the local; refused before anything changes)
+        if (defs.Any(def => FieldStore(def, local) && !ReferenceEquals(replacement[Find(defId[def])], local))) { if (trace) System.Console.Error.WriteLine(" a field store web moves"); return false; }
         foreach (var def in defs)
             if (replacement[Find(defId[def])] is var target && !ReferenceEquals(target, local))
                 def.SetOperand(DestinationIndex(def), target);
@@ -329,6 +357,38 @@ public static class MixedValueLocalSplit
             if (!killed) foreach (var successor in block.Successors) work.Push(successor);
         }
         return false;
+    }
+
+    // (gap-verify r4) the local's address as the receiver of an instance method / constructor of its own struct type (a frame slot
+    // reused for a spilled double and a `new Vector4(..)` built in place: CustomNodeProperty.UpdatePropertyBlock) and nowhere else in
+    // the call: a struct's `this` cannot escape the call, so the call is a use (and a write) of the web reaching it
+    // the size of the scalar leaf at offset 0 of a struct (descending into nested structs at offset 0)
+    private static long? HeadLeafSize(TypeAnalysisContext type)
+    {
+        for (var depth = 0; depth < 6; depth++)
+        {
+            var head = type.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == 0);
+            if (head == null) return null;
+            var fieldType = head.FieldType;
+            if (!fieldType.IsValueType || fieldType.IsEnumType || TypeSizes.IsScalarValueType(fieldType))
+                return fieldType.IsValueType ? TypeSizes.UnboxedSize(fieldType.IsEnumType ? fieldType.EnumUnderlyingType ?? fieldType : fieldType, 8) : 8;
+            type = fieldType;
+        }
+        return null;
+    }
+
+    private static bool FieldStore(Instruction i, LocalVariable local)
+        => i is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: var owner }, _] } && ReferenceEquals(owner, local);
+
+    private static bool ReceiverOnly(Instruction i, LocalVariable local)
+    {
+        if (i is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext target, ..] } || target.IsStatic
+            || target.DeclaringType is not { IsValueType: true } owner || local.Type == null || !TrivialConstructorRecovery.SameType(owner, local.Type)) return false;
+        var receiver = i.OpCode == OpCode.Call ? 2 : 1;
+        if (i.Operands.Count <= receiver || i.Operands[receiver] is not AddressOf { Target: LocalVariable r } || !ReferenceEquals(r, local)) return false;
+        for (var k = 1; k < i.Operands.Count; k++)
+            if (k != receiver && Contains(i.Operands[k], local)) return false;
+        return true;
     }
 
     private static bool Contains(IOperand operand, LocalVariable local) => operand switch
