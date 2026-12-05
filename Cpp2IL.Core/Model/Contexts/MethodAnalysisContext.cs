@@ -784,6 +784,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SealedClassCastRecovery.Run(this); _prof?.Mark();
         // (gap-eh round 8) depth tests of one `x as T` on several ways into a shared hierarchy-slot block: one depth block
         SharedDepthTestMerge.Run(this); _prof?.Mark();
+        // (gap-memory r23 / gap-battleui r4) loads clang scheduled inside a class test's blocks move after the test
+        ClassTestKernelSinking.Run(this); _prof?.Mark();
         SelectClassTestRecovery.Run(this); _prof?.Mark();
         InlineClassTestRecovery.Run(this); _prof?.Mark();
         UncheckedDepthClassTestRecovery.Run(this); _prof?.Mark();
