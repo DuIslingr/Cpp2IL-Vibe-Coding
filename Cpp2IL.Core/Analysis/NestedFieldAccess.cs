@@ -72,7 +72,7 @@ public static class NestedFieldAccess
             }
             else fields.AddRange(type.Fields.Where(f=>!f.IsStatic
                 && (f.Attributes&FieldAttributes.Literal)==0 && f.Offset>=0)
-                .Select(f=>(f,(long)f.Offset,StorageSize(f.FieldType,addressOnly))));
+                .Select(f=>(f,(long)f.Offset,StorageSize(f.FieldType,addressOnly,inMemory))));
         }
         var matches=fields.Where(f=>f.Size>0 && offset>=f.Offset && offset+width<=f.Offset+f.Size).ToArray();
         // (gap-classmeta) an explicit layout overlays fields on the same bytes (Color32: int rgba at 0 under bytes r,g,b,a):
@@ -99,8 +99,12 @@ public static class NestedFieldAccess
 
     // (BDSP fork) an address consumer may also take a pointer-typed field's own slot (ref T* : in m_buffer); value reads keep
     // the old contract (no pointer fields)
-    private static long StorageSize(TypeAnalysisContext type,bool addressOnly=false)
+    // (gap-memory r22) in memory, a closed generic struct field has its per-instantiation layout size even when all-float (a
+    // FromToPair<Vector2> field of a class: TaskRadialBlurControl._center; the ABI size proof refuses HFAs)
+    private static long StorageSize(TypeAnalysisContext type,bool addressOnly=false,bool inMemory=false)
     {
+        if(inMemory && type is GenericInstanceTypeAnalysisContext { IsValueType: true } && !type.HasAnyGenericParameters()
+            && TypeSizes.UnboxedSize(type,8) is <= 0 && ClosedGenericValueLayout.LayoutFields(type,8) is { } layout) return layout.Size;
         if(type.IsValueType) return TypeSizes.UnboxedSize(type,8);
         if(addressOnly && type is PointerTypeAnalysisContext) return 8;
         return !type.HasAnyGenericParameters() && type.Type is
