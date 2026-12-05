@@ -982,6 +982,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // struct fields returned through the hidden buffer: EmissionColorChanger.get_Item)
         WholeCopyRedundantPieces.Run(this); _prof?.Mark();
         // (gap-memory r21) padding bytes of a struct copied piecewise (read and stored raw, no field there): no copy at all
+        // (gap-verify r5) [obj + k] through an address register whose object was typed only after SSA: obj's field
+        if (LateFieldAddressFold.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-verify r5) a frame slot boxed as different value types: a box of an integer computation stored just before it
+        BoxedSlotSplit.Run(this); _prof?.Mark();
         PaddingCopyRemoval.Run(this); _prof?.Mark();
         // (gap-enginefields) the non-public engine/BCL fields left (inlined accessors IL2CPP stripped): the player's public accessor
         // whose IL is exactly that access (EngineFieldAccessors.tsv); runs last so no later pass makes another one
