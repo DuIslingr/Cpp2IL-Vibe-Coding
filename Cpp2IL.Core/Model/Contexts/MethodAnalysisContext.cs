@@ -776,6 +776,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             // (gap-typetail) an array loaded from an induction element's field is typed only now: its Length / element reads
             ArrayRecovery.RecoverSplitAccesses(this);
         }
+        // (gap-memory r22) class references the split array accesses typed only now (a struct element's reference field read
+        // after the type fixpoint: EvDataManager.PlaySe's _se_datas[i].AudioInstance): the fields read through them
+        InductionArrayAccessRecovery.ResolveThroughTypedElements(this);
         _prof?.Mark();
         // (gap-dispatch) constant-offset element / Length accesses of arrays typed after ArrayRecovery.Run (late field loads,
         // arrays read out of induction elements: pointer_element.tokusei[0..3])
