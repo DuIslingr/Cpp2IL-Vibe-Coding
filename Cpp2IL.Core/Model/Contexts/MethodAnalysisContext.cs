@@ -428,6 +428,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeNullableAccessorRecovery.PrepareStackReceivers(this); _prof?.Mark();
         NativeScalarStoreRecovery.Run(this); _prof?.Mark();
         Arm64HfaRecovery.Run(this); _prof?.Mark();
+        // (gap-battleui r4) a 9..16-byte non-HFA struct returned in X0:X1: both registers kept (resolved after typing)
+        PairRegisterReturnRecovery.Prepare(this); _prof?.Mark();
         Arm64IntegerReturnCopyRecovery.Run(this); _prof?.Mark();
         HiddenStructReturnRecovery.Run(this); _prof?.Mark();
         WholeStackValueCopyRecovery.Run(this); _prof?.Mark();
@@ -634,6 +636,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-eh round 6) copy propagation can move a still-raw access onto a better typed base ([v101 (UIWindow) + 0x70] -> [v64
         // (RotomSelectWindow) + 0x70]): resolve it there (before this ran only when some later pass happened to re-type)
         if (MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-battleui r4) the X0:X1 halves of a returned 9..16-byte struct taken apart into its leaves (or `Return X0` again)
+        if (PairRegisterReturnRecovery.Resolve(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-battleui) a read through a phi of field addresses whose objects meet in a parallel phi ([x9] with x9 = x22 + 0x18
         // on every way into a loop head): read through the object phi instead, for the resolver
         if (PhiAddressBaseRecovery.Run(this) > 0 && MetadataResolver.ResolveFieldOffsets(this)) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
