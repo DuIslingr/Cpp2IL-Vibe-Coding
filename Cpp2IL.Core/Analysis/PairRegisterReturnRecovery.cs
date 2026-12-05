@@ -88,23 +88,11 @@ public static class PairRegisterReturnRecovery
         return null;
     }
 
-    private enum Kind { Unknown, Constant, Source }
-
-    private readonly record struct Byte(Kind Kind, byte Value = 0, IOperand? Source = null, int SourceByte = 0, int SourceWidth = 0);
-
     public static int Resolve(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph || PairSize(method) is not { } size) return 0;
-        var definitions = new Dictionary<LocalVariable, Instruction>();
-        var multiple = new HashSet<LocalVariable>();
-        foreach (var i in graph.Instructions)
-            if (i.Destination is LocalVariable d && !definitions.TryAdd(d, i)) multiple.Add(d);
-        foreach (var d in multiple) definitions.Remove(d);
-        var nso = method.AppContext.Binary as LibCpp2IL.NintendoSwitch.NsoFile;
+        var lanes = new ByteLanes(method);
         var count = 0;
-        // a register loaded from a field of a known type (`ldp w1, w8, [x0, #0x34]`: integer registers holding float fields): the
-        // value of that type, read where the load is (never re-read at the return), retyped once its integer uses are gone
-        var loadedAs = new Dictionary<LocalVariable, TypeAnalysisContext>();
         var retype = new List<(LocalVariable Local, List<Instruction> Stores)>();
         foreach (var block in graph.Blocks)
             for (var k = 0; k < block.Instructions.Count; k++)
@@ -117,13 +105,14 @@ public static class PairRegisterReturnRecovery
                 var init = block.Instructions.Take(k).LastOrDefault(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable r, DefaultStructValue] } && ReferenceEquals(r, result));
                 if (low == null || high == null || init == null) continue;
                 var stores = new List<Instruction>();
-                var ok = Halve(low.Operands[1], 0, (int)Math.Min(8, size)) && Halve(high.Operands[1], 8, (int)(size - 8));
+                var ok = lanes.Assign(method.ReturnType, result, 0, (int)Math.Min(8, size), low.Operands[1], ret, stores)
+                         && lanes.Assign(method.ReturnType, result, 8, (int)(size - 8), high.Operands[1], ret, stores);
                 if (ok)
                 {
                     block.Instructions.Remove(low); block.Instructions.Remove(high);
                     block.Instructions.InsertRange(block.Instructions.IndexOf(ret), stores);
                     foreach (var store in stores)
-                        if (store.Operands[1] is LocalVariable taken && loadedAs.ContainsKey(taken)) retype.Add((taken, stores));
+                        if (store.Operands[1] is LocalVariable taken && lanes.LoadedAs.ContainsKey(taken)) retype.Add((taken, stores));
                 }
                 else
                 {
@@ -133,46 +122,80 @@ public static class PairRegisterReturnRecovery
                 }
                 k = block.Instructions.IndexOf(ret);
                 count += ok ? 1 : 0;
-
-                // every scalar leaf of the struct in [start, start + width) from the bytes of `value`
-                bool Halve(IOperand value, long start, int width)
-                {
-                    if (NativeStructCopyRecovery.Leaves(method.ReturnType, result, start, width, method) is not { } leaves) return false;
-                    var bytes = Lanes(value, 0);
-                    if (bytes == null) return false;
-                    foreach (var leaf in leaves)
-                    {
-                        if (NestedFieldAccess.Find(method.ReturnType, result, start + leaf.Offset, leaf.Width, method) is not { } target) return false;
-                        var slice = bytes.Skip((int)leaf.Offset).Take(leaf.Width).ToArray();
-                        IOperand? source = null;
-                        if (slice.All(b => b.Kind == Kind.Constant))
-                        {
-                            ulong bits = 0;
-                            for (var n = slice.Length - 1; n >= 0; n--) bits = bits << 8 | slice[n].Value;
-                            source = Constant(leaf.Type, bits, leaf.Width);
-                        }
-                        else if (slice[0] is { Kind: Kind.Source, Source: { } from }
-                                 && slice.Select((b, n) => b.Kind == Kind.Source && Equals(b.Source, from) && b.SourceByte == n && b.SourceWidth == leaf.Width).All(x => x)
-                                 && (Fits(from, leaf.Type, leaf.Width) || from is LocalVariable loaded && loadedAs.TryGetValue(loaded, out var loadType)
-                                     && Fits(TypedValue(loadType), leaf.Type, leaf.Width)))
-                            source = from;
-                        if (source == null) return false;
-                        stores.Add(new Instruction(ret.Index, OpCode.Move, target, source) { NativeAddress = ret.NativeAddress });
-                    }
-                    return true;
-                }
             }
-        if (retype.Count > 0)
-        {
-            DeadCodeEliminator.Run(method);
-            foreach (var (local, mine) in retype)
-                if (graph.Instructions.All(i => mine.Contains(i) || ReferenceEquals(i.Destination, local) || !i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => ReferenceEquals(o, local))))
-                    local.Type = loadedAs[local];
-        }
+        lanes.Retype(retype);
         return count;
+    }
+}
 
-        // the 8 bytes of a 64-bit register value, as far as its definitions show them
-        Byte[]? Lanes(IOperand operand, int depth)
+// (gap-battleui r4) the bytes of a 64-bit register value through its definitions (constants, zero-extending loads, 32-bit values,
+// whole-byte shifts, byte masks, or of disjoint bytes, conversions), and the scalar leaves of a struct those bytes are exactly
+// (PairRegisterReturnRecovery's X0:X1 halves, PackedLaneFieldStoreRecovery's raw 8-byte stores of composed lanes)
+internal sealed class ByteLanes
+{
+    private enum Kind { Unknown, Constant, Source }
+
+    private readonly record struct Byte(Kind Kind, byte Value = 0, IOperand? Source = null, int SourceByte = 0, int SourceWidth = 0);
+
+    private readonly MethodAnalysisContext method;
+    private readonly Dictionary<LocalVariable, Instruction> definitions = new();
+    private readonly LibCpp2IL.NintendoSwitch.NsoFile? nso;
+    // a register loaded from a field of a known type (`ldp w1, w8, [x0, #0x34]`: integer registers holding float fields): the
+    // value of that type, read where the load is (never re-read later), retyped once its integer uses are gone
+    public readonly Dictionary<LocalVariable, TypeAnalysisContext> LoadedAs = new();
+
+    public ByteLanes(MethodAnalysisContext method)
+    {
+        this.method = method;
+        var multiple = new HashSet<LocalVariable>();
+        foreach (var i in method.ControlFlowGraph!.Instructions)
+            if (i.Destination is LocalVariable d && !definitions.TryAdd(d, i)) multiple.Add(d);
+        foreach (var d in multiple) definitions.Remove(d);
+        nso = method.AppContext.Binary as LibCpp2IL.NintendoSwitch.NsoFile;
+    }
+
+    // every scalar leaf of `owner` in [start, start + width) of `root` from the bytes of `value`: field stores appended to `stores`
+    public bool Assign(TypeAnalysisContext owner, LocalVariable root, long start, int width, IOperand value, Instruction at, List<Instruction> stores)
+    {
+        if (NativeStructCopyRecovery.Leaves(owner, root, start, width, method) is not { } leaves) return false;
+        var bytes = Lanes(value, 0);
+        if (bytes == null) return false;
+        var added = new List<Instruction>();
+        foreach (var leaf in leaves)
+        {
+            if (NestedFieldAccess.Find(owner, root, start + leaf.Offset, leaf.Width, method) is not { } target) return false;
+            var slice = bytes.Skip((int)leaf.Offset).Take(leaf.Width).ToArray();
+            IOperand? source = null;
+            if (slice.All(b => b.Kind == Kind.Constant))
+            {
+                ulong bits = 0;
+                for (var n = slice.Length - 1; n >= 0; n--) bits = bits << 8 | slice[n].Value;
+                source = Constant(leaf.Type, bits);
+            }
+            else if (slice[0] is { Kind: Kind.Source, Source: { } from }
+                     && slice.Select((b, n) => b.Kind == Kind.Source && Equals(b.Source, from) && b.SourceByte == n && b.SourceWidth == leaf.Width).All(x => x)
+                     && (Fits(from, leaf.Type, leaf.Width) || from is LocalVariable loaded && LoadedAs.TryGetValue(loaded, out var loadType)
+                         && Fits(TypedValue(loadType), leaf.Type, leaf.Width)))
+                source = from;
+            if (source == null) return false;
+            added.Add(new Instruction(at.Index, OpCode.Move, target, source) { NativeAddress = at.NativeAddress, NativeWriteSize = leaf.Width });
+        }
+        stores.AddRange(added);
+        return true;
+    }
+
+    // after the rewrite: loaded registers whose only remaining uses are the new leaf stores take the field's type
+    public void Retype(List<(LocalVariable Local, List<Instruction> Stores)> retype)
+    {
+        if (retype.Count == 0) return;
+        DeadCodeEliminator.Run(method);
+        var graph = method.ControlFlowGraph!;
+        foreach (var (local, mine) in retype)
+            if (graph.Instructions.All(i => mine.Contains(i) || ReferenceEquals(i.Destination, local) || !i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => ReferenceEquals(o, local))))
+                local.Type = LoadedAs[local];
+    }
+    // the 8 bytes of a 64-bit register value, as far as its definitions show them
+    private Byte[]? Lanes(IOperand operand, int depth)
         {
             if (depth > 24) return null;
             switch (operand)
@@ -187,10 +210,10 @@ public static class PairRegisterReturnRecovery
                         case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copied] }:
                             return Lanes(copied, depth + 1);
                         case { OpCode: OpCode.Move, NativeReadSize: > 0 and <= 8 and var w, Operands: [_, var loaded] } when loaded is FieldReference or MemoryOperand or ArrayAccess:
-                            if (loaded is FieldReference typedField && Width(typedField.Field.FieldType) == w) loadedAs[local] = typedField.Field.FieldType;
+                            if (loaded is FieldReference typedField && Width(typedField.Field.FieldType) == w) LoadedAs[local] = typedField.Field.FieldType;
                             return Leaf(local, w, ZeroExtendingLoad(def.NativeAddress, w));
                         case { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, FieldReference field] } when Width(field.Field.FieldType) is var fw and > 0:
-                            loadedAs[local] = field.Field.FieldType;
+                            LoadedAs[local] = field.Field.FieldType;
                             return Leaf(local, fw, false);
                         case { OpCode: OpCode.NumericConvert, Operands: [_, TypeAnalysisContext to, TypeAnalysisContext from, var x] }:
                         {
@@ -251,12 +274,12 @@ public static class PairRegisterReturnRecovery
             }
         }
 
-        Byte[] Leaf(IOperand source, int width, bool zeroAbove)
+    private static Byte[] Leaf(IOperand source, int width, bool zeroAbove)
             => Enumerable.Range(0, 8).Select(n => n < width ? new Byte(Kind.Source, 0, source, n, width)
                 : zeroAbove ? new Byte(Kind.Constant) : new Byte(Kind.Unknown)).ToArray();
 
         // ldr w / ldrb / ldrh / ldp w zero-extend into the X register; the sign-extending forms do not
-        bool ZeroExtendingLoad(ulong address, int width)
+    private bool ZeroExtendingLoad(ulong address, int width)
         {
             if (width >= 8 || nso == null || address == 0 || nso.ReadOnlyMappedData(address, 4) is not { } word) return false;
             try
@@ -268,7 +291,6 @@ public static class PairRegisterReturnRecovery
             }
             catch (Exception) { return false; }
         }
-    }
 
     private static int Width(TypeAnalysisContext type)
     {
@@ -290,7 +312,7 @@ public static class PairRegisterReturnRecovery
     // a stand-in operand of a given type for Fits
     private static IOperand TypedValue(TypeAnalysisContext type) => new LocalVariable("typed", new Register(null, "typed"), type);
 
-    private static IOperand? Constant(TypeAnalysisContext type, ulong bits, int width)
+    private static IOperand? Constant(TypeAnalysisContext type, ulong bits)
     {
         if (!type.IsValueType) return bits == 0 ? new Immediate(0) : null;
         if (type.FullName == "System.Single") return new FloatLiteral(BitConverter.Int32BitsToSingle(unchecked((int)(uint)bits)));
