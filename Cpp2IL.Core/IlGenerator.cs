@@ -2736,8 +2736,13 @@ public static class IlGenerator
                 break;
             }
             case MemoryOperand memory:
+                // (gap-verify r5) an untyped or integer / enum base is a raw address, and `[p] = v` writes memory there - never the
+                // local p itself (BTL_SEQ_FUNC_DEF_DprParticleCreateSeal's cached delegate `str x26, [x22]` with x22 = displayClass +
+                // 0x20 came out as `p = action`, the field store lost; DigBoard.DigMap's `BuildupMap[y, x]--` as `p = v - 1`). A
+                // struct-typed base (a return buffer, a struct `this`) is the struct's own storage: the whole value, as before
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2 && !NativePointer(local2))
+                    && memory.Base is LocalVariable local2 && !NativePointer(local2)
+                    && local2.Type is { } baseType && !(baseType.IsValueType && (baseType.IsEnumType || TypeSizes.IsScalarValueType(baseType))))
                 {
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
                     {

@@ -128,6 +128,20 @@ public static class PackedLaneFieldStoreRecovery
         {
             var store = block.Instructions[n];
             var width = store.NativeWriteSize;
+            // (gap-verify r5) the same store already resolved to the WHOLE struct field it starts (a w-byte store narrower than the
+            // field: FieldObjectMoveCode.SubStart `this._subWork = v` of an 8-byte 1 | 2): the raw store at the field's offset again,
+            // the value - typed the struct by that store alone, defined only by integer constants / integers - the integer it is
+            if (width is 2 or 4 or 8 && store is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: { Type: { IsValueType: false } } fieldRoot,
+                    Field.FieldType: { IsValueType: true, IsEnumType: false } wholeType } wholeField, LocalVariable wholeValue] }
+                && !TypeSizes.IsScalarValueType(wholeType) && wholeType is not GenericInstanceTypeAnalysisContext && TypeSizes.UnboxedSize(wholeType, 8) > width
+                && wholeField.Offset > 0 && IntegerDefined(graph, wholeValue, wholeType) && Owner(fieldRoot) is { } fieldOwner
+                && NativeStructCopyRecovery.Leaves(fieldOwner, fieldRoot, wholeField.Offset, width, method) is { Length: >= 2 } wholeLeaves
+                && wholeLeaves.All(l => FieldStorage(l.Type) is { } ls && TypeSizes.IsScalarValueType(ls)
+                    && ls.FullName is not ("System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr")))
+            {
+                wholeValue.Type = width == 8 ? system.SystemUInt64Type : width == 4 ? system.SystemUInt32Type : system.SystemUInt16Type;
+                store.SetOperand(0, new MemoryOperand(fieldRoot, addend: wholeField.Offset));
+            }
             if (width is not (2 or 4 or 8) || store is not { OpCode: OpCode.Move,
                     Operands: [MemoryOperand { Base: LocalVariable { Type: { IsValueType: false } } root, Index: null, Addend: > 0 and var o }, LocalVariable value] }
                 || Owner(root) is not { IsValueType: false } owner
@@ -144,13 +158,31 @@ public static class PackedLaneFieldStoreRecovery
                         || storage.FullName is "System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr") { ok = false; break; }
                     fields.Add((f, f.Offset, storage));
                 }
-            if (!ok || fields.Count < 2) continue;
+            // (gap-verify r5) or the bytes lie inside a struct FIELD of the object, two or more of its integral leaves (FieldObjectMoveCode
+            // .SubStart: `str x8, [x0, #0x198]` of 1 or 2 = this._subWork.check_seq_no = 1|2 and move_seq_no = 0)
+            List<FieldReference>? nested = null;
+            if (!ok || fields.Count < 2)
+            {
+                if (NativeStructCopyRecovery.Leaves(owner, root, o, width, method) is not { Length: >= 2 } leaves
+                    || leaves.Any(l => FieldStorage(l.Type) is not { } ls || !TypeSizes.IsScalarValueType(ls)
+                        || ls.FullName is "System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr")) continue;
+                nested = [];
+                fields.Clear();
+                foreach (var leaf in leaves)
+                {
+                    if (NestedFieldAccess.Find(owner, root, o + leaf.Offset, leaf.Width, method) is not { } leafRef || ThroughGeneric(leafRef)) { nested = null; break; }
+                    nested.Add(leafRef);
+                    fields.Add((leafRef.Field, o + leaf.Offset, FieldStorage(leaf.Type)!));
+                }
+                if (nested == null) continue;
+            }
             var wide = width == 8 ? system.SystemUInt64Type : width == 4 ? system.SystemUInt32Type : system.SystemUInt16Type;
             LocalVariable Temp(TypeAnalysisContext type) { var name = "split_store_" + serial; var l = new LocalVariable(name, new Register(null, name), type); method.Locals.Add(l); return l; }
             var replacement = new List<Instruction>();
             var bits = Temp(wide);
             replacement.Add(new Instruction(serial++, OpCode.NumericConvert, bits, wide, value.Type ?? wide, value));
-            foreach (var (field, offset, storage) in fields.OrderBy(f => f.Offset))
+            var ordered = fields.Select((f, i) => (f.Field, f.Offset, f.Storage, Ref: nested?[i])).OrderBy(f => f.Offset).ToList();
+            foreach (var (field, offset, storage, leafRef) in ordered)
             {
                 IOperand part = bits;
                 if (offset > o)
@@ -159,9 +191,11 @@ public static class PackedLaneFieldStoreRecovery
                     replacement.Add(new Instruction(serial++, OpCode.ShiftRightUnsigned, shifted, bits, new Immediate(8 * (offset - o))));
                     part = shifted;
                 }
-                var narrow = Temp(storage);
-                replacement.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, storage, wide, part));
-                replacement.Add(new Instruction(store.Index, OpCode.Move, new FieldReference(field, root, (int)offset), narrow) { NativeAddress = store.NativeAddress });
+                // (a bool is its byte: no numeric conversion targets Boolean)
+                var target = storage.FullName == "System.Boolean" ? system.SystemByteType : storage;
+                var narrow = Temp(target);
+                replacement.Add(new Instruction(serial++, OpCode.NumericConvert, narrow, target, wide, part));
+                replacement.Add(new Instruction(store.Index, OpCode.Move, leafRef ?? new FieldReference(field, root, (int)offset), narrow) { NativeAddress = store.NativeAddress });
             }
             block.Instructions.RemoveAt(n);
             block.Instructions.InsertRange(n, replacement);
@@ -169,6 +203,26 @@ public static class PackedLaneFieldStoreRecovery
             count++;
         }
         return count;
+    }
+
+    // every definition of `value` (out of SSA) a move of an integer constant or of an integer-typed local, its type the struct
+    // only (or unset)
+    private static bool IntegerDefined(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable value, TypeAnalysisContext structType)
+    {
+        if (value.Type != null && !TrivialConstructorRecovery.SameType(value.Type, structType)) return false;
+        var defs = graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList();
+        return defs.Count > 0 && defs.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate] }
+            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" }] });
+    }
+
+    // a leaf reached through a closed generic struct (Nullable<T>, ValueTuple...): its per-instantiation layout and private fields
+    // are not this rule's (SetWarp's Nullable<LOCATION_WORK> stayed whole)
+    private static bool ThroughGeneric(FieldReference leaf)
+    {
+        for (var link = leaf; link != null; link = link.Parent)
+            if (link.Field.FieldType is GenericInstanceTypeAnalysisContext || link.Field.DeclaringType is GenericInstanceTypeAnalysisContext
+                || link.Field.DeclaringType is { } d && AddressedStackFieldStoreRecovery.PrivateFrameworkLayout(d)) return true;
+        return false;
     }
 
     private static TypeAnalysisContext? FieldStorage(TypeAnalysisContext type)
