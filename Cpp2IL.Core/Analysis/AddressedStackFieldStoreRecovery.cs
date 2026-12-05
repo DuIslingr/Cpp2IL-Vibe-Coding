@@ -293,9 +293,9 @@ public static class AddressedStackFieldStoreRecovery
                     var operand=instruction.Operands[k];
                     if(operand is AddressOf {Target:Register a} && Inside(a,out _)){refused=true;break;}
                     if(operand is MemoryOperand {Base:Register mb} && Inside(mb,out _)){refused=true;break;}
-                    // (gap-memory r27) the root's own name read / written narrower than the root (`ldr x8, [sp]` of a Bounds' center.x
-                    // and .y, the copy out's first piece): the same storage as the [root + k] pieces, so [root + 0] as well - left as
-                    // the root it read / wrote the WHOLE value in IL (TransformBounds: "stores Bounds into a Vector3 local")
+                    // (gap-memory r27) the root's own name read / written narrower than the root: left as it is (the copy passes take
+                    // it as the root's first bytes); one that cuts a leaf, copies slot to slot or is a register pair half vetoes the
+                    // several-leaves rewrite below
                     if(operand is Register own && Offset(own,out var ownAt) && ownAt==basis && instruction.OpCode==OpCode.Move && instruction.Operands.Count==2
                         && (k==0?instruction.NativeWriteSize:instruction.NativeReadSize) is var ownWidth and >0 && ownWidth<size)
                     {
@@ -324,7 +324,8 @@ public static class AddressedStackFieldStoreRecovery
             if(wide.Count>0)
             {
                 if(ownBad || !wide.Any(a=>a.Slot==1 && StaleRead(graph,root.Slot,basis,a.Instruction,a.At,a.Instruction.NativeReadSize)))continue;
-                accesses.AddRange(owned);
+                // (the root's own narrow accesses stay: the copy passes take them as the root's first bytes, and rewriting its
+                // zero-initialisation split every initobj into field stores)
             }
             var reads=accesses.Where(a=>a.Slot==1 && a.At!=basis).Select(a=>a.Instruction).ToHashSet();
             if(reads.Count==0 || !ReachedFromEscape(graph,root.Slot,reads))continue;

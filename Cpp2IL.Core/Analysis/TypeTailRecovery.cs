@@ -28,6 +28,18 @@ public static class TypeTailRecovery
         foreach (var instruction in block.Instructions.ToArray())
         {
             if (instruction.OpCode is OpCode.Phi) continue;
+            // (gap-memory r27) a register copy of an 8-byte one-reference wrapper into a local of that reference's type
+            // (nn.oe.Language.GetDesired: `mov x1, x0` of the returned _LanguageCode { char[] _string } typed char[] by its use as
+            // new string(char[], ..)): the copy is the field. Left as a plain copy, copy coalescing merged the char[] local into
+            // the struct local and its element reads [s + 0x22..] became unmanaged loads
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { IsValueType: false } toType } to, LocalVariable { Type: { IsValueType: true } wrapperType } wrapper] }
+                && !ReferenceEquals(to, wrapper) && !wrapper.IsThis && TypeSizes.UnboxedSize(wrapperType, 8) == 8
+                && FirstReferenceField(wrapperType) is { } wrapped && TrivialConstructorRecovery.SameType(wrapped.FieldType, toType))
+            {
+                instruction.SetOperand(1, new FieldReference(wrapped, wrapper, wrapped.Offset));
+                changed = true;
+                continue;
+            }
             // the first word of a struct copied into a register by itself (ldp x21, x22, [sp, #8] of a 24-byte struct: an
             // 8-byte read of the slot that holds it): that word is the field at offset 0 when one field is exactly those bytes
             if (instruction is { OpCode: OpCode.Move, NativeReadSize: > 0 and var readSize,
