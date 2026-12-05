@@ -208,6 +208,11 @@ public static class InlinedCallLift
         if (method.GenericParameters.Count > 0 || method.DeclaringType!.GenericParameters.Count > 0) return (null, "generic");
         if (method.IsVirtual && !method.IsFinal && !method.DeclaringType.IsSealed) return (null, "virtual");
         if (method.IsConstructor) return (null, "constructor");
+        // a compiler-generated member's name (<M>g__Local|0, <>c__DisplayClass) is the compiler's, not a contract: a call to it
+        // cannot be mapped onto another compile of the source (graft plan: "no match for the compiler-generated ...")
+        for (var t = method.DeclaringType; t != null; t = t.DeclaringType)
+            if (t.Name!.ToString().Contains('<')) return (null, "compiler-generated owner (name not stable)");
+        if (method.Name!.ToString().Contains('<')) return (null, "compiler-generated member (name not stable)");
         if (Parse(method, true) is not { } body) return (null, "unparsable body");
         if (IsFailureStub(body)) return (null, "no generated body");
         if (body.Cil.ExceptionHandlers.Count > 0) return (null, "exception handlers");
