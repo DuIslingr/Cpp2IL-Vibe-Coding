@@ -12,10 +12,18 @@ internal static class DominatingReferenceGuardProof
 {
     internal static bool NonNullAt(MethodAnalysisContext method,LocalVariable source,Block consumer)
     {
-        if(method.ControlFlowGraph is not {} graph || !graph.Blocks.Contains(consumer)
-            || !InlineClassTestRecovery.StableSource(method,source,consumer))return false;
+        if(method.ControlFlowGraph is not {} graph || !graph.Blocks.Contains(consumer))return false;
         var defs=graph.Instructions.Where(i=>i.Destination is LocalVariable)
             .GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.Single());
+        // (gap-battleui r4) x written on several ways in (a select of sources: EvDataManager.EvCmd_OJIGI's
+        // `Find_fieldObjectEntity(..)` / `GetFieldObject(..)` each null-tested, the non-null edges meeting at the cast): every edge
+        // into the consumer is the non-null side of a test of x, or of the local x was just copied from there; the consumer
+        // itself writes x only after its own instructions read it (never, for a test block)
+        if(source.Type is {IsValueType:false} && consumer.Predecessors.Count>0
+           && !consumer.Instructions.Any(i=>ReferenceEquals(i.Destination,source))
+           && consumer.Predecessors.All(p=>NonNullEdge(graph,source,p,consumer,defs) || NonNullThroughCopy(graph,source,p,consumer,defs)))
+            return true;
+        if(!InlineClassTestRecovery.StableSource(method,source,consumer))return false;
         var dominance=new DominatorInfo(graph);
         foreach(var guard in graph.Blocks) {
             if(ReferenceEquals(guard,consumer)||guard.Successors.Count!=2||guard.Successors.Distinct().Count()!=2
@@ -87,6 +95,15 @@ internal static class DominatingReferenceGuardProof
             }
         }
         return nonNull[consumer];
+    }
+
+    // the guard's last write of source copies y, the edge to `to` is the non-null side of y's test, and nothing writes y after the copy
+    private static bool NonNullThroughCopy(ISILControlFlowGraph graph,LocalVariable source,Block guard,Block to,Dictionary<LocalVariable,Instruction> defs)
+    {
+        var at=guard.Instructions.FindLastIndex(i=>ReferenceEquals(i.Destination,source));
+        if(at<0 || guard.Instructions[at] is not {OpCode:OpCode.Move,Operands:[_,LocalVariable y]} || ReferenceEquals(y,source)
+           || guard.Instructions.Skip(at+1).Any(i=>ReferenceEquals(i.Destination,y)))return false;
+        return NonNullEdge(graph,y,guard,to,defs);
     }
 
     internal static bool NonNullEdge(ISILControlFlowGraph graph,LocalVariable source,Block guard,Block to,Dictionary<LocalVariable,Instruction> defs)
