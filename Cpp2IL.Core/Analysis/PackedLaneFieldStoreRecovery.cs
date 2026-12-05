@@ -112,6 +112,7 @@ public static class PackedLaneFieldStoreRecovery
         count += SplitIntegralStores(method, graph);
         count += SplitComposedHalves(method, graph);
         if (count > 0) DeadCodeEliminator.Run(graph);
+        RefuseWidenedFloats(graph);
         return count;
     }
 
@@ -219,6 +220,33 @@ public static class PackedLaneFieldStoreRecovery
     // composed by MixedWidthStackLoadRecovery (loseLoopTime: float, trainerAge: enum, copied into the return buffer as one x
     // register) - into memory whose bytes [o, o + 4) and [o + 4, o + 8) are each exactly one 4-byte field: two field stores, lo
     // and hi as they are, when each value's type is that field's storage (a float lane only into a float field)
+    // (gap-memory r23) the value under a single-definition (ulong) zero-extension of a 32-bit value, else the value itself
+    private static LocalVariable? Unwidened(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable value)
+        => graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList() is [{ OpCode: OpCode.NumericConvert,
+                Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" }, TypeAnalysisContext { FullName: "System.UInt32" }, LocalVariable narrow] }]
+            ? narrow : value;
+
+    // (gap-memory r23) the value under Composed's mask of a byte / halfword run (`v & 0xff` of a run stored by strb) when the lane is
+    // exactly that wide: the narrow field store drops the same bits
+    private static LocalVariable Unmasked(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable value, int width)
+        => width < 4 && graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList() is [{ OpCode: OpCode.And,
+                Operands: [_, LocalVariable masked, Immediate { Value: var mask }] }] && mask == (1L << (8 * width)) - 1
+            ? masked : value;
+
+    // (gap-memory r23) a run Composed zero-extended that typing found to be a float (its bits came through an X register): the
+    // numeric conv.u8 would change it - wherever no field split took the composition, the body is refused
+    private static void RefuseWidenedFloats(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        foreach (var i in graph.Instructions)
+            if (i is { OpCode: OpCode.NumericConvert, Destination: LocalVariable { Name: var name }, Operands: [_, TypeAnalysisContext { FullName: "System.UInt64" },
+                    TypeAnalysisContext { FullName: "System.UInt32" }, LocalVariable { Type.FullName: "System.Single" or "System.Double" }] }
+                && name.StartsWith("mixed_wide_"))
+            {
+                i.OpCode = OpCode.NotImplemented;
+                i.SetOperands(new StringLiteral("Composed frame load: a float run zero-extended as an integer"));
+            }
+    }
+
     private static int SplitComposedHalves(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
     {
         var count = 0;
@@ -231,13 +259,16 @@ public static class PackedLaneFieldStoreRecovery
                 || graph.Instructions.Where(i => ReferenceEquals(i.Destination, value)).ToList() is not [{ OpCode: OpCode.Or, Operands: [_, LocalVariable lo, LocalVariable up] }]
                 || graph.Instructions.Where(i => ReferenceEquals(i.Destination, up)).ToList() is not [{ OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable hi, Immediate { Value: 32 }] }]
                 || graph.Instructions.Count(i => i.Operands.Skip(1).Any(x => ReferenceEquals(x, value) || ReferenceEquals(x, up))) != 2
+                // (gap-memory r23) through the zero-extension MixedWidthStackLoadRecovery.Composed now puts on each run of <= 4 bytes
+                || Unwidened(graph, lo) is not { } loValue || Unwidened(graph, hi) is not { } hiValue
                 || Lane(owner, root, o) is not var (low, lowWidth) || Lane(owner, root, o + 4) is not var (high, highWidth)
-                || !LaneFits(lo, low.Field.FieldType, lowWidth) || !LaneFits(hi, high.Field.FieldType, highWidth)) continue;
+                || !LaneFits(loValue = Unmasked(graph, loValue, lowWidth), low.Field.FieldType, lowWidth)
+                || !LaneFits(hiValue = Unmasked(graph, hiValue, highWidth), high.Field.FieldType, highWidth)) continue;
             block.Instructions.RemoveAt(n);
             block.Instructions.InsertRange(n,
             [
-                new Instruction(store.Index, OpCode.Move, low, lo) { NativeAddress = store.NativeAddress, NativeWriteSize = lowWidth },
-                new Instruction(store.Index, OpCode.Move, high, hi) { NativeAddress = store.NativeAddress, NativeWriteSize = highWidth },
+                new Instruction(store.Index, OpCode.Move, low, loValue) { NativeAddress = store.NativeAddress, NativeWriteSize = lowWidth },
+                new Instruction(store.Index, OpCode.Move, high, hiValue) { NativeAddress = store.NativeAddress, NativeWriteSize = highWidth },
             ]);
             n++;
             count++;

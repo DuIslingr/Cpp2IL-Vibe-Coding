@@ -719,6 +719,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         }
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r23) a block two arms share whose access goes through an address each arm computed its own way (and no merge
+        // above took it): one copy per arm, for the induction / split-access passes below
+        JoinedAddressBlockSplit.Run(this); _prof?.Mark();
         // (gap-memory r20) elements and bounds lengths of multi-dimensional arrays: A.Get(i, j) / A.Set(i, j, v) / A.GetLength(k)
         MultiDimArrayAccessRecovery.Run(this); _prof?.Mark();
 
