@@ -792,6 +792,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SharedClassTestRecovery.Run(this); _prof?.Mark();
         // (BDSP gap-classmeta) unbox of a value type with IL2CPP's inlined element_class test
         InlineUnboxCheckRecovery.Run(this); _prof?.Mark();
+        // (gap-memory r23 / gap-battleui r4) the class tests still standing: loads clang scheduled inside their blocks move after the
+        // test, and the select / inline test recoveries look again (tests already recovered are never touched)
+        if (ClassTestKernelSinking.Run(this) > 0)
+        {
+            SelectClassTestRecovery.Run(this); _prof?.Mark();
+            InlineClassTestRecovery.Run(this); _prof?.Mark();
+        }
         TraceAnalysis("class-tests"); _prof?.Mark();
         NullEdgeValueRecovery.Run(this); _prof?.Mark();
         MetadataResolver.ResolveLateFieldVirtualCalls(this); _prof?.Mark();
@@ -1061,6 +1068,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-enginefields) the non-public engine/BCL fields left (inlined accessors IL2CPP stripped): the player's public accessor
         // whose IL is exactly that access (EngineFieldAccessors.tsv); runs last so no later pass makes another one
         EngineFieldAccessorRecovery.Run(this); _prof?.Mark();
+        // (gap-battleui r4) copies of an allocation made before its constructor call (the IL's newobj fuses the two): the allocation
+        PreConstructionCopyForwarding.Run(this); _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();

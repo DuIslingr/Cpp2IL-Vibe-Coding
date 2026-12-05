@@ -22,7 +22,27 @@ internal static class NullSelectTailEquivalence
     [System.ThreadStatic] internal static int MissLine;
     private static bool Fail([System.Runtime.CompilerServices.CallerLineNumber] int line = 0) { MissLine = line; return false; }
 
+    // (gap-battleui r4) pure loads the value side runs and the zero side does not (clang hoisted a non-trapping load above the
+    // null test into the select's join: BoxNamePlate.Setup's pokemonParam), read nowhere on the matched regions
+    [System.ThreadStatic] private static HashSet<LocalVariable>? _skippedLoads;
+    // (gap-battleui r4) value-side edges a decided branch never takes on the null path (the non-null arm of `R == null`)
+    [System.ThreadStatic] private static HashSet<(Block, Block)>? _decidedAway;
+    [System.ThreadStatic] private static bool _tolerant;
+
     public static bool Same(ISILControlFlowGraph cfg, Block zero, Block value, LocalVariable selected, IReadOnlyCollection<Block> differing)
+    {
+        // the strict comparison first (as before); only when it fails, the tolerant one (skipped loads, decided branches)
+        _tolerant = false;
+        if (SameCore(cfg, zero, value, selected, differing)) return true;
+        var strictMiss = MissLine;
+        _skippedLoads = new HashSet<LocalVariable>();
+        _decidedAway = new HashSet<(Block, Block)>();
+        _tolerant = true;
+        try { if (SameCore(cfg, zero, value, selected, differing)) return true; MissLine = strictMiss; return false; }
+        finally { _skippedLoads = null; _decidedAway = null; _tolerant = false; }
+    }
+
+    private static bool SameCore(ISILControlFlowGraph cfg, Block zero, Block value, LocalVariable selected, IReadOnlyCollection<Block> differing)
     {
         var pairs = new Dictionary<Block, Block>();
         var valueSide = new HashSet<Block>();
@@ -35,11 +55,16 @@ internal static class NullSelectTailEquivalence
         {
             var (a, b) = pair;
             zeroSide.Add(a);
-            if (!SameBlock(cfg, a, b, selected, ReferenceEquals(a, Follow(cfg, zero)), map, zeroLocals, zeroSide, valueSide, differing, out var next)) return Fail();
+            if (!SameBlock(cfg, a, b, selected, ReferenceEquals(a, Follow(cfg, zero)), map, zeroLocals, zeroSide, valueSide, differing, out var next))
+            {
+                if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_NULLTAIL") == "1") System.Console.Error.WriteLine($"NULLTAIL b{a.ID} vs b{b.ID}: inner L{MissLine}");
+                return Fail();
+            }
             foreach (var (x, y) in next)
                 if (!Enqueue(cfg, x, y, pairs, zeroSide, valueSide, pending, differing)) return Fail();
         }
         if (zeroSide.Overlaps(valueSide)) return Fail();
+        if (_skippedLoads is { Count: > 0 } && zeroSide.Concat(valueSide).SelectMany(b => b.Instructions).Any(i => Reads(i).Any(o => _skippedLoads.Any(l => Uses(o, l))))) return Fail();
         // names each side writes for itself never leave it
         foreach (var (x, y) in map)
             if (!ReferenceEquals(x, y) && (ReadOutside(cfg, x, zeroSide) || ReadOutside(cfg, y, valueSide))) return Fail();
@@ -51,7 +76,7 @@ internal static class NullSelectTailEquivalence
         if (valueSide.SelectMany(b => b.Instructions).Any(i => Reads(i).Any(o => changed.Any(l => Uses(o, l))))) return Fail();
         // the selected value read after the regions meet: the zero side must have set it to 0 itself, on entry
         var after = new HashSet<Block>();
-        var walk = new Queue<Block>(zeroSide.Concat(valueSide).SelectMany(b => b.Successors)
+        var walk = new Queue<Block>(zeroSide.Concat(valueSide).SelectMany(b => b.Successors.Where(s => _decidedAway == null || !_decidedAway.Contains((b, s))))
             .Where(b => !zeroSide.Contains(b) && !valueSide.Contains(b)));
         while (walk.TryDequeue(out var reached))
             if (!zeroSide.Contains(reached) && !valueSide.Contains(reached) && after.Add(reached))
@@ -95,6 +120,11 @@ internal static class NullSelectTailEquivalence
         var (bodyB, condB) = Split(cfg, b);
         if (a.Instructions.Any(i => i.OpCode == OpCode.Phi) || b.Instructions.Any(i => i.OpCode == OpCode.Phi)) return Fail();
         var qa = new Queue<Instruction>(bodyA); var qb = new Queue<Instruction>(bodyB);
+        var valueConstants = new Dictionary<LocalVariable, long>();
+        var decidedSteps = 0;
+        var zeroConsumed = 0;   // zero-side instructions matched since `a` became the current block
+        // the value side reached the zero side's current block itself: the rest is the same code
+        bool EndSame() => true;
         // the zero side's own writes of 0: to the selected value (on entry: R is null from there on, as on the value side), or
         // to a private local it reads in R's place
         bool SkipZero(Instruction i)
@@ -121,13 +151,51 @@ internal static class NullSelectTailEquivalence
         {
             if (steps > 64) return Fail();
             while (qa.Count > 0 && SkipZero(qa.Peek())) qa.Dequeue();
+            // a value-side pure load into a local defined once, unmatched by the zero side's next instruction: skipped (checked unread
+            // on both regions at the end)
+            while (_tolerant && qb.Count > 0 && qb.Peek() is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable loaded, FieldReference or MemoryOperand] } load
+                   && !ReferenceEquals(loaded, selected) && cfg.Instructions.Count(x => ReferenceEquals(x.Destination, loaded)) == 1
+                   && !(qa.Count > 0 && qa.Peek() is { OpCode: OpCode.Move, Operands: [LocalVariable, var otherSource] } && Equals(otherSource.ToString(), load.Operands[1].ToString())))
+            {
+                _skippedLoads?.Add(loaded);
+                qb.Dequeue();
+            }
+            // (gap-battleui r4) the value side's tests of the selected value against null (null here) and flags set to constants on
+            // this path, read only by branches: known values, the branch they feed decided below
+            while (_tolerant && qb.Count > 0 && (qb.Peek() is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [LocalVariable testFlag, LocalVariable tested, Immediate { Value: 0 }] } nullTest
+                       && ReferenceEquals(tested, selected) && OnlyBranchRead(cfg, testFlag)
+                       ? valueConstants.TryAdd(testFlag, nullTest.OpCode == OpCode.CheckEqual ? 1 : 0) || true
+                       : qb.Peek() is { OpCode: OpCode.Move, Operands: [LocalVariable constFlag, Immediate constant] } && constFlag.Type?.FullName == "System.Boolean"
+                         && OnlyBranchRead(cfg, constFlag) && (valueConstants[constFlag] = constant.Value) == constant.Value))
+                qb.Dequeue();
             if (qa.Count > 0 && qb.Count > 0)
             {
                 if (!SameInstruction(qa.Dequeue(), qb.Dequeue(), selected, map, zeroLocals)) return Fail();
+                zeroConsumed++;
                 continue;
             }
-            if (qa.Count == 0 && qb.Count == 0) break;
+            if (qa.Count == 0 && qb.Count == 0 && !(condB is { root: LocalVariable decidedRoot } && valueConstants.ContainsKey(decidedRoot))) break;
+            if (qb.Count == 0 && condB is { root: LocalVariable knownRoot, whenTrue: var knownWhen, target: var knownTarget } && valueConstants.TryGetValue(knownRoot, out var known))
+            {
+                var decided = (known != 0) == knownWhen ? knownTarget : b.Successors.First(x => !ReferenceEquals(x, knownTarget));
+                foreach (var away in b.Successors) if (!ReferenceEquals(away, decided)) _decidedAway?.Add((b, away));
+                decided = Follow(cfg, decided);
+                if (ReferenceEquals(decided, a) || zeroBlocks.Contains(decided))
+                {
+                    // the decided path re-enters the zero side's own region: from here both sides run the same blocks
+                    if (ReferenceEquals(decided, a) && zeroConsumed == 0) return EndSame();
+                    return Fail();
+                }
+                if (ReferenceEquals(decided, cfg.ExitBlock) || differing.Contains(decided) || valueBlocks.Contains(decided)
+                    || decided.Instructions.Any(i => i.OpCode == OpCode.Phi) || ++decidedSteps > 8) return Fail();
+                b = decided; valueBlocks.Add(decided);
+                var (decidedBody, decidedCond) = Split(cfg, decided);
+                condB = decidedCond;
+                foreach (var i in decidedBody) qb.Enqueue(i);
+                continue;
+            }
             if (qa.Count == 0 ? !Advance(ref a, ref condA, qa, zeroBlocks, b) : !Advance(ref b, ref condB, qb, valueBlocks, a)) return Fail();
+            if (qa.Count > 0 && zeroConsumed > 0 && ReferenceEquals(qa.Peek(), Split(cfg, a).Item1.FirstOrDefault())) zeroConsumed = 0;
         }
         // how each side leaves
         if (condA == null || condB == null)
@@ -175,6 +243,20 @@ internal static class NullSelectTailEquivalence
 
     // the block's operations, and for a two-way block the flag its jump decides on (through a private Not/copy chain),
     // whether the jump is taken when that flag is true, and the jump's target
+    // a flag read only as a branch condition (directly or through Not / copies feeding one)
+    private static bool OnlyBranchRead(ISILControlFlowGraph cfg, LocalVariable flag)
+    {
+        foreach (var i in cfg.Instructions)
+        {
+            if (!Reads(i).Any(o => Uses(o, flag))) continue;
+            if (i.OpCode == OpCode.ConditionalJump) continue;
+            if (i is { OpCode: OpCode.Not or OpCode.Move, Destination: LocalVariable chained } && chained.Type?.FullName == "System.Boolean"
+                && cfg.Instructions.Where(x => Reads(x).Any(o => Uses(o, chained))).All(x => x.OpCode == OpCode.ConditionalJump)) continue;
+            return false;
+        }
+        return true;
+    }
+
     private static (List<Instruction>, (IOperand root, bool whenTrue, Block target)?) Split(ISILControlFlowGraph cfg, Block block)
     {
         var body = block.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList();
