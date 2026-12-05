@@ -972,12 +972,20 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MixedValueLocalSplit.Run(this); _prof?.Mark();
         // (gap-eh verify r3) the first-8-bytes register piece of a struct copy whose rest is copied field by field: the whole copy
         StructPieceCopyTyping.Run(this); _prof?.Mark();
+        // (gap-battlelogic r4) a small struct local set from one packed integer constant: default(T) + one store per non-zero leaf
+        PackedConstantStructLocal.Run(this); _prof?.Mark();
+        PackedConstantStructLocal.PointerFromInteger(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
         // (gap-dispatch) X-register logic chains typed 32-bit with a 64-bit operand are 64-bit
         IntegerGroupTypeRecovery.WidenWideLogic(this); _prof?.Mark();
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
+        // (gap-battlelogic r3) raw accesses through a typed pointer whose other side the local split / late typing typed only now
+        // (Net.Client.GetReceivedCmdData: *ppDest = cmd.body through a void**, the stored register split off an object local)
+        if (ControlFlowGraph!.Instructions.Any(i => i.Operands.Any(o => o is MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext } }
+                || o is MemoryOperand { Index: LocalVariable { Type: PointerTypeAnalysisContext } })))
+            PointerAccessRecovery.Run(this); _prof?.Mark();
         // (gap-dispatch) element addresses whose index terms are typed only by the late scalar typing (&hits[i] with a 64-bit
         // counter, the receiver of RaycastHit.get_transform)
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();

@@ -700,6 +700,19 @@ public static class IlGenerator
                 break;
 
             case OpCode.Move:
+                // (gap-verify r8) a struct method's `this` (a managed pointer) copied into a local of its own struct type that is only
+                // read afterwards (PacketAnalysisData.Print: `Marshal.SizeOf(this)` / StructureToPtr(this, ..) - x0 kept in a callee-
+                // saved register): the local holds the value, ldobj (never when the local is written through or its address taken)
+                if (instruction.Operands is [LocalVariable { Type: { IsValueType: true, IsEnumType: false } thisCopyType } thisCopy, LocalVariable { IsThis: true } thisSource]
+                    && !thisCopy.IsThis && ParameterFor(thisCopy, method) == null && locals.ContainsKey(thisCopy)
+                    && context.DeclaringType is { IsValueType: true } owningStruct && TrivialConstructorRecovery.SameType(owningStruct, thisCopyType)
+                    && !TypeSizes.IsScalarValueType(thisCopyType) && OnlyReadAsValue(context, thisCopy))
+                {
+                    instructions.Add(CilOpCodes.Ldarg_0);
+                    instructions.Add(CilOpCodes.Ldobj, thisCopyType.ToTypeSignature().ToTypeDefOrRef());
+                    StoreToOperand(thisCopy, method, locals, writeLine);
+                    break;
+                }
                 // (gap-verify) a klass-pointer load into an exact-type-test local: obj.GetType()
                 if (instruction.Operands is [LocalVariable typeLocal, var klassSource] && _typeLocals?.Contains(typeLocal) == true
                     && IsKlassPointerLoad(klassSource, out var klassOwner))
@@ -2653,6 +2666,25 @@ public static class IlGenerator
         if(!method.Parameters.ContainsSignatureIndex(signatureIndex))
             throw new DecompilerException("incoming parameter ordinal outside managed signature");
         return method.Parameters.GetBySignatureIndex(signatureIndex);
+    }
+
+    // (gap-verify r8) no instruction writes into the local's fields / memory or takes its address: it is only read as a value
+    private static bool OnlyReadAsValue(MethodAnalysisContext context, LocalVariable local)
+    {
+        if (context.ControlFlowGraph is not { } graph) return false;
+        static bool Inside(IOperand? o, LocalVariable l) => o switch
+        {
+            FieldReference f => ReferenceEquals(f.Local, l) || f.Parent != null && Inside(f.Parent, l),
+            MemoryOperand m => m.Base is LocalVariable b && ReferenceEquals(b, l) || m.Index is LocalVariable x && ReferenceEquals(x, l),
+            AddressOf a => a.Target is LocalVariable t && ReferenceEquals(t, l) || Inside(a.Target, l),
+            _ => false
+        };
+        foreach (var i in graph.Instructions)
+        {
+            if (i.Operands.Any(o => o is AddressOf a && (a.Target is LocalVariable t && ReferenceEquals(t, local) || Inside(a.Target, local)))) return false;
+            if (i.Operands.Count > 0 && i.OpCode == OpCode.Move && i.Operands[0] is FieldReference or MemoryOperand && Inside(i.Operands[0], local)) return false;
+        }
+        return true;
     }
 
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)

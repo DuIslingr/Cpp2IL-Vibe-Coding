@@ -927,7 +927,10 @@ public static class InlinedCallLift
                 Apply(best, body);
                 // the rewritten body must still parse (balanced stack per block) and never fall off its end; else restore it
                 var lastOp = body.Cil.Instructions.Count > 0 ? body.Cil.Instructions[^1].OpCode.FlowControl : CilFlowControl.Next;
-                if (Parse(caller) == null || lastOp is not (CilFlowControl.Branch or CilFlowControl.Return or CilFlowControl.Throw))
+                // (orchestrator, round 246) and its MaxStack recomputed: the call can need a deeper stack than the copy it replaced
+                // (bd245: XMenuTop.Close kept 2 where 4 were needed -> InvalidProgramException under graft patch)
+                if (Parse(caller) == null || lastOp is not (CilFlowControl.Branch or CilFlowControl.Return or CilFlowControl.Throw)
+                    || !RecomputeStack(body.Cil))
                 {
                     body.Cil.Instructions.Clear();
                     foreach (var (i, op, operand) in saved) { i.ReplaceWith(op, operand); body.Cil.Instructions.Add(i); }
@@ -946,6 +949,12 @@ public static class InlinedCallLift
         }
         log?.Invoke($"inline lift: {lifted} copies lifted");
         return found;
+    }
+
+    static bool RecomputeStack(CilMethodBody cil)
+    {
+        cil.Instructions.CalculateOffsets();
+        return IlGenerator.TryFinalizeMaxStack(cil);
     }
 
     static HashSet<string> MembersOfMethod(MethodDefinition m) => m.CilMethodBody!.Instructions.Select(i => i.Operand)

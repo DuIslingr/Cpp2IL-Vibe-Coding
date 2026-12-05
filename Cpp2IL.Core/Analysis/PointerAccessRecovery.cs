@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
@@ -113,6 +114,13 @@ public static class PointerAccessRecovery
                 && indexDefinitions.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and <= int.MaxValue }] }
                     or { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: >= 0 and <= int.MaxValue }] }))
                 untypedIndex.Type = system.SystemInt32Type;
+            // (gap-battlelogic r3) ... or an untyped byte-offset web: every definition of every member a non-negative constant, a mask
+            // with one, or a sum of members, non-negative constants and unsigned 8/16/32-bit locals (rec.Reader.GetTurnCount walks a
+            // record stream as `ldrb w12, [x8, x10]; and x11, x12, #0xf; add x10, x10, x11` and `add x10, x10, w13, uxtw #3; add x10,
+            // x10, #1`, compared with the uint m_dataSize): UInt32 - the offsets of a stream no longer than a uint size
+            else if (index is LocalVariable { Type: null } webIndex && !method.ParameterLocals.Contains(webIndex)
+                && UnsignedOffsetWeb(graph, webIndex, method) is { } web)
+                foreach (var member in web) member.Type = system.SystemUInt32Type;
             if (index != null && index is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" or "System.Int32" or "System.UInt32" or "System.Byte" or "System.UInt16" }) continue;
             if (index != null && scale == 0) scale = 1;
             var other = instruction.Operands[1 - slot];
@@ -126,6 +134,9 @@ public static class PointerAccessRecovery
             if (pointee != null && pointee.IsValueType && pointeeScalar == null && pointee.FullName != "System.Void"
                 && FieldElement(pointee, memory.Addend, width) is { } fieldElement) { pointee = fieldElement; pointeeScalar = Scalar(fieldElement); }
             if (otherType != null && Scalar(otherType) is { } s && Size(s) == width) element = otherType.IsEnumType ? s : otherType;
+            // (gap-battlelogic r4) a pointer moved through memory as itself: the other side's pointer type before the pointee's scalar
+            // (Net.Client.sendToClientCore read a byte* out of a ulong* slot as ldobj UInt64 into its byte* local - "stores I8 into I")
+            else if (otherType is PointerTypeAnalysisContext && width == 8) element = otherType;
             else if (pointeeScalar != null && Size(pointeeScalar) == width
                 && (slot == 1 ? other is LocalVariable dest && graph.Instructions.Count(i => ReferenceEquals(i.Destination, dest)) == 1
                     : other is Immediate || otherType == null || Scalar(otherType) != null))
@@ -259,6 +270,20 @@ public static class PointerAccessRecovery
                 memory = new MemoryOperand(addRoot, null, memory.Addend, 0);
                 elementIndex = shiftedIndex;
             }
+            // (gap-battlelogic r3) a byte element indexed without a shift: p = O + i (BTL_CLIENT.SubProc_UI_RaidBossCapture_Result's
+            // m_raidBossCaptureResult.isCaptured[m_myID]: `add x9, x8, w9, uxtb; ldrb w9, [x9, #0x10]`)
+            else if (width == 1 && memory is { Base: LocalVariable byteIndexedBase, Index: null } && byteIndexedBase.Type == null
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, byteIndexedBase)).ToList() is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable unshiftedRoot, LocalVariable unshiftedIndex] }]
+                && unshiftedIndex.Type?.FullName is "System.Byte" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                && !ReferenceEquals(unshiftedRoot, byteIndexedBase))
+            {
+                memory = new MemoryOperand(unshiftedRoot, null, memory.Addend, 0);
+                elementIndex = unshiftedIndex;
+            }
+            // (gap-battlelogic r3) the root itself an untyped O + c with O typed (`add x8, x0, #0xe2` = &this.m_raidBossCaptureResult): [O + c + ...]
+            if (elementIndex != null && memory is { Base: LocalVariable { Type: null } offsetRoot }
+                && graph.Instructions.Where(i => ReferenceEquals(i.Destination, offsetRoot)).ToList() is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: not null } typedRoot, Immediate { Value: >= 0 and < 0x10000 } rootOffset] }])
+                memory = new MemoryOperand(typedRoot, null, memory.Addend + rootOffset.Value, 0);
             // (gap-battlelogic r2) or the index scaled inside the operand: [O + i*w + off] (BTL_CLIENT.SubProc_UI_SyncClientLimitTime's
             // prevLimitTime.limitTime[clientID]: `ldrh w23, [x20, x8, lsl #1]` through a ref CLIENT_LIMIT_TIME)
             // (a byte element: the index may stand first, [i + O] - SubProc_UI_RaidBossCapture_Result's isThrow[m_myID])
@@ -356,5 +381,38 @@ public static class PointerAccessRecovery
         var w = BitConverter.ToUInt32(word, 0);
         if (((w >> 27) & 7) != 7 || ((w >> 26) & 1) != 0) return true;
         return ((w >> 22) & 3) == 1;
+    }
+
+    private static List<LocalVariable>? UnsignedOffsetWeb(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable start, MethodAnalysisContext method)
+    {
+        var web = new List<LocalVariable> { start };
+        var pending = new Queue<LocalVariable>(web);
+        while (pending.Count > 0)
+        {
+            var local = pending.Dequeue();
+            var definitions = graph.Instructions.Where(i => ReferenceEquals(i.Destination, local)).ToList();
+            if (definitions.Count == 0) return null;
+            foreach (var d in definitions)
+            {
+                IEnumerable<IOperand> sources;
+                switch (d)
+                {
+                    case { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and <= int.MaxValue }] }: continue;
+                    case { OpCode: OpCode.And, Operands: [_, LocalVariable, Immediate { Value: >= 0 and <= 0xFFFF }] }: continue;
+                    case { OpCode: OpCode.Add, Operands: [_, var a, var b] }: sources = [a, b]; break;
+                    case { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }: sources = [copied]; break;
+                    default: return null;
+                }
+                foreach (var source in sources)
+                {
+                    if (source is Immediate { Value: >= 0 and <= int.MaxValue }) continue;
+                    if (source is not LocalVariable s) return null;
+                    if (s.Type?.FullName is "System.UInt32" or "System.UInt16" or "System.Byte") continue;
+                    if (s.Type != null || method.ParameterLocals.Contains(s)) return null;
+                    if (!web.Contains(s)) { if (web.Count > 16) return null; web.Add(s); pending.Enqueue(s); }
+                }
+            }
+        }
+        return web;
     }
 }

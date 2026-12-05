@@ -509,12 +509,22 @@ public static class Arm64JumpTableRecovery
     // unconditional branch - BtlAiDouble.DoubleAI_Enemy_Seq_301_sub4's second table). Proof: nothing falls into D, the only branch
     // into D's six instructions is that b.ls to its first one, right after a 64-bit CMP of the index register (unsigned: 0..imm),
     // and D's first two writes are neither the index nor each other's registers.
+    // (gap-battlelogic r3) ... optionally opened by `and xI, xS, #0xffffffff` (the index the zero-extended W half of xS), and guarded
+    // by `cmp wS|xS, #K; b.ls D` or `cmp xS, #K'; ccmp wS, #K, #2, ls; b.ls D` (BtlAiDouble.DoubleAI_Friend_Main: both bounds hold
+    // when the branch is taken, the ccmp's flags otherwise read HI): the index is at most the smallest bound of a compare that
+    // bounds it (a W compare only through the zero-extending opener).
     private static Table? RecognizeOutOfLine(IReadOnlyList<Arm64Instruction> body,int start,Func<ulong,int,byte[]?> readOnlyData)
     {
         if(start<1 || start+5>=body.Count)return null;
-        var page=body[start];var address=body[start+1];var baseAdr=body[start+2];var load=body[start+3];var add=body[start+4];var branch=body[start+5];
-        if(Enumerable.Range(1,5).Any(k=>body[start+k].Address!=page.Address+(ulong)(4*k)))return null;
         static Arm64Register X(Arm64Register w)=>w is >= Arm64Register.W0 and <= Arm64Register.W30 ? Arm64Register.X0+(w-Arm64Register.W0) : w;
+        var entry=body[start];
+        Arm64Register? zeroExtendedFrom=null;var d=start;
+        if(entry.Mnemonic==Arm64Mnemonic.AND && entry.Op0Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && entry.Op1Kind==Arm64OperandKind.Register
+            && entry.Op1Reg is >= Arm64Register.X0 and <= Arm64Register.X30 && entry.Op2Kind==Arm64OperandKind.Immediate && (ulong)entry.Op2Imm==0xFFFFFFFFUL
+            && entry.Op3Kind!=Arm64OperandKind.Immediate)
+        {zeroExtendedFrom=entry.Op1Reg;d=start+1;if(d+5>=body.Count)return null;}
+        var page=body[d];var address=body[d+1];var baseAdr=body[d+2];var load=body[d+3];var add=body[d+4];var branch=body[d+5];
+        if(Enumerable.Range(start+1,d+5-start).Any(k=>body[k].Address!=entry.Address+(ulong)(4*(k-start))))return null;
         if(page.Mnemonic!=Arm64Mnemonic.ADRP || page.Op0Reg is < Arm64Register.X0 or > Arm64Register.X30
             || address.Mnemonic!=Arm64Mnemonic.ADD || address.Op0Reg!=page.Op0Reg || address.Op1Reg!=page.Op0Reg
             || address.Op2Kind!=Arm64OperandKind.Immediate || address.Op2Imm is < 0 or > 4095
@@ -531,8 +541,11 @@ public static class Arm64JumpTableRecovery
             || add.Op3Kind!=Arm64OperandKind.Immediate || add.Op3Imm!=2
             || branch.Mnemonic!=Arm64Mnemonic.BR || branch.Op0Reg!=baseAdr.Op0Reg)return null;
         var index=load.MemAddendReg;
+        if(zeroExtendedFrom!=null && entry.Op0Reg!=index)return null;
         var registers=new[]{page.Op0Reg,baseAdr.Op0Reg,X(load.Op0Reg),index};
         if(registers.Distinct().Count()!=registers.Length)return null;
+        // the guarded register: the opener's source, else the index itself (compared whole)
+        var guarded=zeroExtendedFrom??index;
         // nothing falls into the dispatch
         var before=body[start-1];
         if(!(before.Mnemonic==Arm64Mnemonic.B && before.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL
@@ -549,28 +562,40 @@ public static class Arm64JumpTableRecovery
                 Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ=>unchecked((ulong)((long)i.Address+i.Op2Imm)),
                 _=>null
             };
-            if(into is not { } target || target<page.Address || target>branch.Address)continue;
-            if(target!=page.Address || guardAt>=0 || i.Mnemonic!=Arm64Mnemonic.B || i.MnemonicConditionCode!=Arm64ConditionCode.LS)return null;
+            if(into is not { } target || target<entry.Address || target>branch.Address)continue;
+            if(target!=entry.Address || guardAt>=0 || i.Mnemonic!=Arm64Mnemonic.B || i.MnemonicConditionCode!=Arm64ConditionCode.LS)return null;
             guardAt=n;
         }
-        if(guardAt<1 || body[guardAt-1] is not { Mnemonic: Arm64Mnemonic.CMP, Op1Kind: Arm64OperandKind.Immediate } cmp
-            || cmp.Address+4!=body[guardAt].Address || cmp.Op0Reg!=index || cmp.Op1Imm is < 1 or > 4095)return null;
+        if(guardAt<1)return null;
+        // the compares the taken b.ls proves: the CMP right before it, or a CCMP (cond LS, nzcv = C without Z) and the CMP before that
+        bool Bounds(Arm64Instruction c)=>c.Op0Reg==guarded || zeroExtendedFrom!=null && c.Op0Reg==Arm64Register.W0+(guarded-Arm64Register.X0);
+        long? limit=null;
+        var last=body[guardAt-1];
+        if(last.Address+4!=body[guardAt].Address)return null;
+        void Take(Arm64Instruction c){if(c.Op1Kind==Arm64OperandKind.Immediate && c.Op1Imm is >= 1 and <= 4095 && Bounds(c) && (limit==null || c.Op1Imm<limit))limit=c.Op1Imm;}
+        if(last.Mnemonic==Arm64Mnemonic.CMP)Take(last);
+        else if(last.Mnemonic==Arm64Mnemonic.CCMP && last.FinalOpConditionCode==Arm64ConditionCode.LS && guardAt>=2
+            && body[guardAt-2] is { Mnemonic: Arm64Mnemonic.CMP } first && first.Address+4==last.Address
+            && last.Op1Kind==Arm64OperandKind.Immediate && last.Op2Kind==Arm64OperandKind.Immediate && (last.Op2Imm&2)!=0 && (last.Op2Imm&4)==0)
+        {Take(first);Take(last);}
+        else return null;
+        if(limit is not { } bound)return null;
         var tableAddress=unchecked((ulong)((long)(page.Address&~0xfffUL)+page.Op1Imm+address.Op2Imm));
         var baseAddress=unchecked((ulong)((long)baseAdr.Address+baseAdr.Op1Imm));
         var width=load.Mnemonic==Arm64Mnemonic.LDRB?1:2;
-        var count=checked((int)cmp.Op1Imm+1);var bytes=readOnlyData(tableAddress,count*width);
+        var count=checked((int)bound+1);var bytes=readOnlyData(tableAddress,count*width);
         if(bytes==null || bytes.Length!=count*width)return null;
         var nativeAddresses=body.Select(i=>i.Address).ToHashSet();
         var targets=new ulong[count];
         for(var n=0;n<count;n++)
         {
-            ulong entry=width==1?bytes[n]:BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(n*2,2));
-            var to=baseAddress+entry*4;
-            if(!nativeAddresses.Contains(to) || to>=page.Address && to<=branch.Address)return null;
+            ulong e=width==1?bytes[n]:BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(n*2,2));
+            var to=baseAddress+e*4;
+            if(!nativeAddresses.Contains(to) || to>=entry.Address && to<=branch.Address)return null;
             targets[n]=to;
         }
-        if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")Console.Error.WriteLine($"out-of-line @{page.Address:X}: guard {body[guardAt].Address:X}, {count} entries");
-        return new(start+3,start+5,index,baseAdr.Op0Reg,targets,start+4,start);
+        if(Environment.GetEnvironmentVariable("CPP2IL_TRACE_JUMPTABLE")=="1")Console.Error.WriteLine($"out-of-line @{entry.Address:X}: guard {body[guardAt].Address:X}, {count} entries");
+        return new(d+3,d+5,index,baseAdr.Op0Reg,targets,d+4,start);
     }
 
     // (gap-calls) ldp sA, sB, [xN, #imm] (or D registers), no writeback: writes two FP registers only, never a dispatch register

@@ -322,7 +322,65 @@ public static class ConstantTableLookupRecovery
             else if (predecessor.Successors.Count != 1) break;
             current = predecessor;
         }
-        return result;
+        return result ?? DirectlyBoundedValues(graph, block, index, definitions);
+    }
+
+    // (gap-battlelogic r2/r3) the index itself compared unsigned with a constant on the way in (`sub x8, x21, #3; cmp x8, #9; b.hi`
+    // over a full 64-bit x21 - BtlAiExpert.ExpertAI_TypeCheck's type tables; the root has too many bits to enumerate): every index
+    // reaching the access is in 0..K. Each other guard of the straight chain that is a function of the index alone then filters
+    // those values (the case-set bit test `0x36d >> i & 1`); a guard that is not is left out (the bound alone is proven).
+    // The index must be defined once (the same value at the guards and at the access).
+    private static HashSet<long>? DirectlyBoundedValues(ISILControlFlowGraph graph, Block block, LocalVariable index,
+        Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        if (definitions.GetValueOrDefault(index) == null) return null;
+        var guards = new List<(LocalVariable Condition, bool Polarity)>();
+        var current = block; var chain = new HashSet<Block> { block };
+        for (var depth = 0; depth < 12 && current.Predecessors.Count == 1; depth++)
+        {
+            var predecessor = current.Predecessors[0];
+            if (!chain.Add(predecessor) || predecessor.Instructions.Count == 0) break;
+            if (predecessor.Instructions[^1] is { OpCode: OpCode.ConditionalJump, Operands: [var target, LocalVariable guard] })
+            {
+                var taken = target switch { Block b => b, Instruction i => graph.FindBlockByInstruction(i), _ => null };
+                if (taken == null || predecessor.Successors.Count != 2 || predecessor.Successors.Distinct().Count() != 2) break;
+                guards.Add((guard, ReferenceEquals(taken, current)));
+            }
+            else if (predecessor.Successors.Count != 1) break;
+            current = predecessor;
+        }
+        long? bound = null;
+        foreach (var (condition, polarity) in guards)
+            if (!polarity && UnsignedAbove(condition, index, definitions) is { } k && (bound == null || k < bound)) bound = k;
+        if (bound is not { } limit || limit < 0 || limit >= 4096) return null;
+        var values = new HashSet<long>();
+        for (long v = 0; v <= limit; v++)
+        {
+            var keep = true;
+            foreach (var (condition, polarity) in guards)
+            {
+                var cache = new Dictionary<LocalVariable, long> { [index] = Wrap(v, index.Type) };
+                if (Evaluate(condition, cache, definitions) is { } c && (c != 0) != polarity) { keep = false; break; }
+            }
+            if (keep) values.Add(v);
+        }
+        return values;
+    }
+
+    // `index >u K` as the flag lowering writes it for `cmp i, #K; b.hi`: And(Not(CheckLess(i, K)), Not(CheckEqual(i - K, 0)))
+    private static long? UnsignedAbove(LocalVariable condition, LocalVariable index, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        Instruction? D(IOperand o) => o is LocalVariable l ? definitions.GetValueOrDefault(l) : null;
+        if (D(condition) is not { OpCode: OpCode.And, Operands: [_, var a, var b] }) return null;
+        // (the carry flag's compare: unsigned, its destination the lowering's C register)
+        long? Carry(IOperand o) => D(o) is { OpCode: OpCode.Not, Operands: [_, var x] } && x is LocalVariable { Register.Name: ['C', '_', ..] or "C" }
+            && D(x) is { OpCode: OpCode.CheckLess, Operands: [_, LocalVariable i, Immediate k] }
+            && ReferenceEquals(i, index) ? k.Value : null;
+        long? NotZero(IOperand o) => D(o) is { OpCode: OpCode.Not, Operands: [_, var x] } && D(x) is { OpCode: OpCode.CheckEqual, Operands: [_, var diff, Immediate { Value: 0 }] }
+            && D(diff) is { OpCode: OpCode.Subtract, Operands: [_, LocalVariable i, Immediate k] } && ReferenceEquals(i, index) ? k.Value : null;
+        if (Carry(a) is { } k1 && NotZero(b) == k1) return k1;
+        if (Carry(b) is { } k2 && NotZero(a) == k2) return k2;
+        return null;
     }
 
     // (gap-typetail-b) for the proof only: a right shift that takes exactly one lane out of a value packed from zero-extended
