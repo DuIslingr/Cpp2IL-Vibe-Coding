@@ -42,6 +42,12 @@ public static class PairRegisterReturnRecovery
             for (var k = 0; k < block.Instructions.Count; k++)
             {
                 if (block.Instructions[k] is not { OpCode: OpCode.Return, Operands: [Register { Name: "X0" }] } ret) continue;
+                // only registers BUILT here: when both halves are last written by loads (a struct field / element returned:
+                // AggregateMemoryReturnRecovery's) or by a call (a pair passed on), or either is not found, the return stays
+                var x0 = LastWrite(block, k, "X0", true);
+                var x1 = LastWrite(block, k, "X1", true);
+                if (x0 == null || x1 == null || x0.IsCall || x1.IsCall || x0.OpCode == OpCode.IndirectCall || x1.OpCode == OpCode.IndirectCall
+                    || IsLoad(x0) && IsLoad(x1)) continue;
                 var result = new Register(null, Prefix + serial);
                 block.Instructions.InsertRange(k,
                 [
@@ -54,6 +60,32 @@ public static class PairRegisterReturnRecovery
                 count++;
             }
         return count;
+    }
+
+    private static bool IsLoad(Instruction write) => write is { OpCode: OpCode.Move, Operands: [_, MemoryOperand] };
+
+    // the last instruction writing `name` before position `at` of `block`, back through single-predecessor blocks
+    // (through register copies when followCopies: `ldr x8, [x0, #0x240]; ldr x1, [x0, #0x248]; mov x0, x8` is two loads)
+    private static Instruction? LastWrite(Cpp2IL.Core.Graphs.Block block, int at, string name, bool followCopies = false)
+    {
+        for (var depth = 0; depth < 64; depth++)
+        {
+            for (var k = at - 1; k >= 0; k--)
+            {
+                var instruction = block.Instructions[k];
+                if (instruction.Destination is Register written && written.Name == name)
+                {
+                    if (followCopies && instruction is { OpCode: OpCode.Move, Operands: [_, Register copied] } && copied.Name != name)
+                    { name = copied.Name; continue; }
+                    return instruction;
+                }
+                if (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall) return instruction;   // a call clobbers X0 / X1
+            }
+            if (block.Predecessors is not [var single]) return null;
+            block = single;
+            at = block.Instructions.Count;
+        }
+        return null;
     }
 
     private enum Kind { Unknown, Constant, Source }
