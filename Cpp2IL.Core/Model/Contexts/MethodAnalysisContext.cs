@@ -819,6 +819,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         _prof?.Mark();
         // (gap-dispatch) constant-offset element / Length accesses of arrays typed after ArrayRecovery.Run (late field loads,
         // arrays read out of induction elements: pointer_element.tokusei[0..3])
+        // (gap-battleui r3) an array local only a late field resolution named (all its writes T[], the local still untyped): T[]
+        if (ArrayDefinitionRetype.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         ArrayRecovery.RecoverLateConstantAccesses(this); _prof?.Mark();
         // (BDSP gap-classmeta) the element type checks whose success path the shape-based proof above does not follow
         ElementClassStoreCheckRecovery.Run(this); _prof?.Mark();
