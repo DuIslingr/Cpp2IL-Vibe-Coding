@@ -52,6 +52,20 @@ public static class SingleFieldStructIntegerRecovery
                             changed++;
                             break;
                         }
+                // (gap-battlelogic) an element of a one-integer-field struct array moved whole into an integer field or local of the
+                // field's width (`m_returnData_ActionSelect->actionParam[0] = m_actionParam[0]`, a fixed ulong buffer element written
+                // from a BTL_ACTION_PARAM element: BTL_CLIENT.SubProc_AI_SelectPokemon / selectPokemonUI_Core): the element's field
+                if (instruction is { OpCode: OpCode.Move, Operands: [var integerTarget, ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: { } elementType } } element] }
+                    && Single(elementType) is { } elementField
+                    && OperandType(integerTarget) is { } targetType && Integral(targetType) && !targetType.IsEnumType && targetType.FullName != "System.Boolean"
+                    && TypeSizes.UnboxedSize(targetType, 8) == TypeSizes.UnboxedSize(elementField.FieldType, 8))
+                {
+                    var wholeElement = Temp(method, elementType, ref nextIndex);
+                    block.Instructions.Insert(n++, new Instruction(nextIndex++, OpCode.Move, wholeElement, element));
+                    instruction.SetOperand(1, new FieldReference(elementField, wholeElement, (int)elementField.Offset));
+                    changed++;
+                    continue;
+                }
                 // integer reads of the struct local: its field
                 if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft
                         or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.CheckEqual or OpCode.CheckNotEqual)
@@ -154,7 +168,13 @@ public static class SingleFieldStructIntegerRecovery
                 && (holder is GenericInstanceTypeAnalysisContext g ? g.GenericType : holder).FullName.StartsWith("System.", System.StringComparison.Ordinal))
             return null;
         if (!leafType.IsValueType) return !value.IsValueType && value is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext) ? only : null;
-        return TrivialConstructorRecovery.SameType(leafType, value) || leafType.FullName == value.FullName ? only : null;
+        if (TrivialConstructorRecovery.SameType(leafType, value) || leafType.FullName == value.FullName) return only;
+        // (gap-battlelogic) an integer of the leaf's width and the other signedness (BTL_ACTION_PARAM { long raw } read into / written
+        // from a UInt64 bitfield-insert value: `ldr x9, [x8, #0x10]; bfxil x9, x10, #0, #9; str x9, [x8, #0x10]` of
+        // m_procActionUIRet.value - BTL_CLIENT.selact_root_sel_main): the same stack type, the leaf
+        return Integral(leafType) && Integral(value) && !leafType.IsEnumType && !value.IsEnumType
+            && leafType.FullName != "System.Boolean" && value.FullName != "System.Boolean"
+            && TypeSizes.UnboxedSize(leafType, 8) is var leafWidth and (4 or 8) && TypeSizes.UnboxedSize(value, 8) == leafWidth ? only : null;
     }
 
     private static bool Integral(TypeAnalysisContext type)
