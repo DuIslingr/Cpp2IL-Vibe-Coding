@@ -343,8 +343,12 @@ public static class MetadataResolver
                     }
                     continue;
                 }
+                // (gap-memory r22) through a heap reference / ref / pointer the bytes are in MEMORY: a closed generic struct field is
+                // laid out even when all-float (TaskRadialBlurControl._center, a FromToPair<Vector2>: [this + 0x7C] = _center.from.y)
                 if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner==null
-                    && NestedFieldAccess.Find(owner,local,memory.Addend,nativeWidth,method) is { } nested)
+                    && (local.Type is { IsValueType: false }
+                        ? NestedFieldAccess.FindInMemory(owner,local,memory.Addend,nativeWidth,method)
+                        : NestedFieldAccess.Find(owner,local,memory.Addend,nativeWidth,method)) is { } nested)
                 {
                     instruction.SetOperand(i,nested);changed=true;continue;
                 }
