@@ -408,6 +408,9 @@ public static class ArrayElementPiecewiseCopyRecovery
     {
         var count = 0;
         static TypeAnalysisContext? Referent(LocalVariable l) => l.Type is ByRefTypeAnalysisContext { ElementType: { } e } ? e : null;
+        // (gap-battlelogic r4) the destination may also be a typed pointer to the struct (`RAIDBOSS_CAPTURE_RESULT_Copy(ref *m_sendData_CoopCapResult,
+        // data)` inlined into ServerRequestGenerator.SetSendData_RaidBossCaptureResult: two 16-byte pieces into the pointer)
+        static TypeAnalysisContext? Target(LocalVariable l) => Referent(l) ?? (l.Type is PointerTypeAnalysisContext { ElementType: { IsValueType: true } pe } ? pe : null);
         foreach (var block in graph.Blocks)
         {
             // key: (root local, field or null for a ref destination)
@@ -423,8 +426,9 @@ public static class ArrayElementPiecewiseCopyRecovery
                     case FieldReference { Parent: { Parent: null, Local: { } o } root } child when !root.Field.IsStatic && Referent(o) == null:
                         key = (o, root.Field); target = root; type = root.Field.FieldType; leaf = child.Field; offset = child.Offset; width = FieldWidth(child.Field); break;
                     // (any offset: `*dest = src` as ldp/stp pairs at +0, +0x10 - ServerSendData.RAIDBOSS_CAPTURE_RESULT_Copy)
-                    case MemoryOperand { Base: LocalVariable r2, Index: null } m2 when Referent(r2) != null && m2.Addend >= 0:
-                        key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); offset = m2.Addend; width = store.NativeWriteSize; break;
+                    case MemoryOperand { Base: LocalVariable r2, Index: null } m2 when Target(r2) != null && m2.Addend >= 0:
+                        key = (r2, null); type = Target(r2); offset = m2.Addend; width = store.NativeWriteSize;
+                        target = r2.Type is PointerTypeAnalysisContext ? new PointerAccess(r2, null, 0, 0, type!) : new MemoryOperand(r2, null, 0, 0); break;
                     case FieldReference { Parent: null, Local: { } r2 } f2 when Referent(r2) != null && !f2.Field.IsStatic:
                         key = (r2, null); target = new MemoryOperand(r2, null, 0, 0); type = Referent(r2); leaf = f2.Field; offset = f2.Offset; width = FieldWidth(f2.Field); break;
                     default: continue;
