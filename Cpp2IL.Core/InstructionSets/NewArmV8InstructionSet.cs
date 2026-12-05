@@ -2219,6 +2219,37 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 Add(address, OpCode.Move, ConvertOperand(instruction, 0), new Register(null, "SYSREG"));
                 break;
             default:
+                // (gap-memory r28) SXTL / UXTL (SSHLL / USHLL #0, lower half) Disarm does not decode, whose only use is lane 0 read
+                // by the scalar SCVTF / UCVTF that follows (`ldur h3, [x20, #0x13]; sshll v3.4s, v3.4h, #0; scvtf s3, s3` =
+                // (float)(short)field, the OpcManagers' CreateCharacter): lane 0 widened, as SXTH / UXTH / SXTW / UXTW do.
+                // Only 16 -> 32 (scvtf single) and 32 -> 64 (scvtf double); the words between may be non-SIMD only (bit 26 clear:
+                // no FP/SIMD op, no branch), at most two
+                if (instruction.Mnemonic == Arm64Mnemonic.UNIMPLEMENTED)
+                {
+                    var start = AnalysisPointer(context); var at = (long)(instruction.Address - start);
+                    uint Word(long offset) => offset >= 0 && offset + 4 <= context.RawBytes.Length
+                        ? BitConverter.ToUInt32(context.RawBytes.AsSpan().Slice((int)offset, 4)) : 0xFFFFFFFFu;
+                    var word = Word(at);
+                    var lanes = (word >> 16) & 0x7F;
+                    if ((word & 0xDF80FC00u) == 0x0F00A400u && lanes is 0x10 or 0x20)
+                    {
+                        var rd = (int)(word & 0x1F); var rn = (int)((word >> 5) & 0x1F);
+                        var signed = (word & 0x20000000u) == 0; var wide = lanes == 0x20;
+                        var next = at + 4;
+                        for (var skipped = 0; skipped < 2 && (Word(next) & 0x04000000u) == 0; skipped++) next += 4;
+                        var use = Word(next);
+                        if ((use & 0xDFBFFC00u) == 0x5E21D800u && ((use >> 22) & 1) == (wide ? 1u : 0u) && (int)((use >> 5) & 0x1F) == rd)
+                        {
+                            var types = context.AppContext.SystemTypes;
+                            var narrow = wide ? (signed ? types.SystemInt32Type : types.SystemUInt32Type) : (signed ? types.SystemInt16Type : types.SystemUInt16Type);
+                            var target = wide ? (signed ? types.SystemInt64Type : types.SystemUInt64Type) : (signed ? types.SystemInt32Type : types.SystemUInt32Type);
+                            var temporary = new Register(null, "INTEGER_EXTEND_NARROW");
+                            Add(address, OpCode.NumericConvert, temporary, narrow, types.SystemUInt64Type, new Register(null, "V" + rn)).NativeIntegerSourceView = true;
+                            Add(address, OpCode.NumericConvert, new Register(null, "V" + rd), target, narrow, temporary);
+                            break;
+                        }
+                    }
+                }
                 Add(address, OpCode.NotImplemented, new StringLiteral($"Instruction {instruction.Mnemonic} not yet implemented."));
                 break;
         }
