@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -15,6 +16,7 @@ public static class HiddenBufferReturnRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph || method.ReturnType is not { IsValueType: true } returned || returned.IsEnumType) return 0;
+        if (ForwardedBuffer(method, graph, returned) is var forwarded and > 0) return forwarded;
         var buffer = method.Locals.FirstOrDefault(l => l.IsReturnBuffer);
         if (buffer == null || buffer.Type == null || !TrivialConstructorRecovery.SameType(buffer.Type, returned) && buffer.Type.FullName != returned.FullName) return 0;
         bool IsBuffer(LocalVariable? l) => l != null && (l.IsReturnBuffer || ReferenceEquals(l, buffer) || l.Register.Name == buffer.Register.Name && l.Name == buffer.Name);
@@ -126,6 +128,51 @@ public static class HiddenBufferReturnRecovery
             count++;
         }
         return count;
+    }
+
+    // (gap-verify r6) the caller's buffer handed on: `mov x21, x8 ... mov x8, x21; bl Native(..)` - the method's X8 is the X8 of a
+    // call returning the same > 16-byte struct, so the callee writes the result straight into the caller's buffer and the method
+    // never writes it itself (PiaPluginTransport.*.Send/Receive: `r = SendNative(..); handle.Free(); return r;` returned
+    // &handle, the X0 of Free - "returns M from a V method"). When no instruction writes the buffer, exactly one call returns
+    // the return type (its result a register value, defined there only, not written again), that call is on every path to every
+    // return, and each return carries something else (an address, a value of another type, nothing defines it): the call's
+    // result is what every return returns.
+    private static int ForwardedBuffer(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, TypeAnalysisContext returned)
+    {
+        if (TypeSizes.UnboxedSize(returned, 8) <= 16) return 0;
+        var buffer = method.Locals.FirstOrDefault(l => l.IsReturnBuffer);
+        if (buffer != null && graph.Instructions.Any(i => i.Operands.Any(o => o is LocalVariable l && (l.IsReturnBuffer || ReferenceEquals(l, buffer))
+                || o is FieldReference f && Root(f).IsReturnBuffer || o is AddressOf { Target: LocalVariable a } && a.IsReturnBuffer
+                || o is MemoryOperand { Base: LocalVariable b } && b.IsReturnBuffer))) return 0;
+        var producers = graph.Instructions.Where(i => i.OpCode == OpCode.Call && i.Operands.Count > 1 && i.Operands[0] is MethodAnalysisContext callee
+            && TrivialConstructorRecovery.SameType(callee.ReturnType, returned)).ToList();
+        if (producers is not [var producer] || producer.Operands[1] is not LocalVariable result || result.Register.Name?.StartsWith("stack_") == true
+            || graph.Instructions.Count(i => ReferenceEquals(i.Destination, result)) != 1) return 0;
+        var returns = graph.Instructions.Where(i => i.OpCode == OpCode.Return).ToList();
+        if (returns.Count == 0) return 0;
+        foreach (var ret in returns)
+        {
+            if (ret.Operands is not [var carried]) return 0;
+            if (carried is LocalVariable l && (ReferenceEquals(l, result) || l.Type != null && TrivialConstructorRecovery.SameType(l.Type, returned)
+                    && graph.Instructions.Any(i => ReferenceEquals(i.Destination, l)))) return 0;
+            if (carried is not (AddressOf or LocalVariable or Immediate)) return 0;
+        }
+        // the producer on every path from the entry to each return
+        var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(producer));
+        if (home == null) return 0;
+        var reach = new HashSet<Cpp2IL.Core.Graphs.Block>();
+        var work = new Stack<Cpp2IL.Core.Graphs.Block>();
+        work.Push(graph.EntryBlock);
+        while (work.TryPop(out var b))
+        {
+            if (ReferenceEquals(b, home) || !reach.Add(b)) continue;
+            foreach (var n in b.Successors) work.Push(n);
+        }
+        if (returns.Any(r => graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(r)) is not { } rb || reach.Contains(rb)
+            || ReferenceEquals(rb, home) && rb.Instructions.IndexOf(r) < rb.Instructions.IndexOf(producer))) return 0;
+        foreach (var ret in returns) ret.SetOperands(result);
+        result.IsReturn = true;
+        return returns.Count;
     }
 
     // no path from just after (block, index) reads `local` before writing it again
