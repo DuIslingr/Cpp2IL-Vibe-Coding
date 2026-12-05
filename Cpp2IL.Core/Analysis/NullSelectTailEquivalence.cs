@@ -116,13 +116,19 @@ internal static class NullSelectTailEquivalence
         if (!(first is { OpCode: OpCode.Move, Operands: [LocalVariable, var read] } && Dereferences(read, selected))) return false;
         var real = thrower.Instructions.Where(i => i.OpCode is not (OpCode.Nop or OpCode.Jump)).ToList();
         if (real is [{ OpCode: OpCode.Throw, Operands: [TypeAnalysisContext { FullName: "System.NullReferenceException" }] }]) return true;
+        // registers set to 0, then (on into a single successor: MenuInstance.Remove's depth failure `x = 0` falls into the
+        // consumer's null copy, which reads [x + 0x10]) a load through one of them: the fault, before any effect
         var zeros = new HashSet<LocalVariable>();
-        foreach (var i in real)
+        var block = thrower;
+        for (var hop = 0; hop < 4; hop++)
         {
-            if (i is { OpCode: OpCode.Move, Operands: [LocalVariable z, Immediate { Value: 0 }] }) { zeros.Add(z); continue; }
-            if (i is not { OpCode: OpCode.Move, Operands: [LocalVariable, var load] } || !zeros.Any(z => Dereferences(load, z))) return false;
-            // the zeroed locals are this block's own
-            return zeros.All(z => cfg.Blocks.All(b => ReferenceEquals(b, thrower) || b.Instructions.All(x => !x.Operands.Any(o => Uses(o, z)))));
+            foreach (var i in block.Instructions.Where(i => i.OpCode is not (OpCode.Nop or OpCode.Jump)))
+            {
+                if (i is { OpCode: OpCode.Move, Operands: [LocalVariable z, Immediate { Value: 0 }] }) { zeros.Add(z); continue; }
+                return i is { OpCode: OpCode.Move, Operands: [LocalVariable, var load] } && zeros.Any(z => Dereferences(load, z));
+            }
+            if (block.Successors is not [var next] || next == cfg.ExitBlock || ReferenceEquals(next, value)) return false;
+            block = next;
         }
         return false;
     }
