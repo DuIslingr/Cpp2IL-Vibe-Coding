@@ -111,6 +111,7 @@ public static class PackedLaneFieldStoreRecovery
         }
         count += SplitIntegralStores(method, graph);
         count += SplitComposedHalves(method, graph);
+        count += SplitPartialZeroStores(method, graph);
         if (count > 0) DeadCodeEliminator.Run(graph);
         return count;
     }
@@ -265,6 +266,39 @@ public static class PackedLaneFieldStoreRecovery
             => lane.Type is { } laneType && FieldStorage(fieldType) is { } storage && TypeSizes.UnboxedSize(storage, 8) == width
                && (TrivialConstructorRecovery.SameType(laneType, fieldType)
                    || FieldStorage(laneType) is { } laneStorage && laneStorage.FullName == storage.FullName);
+    }
+
+    // (gap-battleui r4, CameraData.Factory: dofParam = default as `stp xzr, xzr`, resolved to `this.dofParam = 0` of 8 bytes, the
+    // other 8 bytes as leaf stores) a zero narrower than the struct field it starts: a zero into each scalar leaf of those bytes
+    private static int SplitPartialZeroStores(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        for (var n = 0; n < block.Instructions.Count; n++)
+        {
+            var store = block.Instructions[n];
+            if (store is not { OpCode: OpCode.Move, NativeWriteSize: > 0 and var width, Operands: [FieldReference { Field.FieldType: { IsValueType: true, IsEnumType: false } fieldType } field, Immediate { Value: 0 }] }
+                || TypeSizes.IsScalarValueType(fieldType) || fieldType is GenericInstanceTypeAnalysisContext || TypeSizes.UnboxedSize(fieldType, 8) is var size && size <= width
+                || Root(field) is not { } root || Owner(root) is not { } owner) continue;
+            var start = ChainOffset(field);
+            if (NativeStructCopyRecovery.Leaves(owner, root, start, width, method) is not { } leaves) continue;
+            var replacement = new List<Instruction>();
+            foreach (var leaf in leaves)
+            {
+                if (NestedFieldAccess.Find(owner, root, start + leaf.Offset, leaf.Width, method) is not { } target || ThroughGeneric(target)) { replacement = null; break; }
+                IOperand zero = (FieldStorage(leaf.Type) ?? leaf.Type).FullName switch { "System.Single" => new FloatLiteral(0), "System.Double" => new DoubleLiteral(0), _ => new Immediate(0) };
+                replacement.Add(new Instruction(store.Index, OpCode.Move, target, zero) { NativeAddress = store.NativeAddress, NativeWriteSize = leaf.Width });
+            }
+            if (replacement == null || replacement.Count == 0) continue;
+            block.Instructions.RemoveAt(n);
+            block.Instructions.InsertRange(n, replacement);
+            n += replacement.Count - 1;
+            count++;
+        }
+        return count;
+
+        static LocalVariable? Root(FieldReference f) { while (f.Parent != null) f = f.Parent; return f.Local; }
+        static long ChainOffset(FieldReference f) { long total = 0; for (var link = f; link != null; link = link.Parent) total += link.Offset; return total; }
     }
 
     // every definition of `value` (out of SSA) a move of an integer constant or of an integer-typed local, its type the struct
