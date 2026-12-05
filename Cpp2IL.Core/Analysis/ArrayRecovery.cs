@@ -1386,6 +1386,11 @@ public static class ArrayRecovery
             return;
         }
         // Call "SzArrayNew", result, typeof(T[]), length, ...
+        // (gap-battlelogic r3) the class also as a local typed Il2CppClass<T[]> (clang kept it in a register across a merge: Section_Cheer
+        // .applyCheerEffect's `new int[1]` on two ways)
+        if (instruction is { Operands: [StringLiteral { Value: var classCallName }, LocalVariable, LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: SzArrayTypeAnalysisContext classArray } }, { }, ..] }
+            && instruction.IsCall && ArrayNewFunctions.Contains(classCallName))
+            instruction.SetOperand(2, classArray);
         if (!instruction.IsCall || instruction.Operands is not [StringLiteral { Value: var name }, LocalVariable result, TypeAnalysisContext type, { } length, ..]
             || !ArrayNewFunctions.Contains(name))
             return;

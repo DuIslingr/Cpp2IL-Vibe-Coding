@@ -16,6 +16,7 @@ public static class DelegateConstructionRecovery
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
+        SinkCopiedAllocations(method, graph);
         var count = 0; var virtualSlots = 0;
         Cpp2IL.Core.Graphs.DominatorInfo? dominance = null;
         var work = graph.Blocks.ToList().SelectMany(b => b.Instructions.ToArray().Select(i => (Block: b, Allocation: i))).ToList();
@@ -136,4 +137,58 @@ public static class DelegateConstructionRecovery
         FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Mentions(f.Parent, local),
         _ => false,
     };
+
+    // (gap-battlelogic r3) one delegate allocation reaching several initialising arms through copies (out of SSA: `d = alloc(D)` before
+    // the branch, `a = d` / `b = d` on the edges, each arm initialising its own local - MainModule.setupseq_comm_start_server's
+    // setMainLoop(Server ? MainLoop_Comm_Server : MainLoop_Comm_NotServer), each arm also entered from another path): a local L of a
+    // delegate type whose every definition copies an allocation local A (one definition, `A = alloc(D)`, every use a plain copy), and
+    // every use of which lies in ONE block after the first store into one of L's delegate fields there, gets its own allocation at the
+    // top of that block; the copies go, and an allocation nothing reads any more goes too. The object is only ever seen through L,
+    // so allocating it later changes nothing observable (the inlined constructor's stores all follow).
+    private static void SinkCopiedAllocations(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var defs = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        bool Allocation(LocalVariable a, out TypeAnalysisContext? type)
+        {
+            type = null;
+            if (!defs.TryGetValue(a, out var ad) || ad is not [{ OpCode: OpCode.Newobj, Operands: [_, TypeAnalysisContext { IsDelegate: true } t] } alloc]
+                || IlGenerator.FindConstructorCall(method, alloc) != null) return false;
+            type = t;
+            return graph.Instructions.Where(i => !ReferenceEquals(i, alloc) && i.Operands.Any(o => Mentions(o, a)))
+                .All(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable src] } && ReferenceEquals(src, a));
+        }
+        foreach (var (local, list) in defs.ToList())
+        {
+            if (local.Type is not { IsDelegate: true }) continue;
+            TypeAnalysisContext? delegateType = null; var ok = true;
+            foreach (var d in list)
+            {
+                if (d is not { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } || !Allocation(source, out var t)
+                    || delegateType != null && !ReferenceEquals(delegateType, t)) { ok = false; break; }
+                delegateType = t;
+            }
+            if (!ok || delegateType == null) continue;
+            var uses = graph.Instructions.Where(i => !list.Contains(i) && i.Operands.Any(o => Mentions(o, local))).ToList();
+            if (uses.Count == 0) continue;
+            var home = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(uses[0]));
+            if (home == null || uses.Any(u => !home.Instructions.Contains(u))) continue;
+            var first = uses.Min(u => home.Instructions.IndexOf(u));
+            if (home.Instructions[first] is not { OpCode: OpCode.Move, Operands: [FieldReference { Local: var owner, Field.Name: "method" or "method_ptr" or "m_target" }, _] }
+                || !ReferenceEquals(owner, local)) continue;
+            // nothing before the first use in the block writes L (the copies are on the edges, in the predecessors)
+            if (home.Instructions.Take(first).Any(i => ReferenceEquals(i.Destination, local))) continue;
+            home.Instructions.Insert(0, new Instruction(list[0].Index, OpCode.Newobj, local, delegateType));
+            foreach (var copy in list) { copy.OpCode = OpCode.Nop; copy.SetOperands(); }
+        }
+        // allocations nothing reads any more
+        foreach (var alloc in graph.Instructions.Where(i => i is { OpCode: OpCode.Newobj, Operands: [LocalVariable, TypeAnalysisContext { IsDelegate: true }] }).ToList())
+        {
+            var a = (LocalVariable)alloc.Operands[0];
+            if (!graph.Instructions.Any(i => !ReferenceEquals(i, alloc) && i.Operands.Any(o => Mentions(o, a)))
+                && IlGenerator.FindConstructorCall(method, alloc) == null
+                && graph.Instructions.Count(i => ReferenceEquals(i.Destination, a)) == 1)
+            { alloc.OpCode = OpCode.Nop; alloc.SetOperands(); }
+        }
+    }
 }
