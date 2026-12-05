@@ -32,10 +32,9 @@ public static class MethodInitFlagRecovery
             { OpCode: OpCode.Add, Operands: [_, Immediate { Value: > 0 } a, Immediate { Value: >= 0 and < 0x1000 } b] } => a.Value + b.Value,
             _ => null,
         };
-        var constants = cfg.Instructions.Where(i => i.Destination is LocalVariable)
-            .GroupBy(i => (LocalVariable)i.Destination!)
-            .Where(g => g.All(i => PageValue(i) != null) && g.Select(PageValue).Distinct().Count() == 1)
-            .ToDictionary(g => g.Key, g => PageValue(g.First())!.Value);
+        // (gap-battlelogic r2) ...or copies of such locals around a loop (Handler.Waza.common_GuardUpByPokeType: x20 = the page on the
+        // way in, `mov x20, x23` beside it on the back edge - v233 = page | v163, v163 = v233)
+        var constants = ConstantWeb(cfg, PageValue);
         // (BDSP) ...or the flag's address loaded from a GOT slot (ldr x20, [got]; ldrb w8, [x20]; ...; strb w8, [x20]):
         // keyed as the negated slot address - every load of that slot yields the same flag.
         // (several definitions are fine when every one loads the SAME slot: clang's two copies of the guard merged)
@@ -84,10 +83,10 @@ public static class MethodInitFlagRecovery
         };
         long StoreAddress(Instruction store) => store.Operands[0] is MemoryOperand memory ? Key(memory) : 0;
         // the stored 1 may be a register set once to 1 (mov w8, #1; strb w8, [x20])
-        var ones = cfg.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
-            // (gap-e2e) every definition the constant 1 (a callee-saved w27 = 1 set on two ways in: EffectManager OpLoad MoveNext)
-            .Where(g => g.All(d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 1 }] }))
-            .Select(g => g.Key).ToHashSet();
+        // (gap-e2e) every definition the constant 1 (a callee-saved w27 = 1 set on two ways in: EffectManager OpLoad MoveNext)
+        // (gap-battlelogic r2) or a copy of such a local (the loop-carried w23 = 1 of common_GuardUpByPokeType)
+        var ones = ConstantWeb(cfg, d => d is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 1 }] } ? 1 : null)
+            .Keys.ToHashSet();
         var stores = cfg.Instructions.Where(i => i is { OpCode: OpCode.Move, Operands: [MemoryOperand, var one] }
             && (one is Immediate { Value: 1 } || one is LocalVariable oneLocal && ones.Contains(oneLocal))
             && StoreAddress(i) != 0).ToArray();
@@ -180,5 +179,40 @@ public static class MethodInitFlagRecovery
             return false;
         }
         return Reaches(init, false) && !Reaches(cfg.EntryBlock, true);
+    }
+
+    // locals whose every definition is a constant definition (value) or a plain copy of another such local, all with one value
+    // (optimistic: assume every candidate, drop any with a disagreeing or unknown source, until stable)
+    private static Dictionary<LocalVariable, long> ConstantWeb(ISILControlFlowGraph cfg, System.Func<Instruction, long?> value)
+    {
+        var groups = cfg.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.All(d => value(d) != null || d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable] }))
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var result = new Dictionary<LocalVariable, long>();
+        foreach (var (local, list) in groups)
+        {
+            var direct = list.Select(value).Where(v => v != null).Distinct().ToList();
+            if (direct.Count == 1) result[local] = direct[0]!.Value;
+        }
+        // copies only: take a source's value
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var (local, list) in groups)
+                if (!result.ContainsKey(local))
+                    foreach (var d in list)
+                        if (d.Operands[1] is LocalVariable src && result.TryGetValue(src, out var v)) { result[local] = v; grew = true; break; }
+        }
+        for (var removed = true; removed;)
+        {
+            removed = false;
+            foreach (var (local, list) in groups)
+            {
+                if (!result.TryGetValue(local, out var mine)) continue;
+                if (list.All(d => value(d) is { } c ? c == mine : d.Operands[1] is LocalVariable src && result.TryGetValue(src, out var v) && v == mine)) continue;
+                result.Remove(local); removed = true;
+            }
+        }
+        return result;
     }
 }

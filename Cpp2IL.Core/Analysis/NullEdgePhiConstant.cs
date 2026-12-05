@@ -67,6 +67,7 @@ public static class NullEdgePhiConstant
             }
             return false;
         }
+        var wordReturn = scalarReturn || method.ReturnType is PointerTypeAnalysisContext || method.ReturnType?.FullName is "System.IntPtr" or "System.UIntPtr";
         bool ReturnedValue(Instruction phi) => phi.Destination is LocalVariable merged && method.ReturnType is { IsValueType: false }
             && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
         var count = 0;
@@ -112,6 +113,20 @@ public static class NullEdgePhiConstant
                         if (!(ReferenceEquals(block, phiBlock) && ReferenceEquals(from, edgeFrom)) && block.Predecessors.Count(p => ReferenceEquals(p, from)) == 1
                             && dominance.Dominates(zero, from))
                             edges.Add((block, from));
+                }
+            }
+            // (gap-verify r8) the tested value returned in a block only the zero edge reaches, from a method returning a pointer /
+            // native word / integer: `return x == null ? null : x.P()` with the null x itself left in X0 (BTL_CLIENT.GetRecordData:
+            // `ldr x0, [x0, #0x40]; cbz x0, ret` - m_recData typed the void* return and its load "stores O into a I local")
+            if (wordReturn && zero.Predecessors.Count == 1 && ReferenceEquals(zero.Predecessors[0], guard))
+            {
+                dominance ??= new DominatorInfo(graph);
+                foreach (var block in graph.Blocks)
+                {
+                    if (!dominance.Dominates(zero, block)) continue;
+                    foreach (var ret in block.Instructions)
+                        if (ret is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(Root(returned), root))
+                        { ret.SetOperand(0, new Immediate(0)); count++; }
                 }
             }
             foreach (var (phiTarget, from) in edges)
