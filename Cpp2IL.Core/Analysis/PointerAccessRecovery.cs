@@ -172,6 +172,35 @@ public static class PointerAccessRecovery
     // [O + off] of the element's width, off inside a `<x>e__FixedBuffer` field reached through value-type fields of O's type,
     // on the element grid -> a byref to the buffer's FixedElementField (`ref O....limitTime.FixedElementField`, interior
     // pointer arithmetic as C# emits for a movable fixed buffer) and the access through it at the element's byte offset
+    // (gap-memory r22) the simplifier folds a single-use load into its store: `[A] = [P + i]` with P a typed pointer (ServerCommandQueue
+    // .Read's args[i + 1] = m_buffer[m_readPtr++]: `ldrb w11, [x11, x12]; str w11, [x9, x10, lsl #2]`). The array passes take only
+    // one memory side and this pass the store side first, so the copy is split back into its load and its store (each keeping its
+    // native width) before the array passes run; the load's value is typed by Run.
+    public static int SplitPointerSourceCopies(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        foreach (var copy in block.Instructions.ToArray())
+        {
+            if (copy is not { OpCode: OpCode.Move, Operands: [MemoryOperand target, MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext } } source] }
+                || copy.NativeReadSize is not (1 or 2 or 4 or 8) || copy.NativeWriteSize is not (1 or 2 or 4 or 8)
+                || target.Base is LocalVariable { Type: PointerTypeAnalysisContext }) continue;
+            var name = "pointerRead" + copy.Index;
+            var value = new LocalVariable(name, new Register(null, name), null);
+            method.Locals.Add(value);
+            var load = new Instruction(copy.Index, OpCode.Move, value, source) { NativeReadSize = copy.NativeReadSize, NativeAddress = copy.NativeAddress };
+            copy.SetOperand(1, value);
+            copy.NativeReadSize = 0;
+            block.Instructions.Insert(block.Instructions.IndexOf(copy), load);
+            foreach (var branch in graph.Instructions)
+            for (var s = 0; s < branch.Operands.Count; s++)
+                if (ReferenceEquals(branch.Operands[s], copy)) branch.SetOperand(s, load);
+            count++;
+        }
+        return count;
+    }
+
     private static int FixedBufferElements(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, ref int nextIndex)
     {
         var count = 0;

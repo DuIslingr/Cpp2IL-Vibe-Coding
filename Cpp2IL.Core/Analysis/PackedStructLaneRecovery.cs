@@ -76,22 +76,13 @@ public static class PackedStructLaneRecovery
             }
             return null;
         }
-        // (gap-verify r5) a struct larger than 8 bytes whose register holds its first 8 bytes: the local is defined by ONE 8-byte
-        // read of a whole value of its own type (ldp x11, x10, [sp] of a 32-byte UILevelUp.PokemonStatus the whole-copy recovery
-        // made `v28 = v0`; x11 = bytes 0..7). A mask inside those bytes reads the field there (and x8, x11, #0xffffffff: Level)
-        bool LowEightBytes(LocalVariable local)
-        {
-            if (local.Type is not { } type || Size(type) <= 8 || type is GenericInstanceTypeAnalysisContext
-                || !definitions.TryGetValue(local, out var d)
-                || d is not { OpCode: OpCode.Move, NativeReadSize: 8, NativeBitCast: 0, Operands: [_, var source] }) return false;
-            var sourceType = source switch
-            {
-                LocalVariable { Type: { } t } => t,
-                FieldReference { Field.FieldType: var f } => f,
-                _ => null,
-            };
-            return sourceType != null && TrivialConstructorRecovery.SameType(sourceType, type);
-        }
+        // (gap-memory r22) a struct wider than 8 bytes whose register holds its FIRST 8 bytes: loaded as one 8-byte read from the
+        // start of a value of its type (`ldp x11, x10, [sp]` of a 32-byte PokemonStatus built on the frame, LevelUpPokemonPanel
+        // .AddExp: `and x8, x11, #0xffffffff` is its Level) - a mask inside those bytes is a lane like a small struct's
+        bool PrefixRegister(LocalVariable local) => local.Type is { } wide && Size(wide) > 8 && definitions.TryGetValue(local, out var load)
+            && load is { OpCode: OpCode.Move, NativeReadSize: 8, Operands: [_, var from] }
+            && (from is LocalVariable { Type: { } fromType } && TrivialConstructorRecovery.SameType(fromType, wide)
+                || from is FieldReference { Field.FieldType: { } fieldType } && TrivialConstructorRecovery.SameType(fieldType, wide));
         var count = 0;
         // (2026-12-04 gap-boot) a whole read of a small packed struct field into a local typed as the integer of its size (ldr w8,
         // [x0, #0x70] of PLAYER_DATA.playtime, typed by its integer uses): the local holds the struct - IL cannot store the struct
@@ -253,7 +244,7 @@ public static class PackedStructLaneRecovery
                 for (var slot = 1; slot <= 2; slot++)
                 {
                     if (StructOf(instruction.Operands[slot], views: true) is not { } masked || Constant(instruction.Operands[3 - slot]) is not { } mask
-                        || MaskLane(masked.Type, mask.Value, LowEightBytes(masked)) is not { } maskLane || !Accessible(maskLane.Field, method)
+                        || MaskLane(masked.Type, mask.Value, PrefixRegister(masked)) is not { } maskLane || !Accessible(maskLane.Field, method)
                         // a mask over the whole struct is the struct itself, not one field of it
                         || (ulong)mask.Value >= (Size(masked.Type!) >= 8 ? ulong.MaxValue : (1UL << (int)(8 * Size(masked.Type!))) - 1)) continue;
                     if (structResult && (Size(masked.Type!) > 4 || !ReferenceEquals(((LocalVariable)instruction.Destination!).Type, masked.Type))) continue;
@@ -428,39 +419,22 @@ public static class PackedStructLaneRecovery
         return lanes;
     }
 
-    // (gap-verify r5) every instance field of a larger non-generic struct with its storage (enum -> underlying) and offset
-    private static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? WideLanes(TypeAnalysisContext type, long size)
-    {
-        if (type is GenericInstanceTypeAnalysisContext) return null;
-        var lanes = new List<(FieldAnalysisContext, long, TypeAnalysisContext)>();
-        foreach (var field in type.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0))
-        {
-            var storage = field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType : field.FieldType;
-            if (storage == null || field.Offset < 0 || field.Offset + TypeSizes.UnboxedSize(storage, 8) > size) return null;
-            lanes.Add((field, field.Offset, storage));
-        }
-        return lanes.Count == 0 ? null : lanes;
-    }
-
     private static bool Integral(TypeAnalysisContext? storage) => storage?.FullName is "System.SByte" or "System.Byte" or "System.Boolean"
         or "System.Int16" or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
 
     // (gap-dispatch r5) the one field whose bytes hold every set bit of a mask (tbnz w0, #31 / and w8, w0, #0xff /
     // tst x1, #0xff00000000 on a packed struct), with its offset
-    // (gap-verify r5) lowEight: the value is a larger struct whose register holds its first 8 bytes (LowEightBytes); every field is
-    // a lane of its own storage then (a reference / struct field beyond them never matches: the mask lies in bytes 0..7 and the
-    // field it picks must be integral)
-    private static (FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)? MaskLane(TypeAnalysisContext? type, long mask, bool lowEight = false)
+    private static (FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)? MaskLane(TypeAnalysisContext? type, long mask, bool prefix = false)
     {
         if (mask == 0 || type == null) return null;
         var size = Size(type);
-        if (size <= 0 || size > 8 && !lowEight) return null;
+        // (gap-memory r22) a wider struct only when the register is proven to hold its first 8 bytes (the mask's bytes lie in those)
+        if (size <= 0 || size > 8 && !prefix) return null;
         var low = System.Numerics.BitOperations.TrailingZeroCount((ulong)mask) / 8;
         var high = (63 - System.Numerics.BitOperations.LeadingZeroCount((ulong)mask)) / 8;
-        if (high >= System.Math.Min(size, 8)) return null;
+        if (high >= size) return null;
         var lanes = type is { IsValueType: true, IsEnumType: false } && !TypeSizes.IsScalarValueType(type) && !type.HasAnyGenericParameters()
-            && (type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) == null)
-            ? size > 8 ? WideLanes(type, size) : AllLanes(type, size) : null;
+            && (type is GenericInstanceTypeAnalysisContext || Arm64HfaLayout.Fields(type) == null) ? AllLanes(type, size) : null;
         if (lanes == null) return null;
         var inside = lanes.Where(l => l.Offset <= low && high < l.Offset + TypeSizes.UnboxedSize(l.Storage, 8)).ToList();
         // and no other field overlaps the masked bytes

@@ -67,6 +67,15 @@ public static class InductionArrayAccessRecovery
                 LocalVariable? array = null, offset = null;
                 Instruction? addressDefinition = null;
                 if (memory0 is { Base: LocalVariable { Type: SzArrayTypeAnalysisContext } b1, Index: LocalVariable i1 }) { array = b1; offset = i1; }
+                // (gap-memory r22) [Q + i*k + A] with Q = arr + c (one definition; the array defined at most once): [arr + i*k + c + A]
+                // (ServerCommandQueue.Read's args[i + 1] = ..: `add x9, x19, #0x24` before the loop, `str w11, [x9, x10, lsl #2]`)
+                else if (memory0 is { Base: LocalVariable q0, Index: LocalVariable qi } && q0.Type is null or { IsValueType: true }
+                    && defs.TryGetValue(q0, out var q0Defs) && q0Defs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: SzArrayTypeAnalysisContext } qArray, Immediate { Value: >= 0 and < 1 << 20 } qOffset] }]
+                    && (defs.GetValueOrDefault(qArray)?.Count ?? 0) <= 1 && inductions.ContainsKey(qi))
+                {
+                    array = qArray; offset = qi;
+                    memory0 = new MemoryOperand(qArray, qi, memory0.Addend + qOffset.Value, memory0.Scale);
+                }
                 else if (memory0 is { Base: LocalVariable p0, Index: null, Scale: 0 } && defs.TryGetValue(p0, out var p0Defs)
                     && ConstantStep(p0Defs, defs, ref memory0) is { } pDefs
                     && pDefs is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable x, LocalVariable y] } pDef])
