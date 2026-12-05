@@ -137,14 +137,15 @@ public static class PackedLaneFieldStoreRecovery
             if (width is 2 or 4 or 8 && store is { OpCode: OpCode.Move, Operands: [FieldReference { Parent: null, Local: { Type: { IsValueType: false } } fieldRoot,
                     Field.FieldType: { IsValueType: true, IsEnumType: false } wholeType } wholeField, LocalVariable wholeValue] }
                 && !TypeSizes.IsScalarValueType(wholeType) && wholeType is not GenericInstanceTypeAnalysisContext && TypeSizes.UnboxedSize(wholeType, 8) > width
-                && wholeField.Offset > 0 && IntegerDefined(graph, wholeValue, wholeType) && Owner(fieldRoot) is { } fieldOwner
+                && wholeField.Offset > 0 && (IntegerDefined(graph, wholeValue, wholeType) || IntegerOfWidth(wholeValue, width)) && Owner(fieldRoot) is { } fieldOwner
                 && NativeStructCopyRecovery.Leaves(fieldOwner, fieldRoot, wholeField.Offset, width, method) is { Length: >= 2 } wholeLeaves
                 && wholeLeaves.All(l => FieldStorage(l.Type) is { } ls && TypeSizes.IsScalarValueType(ls)
                     && ls.FullName is not ("System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr")
                     // (the split below must succeed: each leaf named, never through a closed generic / framework struct)
                     && NestedFieldAccess.Find(fieldOwner, fieldRoot, wholeField.Offset + l.Offset, l.Width, method) is { } lr && !ThroughGeneric(lr)))
             {
-                wholeValue.Type = width == 8 ? system.SystemUInt64Type : width == 4 ? system.SystemUInt32Type : system.SystemUInt16Type;
+                if (!IntegerOfWidth(wholeValue, width))
+                    wholeValue.Type = width == 8 ? system.SystemUInt64Type : width == 4 ? system.SystemUInt32Type : system.SystemUInt16Type;
                 store.SetOperand(0, new MemoryOperand(fieldRoot, addend: wholeField.Offset));
             }
             if (width is not (2 or 4 or 8) || store is not { OpCode: OpCode.Move,
@@ -156,7 +157,11 @@ public static class PackedLaneFieldStoreRecovery
                 // m_MipLevel | m_CubeFace << 32 at +0x18)
                 || (rootType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } referenced }
                     ? !(owner.IsValueType && ReferenceEquals(owner, referenced) && !TypeSizes.IsScalarValueType(owner))
-                    : rootType.IsValueType ? !(owner.IsValueType && ReferenceEquals(owner, rootType) && NativeIndirectValueArgumentRecovery.IsIndirectAggregate(owner)) : o <= 0 || owner.IsValueType)
+                    : rootType.IsValueType ? !(owner.IsValueType && ReferenceEquals(owner, rootType) && (NativeIndirectValueArgumentRecovery.IsIndirectAggregate(owner)
+                        // (gap-verify r8) or a struct local of the frame (KinomiWork.PlantKinomi: `str x1, [sp, #8]` - GetGrow's second
+                        // return half, minutes | _wet << 32 | _selfPlant << 40 | ... - into the 16-byte grow)
+                        || FrameLocal(root)))
+                    : o <= 0 || owner.IsValueType)
                 || value.Type is { } vt && vt.FullName is not ("System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")) continue;
             var fields = new List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>();
             var ok = true;
@@ -334,6 +339,12 @@ public static class PackedLaneFieldStoreRecovery
 
     // every definition of `value` (out of SSA) a move of an integer constant or of an integer-typed local, its type the struct
     // only (or unset)
+    // (gap-verify r8) or the value is an integer exactly as wide as the store (UgPokeLottery.PokeSlot..ctor: TypeAndSize's ctor
+    // inlined as `str x10, [x19, #0x18]` of size | (type & 0xff) << 32 - the first 8 bytes of the 12-byte ts, its bit-insert
+    // web typed UInt64): the bytes of that integer, little-endian, are the leaves the store covers
+    private static bool IntegerOfWidth(LocalVariable value, int width) => (value.Type?.FullName, width) is
+        ("System.Int64" or "System.UInt64", 8) or ("System.Int32" or "System.UInt32", 4) or ("System.Int16" or "System.UInt16", 2);
+
     private static bool IntegerDefined(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable value, TypeAnalysisContext structType)
     {
         if (value.Type != null && !TrivialConstructorRecovery.SameType(value.Type, structType)) return false;
@@ -351,6 +362,10 @@ public static class PackedLaneFieldStoreRecovery
                 || link.Field.DeclaringType is { } d && AddressedStackFieldStoreRecovery.PrivateFrameworkLayout(d)) return true;
         return false;
     }
+
+    // a struct local living in the frame (not a parameter, the return buffer or `this`)
+    private static bool FrameLocal(LocalVariable local) => local is { ParameterIndex: < 0, IsReturnBuffer: false, IsThis: false }
+        && local.Register.Name is { } name && name.StartsWith("stack_", System.StringComparison.Ordinal);
 
     private static TypeAnalysisContext? FieldStorage(TypeAnalysisContext type)
         => type.IsEnumType ? type.EnumUnderlyingType : type.IsValueType ? type : null;
