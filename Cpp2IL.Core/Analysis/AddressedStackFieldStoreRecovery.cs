@@ -240,6 +240,9 @@ public static class AddressedStackFieldStoreRecovery
             // leaves later (PackedLaneFieldStoreRecovery); a read only when it is the upper half of a pair argument the call site
             // unpacks (PairArgumentWholeLocal passes the root whole) - any other use (a piecewise copy out: UpdateGrowTime's
             // arr[i] = grow) is left to the copy passes, so the root is not rewritten
+            // (gap-memory r27) any such piece now: left as its own slot, the copy out of SetDefault's `grow.minutes = ..;
+            // grow.wet = true` (set_wet(&grow)) read the piece's stale copy-in value (a wrong forward the marker hid). The pieces
+            // become [root + 8] like every other access; InductionArrayAccessRecovery.ElementPieceCopies names the copies
             // (never a generic instance or a type nested in a framework type: List<T>.Enumerator's index / version pair)
             bool SeveralLeaves(long start,int width)=>width==8 && start>=0 && start+width<=size && root.Type is not GenericInstanceTypeAnalysisContext
                 && !NestedInFramework(root.Type)
@@ -258,7 +261,7 @@ public static class AddressedStackFieldStoreRecovery
                     // a plain store into the slot (operand 0) or a plain load from it (operand 1)
                     var width=k==0?instruction.NativeWriteSize:instruction.NativeReadSize;
                     if(instruction.OpCode!=OpCode.Move || instruction.Operands.Count!=2 || k==0 && instruction.Operands[1] is Register {} same && Inside(same,out _)
-                        || !WholeLeaves(at-basis,width) && !(SeveralLeaves(at-basis,width) && (k==0 ? PairResultHalfStore(graph,instruction) : PairHalfRead(graph,instruction)))){refused=true;break;}
+                        || !WholeLeaves(at-basis,width) && !SeveralLeaves(at-basis,width)){refused=true;break;}
                     accesses.Add((instruction,k,at));
                 }
                 if(refused)break;
