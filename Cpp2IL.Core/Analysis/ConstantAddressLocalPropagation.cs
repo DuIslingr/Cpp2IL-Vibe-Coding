@@ -41,7 +41,10 @@ public static class ConstantAddressLocalPropagation
             count++;
         }
         count += NullOrAddressWebs(method, graph, ref resolve);
-        if (resolve) MetadataResolver.ResolveFieldOffsets(method);
+        // (gap-verify r10) the fields now read through X type their destinations, and what those values index (an int[] field's
+        // Length and elements: SoftwareKeyboard.OpenInternal's keyboardConfig.separateTextPos, read through a copy slot's address)
+        // resolves like any other access - the type fixpoint again, as after LateFieldAddressFold
+        if (resolve) { LocalVariables.ResolveTypesAndFields(method); ArrayRecovery.RecoverAccesses(method); DeadCodeEliminator.Run(method); }
         return count;
     }
 

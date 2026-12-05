@@ -70,6 +70,12 @@ public static class MixedWidthStackLoadRecovery
                     {
                         var instruction = block.Instructions[index];
                         if (ReferenceEquals(instruction, copy)) continue;
+                        // (gap-verify r10) the argument-aggregate model's whole moves of the region's start slot - the copy's own value
+                        // written into it right after the copy, the whole value read out for a by-value argument: the start slot IS
+                        // the region's storage (&slot is the address the memory accesses go through), so they stay as they are
+                        if (instruction is { OpCode: OpCode.Move, NativeWriteSize: 0, NativeReadSize: 0, Operands: [Register wholeTo, Register wholeFrom] }
+                            && (Offset(wholeTo, out var wholeAt) && wholeAt == start && NextAfterCopy(copyBlock, copyIndex, block, index, start, size)
+                                || Offset(wholeFrom, out var wholeRead) && wholeRead == start && !(Offset(wholeTo, out var into) && into >= start && into < start + size))) continue;
                         var after = ReferenceEquals(block, copyBlock) ? index > copyIndex : dominators.Dominates(copyBlock, block);
                         var reachable = ReferenceEquals(block, copyBlock) ? index > copyIndex || reached.Contains(block) : reached.Contains(block);
                         for (var o = 0; o < instruction.Operands.Count && ok; o++)
@@ -103,7 +109,14 @@ public static class MixedWidthStackLoadRecovery
                 var stores = accesses.Where(a => a.Store).ToList();
                 var needed = accesses.Any(a => a.Address && a.Offset != start) && accesses.Any(a => !a.Store && !a.Address)
                     || accesses.Any(l => !l.Store && !l.Address && stores.Any(s => s.Offset < l.Offset + l.Width && l.Offset < s.Offset + s.Width
-                        && !(s.Offset == l.Offset && s.Width == l.Width)));
+                        && !(s.Offset == l.Offset && s.Width == l.Width)))
+                    // (gap-verify r10) or a store into the region's inner bytes that no load of the region reads, beside the region's
+                    // own address taken after the copy (a callee or a later libc copy reads the struct whole through it): as a slot
+                    // local nothing reads it, the store was dead and went (SoftwareKeyboard.OpenInternal: memcpy(&arg,
+                    // &_showKeyboardArg, 184), the Param fields stored into arg.keyboardConfig, then &arg to the setters and to the
+                    // memcpy building ShowKeyboard's argument - every one of those stores lost)
+                    || accesses.Any(a => a.Address && a.Offset == start)
+                    && stores.Any(st => st.Offset != start && !accesses.Any(l => !l.Store && !l.Address && l.Offset < st.Offset + st.Width && st.Offset < l.Offset + l.Width));
                 if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1")
                     Console.Error.WriteLine($"MIXEDWIDTH copy region {method.FullName} {start}+{size}: {accesses.Count} accesses, needed {needed}");
                 if (!needed) continue;
@@ -605,6 +618,25 @@ public static class MixedWidthStackLoadRecovery
         => name.Length > 1 && name[0] == 'X' && int.TryParse(name.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n <= 17;
 
     // a memcpy / memmove call whose destination X0 is set in its block to &stack_P and whose size X2 to a constant: (P, size)
+    // (gap-verify r10) whether (block, index) follows the copy with nothing between but instructions that are no call and read or write no
+    // byte of the region (taking its address is neither) - in the copy's block, or on into its only successor when that block has no other predecessor
+    private static bool NextAfterCopy(Block copyBlock, int copyIndex, Block block, int index, int start, int size)
+    {
+        var current = copyBlock; var at = copyIndex + 1;
+        for (var hops = 0; hops < 4; hops++)
+        {
+            for (; at < current.Instructions.Count; at++)
+            {
+                if (ReferenceEquals(current, block) && at == index) return true;
+                var between = current.Instructions[at];
+                if (between.IsCall || between.Operands.Any(o => o is Register r && Offset(r, out var k) && k >= start && k < start + size)) return false;
+            }
+            if (current.Successors.Count != 1 || current.Successors[0].Predecessors.Count != 1) return false;
+            current = current.Successors[0]; at = 0;
+        }
+        return false;
+    }
+
     private static (int Start, int Size) CopyIntoSlot(Block block, int index)
     {
         var call = block.Instructions[index];

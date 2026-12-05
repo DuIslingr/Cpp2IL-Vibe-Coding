@@ -1085,6 +1085,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-memory r21) padding bytes of a struct copied piecewise (read and stored raw, no field there): no copy at all
         // (gap-verify r5) [obj + k] through an address register whose object was typed only after SSA: obj's field
         if (LateFieldAddressFold.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        // (gap-verify r10) a struct read whole through the address of its offset-0 leaf: that struct's value
+        Cpp2IL.Core.Analysis.WholePrefixByRefRead.Run(this); _prof?.Mark();
+        // (gap-verify r10) arrays typed only by the late passes above: their Length / element accesses as everywhere else
+        ArrayRecovery.RecoverAccesses(this); _prof?.Mark();
         // (gap-verify r5) a frame slot boxed as different value types: a box of an integer computation stored just before it
         BoxedSlotSplit.Run(this); _prof?.Mark();
         PaddingCopyRemoval.Run(this); _prof?.Mark();
