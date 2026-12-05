@@ -32,7 +32,11 @@ public static class NullableFieldReadRecovery
                 continue;
             }
             // (gap-dispatch r5) KeyValuePair<K, V>'s private key / value as well (a pair returned packed in X0, its lanes read)
-            if (declared.DeclaringType?.FullName is not ("System.Nullable`1" or "System.Collections.Generic.KeyValuePair`2") || declared.IsStatic) continue;
+            // (gap-battleui r4) and List<T> / HashSet<T>'s struct Enumerator's current element, read inline by a foreach's Current
+            // (BattleSequenceSystem.BTL_SEQ_FUNC_DEF_ParticleMovePosition: HashSet<BtlvEffectInstance>.Enumerator._current) - the
+            // getter returns that field as it is in both corlibs
+            var enumerator = declared.DeclaringType?.FullName is "System.Collections.Generic.List`1+Enumerator" or "System.Collections.Generic.HashSet`1+Enumerator";
+            if (declared.DeclaringType?.FullName is not ("System.Nullable`1" or "System.Collections.Generic.KeyValuePair`2") && !enumerator || declared.IsStatic) continue;
             // the Nullable<T> instance: the parent field (a field of that type) or the local itself (a T? value local)
             TypeAnalysisContext? holder;
             IOperand receiver;
@@ -45,6 +49,18 @@ public static class NullableFieldReadRecovery
                 || owner.HasAnyGenericParameters()) continue;
             var pair = owner.GenericType.FullName == "System.Collections.Generic.KeyValuePair`2";
             if (owner.GenericArguments.Count != (pair ? 2 : 1)) continue;
+            if (enumerator)
+            {
+                if (declared.Name is not ("current" or "_current")) continue;
+                var getCurrent = owner.GenericType.Methods.FirstOrDefault(m => m.Name == "get_Current" && m.Parameters.Count == 0 && !m.IsStatic);
+                if (getCurrent == null || destination.Type != null && !TrivialConstructorRecovery.SameType(destination.Type, owner.GenericArguments[0])
+                    && destination.Type.IsValueType != owner.GenericArguments[0].IsValueType) continue;
+                instruction.OpCode = OpCode.Call;
+                instruction.SetOperands(new ConcreteGenericMethodAnalysisContext(getCurrent, owner.GenericArguments, []), destination, receiver);
+                instruction.NativeReadSize = 0;
+                count++;
+                continue;
+            }
             // (a pair inside another BCL struct's private field - Dictionary.Enumerator.current - is left to the passes that read it
             // through that struct's own getter: only a pair in a local or a field the generated code may name)
             if (pair && read.Parent is { } holderField
