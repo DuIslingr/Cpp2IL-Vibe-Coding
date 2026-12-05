@@ -640,6 +640,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         PartialWholeCopyRefusal.Run(this); _prof?.Mark();
         // (gap-classmeta r7) whole frame-slot aggregate arguments (pair halves, HFA lanes) read a local of the argument's type, else refused
         FrameSlotAggregateArgument.Check(this); _prof?.Mark();
+        // (gap-verify r5) report only (CPP2IL_FLOAT_RETURN_REPORT=1): a call through a register returning float/double whose result
+        // nothing reads - the V0 reads after it may name a value from before the call (LevelUp's tween)
+        MetadataResolver.ReportUnusedFloatResults(this);
         SsaForm.Remove(this); _prof?.Mark();
         TraceAnalysis("ssa-removed"); _prof?.Mark();
 

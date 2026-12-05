@@ -929,6 +929,9 @@ public static class InterfaceDispatchRecovery
         var isTailCall = dispatch.OpCode == OpCode.IndirectJump;
         var originalOpCode = dispatch.OpCode;
         var originalOperands = dispatch.Operands.ToList();
+        // (gap-verify r5) a float result comes back in V0: the V0 reads after the call name the value from before it (RandomWithWeight
+        // .Lotto compared and subtracted a stale float instead of IHaveWeight.lotteryWeight) - rebound as for virtual calls
+        var preCallV0 = MetadataResolver.PreCallV0(dispatch, resolved);
         var originalVirtual = dispatch.NativeVirtualDispatch;
         var originalStorage = dispatch.NativeReturnStorageSize;
         var wasRaw = callingConventions?.HasRawArgumentLayout(dispatch, resolved.AppContext) == true;
@@ -993,6 +996,8 @@ public static class InterfaceDispatchRecovery
             dispatch.NativeReturnStorageSize = originalStorage;
             return false;
         }
+
+        if (preCallV0 != null && dispatch.OpCode == OpCode.Call) MetadataResolver.RebindFloatResult(method, dispatch, preCallV0);
 
         // name [phi+8] as the hidden MethodInfo param, like ResolveVirtualCalls. A tail call's target
         // register doubles as an argument slot, so a stale [phi] load can turn up as an argument too,

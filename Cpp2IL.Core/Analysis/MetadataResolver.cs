@@ -1176,8 +1176,7 @@ public static class MetadataResolver
                 // (gap-calls r15) a float/double result comes back in V0, not X0: the V0 version the raw snapshot carried in (operand
                 // 10: pointer, result, X0..X7, V0..V7) is, after the call, the call's result (BUIHpSlider.<PlayDamage>b__20_2:
                 // _hpSlider.value converted by fcvtzs s0 read the pre-call V0, never assigned - SetHpBar(0, max))
-                var preCallV0 = BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) && instruction.Operands.Count == 18
-                    && instruction.Operands[10] is LocalVariable { Register.Name: var v0Name } v0 && v0Name == "V0" ? v0 : null;
+                var preCallV0 = PreCallV0(instruction, resolved);
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
                 if (preCallV0 != null) RebindFloatResult(method, instruction, preCallV0);
@@ -1221,17 +1220,49 @@ public static class MetadataResolver
     // (gap-calls r15) uses of `preCall` (V0 before an indirect call resolved to a float-returning method) that the call dominates -
     // after it in its block, in blocks it dominates, and phi inputs on edges from those - read the call's result. Only when the
     // lifted X0 result is unused (nothing read the call as returning an integer)
-    private static void RebindFloatResult(MethodAnalysisContext method, Instruction call, LocalVariable preCall)
+    // (gap-verify r5) only the reads the call reaches before ANOTHER call: a native call clobbers V0 again, so a V0 read past a later
+    // call is that call's result (DOTweenModuleUI <DOPreferredSize>b__0: `new Vector2(t.preferredWidth, t.preferredHeight)` - two
+    // vtable getters; rebinding every dominated read to the first made both components preferredWidth). The later call's own raw
+    // V0 slot (operand 10) is reached: it holds this call's result, and the later call rebinds from it in turn
+    internal static void RebindFloatResult(MethodAnalysisContext method, Instruction call, LocalVariable preCall)
     {
         if (method.ControlFlowGraph is not { } cfg || method.DominatorInfo is not { } dominators || call.Operands[1] is not LocalVariable result) return;
         if (!OnlyCallArguments(cfg, call, result)) return;
         var callBlock = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
         if (callBlock == null) return;
         bool After(Block b) => !ReferenceEquals(b, callBlock) && dominators.Dominates(callBlock, b);
+        static bool Clobbers(Instruction i) => i.IsCall || i.OpCode == OpCode.IndirectCall;
+        // the call-free region after the call: instructions reached without passing another call (that call itself included),
+        // and the blocks whose end is reached so (their phi edges)
+        var reached = new HashSet<Instruction>(ReferenceEqualityComparer.Instance);
+        var beyond = new HashSet<Instruction>(ReferenceEqualityComparer.Instance);
+        var openEnds = new HashSet<Block>();
+        var work = new Stack<(Block Block, int Start, bool Crossed)>();
+        var seen = new HashSet<(Block, bool)>();
+        work.Push((callBlock, callBlock.Instructions.IndexOf(call) + 1, false));
+        while (work.Count > 0)
+        {
+            var (block, startAt, crossed) = work.Pop();
+            var again = false;
+            for (var k = startAt; k < block.Instructions.Count; k++)
+            {
+                var i = block.Instructions[k];
+                // round a loop back to the call itself: what follows is this call's region again, walked from the start
+                if (ReferenceEquals(i, call)) { again = true; break; }
+                (crossed ? beyond : reached).Add(i);
+                if (Clobbers(i)) crossed = true;
+            }
+            if (again) continue;
+            if (!crossed) openEnds.Add(block);
+            foreach (var successor in block.Successors)
+                if (seen.Add((successor, crossed))) work.Push((successor, 0, crossed));
+        }
+        bool Inside(Instruction i) => reached.Contains(i) && !beyond.Contains(i);
         var uses = new List<(Instruction, int)>();
         for (var k = callBlock.Instructions.IndexOf(call) + 1; k < callBlock.Instructions.Count; k++)
         {
             var i = callBlock.Instructions[k];
+            if (!Inside(i)) continue;
             for (var n = 0; n < i.Operands.Count; n++)
                 if (ReferenceEquals(i.Operands[n], preCall) && !(n == 0 && ReferenceEquals(i.Destination, preCall))) uses.Add((i, n));
         }
@@ -1241,16 +1272,46 @@ public static class MetadataResolver
             if (i.OpCode == OpCode.Phi)
             {
                 for (var n = 1; n < i.Operands.Count && n - 1 < block.Predecessors.Count; n++)
-                    if (ReferenceEquals(i.Operands[n], preCall) && (After(block.Predecessors[n - 1]) || ReferenceEquals(block.Predecessors[n - 1], callBlock))) uses.Add((i, n));
+                    if (ReferenceEquals(i.Operands[n], preCall) && (After(block.Predecessors[n - 1]) || ReferenceEquals(block.Predecessors[n - 1], callBlock))
+                        && openEnds.Contains(block.Predecessors[n - 1])) uses.Add((i, n));
                 continue;
             }
-            if (!After(block)) continue;
+            if (!After(block) || !Inside(i)) continue;
             for (var n = 0; n < i.Operands.Count; n++)
                 if (ReferenceEquals(i.Operands[n], preCall) && !(n == 0 && ReferenceEquals(i.Destination, preCall))) uses.Add((i, n));
         }
         if (uses.Count == 0) return;
-        foreach (var (i, n) in uses) i.SetOperand(n, result);
+        foreach (var (i, n) in uses)
+        {
+            if (n == 10 && i.Operands.Count == 18 && i.OpCode == OpCode.IndirectCall) ReboundV0Slots.AddOrUpdate(i, preCall);
+            i.SetOperand(n, result);
+        }
         result.Type ??= ((MethodAnalysisContext)call.Operands[0]).ReturnType;
+    }
+
+    // the V0 value a raw call (pointer, result, X0..X7, V0..V7) to a float-returning target carried in; (gap-verify r5) or, when an
+    // earlier float call's rebind put its result in that slot, the V0 value it replaced: the reads of it past this call are this
+    // call's result
+    internal static LocalVariable? PreCallV0(Instruction rawCall, MethodAnalysisContext resolved)
+    {
+        if (!BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) || rawCall.Operands.Count != 18) return null;
+        if (rawCall.Operands[10] is LocalVariable { Register.Name: "V0" } v0) return v0;
+        return ReboundV0Slots.TryGetValue(rawCall, out var original) ? original : null;
+    }
+
+    // a later raw call whose V0 slot a float rebind replaced -> the V0 value that slot held before
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, LocalVariable> ReboundV0Slots = new();
+
+    internal static void ReportUnusedFloatResults(MethodAnalysisContext method)
+    {
+        if (Environment.GetEnvironmentVariable("CPP2IL_FLOAT_RETURN_REPORT") != "1" || method.ControlFlowGraph is not { } cfg) return;
+        foreach (var call in cfg.Instructions)
+        {
+            if (call is not { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] }
+                || !BaseCallingConventionResolver.IsFloatingPoint(target.ReturnType)) continue;
+            if (cfg.Instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => Mentions(o, result)))) continue;
+            Console.Error.WriteLine($"FLOAT-RESULT-UNUSED {method.DeclaringType?.FullName}::{method.Name} {method.UnderlyingPointer:X} {call.NativeAddress:X} {target.DeclaringType?.Name}.{target.Name} virtual={call.NativeVirtualDispatch}");
+        }
     }
 
     // (gap-verify r5) X0 after a call returning a float is natively whatever the callee left there: a read of it is a stale register
