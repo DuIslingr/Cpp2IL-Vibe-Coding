@@ -92,6 +92,18 @@ public static class ClassTestTailDuplication
                     raw.Add((i, slot, m.Addend, width));
                 }
         if (raw.Count == 0) return false;
+        // (gap-memory r23 fix, round 225 NRE) the tail may already name the object through ONE arm's class-test result (typing gave
+        // the merged register a single local: `t_1.CamFile` read on every arm, null on arms 2 and 3). All of m, t_1..t_n are the
+        // same register there, so each copy names it by its own t_i; a field read through any of them must then exist in every
+        // arm's class (declared in a common base), and no t_j may be written in the tail
+        var aliases = arms.Select(a => a.Tested).Append(source).ToList();
+        if (instructions.Any(i => i.Destination is LocalVariable d && aliases.Contains(d))) return false;
+        foreach (var i in instructions)
+            foreach (var operand in i.Operands)
+                for (var f = operand as FieldReference; f != null; f = f.Parent)
+                    if (f.Parent == null && aliases.Contains(f.Local) && f.Field.DeclaringType is { } declaring
+                        && !arms.All(a => DerivesFrom(a.Class, declaring)))
+                    { if (trace) System.Console.Error.WriteLine($"taildup field {f.Field.Name} of {declaring.FullName} not in every arm"); return false; }
         var resolved = new Dictionary<LocalVariable, List<FieldReference>>();
         foreach (var (_, tested, type) in arms)
         {
@@ -158,7 +170,8 @@ public static class ClassTestTailDuplication
             // in this arm's tail the tested object is the arm's class-test result
             foreach (var instruction in blocks.SelectMany(b => b.Instructions))
                 for (var k = 0; k < instruction.Operands.Count; k++)
-                    if (Substitute(instruction.Operands[k], source, tested) is { } replaced) instruction.SetOperand(k, replaced);
+                    foreach (var alias in aliases.Where(a => !ReferenceEquals(a, tested)))
+                        if (Substitute(instruction.Operands[k], alias, tested) is { } replaced) instruction.SetOperand(k, replaced);
             var fields = resolved[tested];
             for (var r = 0; r < raw.Count; r++)
             {
@@ -168,6 +181,13 @@ public static class ClassTestTailDuplication
             }
         }
         return true;
+    }
+
+    private static bool DerivesFrom(TypeAnalysisContext type, TypeAnalysisContext declaring)
+    {
+        for (var t = type; t != null; t = t.BaseType)
+            if (ReferenceEquals(t, declaring) || t.FullName == declaring.FullName && t.DeclaringAssembly == declaring.DeclaringAssembly) return true;
+        return false;
     }
 
     // an instance field of the class (or a base) starting at exactly that offset with exactly that width (a reference: 8)
