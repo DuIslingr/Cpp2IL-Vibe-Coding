@@ -969,6 +969,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-battlelogic r4) a small struct local set from one packed integer constant: default(T) + one store per non-zero leaf
         PackedConstantStructLocal.Run(this); _prof?.Mark();
         PackedConstantStructLocal.PointerFromInteger(this); _prof?.Mark();
+        // (gap-battlelogic r4) a raw read inside an object's struct field covering several of its leaves: rebuilt from the fields
+        PackedFieldStructRead.Run(this); _prof?.Mark();
         if (LateScalarTypeRecovery.Run(this) > 0)
             NativeArrayBoundsRecovery.Run(this); _prof?.Mark();
         IntegerGroupTypeRecovery.Run(this); _prof?.Mark();
