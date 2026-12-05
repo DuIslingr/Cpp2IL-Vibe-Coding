@@ -121,7 +121,7 @@ public static class SelectClassTestRecovery
                     || ancestor.Successors.Contains(fail)) continue;
                 foreach (var nullArm in ancestor.Successors.ToArray())
                 {
-                    SplitSelfSelect(method, cfg, ancestor, nullArm);
+                    SplitSelfSelect(method, cfg, ancestor, nullArm, fail);
                     if (TryHierarchy(method, cfg, depth, ancestor, fail, nullArm)) { changes++; goto next; }
                 }
             }
@@ -135,7 +135,7 @@ public static class SelectClassTestRecovery
     // R = 0, the match arm R = x, and every read of x after the join (all dominated by it) reads R - the same value on each
     // path. Untouched unless x's only other write dominates the ancestor and nothing past the join reads x without the join
     // dominating it.
-    private static void SplitSelfSelect(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block ancestor, Block nullArm)
+    private static void SplitSelfSelect(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block ancestor, Block nullArm, Block? fail = null)
     {
         var valueArm = Other(ancestor, nullArm);
         if (Arm(nullArm, ancestor) is not { result: var x, value: Immediate { Value: 0 } }
@@ -148,6 +148,10 @@ public static class SelectClassTestRecovery
         var writes = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, x)).ToArray();
         var dominance = new DominatorInfo(cfg);
         var nullWrite = nullArm.Instructions.First(i => ReferenceEquals(i.Destination, x));
+        // (gap-battleui r4) the depth failure's own `x = 0` (its own null copy of the consumer follows: MenuInstance.Remove) stays x's:
+        // it is no write the join sees
+        var failZero = fail == null ? null : writes.FirstOrDefault(i => i is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] } && fail.Instructions.Contains(i));
+        if (failZero != null) writes = writes.Where(i => !ReferenceEquals(i, failZero)).ToArray();
         if (writes.Length != 2) return;
         var other = writes.Single(i => !ReferenceEquals(i, nullWrite));
         var otherBlock = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(other));
@@ -161,8 +165,40 @@ public static class SelectClassTestRecovery
         }
         reached.Remove(otherBlock);
         bool Reads(Instruction i) => i.Operands.Where((o, n) => !(n == 0 && ReferenceEquals(o, i.Destination))).Any(o => Uses(o, x));
+        // (gap-battleui r4) blocks entered only with x null that dereference it first (the consumer's null copy after the depth
+        // failure's `x = 0` and x's own null test: MenuInstance.Remove) fault there: nothing after them runs on those ways
+        var faulting = failZero == null ? new HashSet<Block>() : cfg.Blocks.Where(b => b.Predecessors.Count > 0
+            && b.Instructions.FirstOrDefault(i => i.OpCode != OpCode.Nop) is { OpCode: OpCode.Move, Operands: [LocalVariable, var first] }
+            && (first is MemoryOperand { Base: LocalVariable fb } && ReferenceEquals(fb, x))
+            && b.Predecessors.All(p => p.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, x)) is { } last && ReferenceEquals(last, failZero)
+                && p.Successors.Count == 1 || NullEdgeOf(p, b, x))).ToHashSet();
+        bool DominatedByJoin(Block b)
+        {
+            if (dominance.Dominates(join, b)) return true;
+            if (faulting.Count == 0) return false;
+            var seen = new HashSet<Block>(); var walk = new Queue<Block>(); walk.Enqueue(cfg.EntryBlock);
+            while (walk.TryDequeue(out var w))
+            {
+                if (ReferenceEquals(w, b)) return false;
+                if (!seen.Add(w) || ReferenceEquals(w, join) || faulting.Contains(w)) continue;
+                foreach (var next in w.Successors) walk.Enqueue(next);
+            }
+            return true;
+        }
         if (reached.Any(b => b.Instructions.Any(i => i.OpCode == OpCode.Phi && Reads(i))
-                || !dominance.Dominates(join, b) && b.Instructions.Any(Reads))) return;
+                || !DominatedByJoin(b) && b.Instructions.Any(Reads))) return;
+        // what the faulting copies reach (before x's other write): its reads too only on ways through the join or a faulting copy
+        var faultReached = new HashSet<Block>();
+        foreach (var f in faulting)
+        {
+            var fw = new Queue<Block>(); fw.Enqueue(f);
+            while (fw.TryDequeue(out var w))
+            {
+                if (ReferenceEquals(w, otherBlock) || !faultReached.Add(w)) continue;
+                foreach (var next in w.Successors) fw.Enqueue(next);
+            }
+        }
+        if (faultReached.Any(b => !faulting.Contains(b) && (b.Instructions.Any(i => i.OpCode == OpCode.Phi && Reads(i)) || !DominatedByJoin(b) && b.Instructions.Any(Reads)))) return;
         var result = new LocalVariable("select_" + ancestor.ID, new(null, "select_" + ancestor.ID), x.Type);
         method.Locals.Add(result);
         nullWrite.SetOperand(0, result);
@@ -170,7 +206,19 @@ public static class SelectClassTestRecovery
         var copy = new Instruction(index, OpCode.Move, result, x);
         if (valueArm.Instructions.LastOrDefault()?.OpCode == OpCode.Jump) valueArm.Instructions.Insert(valueArm.Instructions.Count - 1, copy);
         else valueArm.Instructions.Add(copy);
-        foreach (var block in reached)
+        // the faulting null copies read R too (null there, as x is): R = 0 where their ways in make x null
+        var rewritten = new HashSet<Block>(reached);
+        foreach (var f in faulting)
+        {
+            foreach (var p in f.Predecessors)
+            {
+                var zeroAt = p.Instructions.IndexOf(failZero!);
+                var at = zeroAt >= 0 ? zeroAt + 1 : p.Instructions.Count - 1;
+                p.Instructions.Insert(at, new Instruction(nullWrite.Index, OpCode.Move, result, new Immediate(0)));
+            }
+        }
+        rewritten.UnionWith(faultReached);
+        foreach (var block in rewritten)
             foreach (var instruction in block.Instructions)
                 for (var n = 0; n < instruction.Operands.Count; n++)
                     if (!(n == 0 && ReferenceEquals(instruction.Operands[n], instruction.Destination)))
@@ -232,6 +280,23 @@ public static class SelectClassTestRecovery
                     if (!(n == 0 && ReferenceEquals(instruction.Operands[n], instruction.Destination)))
                         instruction.SetOperand(n, InlineClassCastRecovery.Replace(instruction.Operands[n], x, result));
         return true;
+    }
+
+    // `to` is the side of guard's branch taken when x is null
+    private static bool NullEdgeOf(Block guard, Block to, LocalVariable x)
+    {
+        if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable flag] }) return false;
+        var inverted = false; var condition = flag;
+        for (var hop = 0; hop < 8; hop++)
+        {
+            var d = guard.Instructions.LastOrDefault(i => ReferenceEquals(i.Destination, condition));
+            if (d is { OpCode: OpCode.Not, Operands: [_, LocalVariable inner] }) { inverted = !inverted; condition = inner; continue; }
+            if (d is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable tested, Immediate { Value: 0 }] } || !ReferenceEquals(tested, x)) return false;
+            if (guard.Instructions.Skip(guard.Instructions.IndexOf(d) + 1).Any(i => ReferenceEquals(i.Destination, x))) return false;
+            var jumpsOnNull = (d.OpCode == OpCode.CheckEqual) != inverted;
+            return ReferenceEquals(jumpsOnNull ? taken : guard.Successors.First(b => !ReferenceEquals(b, taken)), to);
+        }
+        return false;
     }
 
     private static bool TryHierarchy(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block depth, Block ancestor, Block fail, Block nullArm)

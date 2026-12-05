@@ -42,7 +42,7 @@ public static class ValueGetterFieldRecovery
                     // piece of a native struct copy kept apart): then it writes nothing new and goes
                     if(RedundantCopyPiece(method,block,index,field) is {} pieceRead)
                     {
-                        var piece=(LocalVariable)instruction.Operands[1];
+                        if(instruction.Operands[1] is not LocalVariable piece){instruction.OpCode=OpCode.Nop;instruction.SetOperands();count++;break;}
                         instruction.OpCode=OpCode.Nop;instruction.SetOperands();count++;
                         // the piece's read has no other use now: it goes too (else a getter call - e.Current right after
                         // GetEnumerator, before any MoveNext - stays behind as a dead read)
@@ -110,6 +110,34 @@ public static class ValueGetterFieldRecovery
     // touching S or E: the copy already put E.f into S.f, so the write is redundant
     private static Instruction? RedundantCopyPiece(MethodAnalysisContext method,Block block,int index,FieldReference destination)
     {
+        // (gap-battleui r4) `S.f = E.f` in one move (HashSet<T>.Enumerator._current in ParticleMovePosition: E = GetEnumerator();
+        // W = E; S = W; S._current = E._current): S = W came earlier in this block, W is E or a single-def copy of it, and nothing
+        // between touches S, W or E: the write repeats what the copy put there
+        if(destination.Parent==null && block.Instructions[index] is {OpCode:OpCode.Move,Operands:[_,FieldReference {Parent:null} direct]}
+           && direct.Field.Name==destination.Field.Name && direct.Offset==destination.Offset
+           && destination.Local.Type is GenericInstanceTypeAnalysisContext {IsValueType:true} directClosed)
+        {
+            for(var k=index-1;k>=0;k--)
+            {
+                var candidate=block.Instructions[k];
+                if(candidate is {OpCode:OpCode.Move,Operands:[LocalVariable whole,LocalVariable from]} && ReferenceEquals(whole,destination.Local))
+                {
+                    var origin=from;
+                    if(!ReferenceEquals(direct.Local,from) && method.ControlFlowGraph is {} g
+                       && g.Instructions.Where(i=>ReferenceEquals(i.Destination,from)).ToList() is [{OpCode:OpCode.Move,Operands:[_,LocalVariable original]} def]
+                       && block.Instructions.IndexOf(def) is var at && at>=0 && at<k)
+                    {
+                        origin=original;
+                        if(block.Instructions.Skip(at+1).Take(k-at-1).Any(i=>i.Operands.Any(o=>Mentions(o,original) || Mentions(o,from))))return null;
+                    }
+                    if(!ReferenceEquals(direct.Local,origin) || origin.Type==null || !TrivialConstructorRecovery.SameType(origin.Type,directClosed))return null;
+                    if(block.Instructions.Skip(k+1).Take(index-k-1).Any(i=>i.Operands.Any(o=>Mentions(o,destination.Local) || Mentions(o,origin) || Mentions(o,from))))return null;
+                    return block.Instructions[index];
+                }
+                if(candidate.Operands.Any(o=>Mentions(o,destination.Local)))return null;
+            }
+            return null;
+        }
         if(destination.Parent!=null || block.Instructions[index] is not {OpCode:OpCode.Move,Operands:[_,LocalVariable value]})return null;
         var root=destination.Local;
         if(root.Type is not GenericInstanceTypeAnalysisContext {IsValueType:true} closed)return null;
@@ -119,7 +147,22 @@ public static class ValueGetterFieldRecovery
             var candidate=block.Instructions[k];
             if(copyAt<0 && candidate is {OpCode:OpCode.Move,Operands:[LocalVariable whole,LocalVariable from]} && ReferenceEquals(whole,root))
             {
-                if(from.Type!=null && TrivialConstructorRecovery.SameType(from.Type,closed)){copyAt=k;source=from;}
+                // (gap-battleui r4) W typed as E already (HashSet<T>.Enumerator in ParticleMovePosition: E = GetEnumerator(); W = E;
+                // S = W; S._current = E.get_Current()): W is E as well when W's only definition copies E earlier in this block
+                if(from.Type!=null && TrivialConstructorRecovery.SameType(from.Type,closed) && method.ControlFlowGraph is {} typedGraph
+                    && typedGraph.Instructions.Where(i=>ReferenceEquals(i.Destination,from)).ToList() is [{OpCode:OpCode.Move,Operands:[_,LocalVariable typedOriginal]} typedDef]
+                    && typedOriginal.Type!=null && TrivialConstructorRecovery.SameType(typedOriginal.Type,closed)
+                    && block.Instructions.IndexOf(typedDef) is var typedAt && typedAt>=0 && typedAt<k
+                    )
+                {
+                    // the read decides below which of the two it came from; prefer the original when the read names it
+                    var valueDef=block.Instructions.Take(index).LastOrDefault(i=>ReferenceEquals(i.Destination,value));
+                    if(valueDef is {OpCode:OpCode.Call,Operands:[_,_,AddressOf {Target:LocalVariable r}]} && ReferenceEquals(r,typedOriginal)
+                       || valueDef is {OpCode:OpCode.Move,Operands:[_,FieldReference {Parent:null} vf]} && ReferenceEquals(vf.Local,typedOriginal))
+                    {copyAt=k;source=typedOriginal;alias=from;aliasAt=typedAt;}
+                    else {copyAt=k;source=from;}
+                }
+                else if(from.Type!=null && TrivialConstructorRecovery.SameType(from.Type,closed)){copyAt=k;source=from;}
                 // (gap-classmeta r8, e2e battle: BattleCharacterSystem.<StartLoadAllCharacter>d__11) the copy through a register pair
                 // kept as an untyped temp: W = E (earlier in this block, W's only definition), S = W, S.current = E.current - W is E
                 else if(from.Type==null && method.ControlFlowGraph is {} graph
@@ -130,6 +173,7 @@ public static class ValueGetterFieldRecovery
             }
             if(valueAt<0 && ReferenceEquals(candidate.Destination,value))valueAt=k;
         }
+        if(Trace)Console.Error.WriteLine($"RedundantCopyPiece {destination.Local}.{destination.Field.Name} copyAt {copyAt} valueAt {valueAt} source {source} alias {alias}");
         if(copyAt<0 || valueAt<0 || source==null)return null;
         var read=block.Instructions[valueAt];
         var fromSource=read switch
@@ -141,6 +185,7 @@ public static class ValueGetterFieldRecovery
                 && TrivialConstructorRecovery.SameType(getter.DeclaringType!,closed),
             _=>false
         };
+        if(Trace)Console.Error.WriteLine($"  fromSource {fromSource} read {read}");
         if(!fromSource)return null;
         for(var k=Math.Min(aliasAt>=0?Math.Min(aliasAt,copyAt):copyAt,valueAt)+1;k<index;k++)
         {
