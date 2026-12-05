@@ -63,6 +63,19 @@ public static class FieldAddressValueRecovery
                         && storageRead.Addend == RuntimeMetadataLayout.For(method).StaticFields
                         && StaticFieldStorageRecovery.FieldAt(staticOwner, refLocal, 0) is { } loadedField
                         && (cands[add] = (new FieldReference(loadedField.Field, klassAtZero, 0), null)) is var _)) continue;
+            // (gap-memory r22) the address of a struct LOCAL selected with a field address (BTL_SEQ_FUNC_DEF_CameraMoveRelativePoke:
+            // `x9 = flag ? &vec : &camera.m_target; ldr w9, [x9]` - the frame Vector3 or the field's): as a member, its first scalar
+            // leaf (the set then takes the leaves: vec.x / m_target.x)
+            if (add is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable { Type: null or ByRefTypeAnalysisContext }, AddressOf { Target: LocalVariable { Type: { IsValueType: true, IsEnumType: false } structType } addressed }] }
+                && !TypeSizes.IsScalarValueType(structType) && !structType.HasAnyGenericParameters())
+            {
+                foreach (var width in new[] { 4, 8, 2, 1 })
+                    if (NestedFieldAccess.Find(structType, addressed, 0, width, method) is { Parent: null, Offset: 0 } first
+                        && (first.Field.FieldType.IsEnumType ? first.Field.FieldType.EnumUnderlyingType : first.Field.FieldType) is { } firstType
+                        && TypeSizes.IsScalarValueType(firstType) && TypeSizes.UnboxedSize(firstType, 8) == width)
+                    { cands[add] = (null!, first); break; }
+                continue;
+            }
             // (gap-dispatch) `p = this + 0x20; q = p + 0xC` (an inner field of a struct field, the outer address untyped and defined
             // once): q is one add of the chain's root - `this` or a root defined once, so it holds the same object at both adds
             LocalVariable? local = null, root = null; var offset = default(Immediate);
@@ -133,7 +146,7 @@ public static class FieldAddressValueRecovery
             // the fields as found; or (BDSP fork) all as their first scalar leaves - a struct field and its first leaf start at
             // the same offset (Vector3 _a at +0x20 used as _a.x, a 4-byte load): whichever the set's types and uses fit
             List<FieldReference>? chosen = null; TypeAnalysisContext? fieldType = null; long size = 0;
-            foreach (var option in new[] { adds.Select(c => c.Field).ToList(), adds.All(c => c.Leaf != null) ? adds.Select(c => c.Leaf!).ToList() : null })
+            foreach (var option in new[] { adds.All(c => c.Field != null) ? adds.Select(c => c.Field).ToList() : null, adds.All(c => c.Leaf != null) ? adds.Select(c => c.Leaf!).ToList() : null })
             {
                 if (option == null) continue;
                 var type = option[0].Field.FieldType;
@@ -176,7 +189,7 @@ public static class FieldAddressValueRecovery
                     box.SetOperand(2, new MemoryOperand(boxedFrom));
             count++;
             // (BDSP gap-classmeta) a static field's address no longer reads the storage pointer: let its class reads die
-            staticRoots |= adds.Any(a => a.Field.Field.IsStatic);
+            staticRoots |= adds.Any(a => a.Field?.Field.IsStatic == true);
         }
         if (staticRoots || folded && count > 0) DeadCodeEliminator.Run(method);
         return count;
