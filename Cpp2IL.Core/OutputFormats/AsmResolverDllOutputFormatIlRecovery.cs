@@ -36,7 +36,15 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         // (gap-enginefields) public accessors of non-public engine/BCL fields the dump stripped (Keyframe.get_outWeight, Vector3Int.set_z)
         EngineFieldAccessorRecovery.PrepareAssemblies(context);
 
-        return base.BuildAssemblies(context);
+        var assemblies = base.BuildAssemblies(context);
+        // (gap-inline) CPP2IL_INLINE_TARGETS=<keys>: inlined copies of the edit layer's targets back to calls, once every body exists
+        if (InlinedCallLift.TargetsFromEnvironment() is { } targets)
+        {
+            var found = InlinedCallLift.Run(assemblies.Select(a => a.ManifestModule!).Where(m => m != null), targets,
+                Environment.GetEnvironmentVariable("CPP2IL_INLINE_LIFT_WHOLE") == "1", message => Logger.InfoNewline(message));
+            if (Environment.GetEnvironmentVariable("CPP2IL_INLINE_LIFT_REPORT") is { Length: > 0 } report) InlinedCallLift.WriteReport(report, found);
+        }
+        return assemblies;
     }
 
     protected override void PrepareMethodBodies(ApplicationAnalysisContext context)

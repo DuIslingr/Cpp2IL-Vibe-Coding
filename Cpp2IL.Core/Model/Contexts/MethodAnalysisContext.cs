@@ -693,6 +693,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // sides each got a copy of the code after them - from the BDSP Cpp2IL fork, ClassInitGuardFolder
         ConstantBranchFolder.Run(this, prune: true);   // (BDSP) ClassInitFlagConstants leaves constant branches the guard folders must not see
         ClassInitGuardFolder.Run(this); _prof?.Mark();
+        // (gap-battlelogic r2) class-init flag loads the guard folder left (a has_cctor test carried as a boolean around a loop)
+        ClassInitFlagConstants.Run(this, relaxed: true); _prof?.Mark();
         TraceAnalysis("post-ssa-simplified"); _prof?.Mark();
         MethodInitFlagRecovery.Run(this); _prof?.Mark();
         // (gap-e2e) a flag test kept as a value that only the constant reaches now: its branch folded
@@ -1044,6 +1046,16 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-memory r17) a raw store of a register packed from field-sized lanes (a frame struct copied out in one 8-byte piece):
         // the field stores (last: a lane's own type - a generic call's int result - settles only in the late typing passes)
         PackedLaneFieldStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-verify r8) a pair argument rebuilt field by field from two register halves both read from one struct local of its
+        // type, untouched until the call: that local, whole
+        PairArgumentWholeLocal.Run(this); _prof?.Mark();
+        // (gap-verify r8) a <= 8-byte struct where a narrower integer is wanted: the low bytes = its offset-0 field when exactly that wide
+        HeadLaneScalarRead.Run(this); _prof?.Mark();
+        // (gap-verify r8) an untyped local holding one reference type or the null the compiler knew: that type
+        LateReferenceWebTyping.Run(this); _prof?.Mark();
+        // (gap-verify r8) once more: by-value struct arguments (> 16 bytes, passed through a copy's address) whose local got its type
+        // only in the late passes
+        NativeIndirectValueArgumentRecovery.Run(this); _prof?.Mark();
         // (gap-memory r18) piece stores next to a whole struct copy that write the same bytes of the same field (a switch over
         // struct fields returned through the hidden buffer: EmissionColorChanger.get_Item)
         WholeCopyRedundantPieces.Run(this); _prof?.Mark();

@@ -68,14 +68,41 @@ public static class DeadMismatchedStoreRemoval
                     || destination.ParameterIndex >= 0 || method.ParameterLocals.Contains(destination))
                     continue;
                 var value = ValueKind(source);
+                // (gap-verify r8) or a local nothing reads at all (EvDataManager.EvCmdTemotiBoxPokemonName: a coalesced local that
+                // held `this` early and an int later, read nowhere - the search above gives up on the long loop)
                 if (!Mismatched(value, KindOf(slotType))
-                    || !(tryRegions ? OnlyReadAfterOwnWrites(graph, destination, KindOf(slotType)) : HiddenBufferReturnRecovery.DeadAfter(block, index, destination))) continue;
+                    || !(NeverRead(graph, destination)
+                        || (tryRegions ? OnlyReadAfterOwnWrites(graph, destination, KindOf(slotType)) : HiddenBufferReturnRecovery.DeadAfter(block, index, destination)))) continue;
                 instruction.OpCode = OpCode.Nop;
                 instruction.SetOperands();
                 removed++;
             }
         return removed;
     }
+
+    // no instruction uses `local` other than as the plain destination of a write
+    private static bool NeverRead(Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable local)
+    {
+        foreach (var instruction in graph.Instructions)
+            for (var o = 0; o < instruction.Operands.Count; o++)
+            {
+                if (instruction.Operands[o] is LocalVariable plain && ReferenceEquals(plain, local)
+                    && ReferenceEquals(instruction.Destination, local) && (o == 0 || instruction.OpCode == OpCode.Call && o == 1)) continue;
+                if (Uses(instruction.Operands[o], local)) return false;
+            }
+        return true;
+    }
+
+    private static bool Uses(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base is { } b && Uses(b, local) || m.Index is { } x && Uses(x, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && Uses(f.Parent, local),
+        AddressOf a => Uses(a.Target, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || Uses(a.Index, local),
+        ArrayLength a => ReferenceEquals(a.Array, local),
+        _ => false,
+    };
 
     // every read of `local` comes after a WHOLE write of it earlier in the same block: a copy of a value of the local's own kind
     // (a field of it too), or a call / arithmetic result. A copy of another kind is no such write: into a struct local it is the

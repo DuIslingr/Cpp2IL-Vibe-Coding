@@ -1536,6 +1536,27 @@ public static class IlGenerator
                 // (gap-dispatch r4) a bitwise op on a 64-bit and a 32-bit stack value (verify: "arithmetic on I8 and I4"): a W
                 // instruction reads the low 32 bits of each - both at UInt32; an X instruction with a 32-bit constant - that
                 // constant at 64 bits (the immediate is the 64-bit mask). Other mixes stay as they are (refused by verify)
+                // (gap-verify r8) or a 32-bit value with a constant that does not fit 32 bits - an X instruction's immediate whatever
+                // width was recorded (BtlTowerWork.Start: `and x11, x27, #0xffffffff00000000` of challenge_cnt's register beside its
+                // padding): the value zero-extended, as a W write leaves its register
+                if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3
+                    && MixedIntegralWidths(instruction) is null
+                    && instruction.Operands.Skip(1).OfType<Immediate>().Any(c => c.Value is < int.MinValue or > uint.MaxValue)
+                    && instruction.Operands.Skip(1).OfType<LocalVariable>().ToList() is [var zeroExtended]
+                    && IntegralStackWidth((DestinationType(zeroExtended) is { IsEnumType: true } ze ? ze.EnumUnderlyingType : DestinationType(zeroExtended))?.FullName) == 4
+                    && IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) is 4 or 8)
+                {
+                    foreach (var side in instruction.Operands.Skip(1))
+                    {
+                        if (side is Immediate wideConstant) { instructions.Add(CilOpCodes.Ldc_I8, wideConstant.Value); continue; }
+                        LoadOperandCore(side, method, locals, writeLine, DestinationType(side), coerceIntegral: false);
+                        instructions.Add(CilOpCodes.Conv_U8);
+                    }
+                    instructions.Add(instruction.OpCode switch { OpCode.And => CilOpCodes.And, OpCode.Or => CilOpCodes.Or, _ => CilOpCodes.Xor });
+                    if (IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) == 4) instructions.Add(CilOpCodes.Conv_U4);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
                 if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3
                     && MixedIntegralWidths(instruction) is var (wideSide, narrowSide))
                 {
@@ -1543,6 +1564,7 @@ public static class IlGenerator
                     // AND with a non-negative 31-bit mask: the same result at either width (the upper bits come out zero)
                     if (logicalWidth == 0 && instruction.OpCode == OpCode.And && narrowSide is Immediate { Value: >= 0 and <= int.MaxValue })
                         logicalWidth = 8;
+
                     // an X instruction on a 32-bit value: that value's register is zero-extended (a W write clears the upper half)
                     if (logicalWidth == 8 && narrowSide is LocalVariable && IntegralStackWidth(DestinationType(instruction.Operands[0])?.FullName) is 4 or 8)
                     {
@@ -2504,9 +2526,16 @@ public static class IlGenerator
                 return Cpp2IL.Core.Extensions.AccessibilityExtensions.IsAssignableTo(valueType, fieldType) ? head : null;
             case LocalVariable { Type: { IsValueType: true } valueType } when isInteger || isFloat:
                 var valueStorage = valueType.IsEnumType ? valueType.EnumUnderlyingType : valueType;
-                if (valueStorage == null || !TypeSizes.IsScalarValueType(valueStorage) || nativeWriteSize != fieldSize) return null;
+                if (valueStorage == null || !TypeSizes.IsScalarValueType(valueStorage)) return null;
                 var valueFloat = valueStorage.FullName is "System.Single" or "System.Double";
                 var valueSize = TypeSizes.UnboxedSize(valueStorage, pointerSize);
+                // (gap-verify r8) or a wider store whose extra bytes are padding after the field, of a value exactly as wide as the
+                // field (NexPlugin CppArray {int count; IntPtr ptr} copied piecewise: `ldr x8, [src]; str x8, [dst]` - the read was
+                // narrowed to count, the store also carried count's 4 padding bytes)
+                if (nativeWriteSize != fieldSize
+                    && !(nativeWriteSize > fieldSize && valueSize == fieldSize && !valueFloat
+                        && holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && !ReferenceEquals(f, head))
+                            .All(f => f.Offset >= nativeWriteSize) && TypeSizes.UnboxedSize(holder, pointerSize) >= nativeWriteSize)) return null;
                 if (isFloat) return valueFloat && valueSize == fieldSize ? head : null;
                 return !valueFloat && valueStorage.FullName is not ("System.IntPtr" or "System.UIntPtr")
                        && valueSize >= fieldSize && (valueSize <= 4) == (fieldSize <= 4) ? head : null;

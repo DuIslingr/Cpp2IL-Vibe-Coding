@@ -43,6 +43,15 @@ public static class ConstantTableLookupRecovery
             }
             if (width is not (1 or 2 or 4)) continue;
             var memory = (MemoryOperand)access.Operands[slot];
+            // (gap-battlelogic r2) the element address formed first: [P + a] with P = T + (i << log2(width)), T a constant (`add x8, x9,
+            // w8, sxtb #2; ldr w21, [x8]` - Handler.Waza.handler_SizenNoTikara's ground table): [T + i*width + a]
+            if (memory is { Base: LocalVariable formed, Index: null } && definitions.GetValueOrDefault(formed) is { OpCode: OpCode.Add,
+                    Operands: [_, LocalVariable formedLeft, LocalVariable formedRight] }
+                && (definitions.GetValueOrDefault(formedRight) is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable shiftedR, Immediate shiftR] } && (1L << (int)shiftR.Value) == width
+                        && Constant(formedLeft, definitions, 0) != null ? (formedLeft, shiftedR)
+                    : definitions.GetValueOrDefault(formedLeft) is { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable shiftedL, Immediate shiftL] } && (1L << (int)shiftL.Value) == width
+                        && Constant(formedRight, definitions, 0) != null ? (formedRight, shiftedL) : (null, null)) is ({ } formedBase, { } formedIndex))
+                memory = new MemoryOperand(formedBase, formedIndex, memory.Addend, width);
             if (memory is not { Base: LocalVariable tableBase, Index: LocalVariable index }) continue;
             if (memory.Scale != width && !(width == 1 && memory.Scale is 0 or 1)) continue;
             var trace = ("," + Environment.GetEnvironmentVariable("CPP2IL_TRACE_TABLE") + ",").Contains("," + method.UnderlyingPointer.ToString("X") + ",");

@@ -30,10 +30,100 @@ public static class MixedWidthStackLoadRecovery
         if (graph == null) return 0;
         var barrier = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
         var failed = new HashSet<Instruction>();
-        var changed = 0;
+        // (merge round 242) gap-battlelogic's constant-store tiling first, then gap-memory's copy regions (both were "first in Run")
+        var changed = SplitConstantStores(graph);
+        changed += AddressCopyRegions(method, graph);
         // one rewrite at a time (a split copy into a stack slot is a new mixed-width store a later load may need)
         for (var round = 0; round < 64 && RunOnce(method, graph, barrier, failed); round++) changed++;
         return changed;
+    }
+
+    // (gap-memory r25) a memcpy / memmove into a frame region followed by narrower stores into it and loads that read both
+    // (BtlTowerWork.Start: memmove(&buf, &class_data[mode], 64), `strb #1, [buf+1]`, `str x0, [buf+8]`, `&buf+0x20` handed to
+    // LotTrainer as a ref, then `ldp x9, x8, [buf]` ... copying the 64 bytes back out): the per-load rule below reads such a load
+    // through the region's address (the copy may be its latest writer) and loses the strb; the store and the ref argument stay
+    // separate slot locals SSA never connects to the memory reads. Here the region becomes memory as a whole from the copy on:
+    // every slot access the copy dominates reads / writes [&region + k], an address inside it is &region + k. Only where needed
+    // (a load that a later store into the region overlaps without being exactly it, or an address taken inside the region after
+    // the copy beside loads of it) and only when every access the copy can reach is one it dominates, of a known width inside the region.
+    private static int AddressCopyRegions(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        DominatorInfo? dominators = null;
+        var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var copyBlock in graph.Blocks.ToArray())
+            for (var copyIndex = 0; copyIndex < copyBlock.Instructions.Count; copyIndex++)
+            {
+                var (start, size) = CopyIntoSlot(copyBlock, copyIndex);
+                if (size <= 16) continue;
+                var copy = copyBlock.Instructions[copyIndex];
+                // blocks the copy reaches (through its successors; its own block after it counts separately)
+                var reached = new HashSet<Block>();
+                var work = new Stack<Block>(copyBlock.Successors);
+                while (work.Count > 0) { var b = work.Pop(); if (reached.Add(b)) foreach (var s in b.Successors) work.Push(s); }
+                dominators ??= new DominatorInfo(graph);
+                var accesses = new List<(Block Block, Instruction Instruction, int Operand, int Offset, int Width, bool Store, bool Address)>();
+                var ok = true;
+                foreach (var block in graph.Blocks)
+                {
+                    for (var index = 0; index < block.Instructions.Count && ok; index++)
+                    {
+                        var instruction = block.Instructions[index];
+                        if (ReferenceEquals(instruction, copy)) continue;
+                        var after = ReferenceEquals(block, copyBlock) ? index > copyIndex : dominators.Dominates(copyBlock, block);
+                        var reachable = ReferenceEquals(block, copyBlock) ? index > copyIndex || reached.Contains(block) : reached.Contains(block);
+                        for (var o = 0; o < instruction.Operands.Count && ok; o++)
+                        {
+                            var operand = instruction.Operands[o];
+                            int k, width; bool store = false, address = false;
+                            if (operand is Register r && Offset(r, out k) && k >= start && k < start + size)
+                            {
+                                store = o == 0 && instruction.Destination is Register;
+                                width = store ? instruction.NativeWriteSize : instruction.NativeReadSize;
+                            }
+                            else if (operand is AddressOf { Target: Register t } && Offset(t, out k) && k >= start && k < start + size)
+                            { address = true; width = 0; }
+                            else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mk) && mk >= start && mk < start + size)
+                            { if (reachable) ok = false; continue; }
+                            else continue;
+                            if (!reachable) continue;
+                            if (!after || !address && (width is not (1 or 2 or 4 or 8 or 16) || k + width > start + size
+                                    || instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2)
+                                || address && instruction is not { OpCode: OpCode.Move, Operands: [Register, AddressOf] })
+                            { ok = false; break; }
+                            accesses.Add((block, instruction, o, k, width, store, address));
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || accesses.Count == 0) continue;
+                // needed: a load some store overlaps without being exactly it, or an inner address beside loads of the region (a
+                // callee writing a field the loads then read: LotTrainer's `ref classData.trainer_random`); an inner address with no
+                // load is a later pass's (UgFieldManager.IsHaveSecretBase lost its body when that alone triggered)
+                var stores = accesses.Where(a => a.Store).ToList();
+                var needed = accesses.Any(a => a.Address && a.Offset != start) && accesses.Any(a => !a.Store && !a.Address)
+                    || accesses.Any(l => !l.Store && !l.Address && stores.Any(s => s.Offset < l.Offset + l.Width && l.Offset < s.Offset + s.Width
+                        && !(s.Offset == l.Offset && s.Width == l.Width)));
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MIXEDWIDTH") == "1")
+                    Console.Error.WriteLine($"MIXEDWIDTH copy region {method.FullName} {start}+{size}: {accesses.Count} accesses, needed {needed}");
+                if (!needed) continue;
+                foreach (var (block, instruction, operand, k, _, _, address) in accesses)
+                {
+                    var name = new Register(null, "copy_region_address_" + serial.ToString(CultureInfo.InvariantCulture));
+                    var at = block.Instructions.IndexOf(instruction);
+                    block.Instructions.Insert(at, new Instruction(serial++, OpCode.Move, name, new AddressOf(new Register(null, SlotName(start))))
+                        { NativeAddress = instruction.NativeAddress });
+                    if (address)
+                    {
+                        instruction.OpCode = OpCode.Add;
+                        instruction.SetOperands(instruction.Operands[0], name, new Immediate(k - start));
+                        continue;
+                    }
+                    instruction.SetOperand(operand, new MemoryOperand(name, null, k - start, 0));
+                }
+                count++;
+            }
+        return count;
     }
 
     private static bool RunOnce(MethodAnalysisContext method, ISILControlFlowGraph graph, ulong barrier, HashSet<Instruction> failed)
@@ -153,6 +243,90 @@ public static class MixedWidthStackLoadRecovery
                 if (Composed(method, block, index, target, start, width, reaching, failed, ref serial)) return true;
             }
         return false;
+    }
+
+    // (gap-battlelogic r2) A constant store wider than the slots the rest of the method uses in its bytes: `str xzr, [sp, #0x28]`
+    // zeroing two 4-byte counters at +0x28 / +0x2c that are then read, stepped and stored back 4 bytes at a time
+    // (ServerCommandPutter.WazaDamagePlural's goodCount / badCount). SSA names slots by start offset, so the counter at +0x2c
+    // never saw its zero: its loop phi took an undefined entry value (an unassigned IL local after the loop). When every other
+    // access of the store's bytes is a plain 1/2/4/8-byte Move of one slot, those accesses tile the bytes without overlapping
+    // each other, at least one starts inside the store (not at its start), and no slot address at or below the store's end is
+    // taken anywhere (a callee could write the bytes): the store becomes one constant store per tile - each tile's own bytes of
+    // the constant, byte for byte what the native store wrote.
+    private static int SplitConstantStores(ISILControlFlowGraph graph)
+    {
+        var accesses = new Dictionary<int, List<(Instruction Instruction, int Width)>>();
+        var lowestTaken = int.MaxValue;
+        var poisoned = new HashSet<int>();
+        foreach (var instruction in graph.Instructions)
+        {
+            for (var o = 0; o < instruction.Operands.Count; o++)
+            {
+                var operand = instruction.Operands[o];
+                if (operand is AddressOf { Target: Register taken } && Offset(taken, out var takenAt)) lowestTaken = Math.Min(lowestTaken, takenAt);
+                else if (operand is MemoryOperand { Base: AddressOf { Target: Register mt } } && Offset(mt, out var mtAt)) lowestTaken = Math.Min(lowestTaken, mtAt);
+                if (operand is not Register slot || !Offset(slot, out var at)) continue;
+                // a plain store into the slot (from a constant or a register that is no slot) or a plain load out of it
+                int width;
+                if (instruction is { OpCode: OpCode.Move, Operands: [_, var source] } && o == 0 && !(source is Register rs && Offset(rs, out _)))
+                    width = instruction.NativeWriteSize;
+                else if (instruction is { OpCode: OpCode.Move, Operands: [Register t, _] } && o == 1 && !Offset(t, out _))
+                    width = instruction.NativeReadSize;
+                else { poisoned.Add(at); continue; }
+                if (width is not (1 or 2 or 4 or 8)) { poisoned.Add(at); continue; }
+                if (!accesses.TryGetValue(at, out var list)) accesses[at] = list = [];
+                list.Add((instruction, width));
+            }
+            if (instruction.IsCall && instruction.Destination is Register callSlot && Offset(callSlot, out var callAt)) poisoned.Add(callAt);
+        }
+        var changed = 0;
+        var serial = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+            {
+                var store = block.Instructions[index];
+                if (store is not { OpCode: OpCode.Move, Operands: [Register slot, Immediate constant], NativeWriteSize: 8 } || !Offset(slot, out var start)) continue;
+                var end = start + 8;
+                if (lowestTaken < end) continue;
+                // every other access touching [start, end): its range, all inside, no overlap except identical ranges
+                var tiles = new SortedDictionary<int, int>();
+                var ok = true;
+                foreach (var (at, list) in accesses)
+                foreach (var (other, width) in list)
+                {
+                    if (ReferenceEquals(other, store) || at + width <= start || at >= end) continue;
+                    if (poisoned.Contains(at) || at < start || at + width > end) { ok = false; break; }
+                    if (tiles.TryGetValue(at, out var known) && known != width) { ok = false; break; }
+                    tiles[at] = width;
+                }
+                foreach (var p in poisoned) if (p > start - 16 && p < end) ok = false;
+                if (!ok || tiles.Count < 2 || !tiles.Keys.Any(k => k > start)) continue;
+                var previousEnd = start;
+                foreach (var (at, width) in tiles)
+                {
+                    if (at < previousEnd) { ok = false; break; }
+                    previousEnd = at + width;
+                }
+                if (!ok) continue;
+                // the tiles' gaps (bytes nothing else touches) are dropped: only bytes some access reads matter
+                var pieces = new List<Instruction>();
+                foreach (var (at, width) in tiles)
+                {
+                    var shift = at - start;
+                    var bits = constant.UnsignedValue >> (8 * shift);
+                    if (width < 8) bits &= (1UL << (8 * width)) - 1;
+                    pieces.Add(new Instruction(serial++, OpCode.Move, new Register(null, SlotName(at)), new Immediate(unchecked((long)bits)))
+                        { NativeAddress = store.NativeAddress, NativeWriteSize = width });
+                }
+                block.Instructions.RemoveAt(index);
+                block.Instructions.InsertRange(index, pieces);
+                foreach (var branch in graph.Instructions)
+                for (var s = 0; s < branch.Operands.Count; s++)
+                    if (ReferenceEquals(branch.Operands[s], store)) branch.SetOperand(s, pieces[0]);
+                index += pieces.Count - 1;
+                changed++;
+            }
+        return changed;
     }
 
     // (gap-calls r15) every byte of the load from ONE store on every path, the bytes of each store a run: the load is those stores'

@@ -148,6 +148,7 @@ public static class InlineClassTestRecovery
                 && !(nullFaultsFirst=NullArmFaultsFirst(match,source) || FailureFaultsOnSource(match,source))){Trace(method,depth,$"no null bypass: failure b{match.Failure.ID} [{string.Join("; ",match.Failure.Instructions.Take(3))}] success b{match.Success.ID} [{string.Join("; ",match.Success.Instructions.Take(3))}] -> b{string.Join(",",match.Success.Successors.Select(b=>b.ID))} [{string.Join("; ",match.Success.Successors.FirstOrDefault()?.Instructions.Take(2) ?? [])}]");continue;}
             var insertion=CheckInsertionBlock(method,match,source);
             if(insertion==null){Trace(method,depth,"insertion");continue;}
+            SinkEdgeCopies(match,source);
             var kernel=new HashSet<Block>{depth,match.Ancestor};
             // (BDSP fork) clang may schedule unrelated work into the depth block (`x._entity = this` before the test): the
             // kernel is the backward slice of the two conditional jumps; the rest stays in place, independent of it
@@ -609,14 +610,48 @@ public static class InlineClassTestRecovery
     // null bypass may share success with the ancestor check: evaluate isinst/
     // castclass before that null branch (both preserve null), not just in the
     // non-null depth block. No arbitrary extra predecessor/phi is accepted.
+    // (gap-memory r26) SSA destruction's phi copy `r = x` placed in the hierarchy-slot block (ReturnState.StateUpdate: the join
+    // after `model as AIFureaiModel` reads r, which the null edge's copy block sets to x as well): the copy belongs to the edge into
+    // success, so it moves to success's start when the failure blocks never read r, nothing after it in the slot block reads or
+    // writes r or x, and every other way into success ends with the same copy (r = x, neither written after it) - then success
+    // sets r to the value it already had on those ways, and the slot block holds only the kernel.
+    private static void SinkEdgeCopies(InlineClassCastRecovery.Match match,LocalVariable source)
+    {
+        var ancestor=match.Ancestor.Instructions;
+        if(match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi) || ReferenceEquals(match.Success,match.Ancestor)
+            || ReferenceEquals(match.Success,match.Failure))return;
+        foreach(var copy in ancestor.ToArray())
+        {
+            if(copy is not {OpCode:OpCode.Move,Operands:[LocalVariable r,LocalVariable from]} || !ReferenceEquals(from,source)
+                || ReferenceEquals(r,source))continue;
+            var at=ancestor.IndexOf(copy);
+            if(ancestor.Skip(at+1).Any(i=>i.Operands.Any(o=>Contains(o,r)) || ReferenceEquals(i.Destination,source))
+                || match.Failure.Instructions.Any(i=>i.Operands.Any(o=>Contains(o,r))))continue;
+            var others=match.Success.Predecessors.Where(p=>!ReferenceEquals(p,match.Ancestor)).ToArray();
+            if(others.Any(p=>p.Instructions.FindLastIndex(i=>i is {OpCode:OpCode.Move,Operands:[LocalVariable r2,LocalVariable f2]}
+                    && ReferenceEquals(r2,r) && ReferenceEquals(f2,source)) is var k
+                && (k<0 || p.Instructions.Skip(k+1).Any(i=>ReferenceEquals(i.Destination,r) || ReferenceEquals(i.Destination,source)))))continue;
+            ancestor.Remove(copy);
+            match.Success.Instructions.Insert(0,copy);
+        }
+    }
+
     internal static Block? CheckInsertionBlock(MethodAnalysisContext method,InlineClassCastRecovery.Match match,LocalVariable source)
     {
         if(match.Success.Predecessors.Count==1)
             return StableSource(method,source,match.Depth) || ReloadedAfter(method,match,source) || SettledBefore(method,source,match.Depth)?match.Depth:null;
         if(match.Depth.Predecessors.Count!=1 || match.Success.Predecessors.Count!=2)return null;
         var guard=match.Depth.Predecessors[0];
-        if(!match.Success.Predecessors.Contains(guard) || !match.Success.Predecessors.Contains(match.Ancestor)
-            || !guard.Successors.Contains(match.Success) || !PureKernel(match)
+        // (gap-memory r26) the null edge may reach success through a block of copies of x only (SSA destruction's phi copy
+        // `r = x` on that edge: ReturnState.StateUpdate's `model` cast) - x is null there, as the check's result would be
+        var bypass=match.Success.Predecessors.FirstOrDefault(p=>!ReferenceEquals(p,match.Ancestor));
+        if(!(bypass!=null && !ReferenceEquals(bypass,guard) && bypass.Predecessors.Count==1 && ReferenceEquals(bypass.Predecessors[0],guard)
+            && bypass.Successors.Count==1 && ReferenceEquals(bypass.Successors[0],match.Success) && guard.Successors.Contains(bypass)
+            && bypass.Instructions.All(i=>i.OpCode is OpCode.Nop or OpCode.Jump
+                || i is {OpCode:OpCode.Move,Operands:[LocalVariable copy,LocalVariable from]} && ReferenceEquals(from,source) && !ReferenceEquals(copy,source))))
+            bypass=guard;
+        if(!match.Success.Predecessors.Contains(bypass) || !match.Success.Predecessors.Contains(match.Ancestor)
+            || !guard.Successors.Contains(ReferenceEquals(bypass,guard)?match.Success:bypass) || !PureKernel(match)
             || !StableSource(method,source,guard))return null;
         return guard;
     }
