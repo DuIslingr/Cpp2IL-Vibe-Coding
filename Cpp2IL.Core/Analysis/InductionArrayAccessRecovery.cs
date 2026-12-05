@@ -48,6 +48,8 @@ public static class InductionArrayAccessRecovery
         if (inductions.Count == 0)
         {
             var biasedOnly = BiasedIndexAccesses(method, ref nextIndex);
+            // (gap-battlelogic r2) offsets stepped beside a counter without a constant start: proven by relations, last
+            biasedOnly += RelationalOffsetAccessRecovery.Run(method, ref nextIndex);
             if (count > 0 || biasedOnly > 0) DeadCodeEliminator.Run(method);
             return count + biasedOnly;
         }
@@ -271,6 +273,8 @@ public static class InductionArrayAccessRecovery
         count += ElementPieceStores(method, defs, inductions, ref nextIndex);
         count += ElementAddresses(method, defs, inductions, ref nextIndex);
         count += BiasedIndexAccesses(method, ref nextIndex);
+        // (gap-battlelogic r2) offsets stepped beside a counter without a constant start (PokeSet.Remove): proven by relations, last
+        count += RelationalOffsetAccessRecovery.Run(method, ref nextIndex);
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
     }
