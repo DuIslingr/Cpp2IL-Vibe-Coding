@@ -1513,6 +1513,7 @@ public static class InductionArrayAccessRecovery
         var graph = method.ControlFlowGraph!;
         var system = method.AppContext.SystemTypes;
         var count = 0;
+        var mergedRows = new HashSet<LocalVariable>();
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
         {
@@ -1522,7 +1523,31 @@ public static class InductionArrayAccessRecovery
                 if (access.Operands[slot] is not MemoryOperand { Base: LocalVariable { Type: null } p, Index: null, Scale: 0 } memory) continue;
                 var width = slot == 0 ? access.NativeWriteSize : access.NativeReadSize;
                 if (width <= 0) continue;
-                if (graph.Instructions.Where(d => ReferenceEquals(d.Destination, p)).ToList() is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable left, LocalVariable right] } add])
+                var pDefinitions = graph.Instructions.Where(d => ReferenceEquals(d.Destination, p)).ToList();
+                // (gap-battlelogic) P = Q + c, Q the row address defined once (`ldr x8, [x20, #0x20]!` keeps x20 = &arr[i] + 0x20
+                // for later re-reads `ldr x8, [x20]` after calls: BTL_CLIENT.selact_root_sel_main's m_procAction): [Q + c + A]
+                long stepped = 0;
+                if (pDefinitions is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: null } q, Immediate { Value: > 0 and < 0x10000 } step] } stepDefinition]
+                    && !ReferenceEquals(q, p)
+                    && graph.Instructions.Where(d => ReferenceEquals(d.Destination, q)).ToList() is [{ OpCode: OpCode.Add, Operands: [_, LocalVariable, LocalVariable] } row])
+                {
+                    var stepBlock = graph.Blocks.First(b => b.Instructions.Contains(stepDefinition));
+                    var rowBlock = graph.Blocks.First(b => b.Instructions.Contains(row));
+                    // the step taken in the row's block after it (Q has no other definition)
+                    if (!ReferenceEquals(stepBlock, rowBlock) || rowBlock.Instructions.IndexOf(row) > rowBlock.Instructions.IndexOf(stepDefinition)) continue;
+                    pDefinitions = [row];
+                    stepped = step.Value;
+                }
+                // (gap-battlelogic) P defined on several paths, each a row address of an array of one struct element type, accessed in
+                // a shared tail (BTL_CLIENT.selact_Fight: `add x8, x21, x22, lsl #3` on two paths, one `str x9, [x8, #0x20]` after
+                // them - m_procAction.fight_targetPos = ...): merged (array, index) locals set at each definition, the tail access
+                // through &array[index]
+                if (pDefinitions.Count >= 2)
+                {
+                    count += MergedRowAccesses(method, graph, p, pDefinitions, mergedRows, ref nextIndex);
+                    continue;
+                }
+                if (pDefinitions is not [{ OpCode: OpCode.Add, Operands: [_, LocalVariable left, LocalVariable right] } add])
                     continue;
                 var addBlock = graph.Blocks.First(b => b.Instructions.Contains(add));
                 var addAt = addBlock.Instructions.IndexOf(add);
@@ -1544,7 +1569,7 @@ public static class InductionArrayAccessRecovery
                 var scalar = element.IsEnumType ? element.EnumUnderlyingType : element;
                 if (scalar == null) continue;
                 long size; FieldAnalysisContext? structField = null;
-                var rel = memory.Addend - 0x20;
+                var rel = memory.Addend + stepped - 0x20;
                 if (!element.IsValueType || TypeSizes.IsScalarValueType(scalar))
                 {
                     size = element.IsValueType ? TypeSizes.UnboxedSize(scalar, 8) : 8;
@@ -1602,6 +1627,97 @@ public static class InductionArrayAccessRecovery
             }
         }
         return count;
+    }
+
+    // (gap-battlelogic) every definition of P is a row address arr_k + (i_k << log2(size)) of an array of ONE struct element type (i_k a
+    // 32/64-bit root through ScaledRoot, factor = the element size), and every other mention of P is a Move reading or writing one
+    // scalar instance field of an element at its exact width ([P + 0x20 + j*size + field offset]). Each definition also sets
+    // merged_row_array = arr_k; merged_row_index = (int)i_k right before it; each access becomes ref e = &merged_row_array[index + j];
+    // e.field - ldelema where the native code dereferences (its own bounds checks ran on each path before the sum). P is checked once
+    // (the set remembers it); all of its accesses are rewritten together or none.
+    private static int MergedRowAccesses(MethodAnalysisContext method, Cpp2IL.Core.Graphs.ISILControlFlowGraph graph, LocalVariable p,
+        List<Instruction> definitions, HashSet<LocalVariable> seen, ref int nextIndex)
+    {
+        if (!seen.Add(p)) return 0;
+        var system = method.AppContext.SystemTypes;
+        if (method.ParameterLocals.Contains(p)) return 0;
+        SzArrayTypeAnalysisContext? arrayType = null;
+        var rows = new List<(Instruction Definition, Cpp2IL.Core.Graphs.Block Block, LocalVariable Array, LocalVariable Root)>();
+        long size = 0;
+        foreach (var definition in definitions)
+        {
+            if (definition is not { OpCode: OpCode.Add, Operands: [_, LocalVariable left, LocalVariable right] }) return 0;
+            var (array, offset) = left.Type is SzArrayTypeAnalysisContext ? (left, right) : right.Type is SzArrayTypeAnalysisContext ? (right, left) : (null, null);
+            if (array?.Type is not SzArrayTypeAnalysisContext thisType || offset == null || ReferenceEquals(array, p) || ReferenceEquals(offset, p)) return 0;
+            var element = thisType.ElementType;
+            if (!element.IsValueType || element.IsEnumType || element is GenericInstanceTypeAnalysisContext || element.HasAnyGenericParameters()
+                || TypeSizes.IsScalarValueType(element)) return 0;
+            if (arrayType == null) { arrayType = thisType; size = TypeSizes.UnboxedSize(element, 8); if (size <= 0) return 0; }
+            else if (!TrivialConstructorRecovery.SameType(arrayType.ElementType, element)) return 0;
+            var block = graph.Blocks.First(b => b.Instructions.Contains(definition));
+            if (ScaledRoot(block, block.Instructions.IndexOf(definition), offset) is not var (root, factor, _) || factor != size
+                || root.Type?.FullName is not ("System.Int32" or "System.Int64" or "System.UInt64")) return 0;
+            rows.Add((definition, block, array, root));
+        }
+        var elementType = arrayType!.ElementType;
+        var fields = elementType.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToList();
+        // every mention of P: a field access through it
+        var accesses = new List<(Instruction Access, int Slot, FieldAnalysisContext Field, long Element)>();
+        foreach (var instruction in graph.Instructions)
+        {
+            if (definitions.Contains(instruction)) continue;
+            for (var s = 0; s < instruction.Operands.Count; s++)
+            {
+                var o = instruction.Operands[s];
+                if (!Mentions(o, p)) continue;
+                if (instruction is not { OpCode: OpCode.Move, Operands.Count: 2 } || s > 1
+                    || o is not MemoryOperand { Base: LocalVariable b, Index: null, Scale: 0 } m || !ReferenceEquals(b, p)) return 0;
+                var width = s == 0 ? instruction.NativeWriteSize : instruction.NativeReadSize;
+                var rel = m.Addend - 0x20;
+                if (width <= 0 || rel < 0) return 0;
+                if (fields.Where(f => f.Offset == rel % size).ToList() is not [var only]) return 0;
+                var ft = only.FieldType.IsEnumType ? only.FieldType.EnumUnderlyingType : only.FieldType;
+                if (ft == null || !TypeSizes.IsScalarValueType(ft) || TypeSizes.UnboxedSize(ft, 8) != width) return 0;
+                accesses.Add((instruction, s, only, rel / size));
+            }
+        }
+        if (accesses.Count == 0) return 0;
+        var stem = "merged_row_" + nextIndex + "_"; var temps = 0;
+        LocalVariable Temp(TypeAnalysisContext type) { var n = stem + temps++; var l = new LocalVariable(n, new Register(null, n), type); method.Locals.Add(l); return l; }
+        var mergedArray = Temp(arrayType);
+        var mergedIndex = Temp(system.SystemInt32Type);
+        foreach (var (definition, block, array, root) in rows)
+        {
+            var at = block.Instructions.IndexOf(definition);
+            var setIndex = root.Type!.FullName == "System.Int32"
+                ? new Instruction(nextIndex++, OpCode.Move, mergedIndex, root)
+                : new Instruction(nextIndex++, OpCode.NumericConvert, mergedIndex, system.SystemInt32Type, system.SystemInt64Type, root);
+            block.Instructions.InsertRange(at, [setIndex, new Instruction(nextIndex++, OpCode.Move, mergedArray, array)]);
+            foreach (var branch in graph.Instructions)
+            for (var s = 0; s < branch.Operands.Count; s++)
+                if (ReferenceEquals(branch.Operands[s], definition)) branch.SetOperand(s, setIndex);
+        }
+        foreach (var (access, slot, field, k) in accesses)
+        {
+            var block = graph.Blocks.First(b => b.Instructions.Contains(access));
+            var prefix = new List<Instruction>();
+            IOperand index = mergedIndex;
+            if (k != 0)
+            {
+                var shifted = Temp(system.SystemInt32Type);
+                prefix.Add(new Instruction(nextIndex++, OpCode.Add, shifted, mergedIndex, new Immediate(k)) { NativeArithmeticSize = 4 });
+                index = shifted;
+            }
+            var elementRef = Temp(new ByRefTypeAnalysisContext(elementType));
+            prefix.Add(new Instruction(nextIndex++, OpCode.Move, elementRef, new AddressOf(new ArrayAccess(mergedArray, index))));
+            block.Instructions.InsertRange(block.Instructions.IndexOf(access), prefix);
+            foreach (var branch in graph.Instructions)
+            for (var s = 0; s < branch.Operands.Count; s++)
+                if (ReferenceEquals(branch.Operands[s], access)) branch.SetOperand(s, prefix[0]);
+            access.SetOperand(slot, new FieldReference(field, elementRef, (int)field.Offset));
+            if (slot == 0) access.NativeWriteSize = 0; else access.NativeReadSize = 0;
+        }
+        return accesses.Count;
     }
 
     private static int ReturnWidth(MethodAnalysisContext method)

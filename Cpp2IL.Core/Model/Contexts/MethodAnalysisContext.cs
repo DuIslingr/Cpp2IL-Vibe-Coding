@@ -603,10 +603,30 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         BitCastConstantRecovery.Run(this); _prof?.Mark();
         // (gap-calls r3) fmov s, w / fmov d, x of a computed integer: BitConverter reinterpretation, not a conversion
         if (BitCastValueRecovery.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
-        if (ClassInitFlagConstants.Run(this) > 0) SsaSimplifier.Run(this); _prof?.Mark();
+        var classInitFolded = ClassInitFlagConstants.Run(this) > 0;
+        if (classInitFolded) SsaSimplifier.Run(this); _prof?.Mark();
         // Folding a constant exposes more to propagate
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
             SsaSimplifier.Run(this); _prof?.Mark();
+        // (gap-battlelogic) a class-init check shared by several classes' paths (clang merged `if (!C.cctor_finished) init(C)` of
+        // BTL_STRID_STD and BTL_STRID_SET into one block: BattleStr.getTextDataModel's C.LABEL[strID]) folds to constant branches
+        // only here, after the class-handle phi's static storage read had no clean phi to move onto the edges: drop the folded
+        // edges (phi operands with them) and give PhiMemoryLoadRecovery the now two-way class phi again
+        if (classInitFolded && ControlFlowGraph!.Instructions.Any(i => i is { OpCode: OpCode.ConditionalJump, Operands: [_, Immediate] })
+            && Cpp2IL.Core.Analysis.PhiMemoryLoadRecovery.HasClassStoragePhi(this))
+        {
+            ConstantBranchFolder.Run(this, prune: true);
+            SsaSimplifier.Run(this); _prof?.Mark();
+            // the class constants propagated into the phi go back into locals on the edges (PhiMemoryLoadRecovery reads phi inputs
+            // as locals defined once by `Move l, typeof(C)`) - only for a phi read as [phi + 0xB8], the static storage
+            Cpp2IL.Core.Analysis.PhiMemoryLoadRecovery.MaterializeClassPhiInputs(this);
+            for (var round = 0; round < 2 && PhiMemoryLoadRecovery.Run(this, staticOnly: round > 0) > 0; round++)
+            {
+                MetadataResolver.ResolveMetadataUsages(this); _prof?.Mark();
+                LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+            }
+        }
+        TraceAnalysis("class-init-folded");
 
         // A proven vector zero may become an immediate only after these copy
         // folds. Recheck the same native byte-coverage/metadata-layout proof.
@@ -688,8 +708,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // (gap-memory r22) a load through a typed pointer folded into its store: split again, one memory side each for the array passes
         PointerAccessRecovery.SplitPointerSourceCopies(this); _prof?.Mark();
+        // (gap-battleui r2) an array local typed after an interface it is passed as (ICollection<T>): T[] for the array passes
+        var arraysRetyped = ArrayDefinitionRetype.Run(this) > 0; _prof?.Mark();
         // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
         ArrayRecovery.Run(this); _prof?.Mark();
+        if (arraysRetyped)
+        {
+            MetadataResolver.ResolveFieldOffsets(this);
+            LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
+        }
         // (BDSP fork) `ref T` values that are a struct array's element address: &array[i]
         ArrayElementAddressValueRecovery.Run(this); _prof?.Mark();
         // (gap-memory r20) elements and bounds lengths of multi-dimensional arrays: A.Get(i, j) / A.Set(i, j, v) / A.GetLength(k)
@@ -889,6 +916,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         SingleFieldStructArgumentRecovery.Run(this); _prof?.Mark();
         // (BDSP fork) an inlined delegate constructor (stores of method / method_ptr / m_target) is the constructor call
         DelegateConstructionRecovery.Run(this); _prof?.Mark();
+        // (gap-battleui r2) `cond ? obj._a : obj._b` read through a selected field offset ([obj + I], I one of two constants)
+        if (FieldSelectLoadSplit.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         TraceAnalysis("pre-struct-copy");
         // (gap-misc r2) whole-T memcpy copies and RGCTX calls taking T in a generic definition whose body is a value instantiation
         GenericValueCopyRecovery.Run(this); _prof?.Mark();
