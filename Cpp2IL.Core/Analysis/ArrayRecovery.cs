@@ -1029,7 +1029,13 @@ public static class ArrayRecovery
                     method.Locals.Add(address);
                     instruction.SetOperand(slot, field);
                     if (slot == 1 && instruction.Operands[0] is LocalVariable loaded && loaded.Type == null)
+                    {
                         loaded.Type = field.Field.FieldType;
+                        // (gap-memory r22) a class reference typed only now (a struct element's field after the type fixpoint:
+                        // EvDataManager.PlaySe's _se_datas[i].AudioInstance): the fields read through it are resolved later
+                        // (ResolveThroughTypedElements; [AudioInstance + 0x1C] = _playEventId)
+                        InductionArrayAccessRecovery.LateTyped(method, loaded);
+                    }
                     changed = true;
                 }
                 catch (OverflowException) { /* Keep unprovable native ranges as diagnostics. */ }
