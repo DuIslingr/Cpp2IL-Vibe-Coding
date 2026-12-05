@@ -1042,6 +1042,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-verify r8) a pair argument rebuilt field by field from two register halves both read from one struct local of its
         // type, untouched until the call: that local, whole
         PairArgumentWholeLocal.Run(this); _prof?.Mark();
+        // (gap-verify r8) a <= 8-byte struct where a narrower integer is wanted: the low bytes = its offset-0 field when exactly that wide
+        HeadLaneScalarRead.Run(this); _prof?.Mark();
         // (gap-memory r18) piece stores next to a whole struct copy that write the same bytes of the same field (a switch over
         // struct fields returned through the hidden buffer: EmissionColorChanger.get_Item)
         WholeCopyRedundantPieces.Run(this); _prof?.Mark();

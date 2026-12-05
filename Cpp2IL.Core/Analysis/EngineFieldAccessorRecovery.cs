@@ -208,6 +208,9 @@ public static class EngineFieldAccessorRecovery
         return types.GetValueOrDefault(name);
     }
 
+    // (gap-verify r8) whether a read of this field will become its public getter here (for passes that name a non-public field)
+    internal static bool HasGetter(ApplicationAnalysisContext app, FieldAnalysisContext field) => !Disabled && Get(app).Getters.ContainsKey(Declared(field));
+
     public static int Run(MethodAnalysisContext method)
     {
         if (Disabled || method.ControlFlowGraph is not { } graph) return 0;
