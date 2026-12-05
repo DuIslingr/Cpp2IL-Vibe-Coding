@@ -770,7 +770,8 @@ public static class InlinedCallLift
         for (var t = tt; t != null; t = t.DeclaringType)
         {
             if (Within(ct, t)) break;
-            if (t.IsNestedPrivate || (t.IsNotPublic || t.IsNestedAssembly) && !sameModule) return false;
+            // a nested private type is visible inside its declaring type (a display class from the method that owns it)
+            if (t.IsNestedPrivate && !(t.DeclaringType is { } owner && Within(ct, owner)) || (t.IsNotPublic || t.IsNestedAssembly) && !sameModule) return false;
         }
         if (target.IsPublic) return true;
         if (Within(ct, tt)) return true;
