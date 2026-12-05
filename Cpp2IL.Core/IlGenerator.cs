@@ -740,7 +740,11 @@ public static class IlGenerator
                 }
                 if (instruction.Operands[1] is MemoryOperand { Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } }, Index: null, Scale: 0, Addend: 0 }
                     && instruction.NativeReadSize > 0
-                    && instruction.NativeReadSize != (referent.IsValueType ? TypeSizes.UnboxedSize(referent, context.AppContext.Binary.PointerSizeBytes) : context.AppContext.Binary.PointerSizeBytes))
+                    && instruction.NativeReadSize != (referent.IsValueType ? TypeSizes.UnboxedSize(referent, context.AppContext.Binary.PointerSizeBytes) : context.AppContext.Binary.PointerSizeBytes)
+                    // (gap-battleui r4) T of an open body read whole: its size in every closed instantiation at the address
+                    // (Mathe.Swap<T> is Swap<BtlvPos> code: `ldr w8, [x0]` is the whole T)
+                    && !(referent is GenericParameterTypeAnalysisContext && context is { } openBody
+                         && Cpp2IL.Core.Utils.ClosedGenericArgumentSize.Of(openBody, referent) == instruction.NativeReadSize))
                     throw new DecompilerException("Unresolved partial managed-byref load"
                         + (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_BYREF_LOAD") == "1" ? $" ({instruction.NativeReadSize} of {referent.FullName})" : ""));
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
