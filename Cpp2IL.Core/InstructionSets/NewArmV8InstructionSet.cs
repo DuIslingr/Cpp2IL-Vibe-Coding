@@ -1538,6 +1538,13 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                         Add(address, OpCode.Move, MemOperand(), ConvertOperand(instruction, 0)).NativeWriteSize=pairSize;
                         Add(address, OpCode.Move, MemOperand(pairSize), ConvertOperand(instruction, 1)).NativeWriteSize=pairSize;
                     }
+                    // (gap-memory r22) `ldp x8, x20, [x8, #0x18]`: the first destination IS the base, and both loads use the base's old
+                    // value - read the second register first (Section_WazaExec_Effect.Execute read pWazaParam through pActionDesc)
+                    else if (!IsReg31(instruction.MemBase) && NormalizeRegister(instruction.Op0Reg) == NormalizeRegister(instruction.MemBase))
+                    {
+                        Add(address, OpCode.Move, ConvertOperand(instruction, 1), MemOperand(pairSize)).NativeReadSize=pairSize;
+                        Add(address, OpCode.Move, ConvertOperand(instruction, 0), MemOperand()).NativeReadSize=pairSize;
+                    }
                     else
                     {
                         Add(address, OpCode.Move, ConvertOperand(instruction, 0), MemOperand()).NativeReadSize=pairSize;
