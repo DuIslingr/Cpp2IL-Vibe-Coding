@@ -51,6 +51,13 @@ public static class ClosedGenericValueLayout
         return ((end + complete.Alignment - 1) & ~(complete.Alignment - 1)) == complete.Size ? (fields, complete.Size) : null;
     }
 
+    // (gap-battleui) size + alignment of a closed generic value type as STORAGE (a field of a class: BUIWazaButton's
+    // Nullable<BTLV_WAZA_INFO> backing field), with the same proof as LayoutFields and without TryGet's return-ABI HFA refusal -
+    // for laying out the fields of an object in memory, never for deciding how a value travels in registers
+    public static (long Size, long Alignment)? StorageLayout(TypeAnalysisContext type, int pointerSize)
+        => pointerSize == 8 && type is GenericInstanceTypeAnalysisContext && type.IsValueType
+            && Layout(type, pointerSize, new HashSet<TypeAnalysisContext>()) is { } layout ? (layout.Size, layout.Alignment) : null;
+
     public static (long Size, long Alignment)? TryGet(TypeAnalysisContext type, int pointerSize,
         Func<TypeAnalysisContext,bool>? referenceParameter = null)
     {
