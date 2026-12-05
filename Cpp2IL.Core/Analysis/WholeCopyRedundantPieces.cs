@@ -69,6 +69,7 @@ public static class WholeCopyRedundantPieces
         count += SplitWholeValueStores(graph, defs);
         count += FieldCopyPieces(graph);
         count += FrameSlotPieceCopies(method, graph);
+        count += OverwrittenPieceStores(graph);
         if (count > 0) DeadCodeEliminator.Run(method);
         return count;
     }
@@ -309,6 +310,40 @@ public static class WholeCopyRedundantPieces
             }
         }
         if (count > 0) DeadCodeEliminator.Run(method);
+        return count;
+    }
+
+    // (gap-battleui r2, BUISituationDetail.SetFieldStatus) a struct local D written by a raw piece `D = t` (t an 8-byte register piece
+    // of S: `ldp x8, x10, [sp, #0x18]; stp x8, x10, [sp, #0x38]` of a 24-byte ValueTuple) and then, in the same block, written WHOLE
+    // (`D = S`, the copy recovery made of the pieces) with nothing between reading D: the piece store is dead, and so is the piece
+    // read t when nothing else reads t (an untyped piece of a struct is invalid IL: "stores V into a O local").
+    private static int OverwrittenPieceStores(ISILControlFlowGraph graph)
+    {
+        var count = 0;
+        foreach (var block in graph.Blocks)
+        for (var k = 0; k < block.Instructions.Count; k++)
+        {
+            if (block.Instructions[k] is not { OpCode: OpCode.Move, NativeWriteSize: > 0 and var pieceWidth, Operands: [LocalVariable { Type: { IsValueType: true } dType } d, LocalVariable t] } piece
+                || TypeSizes.IsScalarValueType(dType) || dType.IsEnumType) continue;
+            var size = Width(dType) is var w and > 0 ? w : ClosedGenericValueLayout.LayoutFields(dType, 8)?.Size ?? 0;
+            if (size <= 0 || pieceWidth >= size) continue;
+            Instruction? whole = null;
+            for (var j = k + 1; j < block.Instructions.Count; j++)
+            {
+                var x = block.Instructions[j];
+                if (x.OpCode == OpCode.Nop) continue;
+                if (x is { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable written, var source] } && ReferenceEquals(written, d) && !Mentions(source, d)) whole = x;
+                else if (x is { OpCode: OpCode.Move, Operands: [LocalVariable other, var value] } && !ReferenceEquals(other, d) && !Mentions(value, d)) continue;
+                break;
+            }
+            if (whole == null) continue;
+            piece.OpCode = OpCode.Nop; piece.SetOperands(); piece.NativeReadSize = piece.NativeWriteSize = 0;
+            count++;
+            // the piece read, when this store was its only use
+            if (!graph.Instructions.Any(i => i.Operands.Skip(i.Destination != null ? 1 : 0).Any(o => Mentions(o, t))))
+                foreach (var read in graph.Instructions.Where(i => i is { OpCode: OpCode.Move } && ReferenceEquals(i.Destination, t)).ToList())
+                { read.OpCode = OpCode.Nop; read.SetOperands(); read.NativeReadSize = read.NativeWriteSize = 0; }
+        }
         return count;
     }
 
