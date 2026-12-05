@@ -257,6 +257,17 @@ public static class AddressedStackFieldStoreRecovery
                     var operand=instruction.Operands[k];
                     if(operand is AddressOf {Target:Register a} && Inside(a,out _)){refused=true;break;}
                     if(operand is MemoryOperand {Base:Register mb} && Inside(mb,out _)){refused=true;break;}
+                    // (gap-memory r27) the root's own name read / written narrower than the root (`ldr x8, [sp]` of a Bounds' center.x
+                    // and .y, the copy out's first piece): the same storage as the [root + k] pieces, so [root + 0] as well - left as
+                    // the root it read / wrote the WHOLE value in IL (TransformBounds: "stores Bounds into a Vector3 local")
+                    if(operand is Register own && Offset(own,out var ownAt) && ownAt==basis && instruction.OpCode==OpCode.Move && instruction.Operands.Count==2
+                        && (k==0?instruction.NativeWriteSize:instruction.NativeReadSize) is var ownWidth and >0 && ownWidth<size)
+                    {
+                        if(instruction.Operands[1-k] is Register {} otherSlot && Offset(otherSlot,out _)
+                            || !WholeLeaves(0,ownWidth) && !SeveralLeaves(0,ownWidth)){refused=true;break;}
+                        accesses.Add((instruction,k,basis));
+                        continue;
+                    }
                     if(operand is not Register r || !Inside(r,out var at))continue;
                     // a plain store into the slot (operand 0) or a plain load from it (operand 1)
                     var width=k==0?instruction.NativeWriteSize:instruction.NativeReadSize;
@@ -269,7 +280,7 @@ public static class AddressedStackFieldStoreRecovery
             if(refused || accesses.Count==0)continue;
             // only where the hazard is real: a read of such a slot reachable from a point that takes the root's address (a callee
             // may write the root there, which the slot's SSA name never sees)
-            var reads=accesses.Where(a=>a.Slot==1).Select(a=>a.Instruction).ToHashSet();
+            var reads=accesses.Where(a=>a.Slot==1 && a.At!=basis).Select(a=>a.Instruction).ToHashSet();
             if(reads.Count==0 || !ReachedFromEscape(graph,root.Slot,reads))continue;
             foreach(var (instruction,slot,at) in accesses)
                 instruction.SetOperand(slot,new MemoryOperand(root.Slot,addend:at-basis));
