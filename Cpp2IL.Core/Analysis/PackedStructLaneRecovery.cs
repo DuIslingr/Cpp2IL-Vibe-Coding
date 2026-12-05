@@ -473,7 +473,7 @@ public static class PackedStructLaneRecovery
     }
 
     // the lanes of a packed struct whose fields cover every byte exactly once (no padding whose native bits are unknown)
-    private static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? FullLanes(TypeAnalysisContext type)
+    internal static List<(FieldAnalysisContext Field, long Offset, TypeAnalysisContext Storage)>? FullLanes(TypeAnalysisContext type)
     {
         if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
             || type is not GenericInstanceTypeAnalysisContext && Arm64HfaLayout.Fields(type) != null) return null;
@@ -490,7 +490,7 @@ public static class PackedStructLaneRecovery
     }
 
     // the one field covering exactly bytes [offset, offset + width) of a packed small struct
-    private static (FieldAnalysisContext Field, TypeAnalysisContext Storage)? Lane(TypeAnalysisContext? type, long offset, long width)
+    internal static (FieldAnalysisContext Field, TypeAnalysisContext Storage)? Lane(TypeAnalysisContext? type, long offset, long width)
     {
         if (type is not { IsValueType: true, IsEnumType: false } || TypeSizes.IsScalarValueType(type) || type.HasAnyGenericParameters()
             || type is not GenericInstanceTypeAnalysisContext && Arm64HfaLayout.Fields(type) != null) return null;
