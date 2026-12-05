@@ -183,6 +183,16 @@ public static class InlineClassTestRecovery
                     extras.Insert(1,depthLoad!);
                 }
             }
+            // (gap-battleui r4) T's class handle (`k_T = typeof(T)`) shared with a later test of the same type (two castclass kernels
+            // in a row: ReturnState.StateUpdate's inlined `model` getters): a constant, its load stays in place for the other test
+            foreach(var handle in slice.Concat(match.Ancestor.Instructions).Where(i=>i is {OpCode:OpCode.Move,Operands:[LocalVariable {Type:RuntimeClassTypeAnalysisContext},TypeAnalysisContext]}).ToArray())
+            {
+                var local=(LocalVariable)handle.Destination!;
+                if(!cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).Any(i=>i.Operands.Any(o=>Contains(o,local))))continue;
+                if(!slice.Contains(handle))continue;
+                defined=defined.Where(l=>!ReferenceEquals(l,local)).ToArray();
+                extras.Insert(0,handle);
+            }
             if(cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions).Concat(extras).SelectMany(i=>i.Operands)
                 .Any(o=>defined.Any(l=>Contains(o,l))))
             {
