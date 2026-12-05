@@ -410,6 +410,53 @@ public static class DeadArgumentDefaulting
 
     [ThreadStatic] private static ulong FailedAt;
 
+    // the integer register k (0..7) of a virtual call's MethodInfo, the call `blr target` right after (straight line, at most 8
+    // instructions back) `ldp target, xk, [base, #o]` or `ldr target, [base, #o]` + `ldr xk, [base, #o + 8]`, neither register written
+    // again before the call; null for any other form (an interface helper's result, a delegate's fields, a stack-passed MethodInfo)
+    private static int? VirtualCallMethodInfoRegister(LibCpp2IL.NintendoSwitch.NsoFile nso, ulong call, Arm64Register target)
+    {
+        if (Classify(target) is not { Float: false } targetNumber) return null;
+        var window = new List<Arm64Instruction>();
+        for (var k = 1; k <= 8; k++)
+        {
+            if (call < (ulong)(4 * k) || nso.ReadOnlyMappedData(call - (ulong)(4 * k), 4) is not { } word) break;
+            Arm64Instruction i;
+            try { i = Disassembler.Disassemble(word, call - (ulong)(4 * k), new Disassembler.Options(true, true, false)).Single(); }
+            catch (Exception) { break; }
+            if (i.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ) break;   // the straight line starts after it
+            window.Add(i);  // nearest first
+        }
+        bool Writes(Arm64Instruction i, Arm64Register r) => i.Op0Kind == Arm64OperandKind.Register && Classify(i.Op0Reg) is { } d && Classify(r) is { } w && d == w
+            && !(i.Mnemonic.ToString().StartsWith("ST") || i.Mnemonic.ToString() is "CMP" or "CMN" or "TST" or "CCMP" or "CCMN" or "NOP" or "PRFM")
+            || i.Mnemonic.ToString().StartsWith("LDP") && i.Op1Kind == Arm64OperandKind.Register && Classify(i.Op1Reg) is { } d2 && Classify(r) is { } w2 && d2 == w2;
+        static bool PlainOffset(Arm64Instruction i) => i.MemBase != Arm64Register.INVALID && i.MemIndexMode == Arm64MemoryIndexMode.Offset && i.MemAddendReg == Arm64Register.INVALID;
+        if (System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_DEADENTRY") != null)
+            foreach (var w in window) Console.Error.WriteLine($"VCALL {call:X} {w.Address:X} {w.Mnemonic} op0 {w.Op0Kind}:{w.Op0Reg} op1 {w.Op1Kind}:{w.Op1Reg} op2 {w.Op2Kind} base {w.MemBase} mode {w.MemIndexMode} off {w.MemOffset} addend {w.MemAddendReg}");
+        for (var n = 0; n < window.Count; n++)
+        {
+            var i = window[n];
+            if (!Writes(i, target)) continue;
+            var mnemonic = i.Mnemonic.ToString();
+            if (mnemonic == "LDP" && i.Op1Kind == Arm64OperandKind.Register && PlainOffset(i)
+                && Classify(i.Op1Reg) is { Float: false, Number: < 8 } pair && Classify(i.Op0Reg) == targetNumber && i.Op0Reg.ToString().StartsWith("X"))
+                return window.Take(n).Any(later => Writes(later, i.Op1Reg)) ? null : pair.Number;
+            if (mnemonic != "LDR" || !PlainOffset(i) || !i.Op0Reg.ToString().StartsWith("X")) return null;
+            // the MethodInfo word next to the slot, from the same base (which nothing between writes)
+            for (var m = 0; m < window.Count; m++)
+            {
+                var j = window[m];
+                if (m == n || j.Mnemonic.ToString() != "LDR" || !PlainOffset(j) || j.MemBase != i.MemBase
+                    || j.MemOffset != i.MemOffset + 8 || !j.Op0Reg.ToString().StartsWith("X") || Classify(j.Op0Reg) is not { Float: false, Number: < 8 } info) continue;
+                var from = System.Math.Min(m, n); var to = System.Math.Max(m, n);
+                if (window.Take(m).Any(later => Writes(later, j.Op0Reg)) || window.Skip(from + 1).Take(to - from - 1).Any(between => Writes(between, i.MemBase))) continue;
+                return info.Number;
+            }
+            return null;
+        }
+        return null;
+    }
+
     private static bool DeadOnEntryWalk(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, string registerName, int depth)
     {
         if (Parse(registerName) is not { } wanted) return false;
@@ -473,6 +520,14 @@ public static class DeadArgumentDefaulting
             {
                 foreach (var caseTarget in cases) pending.Push(caseTarget);
                 continue;
+            }
+            // (gap-battleui r4) a virtual call: IL2CPP loads the slot's method pointer and its MethodInfo (the next word) and passes
+            // the MethodInfo after the last integer argument, so the target reads x0..xk and nothing above (Net.Client
+            // .OnReceivePacketEx: `pr.Reset()` = ldp x9, x1, [vtable, #slot]; blr x9 - x3 never set by the caller and dead here)
+            if (n.Mnemonic == Arm64Mnemonic.BLR && !wanted.Float && VirtualCallMethodInfoRegister(nso, address, n.Op0Reg) is { } methodInfoRegister)
+            {
+                if (wanted.Number <= methodInfoRegister) return false;
+                continue;   // clobbered past the call (caller-saved)
             }
             if (n.Mnemonic is Arm64Mnemonic.BLR or Arm64Mnemonic.BR or Arm64Mnemonic.SVC or Arm64Mnemonic.BRK)
                 return false; // passes arguments on / unknown
