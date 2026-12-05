@@ -827,6 +827,14 @@ public static class IlGenerator
                 if (instruction.Operands is [_, SzArrayTypeAnalysisContext { ElementType: { } newArrayElement }, { } length])
                 {
                     LoadOperand(length, method, locals, writeLine);
+                    // (gap-verify r6) a 64-bit length (the X register il2cpp_array_new takes as an il2cpp_array_size_t: a long count,
+                    // "newarr of length I8") is a native-int length, as C#'s new T[longCount] passes it
+                    var lengthType = DestinationType(length);
+                    if ((lengthType?.IsEnumType == true ? lengthType.EnumUnderlyingType : lengthType)?.FullName is { } lengthName)
+                    {
+                        if (lengthName == "System.Int64") instructions.Add(CilOpCodes.Conv_I);
+                        else if (lengthName == "System.UInt64") instructions.Add(CilOpCodes.Conv_U);
+                    }
                     instructions.Add(CilOpCodes.Newarr, newArrayElement.ToTypeSignature().ToTypeDefOrRef());
                 }
                 // (gap-calls r3) new T[a, b, ...]: newobj instance void T[,]::.ctor(int32, int32, ...)
