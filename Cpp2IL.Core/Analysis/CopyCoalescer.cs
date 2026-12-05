@@ -285,12 +285,14 @@ public static class CopyCoalescer
     private static IEnumerable<LocalVariable> Used(Instruction instruction)
     {
         var defined = Defined(instruction);
+        // (gap-ssa) only the destination operand itself is not a read: `x = x + 1` (a local that is not single-assignment) reads x
+        var definedAt = defined == null ? -1 : instruction.OpCode == OpCode.Call ? 1 : 0;
 
-        foreach (var operand in instruction.Operands)
+        for (var n = 0; n < instruction.Operands.Count; n++)
         {
-            switch (operand)
+            switch (instruction.Operands[n])
             {
-                case LocalVariable local when !ReferenceEquals(local, defined):
+                case LocalVariable local when !(n == definedAt && ReferenceEquals(local, defined)):
                     yield return local;
                     break;
                 case MemoryOperand memory:

@@ -187,23 +187,26 @@ public static class MultiDimArrayAccessRecovery
             foreach (var reader in readers)
             {
                 if (!homes.TryGetValue(reader, out var from)) return null;
-                var visited = new HashSet<Graphs.Block>(ReferenceEqualityComparer.Instance);
-                var work = new Stack<(Graphs.Block Block, int Index)>();
-                work.Push((from.Block, from.Index + 1));
+                // killed = a write of the leaf, then the access, without this read running again in between (a loop back to the
+                // read reads the new value - that path is fine)
+                var visited = new HashSet<(Graphs.Block, bool)>();
+                var work = new Stack<(Graphs.Block Block, int Index, bool Written)>();
+                work.Push((from.Block, from.Index + 1, false));
                 while (work.Count > 0 && !killed)
                 {
-                    var (block, start) = work.Pop();
-                    var reached = false;
+                    var (block, start, written) = work.Pop();
+                    var ended = false;
                     for (var n = start; n < block.Instructions.Count; n++)
                     {
                         var instruction = block.Instructions[n];
-                        if (ReferenceEquals(instruction, access)) { reached = true; break; }
-                        if (ReferenceEquals(instruction.Destination, leaf)) { killed = true; break; }
+                        if (ReferenceEquals(instruction, access)) { killed = written; ended = true; break; }
+                        if (ReferenceEquals(instruction, reader)) { ended = true; break; }
+                        if (ReferenceEquals(instruction.Destination, leaf)) written = true;
                     }
-                    if (reached || killed) continue;
+                    if (ended) continue;
                     foreach (var successor in block.Successors)
-                        if (toAccess.Contains(successor) && visited.Add(successor))
-                            work.Push((successor, 0));
+                        if (toAccess.Contains(successor) && visited.Add((successor, written)))
+                            work.Push((successor, 0, written));
                 }
                 if (killed) break;
             }

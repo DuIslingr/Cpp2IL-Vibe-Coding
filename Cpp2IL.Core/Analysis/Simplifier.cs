@@ -312,6 +312,7 @@ public static class Simplifier
         {
             var visited = new HashSet<Block>();
             var remaining = new Stack<(Block, int)>(); // (BDSP 2026-12-02) not sized to the graph: these walks run per copy and mostly stop early
+            HashSet<Block>? tainted = null;
 
 #if NET5_0_OR_GREATER
             // (BDSP 2026-12-02) no EnsureCapacity(blocks) per walk: O(blocks) per copy
@@ -408,11 +409,43 @@ public static class Simplifier
                     // local the replacement must not flow past it - the value there is path-dependent.
                     if (stopAtJoins && successor.Predecessors.Count > 1)
                         continue;
+                    // (gap-ssa) a join another path enters after writing the local or its replacement again: the walk stops at
+                    // such a write only on the paths it takes first, so a join reached before it took the copy's value along
+                    // every path (a loop's `i` copied, then the copy read past the back edge that wrote i again)
+                    if (successor.Predecessors.Count > 1 && !visited.Contains(successor)
+                        && (tainted ??= Rewritten(startBlock, startIndex - 1, local, replacement)).Contains(successor))
+                        continue;
 
                     if (visited.Add(successor))
                         remaining.Push((successor, 0));
                 }
             }
+        }
+
+        // (gap-ssa) the blocks some path reaches after writing `local` or `replacement` again (or passing its address) without running
+        // the copy at copyIndex of `start` again; a write before the copy in its own block is overwritten by the copy itself
+        private HashSet<Block> Rewritten(Block start, int copyIndex, LocalVariable local, IOperand replacement)
+        {
+            var replacementLocal = replacement as LocalVariable;
+            bool Writes(Instruction instruction) => instruction.Destination is LocalVariable d
+                    && (ReferenceEquals(d, local) || ReferenceEquals(d, replacementLocal))
+                || instruction.Operands.Any(o => o is AddressOf { Target: LocalVariable a } && (ReferenceEquals(a, local) || ReferenceEquals(a, replacementLocal)));
+            var result = new HashSet<Block>();
+            var work = new Stack<Block>();
+            foreach (var block in _graph.Blocks)
+            {
+                var from = ReferenceEquals(block, start) ? copyIndex + 1 : 0;
+                var writes = false;
+                for (var n = from; n < block.Instructions.Count && !writes; n++)
+                    writes = Writes(block.Instructions[n]);
+                if (!writes) continue;
+                foreach (var successor in block.Successors)
+                    if (!ReferenceEquals(successor, start) && result.Add(successor)) work.Push(successor);
+            }
+            while (work.Count > 0)
+                foreach (var successor in work.Pop().Successors)
+                    if (!ReferenceEquals(successor, start) && result.Add(successor)) work.Push(successor);
+            return result;
         }
 
         private bool IsLocalUsedAfterInstruction(Block startBlock, int startIndex, LocalVariable local, out bool usedByMemory)
