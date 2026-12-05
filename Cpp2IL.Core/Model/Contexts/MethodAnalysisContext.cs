@@ -1058,12 +1058,17 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // (gap-memory r17) a raw store of a register packed from field-sized lanes (a frame struct copied out in one 8-byte piece):
         // the field stores (last: a lane's own type - a generic call's int result - settles only in the late typing passes)
         PackedLaneFieldStoreRecovery.Run(this); _prof?.Mark();
+        // (gap-verify r9) one wide load of neighbouring byte[] / short[] elements (bounds proven) into a struct of element-wide lanes:
+        // a lane store per element
+        WideArrayLaneRead.Run(this); _prof?.Mark();
         // (gap-verify r8) a pair argument rebuilt field by field from two register halves both read from one struct local of its
         // type, untouched until the call: that local, whole
         PairArgumentWholeLocal.Run(this); _prof?.Mark();
         // (gap-verify r8) a <= 8-byte struct where a narrower integer is wanted: the low bytes = its offset-0 field when exactly that wide
         HeadLaneScalarRead.Run(this); _prof?.Mark();
         // (gap-verify r8) an untyped local holding one reference type or the null the compiler knew: that type
+        // (gap-verify r9) a small packed struct read whole into a register, used whole and lane by lane (narrowings, shifts): the struct
+        PackedStructRegisterTyping.Run(this); _prof?.Mark();
         LateReferenceWebTyping.Run(this); _prof?.Mark();
         // (gap-verify r8) once more: by-value struct arguments (> 16 bytes, passed through a copy's address) whose local got its type
         // only in the late passes
