@@ -28,6 +28,9 @@ public class Arm64FloatImmediateTests
         var emitted = new List<Instruction>();
         typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
             .SetValue(null, new Dictionary<string, ulong>());
+        // This fixture bypasses method conversion, which normally initializes the per-thread alloca address set.
+        typeof(NewArmV8InstructionSet).GetField("allocaSpSet", BindingFlags.NonPublic | BindingFlags.Static)!
+            .SetValue(null, new HashSet<ulong>());
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), new object[] { native, emitted, new List<ulong>(), method });
         var move = emitted.Single(i => i.OpCode == OpCode.Move);

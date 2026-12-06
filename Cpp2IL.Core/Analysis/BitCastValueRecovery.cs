@@ -258,8 +258,9 @@ public static class BitCastValueRecovery
 
     // (gap-dispatch r11) an int FIELD's bits moved into a float without any conversion instruction (`ldr w8, [x8, #0x2c]` of
     // EvData.Aregment.data, then `str w8, [x19, #0x3c]` into Vector3 _moveOffset.x, or `ldr s0` of it): the lift has a numeric
-    // convert for scvtf / ucvtf, so a plain copy from a 4-byte integer field (directly, or through a local defined once by that
-    // field read) into a float local / float field is the bits - BitConverter.Int32BitsToSingle. Runs late (typed, out of SSA).
+    // convert for scvtf / ucvtf, so a plain copy from a 4-byte integer field (directly, or through a local whose definitions are
+    // all raw field loads) into a float local / float field is the bits - BitConverter.Int32BitsToSingle.
+    // Runs late (typed, out of SSA). Multiple raw definitions can remain after SSA copies join; numeric conversions must not.
     public static int IntegerFieldBitsToFloat(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
@@ -273,11 +274,25 @@ public static class BitCastValueRecovery
         var nextIndex = graph.Instructions.Select(i => i.Index).DefaultIfEmpty(0).Max() + 1;
         static bool IntField(IOperand o) => o is FieldReference { Field.FieldType.FullName: "System.Int32" or "System.UInt32" };
         static bool FloatTarget(IOperand o) => o is LocalVariable { Type.FullName: "System.Single" } || o is FieldReference { Field.FieldType.FullName: "System.Single" };
-        var single = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
-            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var instructions = graph.Instructions;
+        var definitions = instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.ToArray());
+        var fieldCopies = new System.Collections.Generic.Dictionary<LocalVariable, bool>();
         var count = 0;
-        bool FromIntField(IOperand source) => IntField(source) || source is LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" } viaLocal
-            && single.TryGetValue(viaLocal, out var d) && d is { OpCode: OpCode.Move, NativeBitCast: 0, Operands: [_, var fieldRead] } && IntField(fieldRead);
+        bool FromIntField(IOperand source)
+        {
+            if (IntField(source)) return true;
+            if (source is not LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" } local) return false;
+            if (fieldCopies.TryGetValue(local, out var known)) return known;
+            // A join may have several definitions, but every one must be the same kind of unconverted 32-bit field load.
+            // Incoming arguments and address-taken storage can also carry an unmodelled value; do not reinterpret those.
+            var raw = local.ParameterIndex < 0 && !method.ParameterLocals.Contains(local)
+                && definitions.TryGetValue(local, out var defs) && defs.Length > 0
+                && defs.All(d => d is { OpCode: OpCode.Move, NativeBitCast: 0, NativeReadSize: 0 or 4,
+                    NativeIntegerSourceView: false, Operands: [_, var fieldRead] } && IntField(fieldRead))
+                && !instructions.Any(i => i.Operands.Any(o => AddressesLocal(o, local)));
+            return fieldCopies[local] = raw;
+        }
         static bool FloatValue(IOperand o) => o is LocalVariable { Type.FullName: "System.Single" } || o is FieldReference { Field.FieldType.FullName: "System.Single" } || o is FloatLiteral;
         foreach (var block in graph.Blocks)
         foreach (var instruction in block.Instructions.ToArray())
@@ -320,6 +335,15 @@ public static class BitCastValueRecovery
         }
         return count;
     }
+
+    private static bool AddressesLocal(IOperand operand, LocalVariable local) => operand switch
+    {
+        AddressOf a => Mentions(a.Target, local) || AddressesLocal(a.Target, local),
+        MemoryOperand m => m.Base != null && AddressesLocal(m.Base, local) || m.Index != null && AddressesLocal(m.Index, local),
+        FieldReference f => f.Parent != null && AddressesLocal(f.Parent, local),
+        ArrayAccess a => AddressesLocal(a.Index, local),
+        _ => false
+    };
 
     // (gap-dispatch r11) a miss is not cached: a method may be looked up before InjectPlayerCorlibMembers adds Int32BitsToSingle
     // (a cached null made every later pair-float field rebuild throw "Int32BitsToSingle missing")
