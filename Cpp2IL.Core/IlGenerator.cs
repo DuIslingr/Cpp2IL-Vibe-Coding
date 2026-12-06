@@ -1396,7 +1396,18 @@ public static class IlGenerator
                 {
                     // (a second operand is a small struct's X1, used only by the rebuild above)
                     if (instruction.Operands.Count is 1 or 2)
+                    {
                         LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType);
+                        // A shared generic value may have a boxed home because another consumer needs an interface.
+                        // Returning that reference as T corrupts value-type results; restore the declared stack type.
+                        // unbox.any also casts reference instantiations. Typed T, pointer/byref homes and explicit
+                        // zero/default handling retain their existing paths.
+                        if (context.ReturnType is GenericParameterTypeAnalysisContext returnedParameter
+                            && !IsZeroConstant(instruction.Operands[0])
+                            && DestinationType(instruction.Operands[0]) is { IsValueType: false }
+                                and not (GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext))
+                            instructions.Add(CilOpCodes.Unbox_Any, returnedParameter.ToTypeSignature().ToTypeDefOrRef());
+                    }
                     else
                         instructions.Add(CilOpCodes.Ldnull); // ret still pops a value even if we lost track of it
                 }
