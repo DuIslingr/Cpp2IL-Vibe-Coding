@@ -30,6 +30,16 @@ namespace Cpp2IL.Core.Analysis;
 /// it is. Larger targets match first, so a copy of a target that itself contains an inlined smaller target is lifted whole.
 /// A match covering a caller's ENTIRE body (wrapper or twin - the binary cannot tell) is only reported unless
 /// CPP2IL_INLINE_LIFT_WHOLE=1. CPP2IL_INLINE_LIFT_REPORT=&lt;file&gt; writes one row per lifted or refused copy.
+///
+/// (gap-inline2 2026-12-05) Differences that are only layout / register allocation / tail shape are accepted: a conditional branch
+/// on a single-use `x == 0` temporary is compared as a branch on x with the arms swapped; layout trampolines (blocks that only `br`
+/// on) are followed on both sides and removed with the copy when only it reaches them; a `br` to the very next instruction is no
+/// block boundary; a bool/int return that feeds the caller's branch directly (constant returns jumping straight into an arm) becomes
+/// `call; brtrue T; br F` when the caller really tests it (T != F); an argument the callee's body never reads may differ (dead-argument
+/// elimination); a target that never reads `this` takes the caller's `this` inside its own type. Templates: virtual targets (their own
+/// body, called non-virtually: the devirtualized copy), 1-statement bodies only where a twin is impossible (a private member of the
+/// target's type, caller outside it), pure-arithmetic bodies from 8 statements. Debug: CPP2IL_INLINE_LIFT_TRACE=&lt;caller key part&gt;,
+/// CPP2IL_INLINE_LIFT_MINDEPTH=&lt;n&gt; (report shallower partial copies).
 /// </summary>
 public static class InlinedCallLift
 {
@@ -37,6 +47,7 @@ public static class InlinedCallLift
     {
         public required CilInstruction I;
         public required Node[] Kids;
+        public CilCode? Op;   // a canonical conditional branch: brtrue semantics on Kids[0], whatever I's opcode is
         public IEnumerable<CilInstruction> All() => Kids.SelectMany(k => k.All()).Append(I);
     }
 
@@ -49,6 +60,12 @@ public static class InlinedCallLift
         public readonly List<Block> Pred = [];
         public Node? Last => Stmts.Count > 0 ? Stmts[^1] : null;
         public bool IsReturn => Last?.I.OpCode.Code == CilCode.Ret;
+        // (gap-inline2) the canonical view region matching uses: a conditional branch on a single-use `x == 0` temporary (or a copy
+        // of one) tests x with the arms swapped - the same flow, written by another register allocation / block layout
+        public List<Node> CStmts = [];
+        public List<Block> CSucc = [];
+        // a block that only jumps on (a layout trampoline: `br` and nothing else)
+        public bool IsTrampoline => CStmts is [{ } only] && only.I.OpCode.FlowControl == CilFlowControl.Branch && Succ.Count == 1;
     }
 
     public sealed class Body
@@ -62,7 +79,15 @@ public static class InlinedCallLift
         public int StatementCount => Blocks.Sum(b => b.Stmts.Count);
     }
 
-    public sealed record Template(MethodDefinition Method, string Key, Body Body, int Size, HashSet<string> Members);
+    public sealed record Template(MethodDefinition Method, string Key, Body Body, int Size, HashSet<string> Members)
+    {
+        // the one block a straight-line target's code sits in: its only block, or the return block its entry trampoline leads to
+        public Block? Straight => Body.Blocks.Count == 1 ? Body.Blocks[0] : Resolve(Body.Blocks[0]) is { IsReturn: true } r ? r : null;
+        public bool NoTwinOutside;   // references a private member of its own type: a copy outside that type can only be inlined
+        public bool TwinRisk;        // so small that a hand-written twin is likely: lifted only where NoTwinOutside rules a twin out
+        public string TwinWhy = "";
+        public bool Virtual => Method.IsVirtual && !Method.IsFinal && !Method.DeclaringType!.IsSealed;
+    }
 
     // ---------- parsing ----------
 
@@ -92,10 +117,24 @@ public static class InlinedCallLift
             instrs = copy;
         }
         var body = new Body { Method = method, Cil = cil, Instrs = instrs, Locals = cil.LocalVariables.ToList() };
+        // (gap-inline2) `br` to the very next instruction, which nothing else names, is layout only (a straight run the emitter split):
+        // it is dropped from the statements and the run stays one block, so a copy split that way still matches a one-block target
+        var referrers = new Dictionary<CilInstruction, int>(ReferenceEqualityComparer.Instance);
+        foreach (var i in instrs) foreach (var t in Targets(i)) referrers[t] = referrers.GetValueOrDefault(t) + 1;
+        if (!snapshot)
+            foreach (var eh in cil.ExceptionHandlers)
+                foreach (var l in new[] { eh.TryStart, eh.TryEnd, eh.HandlerStart, eh.HandlerEnd, eh.FilterStart })
+                    if (l is CilInstructionLabel { Instruction: { } x }) referrers[x] = referrers.GetValueOrDefault(x) + 2;
+        var layoutBr = new HashSet<CilInstruction>(ReferenceEqualityComparer.Instance);
+        for (var n = 0; n + 1 < instrs.Count; n++)
+            if (Norm(instrs[n].OpCode.Code) == CilCode.Br && Targets(instrs[n]).FirstOrDefault() is { } bt && ReferenceEquals(bt, instrs[n + 1])
+                && referrers.GetValueOrDefault(bt) == 1)
+                layoutBr.Add(instrs[n]);
         var leaders = new HashSet<CilInstruction>(ReferenceEqualityComparer.Instance) { instrs[0] };
         for (var n = 0; n < instrs.Count; n++)
         {
             var i = instrs[n];
+            if (layoutBr.Contains(i)) continue;
             if (i.OpCode.FlowControl is CilFlowControl.Branch or CilFlowControl.ConditionalBranch)
                 foreach (var t in Targets(i)) leaders.Add(t);
             if (IsTerminator(i) && n + 1 < instrs.Count) leaders.Add(instrs[n + 1]);
@@ -120,7 +159,7 @@ public static class InlinedCallLift
             var stack = new Stack<Node>();
             foreach (var i in block.Instrs)
             {
-                if (i.OpCode.Code == CilCode.Nop) continue;
+                if (i.OpCode.Code == CilCode.Nop || layoutBr.Contains(i)) continue;
                 int pop, push;
                 try { pop = i.GetStackPopCount(!method.Signature!.ReturnsValue); push = i.GetStackPushCount(); }
                 catch { return null; }
@@ -140,7 +179,7 @@ public static class InlinedCallLift
         for (var b = 0; b < body.Blocks.Count; b++)
         {
             var block = body.Blocks[b];
-            var last = block.Instrs.LastOrDefault(i => i.OpCode.Code != CilCode.Nop);
+            var last = block.Instrs.LastOrDefault(i => i.OpCode.Code != CilCode.Nop && !layoutBr.Contains(i));
             var next = b + 1 < body.Blocks.Count ? body.Blocks[b + 1] : null;
             var succ = new List<Block>();
             if (last == null) { if (next != null) succ.Add(next); }
@@ -156,7 +195,58 @@ public static class InlinedCallLift
             block.Succ.AddRange(succ);
             foreach (var s in succ) s.Pred.Add(block);
         }
+        Canonicalize(body);
         return body;
+    }
+
+    static bool IsZero(Node n) => n.Kids.Length == 0 && Norm(n.I.OpCode.Code) == CilCode.Ldc_I4 && LdcI4(n.I) == 0;
+
+    // the condition a value / branch really tests: `x == 0` flips the polarity, a single-use temporary defined by the statement just
+    // before (a negation or a plain copy) is looked through, its statement dropped. Returns the remaining statements' count.
+    public static (Node Cond, bool Positive, int Keep) StripCondition(Body body, List<Node> stmts, int keep, Node cond, bool positive, Dictionary<CilLocalVariable, int> uses)
+    {
+        for (var guard = 0; guard < 64; guard++)
+        {
+            if (Norm(cond.I.OpCode.Code) == CilCode.Ceq && cond.Kids.Length == 2 && IsZero(cond.Kids[1])) { cond = cond.Kids[0]; positive = !positive; continue; }
+            if (Norm(cond.I.OpCode.Code) == CilCode.Ldloc && cond.Kids.Length == 0 && keep > 0 && Local(body, cond.I) is { } v
+                && stmts[keep - 1] is { } def && Norm(def.I.OpCode.Code) == CilCode.Stloc && def.Kids.Length == 1 && ReferenceEquals(Local(body, def.I), v)
+                && uses.GetValueOrDefault(v) == 1
+                && (Norm(def.Kids[0].I.OpCode.Code) == CilCode.Ceq && def.Kids[0].Kids.Length == 2 && IsZero(def.Kids[0].Kids[1])
+                    || Norm(def.Kids[0].I.OpCode.Code) == CilCode.Ldloc && def.Kids[0].Kids.Length == 0))
+            { cond = def.Kids[0]; keep--; continue; }
+            break;
+        }
+        return (cond, positive, keep);
+    }
+
+    public static Dictionary<CilLocalVariable, int> LocalUses(Body body)
+    {
+        var uses = new Dictionary<CilLocalVariable, int>(ReferenceEqualityComparer.Instance);
+        foreach (var i in body.Instrs)
+            if (Norm(i.OpCode.Code) is CilCode.Ldloc or CilCode.Ldloca && Local(body, i) is { } l) uses[l] = uses.GetValueOrDefault(l) + 1;
+        return uses;
+    }
+
+    static void Canonicalize(Body body)
+    {
+        Dictionary<CilLocalVariable, int>? uses = null;
+        foreach (var block in body.Blocks)
+        {
+            block.CStmts = block.Stmts.ToList();
+            block.CSucc = block.Succ.ToList();
+            if (block.Last is not { } last || Norm(last.I.OpCode.Code) is not (CilCode.Brtrue or CilCode.Brfalse) || last.Kids.Length != 1 || block.Succ.Count != 2) continue;
+            uses ??= LocalUses(body);
+            var (cond, positive, keep) = StripCondition(body, block.Stmts, block.Stmts.Count - 1, last.Kids[0], Norm(last.I.OpCode.Code) == CilCode.Brtrue, uses);
+            block.CStmts = block.Stmts.Take(keep).Append(new Node { I = last.I, Kids = [cond], Op = CilCode.Brtrue }).ToList();
+            if (!positive) block.CSucc = [block.Succ[1], block.Succ[0]];
+        }
+    }
+
+    // follow layout trampolines (blocks that only `br` on); the skipped blocks are collected when asked
+    static Block Resolve(Block b, List<Block>? skipped = null)
+    {
+        for (var n = 0; n < 16 && b.IsTrampoline; n++) { skipped?.Add(b); b = b.CSucc[0]; }
+        return b;
     }
 
     // ---------- keys (graft's Keys.Of, non-generic subset) ----------
@@ -206,7 +296,9 @@ public static class InlinedCallLift
     public static (Template? Template, string Why) MakeTemplate(MethodDefinition method)
     {
         if (method.GenericParameters.Count > 0 || method.DeclaringType!.GenericParameters.Count > 0) return (null, "generic");
-        if (method.IsVirtual && !method.IsFinal && !method.DeclaringType.IsSealed) return (null, "virtual");
+        // (gap-inline2) a virtual target is matched as its own body: a copy of it is that implementation devirtualized and inlined,
+        // lifted as a non-virtual call (exactly that body; the receiver's static type must fit, CheckPlan)
+        if (method.DeclaringType.IsInterface || method.IsAbstract) return (null, "abstract / interface");
         if (method.IsConstructor) return (null, "constructor");
         // a compiler-generated member's name (<M>g__Local|0, <>c__DisplayClass) is the compiler's, not a contract: a call to it
         // cannot be mapped onto another compile of the source (graft plan: "no match for the compiler-generated ...")
@@ -220,10 +312,21 @@ public static class InlinedCallLift
             return (null, "leave/endfinally");
         var significant = body.Blocks.Sum(b => b.Stmts.Count(s => s.I.OpCode.FlowControl is not (CilFlowControl.Branch or CilFlowControl.Return)));
         var members = MembersOf(body).ToHashSet();
-        if (significant < 2) return (null, "trivial body (" + significant + " statements)");
-        if (members.Count == 0) return (null, "no member reference (pure arithmetic)");
-        return (new Template(method, KeyOf(method), body, body.Instrs.Count, members), "");
+        // (gap-inline2) a 1-statement body is matched only where a hand-written twin is impossible: it touches a private member of its
+        // own type and the caller is outside that type; a pure-arithmetic body (no member reference) only from PureMinimum statements
+        if (significant < 1) return (null, "trivial body (" + significant + " statements)");
+        if (members.Count == 0 && significant < PureMinimum) return (null, "no member reference (pure arithmetic, " + significant + " statements)");
+        var privateOwn = body.Instrs.Select(i => i.Operand).Any(o => o is FieldDefinition { IsPrivate: true } f && ReferenceEquals(f.DeclaringType, method.DeclaringType)
+            || o is MethodDefinition { IsPrivate: true } pm && ReferenceEquals(pm.DeclaringType, method.DeclaringType));
+        return (new Template(method, KeyOf(method), body, body.Instrs.Count, members)
+        {
+            NoTwinOutside = privateOwn, TwinRisk = significant < 2, TwinWhy = significant < 2 ? "1 statement" : "",
+        }, "");
     }
+
+    const int PureMinimum = 8;
+    static readonly string? Trace = Environment.GetEnvironmentVariable("CPP2IL_INLINE_LIFT_TRACE") is { Length: > 0 } tr ? tr : null;
+    static readonly int? MinDepth = int.TryParse(Environment.GetEnvironmentVariable("CPP2IL_INLINE_LIFT_MINDEPTH"), out var md) ? md : null;
 
     // ---------- matching ----------
 
@@ -310,9 +413,10 @@ public static class InlinedCallLift
         public readonly Dictionary<Parameter, LValue> Refs = new(ReferenceEqualityComparer.Instance);
         public string Why = "";
         public int Depth;
+        public int TAt = -1, CAt = -1;   // the last statement pair compared (template / caller IL offsets) - where a partial copy stopped
         public Match Clone()
         {
-            var m = new Match { Why = Why, Depth = Depth };
+            var m = new Match { Why = Why, Depth = Depth, TAt = TAt, CAt = CAt };
             foreach (var kv in T2C) m.T2C[kv.Key] = kv.Value;
             foreach (var kv in C2T) m.C2T[kv.Key] = kv.Value;
             foreach (var kv in Values) m.Values[kv.Key] = kv.Value;
@@ -372,8 +476,9 @@ public static class InlinedCallLift
         public bool Eq(Node t, Node c)
         {
             M.Depth++;
-            var tc = Norm(t.I.OpCode.Code);
-            var cc = Norm(c.I.OpCode.Code);
+            M.TAt = t.I.Offset; M.CAt = c.I.Offset;
+            var tc = Norm(t.Op ?? t.I.OpCode.Code);
+            var cc = Norm(c.Op ?? c.I.OpCode.Code);
             if (tc == CilCode.Ldarg)
             {
                 var p = Param(T, t.I);
@@ -437,7 +542,17 @@ public static class InlinedCallLift
             }
             if (t.Kids.Length != c.Kids.Length) return Fail("arity");
             for (var k = 0; k < t.Kids.Length; k++)
+            {
+                if (tc is CilCode.Call or CilCode.Callvirt && t.Kids[k].Kids.Length == 0 && c.Kids[k].Kids.Length == 0 && IsValueLeaf(c.Kids[k])
+                    && (IsValueLeaf(t.Kids[k]) || Norm(t.Kids[k].I.OpCode.Code) == CilCode.Ldarg) && IsDeadArgument(t.I.Operand, k))
+                {
+                    // (gap-inline2) an argument the callee's own body never reads: the compiler passes whatever its register held
+                    // (dead-argument elimination) - any side-effect-free leaf is the same call
+                    if (!Try(() => Eq(t.Kids[k], c.Kids[k]))) M.Why = "";
+                    continue;
+                }
                 if (!Eq(t.Kids[k], c.Kids[k])) return false;
+            }
             return true;
         }
 
@@ -445,10 +560,36 @@ public static class InlinedCallLift
         {
             var saved = M.Clone();
             if (f()) return true;
-            var why = M.Why; var depth = M.Depth;
+            var why = M.Why; var depth = M.Depth; var (ta, ca) = (M.TAt, M.CAt);
             M.CopyFrom(saved);
-            M.Why = why; M.Depth = depth;
+            M.Why = why; M.Depth = depth; M.TAt = ta; M.CAt = ca;
             return false;
+        }
+    }
+
+    static readonly Dictionary<MethodDefinition, bool[]> DeadArgs = new(ReferenceEqualityComparer.Instance);
+
+    // argument k (this = 0 for an instance method) of a non-virtual callee whose generated body never loads, stores or takes the address
+    // of that parameter
+    static bool IsDeadArgument(object? operand, int k)
+    {
+        if (operand is not MethodDefinition m || m.IsVirtual && !m.IsFinal || m.CilMethodBody is not { } cil || cil.Instructions.Count == 0) return false;
+        lock (DeadArgs)
+        {
+            if (!DeadArgs.TryGetValue(m, out var dead))
+            {
+                var ps = m.Parameters.ThisParameter is { } th && !m.IsStatic ? m.Parameters.Prepend(th).ToList() : m.Parameters.ToList();
+                dead = new bool[ps.Count];
+                var used = new HashSet<Parameter>(ReferenceEqualityComparer.Instance);
+                var ok = true;
+                foreach (var i in cil.Instructions)
+                    if (Norm(i.OpCode.Code) is CilCode.Ldarg or CilCode.Ldarga or CilCode.Starg)
+                        try { used.Add(i.GetParameter(m.Parameters)); } catch { ok = false; }
+                var stub = cil.Instructions.Any(i => i.Operand is string str && (str.StartsWith("Cpp2IL recovery failure") || str.Contains("Method body not") || str.Contains("Cpp2IL")));
+                for (var n = 0; ok && !stub && n < ps.Count; n++) dead[n] = !used.Contains(ps[n]) && !(n == 0 && !m.IsStatic);
+                DeadArgs[m] = dead;
+            }
+            return k < dead.Length && dead[k];
         }
     }
 
@@ -467,6 +608,8 @@ public static class InlinedCallLift
         public CilInstruction? Anchor;            // the instruction replaced by the call sequence (default: Replace[0])
         public List<Node> Foreign = [];           // caller statements interleaved with a reordered copy (stay in place)
         public CilInstruction? ContinueAt;        // mid-block continuation (the target's single return block opened a caller block)
+        public bool Fused;                        // the bool/int result goes straight into a branch: brtrue FusedTrue; br FusedFalse
+        public Block? FusedTrue, FusedFalse;
     }
 
     // one-block target: its statements inside one caller block, in order or (bounded) reordered: the copy's ordered statements
@@ -485,7 +628,7 @@ public static class InlinedCallLift
 
     static Plan? MatchStraight(Template tp, Body cb, Block block, int start, Ctx x)
     {
-        var tstmts = tp.Body.Blocks[0].Stmts;
+        var tstmts = tp.Straight!.Stmts;
         var ret = tstmts[^1];
         var n = tstmts.Count - 1;
         if (start + n > block.Stmts.Count) return null;
@@ -509,8 +652,8 @@ public static class InlinedCallLift
                     if (Place(k + 1, ordered ? c : lastOrdered)) return true;
                     usedIdx.Remove(c);
                 }
-                var why = x.M.Why; var depth = x.M.Depth;
-                x.M.CopyFrom(saved); x.M.Why = why; x.M.Depth = Math.Max(depth, saved.Depth);
+                var why = x.M.Why; var depth = x.M.Depth; var (ta, ca) = (x.M.TAt, x.M.CAt);
+                x.M.CopyFrom(saved); x.M.Why = why; x.M.Depth = Math.Max(depth, saved.Depth); x.M.TAt = ta; x.M.CAt = ca;
             }
             return false;
         }
@@ -533,6 +676,11 @@ public static class InlinedCallLift
         }
         else { x.Fail("returned value not stored by the caller"); return null; }
         var instrs = used.SelectMany(u => InstructionsOf(block, [u])).ToList();
+        // layout `br`s (to the next instruction) between the copy's statements go with it
+        var inCopy = new HashSet<CilInstruction>(instrs, ReferenceEqualityComparer.Instance);
+        var firstAt = block.Instrs.FindIndex(inCopy.Contains); var lastAt = block.Instrs.FindLastIndex(inCopy.Contains);
+        for (var bi = firstAt + 1; bi < lastAt; bi++)
+            if (Norm(block.Instrs[bi].OpCode.Code) == CilCode.Br && !inCopy.Contains(block.Instrs[bi])) instrs.Add(block.Instrs[bi]);
         var lastIndex = block.Stmts.IndexOf(lastStmt);
         var before = lo > 0 || cb.Blocks.Any(b => !ReferenceEquals(b, block) && b.Stmts.Count > 0 && b.Index < block.Index);
         var afterStmts = block.Stmts.Skip(lastIndex + 1).ToList();
@@ -552,20 +700,65 @@ public static class InlinedCallLift
         return block.Instrs.GetRange(first, last - first + 1);
     }
 
-    // multi-block target: entry statements = a suffix of a caller block, then the target's blocks in lockstep
+    // multi-block target: entry statements = a suffix of a caller block, then the target's blocks in lockstep. Blocks are compared in
+    // their canonical view (branch polarity, layout trampolines followed on both sides).
     static Plan? MatchRegion(Template tp, Body cb, Block entry, int start, Ctx x)
     {
         var tbody = tp.Body;
-        var tEntry = tbody.Blocks[0];
-        if (entry.Stmts.Count - start != tEntry.Stmts.Count) return null;
+        var tEntry = Resolve(tbody.Blocks[0]);
+        if (entry.CStmts.Count - start != tEntry.CStmts.Count) return null;
         var map = new Dictionary<Block, Block>(ReferenceEqualityComparer.Instance);
         var region = new HashSet<Block>(ReferenceEqualityComparer.Instance);
-        var exitStores = new List<Node>();
+        var tramps = new List<Block>();
         Block? cont = null; CilLocalVariable? result = null; bool? tail = null;
         // the target's only return block whose statements open a caller block that then goes on (the call continues mid-block)
         Block? partialExit = null; List<Node>? partialStmts = null; CilInstruction? continueAt = null;
+        // (gap-inline2) a bool/int return fused with the caller's branch: every return path ends in the caller's test of the value (or,
+        // returning a constant, jumps straight into the arm that test would take) - the call becomes `call; brtrue T; br F`
+        Block? fusedT = null, fusedF = null; var fused = false;
+        Dictionary<CilLocalVariable, int>? tuses = null;
         var returnBlocks = tbody.Blocks.Count(b => b.IsReturn);
         var returnsValue = tp.Method.Signature!.ReturnsValue;
+        var fusable = returnsValue && StackCompatible(tp.Method.Signature.ReturnType, tp.Method.DeclaringModule!.CorLibTypeFactory.Int32);
+        bool Arm(bool truth, Block arm)
+        {
+            if (truth) { if (fusedT != null && !ReferenceEquals(fusedT, arm)) return x.Fail("fused returns branch to different caller blocks"); fusedT = arm; }
+            else { if (fusedF != null && !ReferenceEquals(fusedF, arm)) return x.Fail("fused returns branch to different caller blocks"); fusedF = arm; }
+            return true;
+        }
+        bool TryFused(Block ts, Block cs)
+        {
+            if (!fusable) return false;
+            var pre = ts.CStmts.Count - 1;
+            tuses ??= LocalUses(tbody);
+            var (cond, pos, keep) = StripCondition(tbody, ts.CStmts, pre, ts.Last!.Kids[0], true, tuses);
+            if (cond.Kids.Length == 0 && Norm(cond.I.OpCode.Code) == CilCode.Ldc_I4)
+            {
+                // a constant return: the caller runs the return block's statements (if any) and goes to the arm the test would take
+                var arm = cs;
+                if (keep > 0)
+                {
+                    if (cs.CStmts.Count != keep + 1 || cs.CStmts[^1].I.OpCode.FlowControl != CilFlowControl.Branch) return x.Fail("return path shape");
+                    for (var j = 0; j < keep; j++) if (!x.Eq(ts.CStmts[j], cs.CStmts[j])) return false;
+                    if (map.TryGetValue(ts, out var had) && !ReferenceEquals(had, cs)) return x.Fail("return block maps twice");
+                    map[ts] = cs; region.Add(cs);
+                    arm = Resolve(cs.CSucc[0], tramps);
+                }
+                if (!Arm(LdcI4(cond.I) != 0 == pos, arm)) return false;
+            }
+            else
+            {
+                if (cs.CStmts.Count != keep + 1 || cs.CStmts[^1].Op != CilCode.Brtrue) return x.Fail("return path shape");
+                for (var j = 0; j < keep; j++) if (!x.Eq(ts.CStmts[j], cs.CStmts[j])) return false;
+                if (!x.Eq(cond, cs.CStmts[^1].Kids[0])) return false;
+                if (map.TryGetValue(ts, out var had) && !ReferenceEquals(had, cs)) return x.Fail("return block maps twice");
+                map[ts] = cs; region.Add(cs);
+                var a0 = Resolve(cs.CSucc[0], tramps); var a1 = Resolve(cs.CSucc[1], tramps);
+                if (!Arm(pos, a0) || !Arm(!pos, a1)) return false;
+            }
+            fused = true;
+            return true;
+        }
         var queue = new Queue<(Block T, Block C, int Start)>();
         queue.Enqueue((tEntry, entry, start));
         map[tEntry] = entry;
@@ -573,19 +766,21 @@ public static class InlinedCallLift
         {
             var (tb, cblk, s0) = queue.Dequeue();
             if (!ReferenceEquals(cblk, entry)) region.Add(cblk);
-            if (cblk.Stmts.Count - s0 != tb.Stmts.Count) { x.Fail("block length differs"); return null; }
-            for (var k = 0; k < tb.Stmts.Count; k++)
-                if (!x.Eq(tb.Stmts[k], cblk.Stmts[s0 + k])) return null;
-            if (tb.Succ.Count != cblk.Succ.Count) { x.Fail("successor count differs"); return null; }
-            for (var k = 0; k < tb.Succ.Count; k++)
+            if (cblk.CStmts.Count - s0 != tb.CStmts.Count) { x.Fail("block length differs"); return null; }
+            for (var k = 0; k < tb.CStmts.Count; k++)
+                if (!x.Eq(tb.CStmts[k], cblk.CStmts[s0 + k])) return null;
+            if (tb.CSucc.Count != cblk.CSucc.Count) { x.Fail("successor count differs"); return null; }
+            for (var k = 0; k < tb.CSucc.Count; k++)
             {
-                var ts = tb.Succ[k]; var cs = cblk.Succ[k];
+                var ts = Resolve(tb.CSucc[k]); var cs = Resolve(cblk.CSucc[k], tramps);
+                if (ReferenceEquals(ts, tEntry) && start > 0) { x.Fail("loop back to a copy that starts mid-block"); return null; }
                 if (ts.IsReturn)
                 {
                     // the target returns: the caller goes on at one continuation (a value: stored in one local first)
                     var rstmt = ts.Last!;
-                    var pre = ts.Stmts.Count - 1;
+                    var pre = ts.CStmts.Count - 1;
                     if (returnsValue != (rstmt.Kids.Length == 1)) { x.Fail("return arity"); return null; }
+                    if (fused) { if (!x.Try(() => TryFused(ts, cs))) return null; continue; }
                     if (!returnsValue && pre == 0)
                     {
                         if (cont != null && !ReferenceEquals(cont, cs)) { x.Fail("returns continue at different caller blocks"); return null; }
@@ -596,58 +791,68 @@ public static class InlinedCallLift
                     }
                     if (map.TryGetValue(ts, out var mapped)) { if (!ReferenceEquals(mapped, cs)) { x.Fail("return block maps twice"); return null; } continue; }
                     // caller block: the return block's statements, then (value) stloc V <- value, then br/fallthrough K; or ret value (tail)
-                    if (cs.Stmts.Count < pre + 1) { x.Fail("return path too short"); return null; }
-                    for (var j = 0; j < pre; j++)
-                        if (!x.Eq(ts.Stmts[j], cs.Stmts[j])) return null;
-                    var after = cs.Stmts.Skip(pre).ToList();
-                    if (returnsValue && after.Count == 1 && Norm(after[0].I.OpCode.Code) == CilCode.Ret && after[0].Kids.Length == 1)
+                    var shapeOk = cs.CStmts.Count >= pre + 1;
+                    for (var j = 0; shapeOk && j < pre; j++)
+                        if (!x.Try(() => x.Eq(ts.CStmts[j], cs.CStmts[j]))) shapeOk = false;
+                    var after = shapeOk ? cs.CStmts.Skip(pre).ToList() : [];
+                    if (!shapeOk) { }
+                    else if (returnsValue && after.Count == 1 && Norm(after[0].I.OpCode.Code) == CilCode.Ret && after[0].Kids.Length == 1)
                     {
                         if (tail == false || !x.Eq(rstmt.Kids[0], after[0].Kids[0])) { x.Fail("tail return differs"); return null; }
-                        tail = true;
+                        tail = true; map[ts] = cs; region.Add(cs); continue;
                     }
                     else if (returnsValue && after.Count is 1 or 2 && Norm(after[0].I.OpCode.Code) == CilCode.Stloc
-                        && after[0].Kids.Length == 1 && (after.Count == 1 || Norm(after[1].I.OpCode.Code) == CilCode.Br) && cs.Succ.Count == 1)
+                        && after[0].Kids.Length == 1 && (after.Count == 1 || Norm(after[1].I.OpCode.Code) == CilCode.Br) && cs.CSucc.Count == 1
+                        // (a store of something else - the caller's own use of the value - falls through to the mid-block shape)
+                        && x.Try(() => x.Eq(rstmt.Kids[0], after[0].Kids[0])))
                     {
                         var dl = Local(cb, after[0].I);
                         if (dl == null || tail == true || result != null && !ReferenceEquals(result, dl) || x.M.C2T.ContainsKey(dl) && !ReferenceEquals(x.M.C2T[dl], RetLocal(tbody, rstmt)))
                         { x.Fail("value returns stored in different caller locals"); return null; }
-                        if (!x.Eq(rstmt.Kids[0], after[0].Kids[0])) return null;
-                        if (cont != null && !ReferenceEquals(cont, cs.Succ[0])) { x.Fail("returns continue at different caller blocks"); return null; }
-                        result = dl; cont = cs.Succ[0]; tail = false;
+                        var k2 = Resolve(cs.CSucc[0], tramps);
+                        if (cont != null && !ReferenceEquals(cont, k2)) { x.Fail("returns continue at different caller blocks"); return null; }
+                        result = dl; cont = k2; tail = false; map[ts] = cs; region.Add(cs); continue;
                     }
-                    else if (returnsValue && after.Count <= 1 && (after.Count == 0 || Norm(after[0].I.OpCode.Code) == CilCode.Br) && cs.Succ.Count == 1
+                    else if (returnsValue && after.Count <= 1 && (after.Count == 0 || Norm(after[0].I.OpCode.Code) == CilCode.Br) && cs.CSucc.Count == 1
                         && RetLocal(tbody, rstmt) is { } rl && x.M.T2C.TryGetValue(rl, out var rv))
                     {
                         // the returned local already is a caller local (an iterator kickoff's state machine object)
                         if (tail == true || result != null && !ReferenceEquals(result, rv)) { x.Fail("value returns in different caller locals"); return null; }
-                        if (cont != null && !ReferenceEquals(cont, cs.Succ[0])) { x.Fail("returns continue at different caller blocks"); return null; }
-                        result = rv; cont = cs.Succ[0]; tail = false;
+                        var k2 = Resolve(cs.CSucc[0], tramps);
+                        if (cont != null && !ReferenceEquals(cont, k2)) { x.Fail("returns continue at different caller blocks"); return null; }
+                        result = rv; cont = k2; tail = false; map[ts] = cs; region.Add(cs); continue;
                     }
-                    else if (!returnsValue && after.Count <= 1 && (after.Count == 0 || Norm(after[0].I.OpCode.Code) == CilCode.Br) && cs.Succ.Count == 1)
+                    else if (!returnsValue && after.Count <= 1 && (after.Count == 0 || Norm(after[0].I.OpCode.Code) == CilCode.Br) && cs.CSucc.Count == 1)
                     {
-                        if (cont != null && !ReferenceEquals(cont, cs.Succ[0])) { x.Fail("returns continue at different caller blocks"); return null; }
-                        cont = cs.Succ[0]; tail = false;
+                        var k2 = Resolve(cs.CSucc[0], tramps);
+                        if (cont != null && !ReferenceEquals(cont, k2)) { x.Fail("returns continue at different caller blocks"); return null; }
+                        cont = k2; tail = false; map[ts] = cs; region.Add(cs); continue;
                     }
                     else if (returnBlocks == 1 && cont == null && tail == null)
                     {
-                        var k0 = 0;
+                        var k0 = 0; var partialOk = true;
                         if (returnsValue)
                         {
                             if (after.Count > 0 && Norm(after[0].I.OpCode.Code) == CilCode.Stloc && after[0].Kids.Length == 1 && Local(cb, after[0].I) is { } pl
-                                && !x.M.C2T.ContainsKey(pl) && x.Eq(rstmt.Kids[0], after[0].Kids[0])) { result = pl; k0 = 1; }
+                                && !x.M.C2T.ContainsKey(pl) && x.Try(() => x.Eq(rstmt.Kids[0], after[0].Kids[0]))) { result = pl; k0 = 1; }
                             else if (RetLocal(tbody, rstmt) is { } prl && x.M.T2C.TryGetValue(prl, out var prv)) result = prv;
-                            else { x.Fail("return path shape"); return null; }
+                            else partialOk = false;
                         }
-                        if (k0 >= after.Count) { x.Fail("return path shape"); return null; }
-                        partialExit = cs; partialStmts = cs.Stmts.Take(pre + k0).ToList();
-                        continueAt = InstructionsOf(cs, [after[k0]])[0];
-                        tail = false;
-                        map[ts] = cs;
-                        continue;
+                        if (partialOk && k0 < after.Count)
+                        {
+                            partialExit = cs; partialStmts = cs.CStmts.Take(pre + k0).ToList();
+                            continueAt = InstructionsOf(cs, [after[k0]])[0];
+                            tail = false;
+                            map[ts] = cs;
+                            continue;
+                        }
+                        result = null;
                     }
-                    else { x.Fail("return path shape"); return null; }
-                    map[ts] = cs; region.Add(cs);
-                    continue;
+                    // none of the stored shapes: a return fused with the caller's branch, if every return path is
+                    var baseWhy = shapeOk ? "return path shape" : cs.CStmts.Count < pre + 1 ? "return path too short" : x.M.Why;
+                    if (cont == null && result == null && tail == null && partialExit == null && x.Try(() => TryFused(ts, cs))) continue;
+                    x.Fail(fusable && x.M.Why is { Length: > 0 } fw && fw != baseWhy ? baseWhy + " (as a fused branch: " + fw + ")" : baseWhy);
+                    return null;
                 }
                 if (map.TryGetValue(ts, out var m2)) { if (!ReferenceEquals(m2, cs)) { x.Fail("block maps twice"); return null; } continue; }
                 if (ReferenceEquals(cs, entry) || map.ContainsValue(cs)) { x.Fail("caller block maps twice"); return null; }
@@ -655,19 +860,38 @@ public static class InlinedCallLift
                 queue.Enqueue((ts, cs, 0));
             }
         }
+        if (fused && (cont != null || result != null || tail == true || partialExit != null)) { x.Fail("fused and stored returns mixed"); return null; }
+        // the caller must really test the result (two different arms): a copy whose value nobody reads cannot be told from a
+        // hand-written twin of the target's code (EvCmdFirstBattleSet written out like EvCmdWildBattleSet)
+        if (fused && (fusedT == null || fusedF == null || ReferenceEquals(fusedT, fusedF))) { x.Fail("result never tested by the caller (inlined call or hand-written twin)"); return null; }
         if (cont != null && region.Contains(cont)) { x.Fail("continuation inside the copy"); return null; }
+        // layout trampolines the copy jumped through: removed with it when only the copy reaches them; one reached from outside stays,
+        // and must not lead into the copy
+        var inner = new HashSet<Block>(region, ReferenceEqualityComparer.Instance) { entry };
+        if (partialExit != null) inner.Add(partialExit);
+        var del = new HashSet<Block>(tramps.Where(t => !inner.Contains(t)), ReferenceEqualityComparer.Instance);
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var t in del.ToList())
+                if (t.Pred.Any(p => !inner.Contains(p) && !del.Contains(p))) { del.Remove(t); changed = true; }
+        }
+        foreach (var t in tramps.Where(t => !inner.Contains(t) && !del.Contains(t)))
+            if (Resolve(t) is var rt && (region.Contains(rt) || ReferenceEquals(rt, partialExit))) { x.Fail("copy region entered from outside"); return null; }
         foreach (var b in partialExit == null ? region : region.Append(partialExit))
-            if (b.Pred.Any(p => !region.Contains(p) && !ReferenceEquals(p, entry))) { x.Fail("copy region entered from outside"); return null; }
+            if (b.Pred.Any(p => !region.Contains(p) && !ReferenceEquals(p, entry) && !del.Contains(p))) { x.Fail("copy region entered from outside"); return null; }
         if (partialExit != null && (region.Contains(partialExit) || ReferenceEquals(partialExit, entry))) { x.Fail("continuation inside the copy"); return null; }
-        var replace = InstructionsOf(entry, entry.Stmts.Skip(start).ToList());
+        foreach (var arm in new[] { fusedT, fusedF, cont })
+            if (arm != null && (region.Contains(arm) || del.Contains(arm) || ReferenceEquals(arm, entry))) { x.Fail("continuation inside the copy"); return null; }
+        var replace = InstructionsOf(entry, entry.CStmts.Skip(start).ToList());
         replace.AddRange(entry.Instrs.Skip(RefIndexOf(entry.Instrs, replace[^1]) + 1));
-        var delete = region.OrderBy(b => b.Index).SelectMany(b => b.Instrs).ToList();
+        var delete = region.Concat(del).OrderBy(b => b.Index).SelectMany(b => b.Instrs).ToList();
         if (partialExit != null && partialStmts!.Count > 0) delete.AddRange(InstructionsOf(partialExit, partialStmts));
-        var rest = cb.Blocks.Where(b => !region.Contains(b) && !ReferenceEquals(b, entry) && b.Stmts.Count > 0).ToList();
-        var whole = start == 0 && entry.Index == 0 && (rest.Count == 0 || rest.Count == 1 && ReferenceEquals(rest[0], cont) && PlainReturn(cb, cont!, result));
-        if (returnsValue && result == null && tail != true) { x.Fail("value return not found"); return null; }
-        if (tail != true && cont == null && continueAt == null) { x.Fail("no continuation"); return null; }
-        return new Plan(tp, replace, delete, result, tail == true, cont, whole, x.M) { ContinueAt = continueAt };
+        var rest = cb.Blocks.Where(b => !region.Contains(b) && !del.Contains(b) && !ReferenceEquals(b, entry) && b.Stmts.Count > 0).ToList();
+        var whole = !fused && start == 0 && entry.Index == 0 && (rest.Count == 0 || rest.Count == 1 && ReferenceEquals(rest[0], cont) && PlainReturn(cb, cont!, result));
+        if (returnsValue && result == null && tail != true && !fused) { x.Fail("value return not found"); return null; }
+        if (tail != true && cont == null && continueAt == null && !fused) { x.Fail("no continuation"); return null; }
+        return new Plan(tp, replace, delete, result, tail == true, cont, whole, x.M) { ContinueAt = continueAt, FusedTrue = fusedT, FusedFalse = fusedF, Fused = fused };
     }
 
     static int RefIndexOf(IList<CilInstruction> list, CilInstruction x)
@@ -697,7 +921,7 @@ public static class InlinedCallLift
                 return "result local has its address taken";
             foreach (var t in Targets(i))
                 if (inside.Contains(t) && !ReferenceEquals(t, plan.Replace[0]) && !(cb.BlockOf.TryGetValue(t, out var tb) && ReferenceEquals(tb.Instrs[0], t)
-                    && plan.Delete.Count == 0)) return "jump into the copy";
+                    && plan.Delete.Count == 0)) return $"jump into the copy (IL_{i.Offset:X4} -> IL_{t.Offset:X4})";
         }
         foreach (var eh in cb.Cil.ExceptionHandlers)
             foreach (var l in new[] { eh.TryStart, eh.TryEnd, eh.HandlerStart, eh.HandlerEnd, eh.FilterStart })
@@ -729,12 +953,51 @@ public static class InlinedCallLift
         }
         foreach (var p in plan.Template.Method.Parameters)
             if (!plan.Match.Values.ContainsKey(p) && !plan.Match.Refs.ContainsKey(p)) return "parameter " + p.Name + " unused by the copy (value unknown)";
-        if (!plan.Template.Method.IsStatic && !plan.Match.Values.ContainsKey(plan.Template.Method.Parameters.ThisParameter!))
-            return "this unused by the copy";
+        var tm = plan.Template.Method;
+        if (!tm.IsStatic && !plan.Match.Values.ContainsKey(tm.Parameters.ThisParameter!))
+        {
+            // (gap-inline2) the target's body never reads `this`, so the copy behaves the same for any instance: in an instance method
+            // of the target's own type (RunEvCmd's switch calling this.EvCmdX()) the call takes the caller's `this`
+            if (cb.Method.IsStatic || !Derives(cb.Method.DeclaringType, tm.DeclaringType!)) return "this unused by the copy";
+            plan.Match.Values[tm.Parameters.ThisParameter!] = new Node { I = new CilInstruction(CilOpCodes.Ldarg_0), Kids = [] };
+        }
+        if (plan.Template.TwinRisk && !(plan.Template.NoTwinOutside && !Within(cb.Method.DeclaringType, tm.DeclaringType!)))
+            return "small target (" + plan.Template.TwinWhy + "): a copy here could be a hand-written twin";
+        if (tm.IsVirtual && !tm.IsStatic && !ReceiverFits(plan, cb))
+            return "receiver type does not fit the devirtualized target";
         if (plan.Result != null && !StackCompatible(plan.Result.VariableType, plan.Template.Method.Signature!.ReturnType) && !NeedsCast(plan))
             return "result local type " + plan.Result.VariableType.FullName + " vs " + plan.Template.Method.Signature!.ReturnType.FullName;
         if (!Accessible(plan.Template.Method, cb.Method)) return "target not accessible from the caller";
         return null;
+    }
+
+    static bool Within(TypeDefinition? t, TypeDefinition outer) { for (; t != null; t = t.DeclaringType) if (ReferenceEquals(t, outer)) return true; return false; }
+
+    static bool Derives(TypeDefinition? t, TypeDefinition b)
+    {
+        for (var n = 0; t != null && n < 64; n++)
+        {
+            if (t.FullName == b.FullName) return true;
+            try { t = t.BaseType is { } bt && t.DeclaringModule?.RuntimeContext is { } cx && bt.TryResolve(cx, out var bd) ? bd : null; } catch { return false; }
+        }
+        return false;
+    }
+
+    // a devirtualized target is called non-virtually (exactly the body the copy is): the receiver's static type must be the target's
+    // declaring type or derive from it
+    static bool ReceiverFits(Plan plan, Body cb)
+    {
+        var leaf = plan.Match.Values[plan.Template.Method.Parameters.ThisParameter!];
+        TypeSignature? type = Norm(leaf.I.OpCode.Code) switch
+        {
+            CilCode.Ldloc => Local(cb, leaf.I)?.VariableType,
+            CilCode.Ldarg when leaf.I.OpCode.Code == CilCode.Ldarg_0 && !cb.Method.IsStatic => cb.Method.DeclaringType!.ToTypeSignature(),
+            CilCode.Ldarg => Param(cb, leaf.I)?.ParameterType,
+            _ => null,
+        };
+        if (type == null || type.IsValueType) return false;
+        try { return type.ToTypeDefOrRef() is { } r && cb.Method.DeclaringModule?.RuntimeContext is { } cx && r.TryResolve(cx, out var d) && Derives(d, plan.Template.Method.DeclaringType!); }
+        catch { return false; }
     }
 
     // the target returns its own local of exactly the caller local's (reference) type - an iterator kickoff returns its state machine
@@ -768,8 +1031,6 @@ public static class InlinedCallLift
     static bool Accessible(MethodDefinition target, MethodDefinition caller)
     {
         var tt = target.DeclaringType!; var ct = caller.DeclaringType!;
-        bool Within(TypeDefinition? t, TypeDefinition outer) { for (; t != null; t = t.DeclaringType) if (ReferenceEquals(t, outer)) return true; return false; }
-        bool Derives(TypeDefinition? t, TypeDefinition b) { for (var n = 0; t != null && n < 64; n++) { if (t.FullName == b.FullName) return true; try { t = t.BaseType is { } bt && t.DeclaringModule?.RuntimeContext is { } cx && bt.TryResolve(cx, out var bd) ? bd : null; } catch { return false; } } return false; }
         var sameModule = ReferenceEquals(target.DeclaringModule, caller.DeclaringModule);
         // the declaring type chain must be visible
         for (var t = tt; t != null; t = t.DeclaringType)
@@ -830,7 +1091,20 @@ public static class InlinedCallLift
             }
         }
         seq.Add(new CilInstruction(CilOpCodes.Call, (object)module.DefaultImporter.ImportMethod((IMethodDefOrRef)target)));
-        if (plan.Tail) seq.Add(new CilInstruction(CilOpCodes.Ret));
+        if (plan.Fused)
+        {
+            if (plan.FusedTrue != null && plan.FusedFalse != null && !ReferenceEquals(plan.FusedTrue, plan.FusedFalse))
+            {
+                seq.Add(new CilInstruction(CilOpCodes.Brtrue, plan.FusedTrue.Instrs[0].CreateLabel()));
+                seq.Add(new CilInstruction(CilOpCodes.Br, plan.FusedFalse.Instrs[0].CreateLabel()));
+            }
+            else
+            {
+                seq.Add(new CilInstruction(CilOpCodes.Pop));
+                seq.Add(new CilInstruction(CilOpCodes.Br, (plan.FusedTrue ?? plan.FusedFalse)!.Instrs[0].CreateLabel()));
+            }
+        }
+        else if (plan.Tail) seq.Add(new CilInstruction(CilOpCodes.Ret));
         else
         {
             if (plan.Result != null && NeedsCast(plan))
@@ -889,6 +1163,7 @@ public static class InlinedCallLift
             if (candidates.Count == 0) continue;
             var callerKey = KeyOf(caller);
             var refusedHere = new Dictionary<string, (string Why, int Depth)>();
+            var refusedAt = new Dictionary<string, string>();
             for (var round = 0; round < 32; round++)
             {
                 var body = Parse(caller);
@@ -899,15 +1174,18 @@ public static class InlinedCallLift
                     var ctx = new Ctx(tp.Body, body);
                     foreach (var block in body.Blocks)
                     {
-                        for (var s = 0; s < block.Stmts.Count && best == null; s++)
+                        for (var s = 0; s < (tp.Straight != null ? block.Stmts : block.CStmts).Count && best == null; s++)
                         {
                             ctx.M = new Match();
-                            var plan = tp.Body.Blocks.Count == 1 ? MatchStraight(tp, body, block, s, ctx) : MatchRegion(tp, body, block, s, ctx);
+                            var plan = tp.Straight != null ? MatchStraight(tp, body, block, s, ctx) : MatchRegion(tp, body, block, s, ctx);
+                            if (Trace != null && callerKey.Contains(Trace) && ctx.M.Depth > 3)
+                                log?.Invoke($"trace {tp.Key} in {callerKey} block {block.Index} start {s}: {(plan == null ? ctx.M.Why : "plan")} depth {ctx.M.Depth} at T IL_{ctx.M.TAt:X4} C IL_{ctx.M.CAt:X4}");
                             if (plan == null)
                             {
                                 // remember the deepest partial copy (a refused copy, not a random first-statement miss)
-                                if (ctx.M.Depth >= 6 && (!refusedHere.TryGetValue(tp.Key, out var r) || r.Depth < ctx.M.Depth))
-                                    refusedHere[tp.Key] = (ctx.M.Why, ctx.M.Depth);
+                                // (a pure-arithmetic target starts like any arithmetic: only deep partial copies are worth a row)
+                                if (ctx.M.Depth >= (MinDepth ?? (tp.Members.Count == 0 ? 64 : 6)) && (!refusedHere.TryGetValue(tp.Key, out var r) || r.Depth < ctx.M.Depth))
+                                    { refusedHere[tp.Key] = (ctx.M.Why, ctx.M.Depth); refusedAt[tp.Key] = $" [template IL_{ctx.M.TAt:X4} / caller IL_{ctx.M.CAt:X4}]"; }
                                 continue;
                             }
                             var why = CheckPlan(plan, body);
@@ -942,10 +1220,10 @@ public static class InlinedCallLift
                 body.Cil.Instructions.CalculateOffsets();
                 refusedHere.Remove(best.Template.Key);
                 found.Add(new(best.Template.Key, callerKey, best.Whole ? "lifted-whole" : "lifted",
-                    (best.Tail ? "tail" : best.Result != null ? "value" : "void") + (best.Template.Body.Blocks.Count > 1 ? $" region {best.Template.Body.Blocks.Count} blocks" : ""), offset));
+                    (best.Fused ? "fused branch" : best.Tail ? "tail" : best.Result != null ? "value" : "void") + (best.Template.Body.Blocks.Count > 1 ? $" region {best.Template.Body.Blocks.Count} blocks" : ""), offset));
                 lifted++;
             }
-            foreach (var (k, (why, depth)) in refusedHere) found.Add(new(k, callerKey, "refused", why + (depth == int.MaxValue ? "" : $" (partial copy, depth {depth})"), -1));
+            foreach (var (k, (why, depth)) in refusedHere) found.Add(new(k, callerKey, "refused", why + (depth == int.MaxValue ? "" : $" (partial copy, depth {depth})" + refusedAt.GetValueOrDefault(k, "")), -1));
         }
         log?.Invoke($"inline lift: {lifted} copies lifted");
         return found;
