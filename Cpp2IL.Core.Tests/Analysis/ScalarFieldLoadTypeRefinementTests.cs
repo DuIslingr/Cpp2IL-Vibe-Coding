@@ -178,6 +178,24 @@ public class ScalarFieldLoadTypeRefinementTests
 
     sealed record HiddenOperand(LocalVariable Value) : IOperand;
 
+    [Test]
+    public void AControlFlowBlockLabelIsNotAnUnknownValueExpression()
+    {
+        var f = new Fixture(); f.Loaded.Type = f.Narrow;
+        var entry = new Block { ID = 0 };
+        var body = new Block { ID = 1, Instructions = [f.Add, f.Check, f.Call, new(11, OpCode.Return, f.Flag)] };
+        var exit = new Block { ID = 2 };
+        var jump = new Instruction(10, OpCode.Jump, body);
+        entry.Instructions = [f.Load, jump];
+        entry.Successors = [body]; body.Predecessors = [entry]; body.Successors = [exit]; exit.Predecessors = [body];
+        var graph = f.Caller.ControlFlowGraph!;
+        graph.EntryBlock = entry; graph.ExitBlock = exit; graph.Blocks = [entry, body, exit];
+        Assert.That(ScalarFieldLoadTypeRefinement.Run(f.Caller), Is.EqualTo(1));
+        Assert.That(f.Loaded.Type, Is.SameAs(f.Produced));
+        Assert.That(jump.Operands[0], Is.SameAs(body));
+        Assert.That(ScalarFieldLoadTypeRefinement.Run(f.Caller), Is.Zero);
+    }
+
     [TestCase("Byte")] [TestCase("Single")]
     public void AProducerWithoutAProvenWiderIntegralValueIsNotRetagged(string producer)
     {

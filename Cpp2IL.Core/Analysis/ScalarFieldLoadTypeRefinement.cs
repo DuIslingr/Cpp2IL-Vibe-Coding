@@ -38,6 +38,7 @@ public static class ScalarFieldLoadTypeRefinement
         PointerAccess pointer => Any(ReferenceEquals(pointer.Base, value), Mentions(pointer.Index, value)),
         PinnedArrayAddress pinned => ReferenceEquals(pinned.Array, value),
         PinnedStringAddress pinned => ReferenceEquals(pinned.Text, value),
+        Block => false, // A branch label selects control flow; it does not evaluate the target block's values here.
         Immediate or FloatLiteral or DoubleLiteral or StringLiteral or DefaultStructValue
             or TypeAnalysisContext or MethodAnalysisContext or MultiDimArrayMethod or Instruction or StackOffset => false,
         _ => null
