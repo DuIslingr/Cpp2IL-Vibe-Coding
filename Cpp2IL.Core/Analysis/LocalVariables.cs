@@ -223,8 +223,8 @@ public static class LocalVariables
     /// <see cref="MetadataResolver.ResolveFieldOffsets"/> turn <c>[base + offset]</c> into a
     /// <see cref="FieldReference"/>, a resolved field load types its result with the field's type,
     /// and that result is in turn the base of the next access (directly, or after flowing through
-    /// moves/phis). Both steps are monotonic - each only ever resolves an operand or fills a
-    /// previously-unknown type - so the loop converges.
+    /// moves/phis). Ordinary inference only fills unknown types; an exact scalar field load can
+    /// also widen a consumer-inferred storage hint. Those widths strictly increase, so the loop converges.
     /// </summary>
     public static void ResolveTypesAndFields(MethodAnalysisContext method)
     {
@@ -264,8 +264,8 @@ public static class LocalVariables
         // Everything else is mutually enabling and so runs to a fixpoint: a typed receiver lets an
         // ambiguous call resolve, a resolved call types its return value and arguments, a typed base
         // lets a field offset resolve, a field load types its result, and any of those can be the
-        // receiver/base of the next step. Every pass is monotonic - it only resolves an operand or
-        // fills a previously-unknown type - so the loop converges.
+        // receiver/base of the next step. Resolutions and ordinary inference are monotonic; the
+        // producer-authoritative scalar correction only increases a proven storage width.
         var changed = true;
         var loopCount = 0;
         var savedPostponed = postponedHolder; var savedFinal = holderFinal;
@@ -288,6 +288,7 @@ public static class LocalVariables
             changed |= TypeTailRecovery.DerefWrappedReferences(method); AnalysisProfiler.Here();
             changed |= CheckedUnboxRecovery.Run(method); AnalysisProfiler.Here();
             changed |= MetadataResolver.ResolveFieldOffsets(method); AnalysisProfiler.Here();
+            changed |= ScalarFieldLoadTypeRefinement.Run(method) > 0; AnalysisProfiler.Here();
             changed |= StackFieldRecovery.Run(method); AnalysisProfiler.Here();
             changed |= StackFieldZeroRecovery.Run(method); AnalysisProfiler.Here();
             changed |= RgctxResolver.Run(method); AnalysisProfiler.Here();
