@@ -164,8 +164,10 @@ public static class GenericInstanceFieldLayout
         try
         {
             var fields = fieldType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();
-            if (fields.Length == 0) return null;
             var native = TypeSizes.UnboxedSize(fieldType, pointerSize);
+            // (gap-g1) a struct with no instance fields is one byte of storage, alignment 1 (IL2CPP pads it to a byte; the
+            // binary's instance size says so): ANetData<BattleMatchingBaseData>.data, so fromStationIndex sits at 0x14
+            if (fields.Length == 0) return native == 1 ? (1, 1) : null;
             (long Size, long Alignment)? Lay(long packing)
             {
                 long end = 0, alignment = 1;

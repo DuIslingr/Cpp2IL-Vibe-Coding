@@ -32,6 +32,7 @@ public static class StructArrayFieldRecovery
             return local;
         }
         count += WholeElementCopies(graph, singleDefinitions);
+        count += ElementPieceCopies(method, graph, (stem, type) => { nextIndex++; return Temp(stem, type); }, () => nextIndex++);
         foreach (var block in graph.Blocks)
         foreach (var access in block.Instructions.ToArray())
         {
@@ -339,4 +340,210 @@ public static class StructArrayFieldRecovery
         }
         return count;
     }
+
+    // (gap-g1) A struct array element copied to or from another struct in register-sized pieces, each piece spanning several
+    // fields (FieldEncount.FieldEncount_Check: enc_data[TIME_ENC_1] = data.day[0] for a 12-byte MonsLv is
+    // `ldr x8, [src, #0x20]; ldr w10, [src, #0x28]; str x8, [dst, #0x38]; str w10, [dst, #0x40]` - the 8-byte piece holds maxlv
+    // and minlv, so no single field names it; PofinManager.Start: this.color = colors[0] as `ldr x9, [arr, #0x20]; str x9,
+    // [this, #0x98]`). A load of width w from a struct location - an element [arr + 0x20 + k*size + inner] (or a scaled index)
+    // or a struct-typed field of an object - whose value has that one definition and is only stored, with the same width, at
+    // the same inner offset of another location of the same struct type (one of the two an array element, unless the copy is
+    // one memory-to-memory instruction) becomes one field
+    // read per field the piece holds (all wholly inside it; the rest is padding) at the load, and one field write per field at
+    // each store: the values are read where the native code reads them, so nothing between the load and the store can change
+    // what is copied.
+    private sealed record PieceLocation(TypeAnalysisContext Element, long Inner, LocalVariable? Array, long K, LocalVariable? Index,
+        FieldReference? StructField, LocalVariable? Root);
+
+    private static int ElementPieceCopies(MethodAnalysisContext method, ISILControlFlowGraph graph,
+        Func<string, TypeAnalysisContext, LocalVariable> temp, Func<int> next)
+    {
+        var count = 0;
+        var system = method.AppContext.SystemTypes;
+        var definitionCounts = graph.Instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .ToDictionary(g => g.Key, g => g.Count());
+        foreach (var block in graph.Blocks)
+        foreach (var load in block.Instructions.ToArray())
+        {
+            if (load is not { OpCode: OpCode.Move, Operands: [var destination, var source] } || load.NativeReadSize is not (2 or 4 or 8 or 16)) continue;
+            var width = load.NativeReadSize;
+            if (source is not (MemoryOperand or FieldReference) || Locate(method, source, width) is not { } from) continue;
+            if (PieceFields(from.Element, from.Inner, width) is not { } inside) continue;
+            // copied memory to memory in one instruction (the piece's temporary coalesced away)
+            if (destination is MemoryOperand or FieldReference)
+            {
+                // (here also object to object: Demo_Trade.Main's evolve.TradeAfter_RealPokeParam = FriendPokeParam, whose 8-byte
+                // piece at +8 holds isTeam and teamIndex)
+                if (load.NativeWriteSize != width || Locate(method, destination, width) is not { } direct || direct.Inner != from.Inner
+                    || !TrivialConstructorRecovery.SameType(direct.Element, from.Element)) continue;
+                var copy = new List<Instruction>();
+                var copyFrom = StructReference(from, copy, system, temp, next);
+                var copyTo = StructReference(direct, copy, system, temp, next);
+                foreach (var field in inside)
+                {
+                    var piece = temp("structArrayPiece", field.FieldType);
+                    copy.Add(new Instruction(next(), OpCode.Move, piece, copyFrom(field)));
+                    copy.Add(new Instruction(next(), OpCode.Move, copyTo(field), piece));
+                }
+                Replace(graph, block, load, copy);
+                count++;
+                continue;
+            }
+            if (destination is not LocalVariable value || load.NativeWriteSize != 0) continue;
+            if (method.ParameterLocals.Contains(value) || value.IsThis || definitionCounts.GetValueOrDefault(value) != 1) continue;
+            var uses = graph.Instructions.Where(i => !ReferenceEquals(i, load) && i.Operands.Any(o => MentionsLocal(o, value))).ToList();
+            if (uses.Count == 0) continue;
+            var stores = new List<(Instruction Store, Block Block, PieceLocation To)>();
+            foreach (var use in uses)
+            {
+                if (use is not { OpCode: OpCode.Move, Operands: [var target and (MemoryOperand or FieldReference), LocalVariable stored] } || !ReferenceEquals(stored, value)
+                    || use.NativeWriteSize != width || Locate(method, target, width) is not { } to || to.Inner != from.Inner
+                    || from.Array == null && to.Array == null
+                    || !TrivialConstructorRecovery.SameType(to.Element, from.Element)
+                    || graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(use)) is not { } useBlock) { stores.Clear(); break; }
+                stores.Add((use, useBlock, to));
+            }
+            if (stores.Count == 0 || stores.Count != uses.Count) continue;
+            // the reads, at the load
+            var reads = new List<Instruction>();
+            var sourceAt = StructReference(from, reads, system, temp, next);
+            var values = new List<(FieldAnalysisContext Field, LocalVariable Value)>();
+            foreach (var field in inside)
+            {
+                var piece = temp("structArrayPiece", field.FieldType);
+                reads.Add(new Instruction(next(), OpCode.Move, piece, sourceAt(field)));
+                values.Add((field, piece));
+            }
+            Replace(graph, block, load, reads);
+            // the writes, at each store
+            foreach (var (store, storeBlock, to) in stores)
+            {
+                var writes = new List<Instruction>();
+                var targetAt = StructReference(to, writes, system, temp, next);
+                foreach (var (field, piece) in values)
+                    writes.Add(new Instruction(next(), OpCode.Move, targetAt(field), piece));
+                Replace(graph, storeBlock, store, writes);
+            }
+            count++;
+        }
+        return count;
+    }
+
+    // [arr + c] / [arr + i*size + c] into a non-generic struct array: the element (constant k, or index i + k) and the offset in
+    // it; or [obj + c] inside a field of a non-generic struct type of a heap object
+    private static PieceLocation? Locate(MethodAnalysisContext method, IOperand operand, int width)
+    {
+        static bool PlainStruct(TypeAnalysisContext type) => type.IsValueType && !type.IsEnumType && !TypeSizes.IsScalarValueType(type)
+            && !type.HasAnyGenericParameters() && type is not GenericInstanceTypeAnalysisContext && TypeSizes.UnboxedSize(type, 8) > 0;
+        // a struct-typed field already named by the piece's start (the first piece of `this.color = colors[0]` read as a store
+        // of the whole Color, 8 of its 16 bytes)
+        if (operand is FieldReference named)
+            return PlainStruct(named.Field.FieldType) && TypeSizes.UnboxedSize(named.Field.FieldType, 8) > width
+                ? new(named.Field.FieldType, 0, null, 0, null, named, named.Local) : null;
+        if (operand is not MemoryOperand memory || memory.Base is not LocalVariable root) return null;
+        if (root.Type is SzArrayTypeAnalysisContext arrayType)
+        {
+            var element = arrayType.ElementType;
+            if (!PlainStruct(element) || memory.Addend < 0x20) return null;
+            var size = TypeSizes.UnboxedSize(element, 8);
+            LocalVariable? index = null;
+            if (memory.Index != null)
+            {
+                if (memory.Index is not LocalVariable { Type.FullName: "System.Int32" or "System.Int64" or "System.UInt32" or "System.UInt64" } scaled
+                    || memory.Scale != size) return null;
+                index = scaled;
+            }
+            var rel = memory.Addend - 0x20;
+            return new(element, rel % size, root, rel / size, index, null, null);
+        }
+        // a struct field of an object: the one field whose storage holds the whole piece, of a struct type
+        if (memory.Index != null || root.Type is not { IsValueType: false } owner
+            || owner is ByRefTypeAnalysisContext or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            || owner.HasAnyGenericParameters()) return null;
+        for (var type = owner; type != null; type = type.BaseType)
+        {
+            if (type is GenericInstanceTypeAnalysisContext) return null;
+            foreach (var field in type.Fields)
+            {
+                if (field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0 || field.Offset < 0x10 || !PlainStruct(field.FieldType)) continue;
+                var size = TypeSizes.UnboxedSize(field.FieldType, 8);
+                if (memory.Addend < field.Offset || memory.Addend + width > field.Offset + size) continue;
+                return new(field.FieldType, memory.Addend - field.Offset, null, 0, null, new FieldReference(field, root, field.Offset), root);
+            }
+        }
+        return null;
+    }
+
+    // the instance fields a piece [inner, inner + width) of the element holds: every field it touches wholly inside it, and
+    // more than one field or one field plus padding (exactly one field is a plain field access, done by the main rule)
+    private static List<FieldAnalysisContext>? PieceFields(TypeAnalysisContext element, long inner, int width)
+    {
+        var size = TypeSizes.UnboxedSize(element, 8);
+        if (inner + width > size) return null;
+        var touched = element.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.Offset >= 0)
+            .Select(f => (Field: f, Size: f.FieldType.IsValueType ? TypeSizes.UnboxedSize(f.FieldType.IsEnumType ? f.FieldType.EnumUnderlyingType! : f.FieldType, 8) : 8))
+            .Where(f => f.Field.Offset < inner + width && inner < f.Field.Offset + f.Size).ToList();
+        if (touched.Count == 0 || touched.Any(f => f.Size <= 0 || f.Field.Offset < inner || f.Field.Offset + f.Size > inner + width)) return null;
+        if (touched is [var only] && only.Field.Offset == inner && only.Size == width) return null;
+        // padding only where no field is (an overlapping union layout is not a piece copy)
+        var covered = new bool[width];
+        foreach (var (field, fieldSize) in touched)
+            for (var b = field.Offset - inner; b < field.Offset - inner + fieldSize; b++)
+            {
+                if (covered[b]) return null;
+                covered[b] = true;
+            }
+        return touched.Select(f => f.Field).ToList();
+    }
+
+    // where the piece's fields are: ref S e = ref arr[i + k] (the index as Int32), then e.F; or obj.S.F
+    private static Func<FieldAnalysisContext, FieldReference> StructReference(PieceLocation at, List<Instruction> into, SystemTypesContext system,
+        Func<string, TypeAnalysisContext, LocalVariable> temp, Func<int> next)
+    {
+        if (at.StructField is { } structField)
+            return field => new FieldReference(field, structField.Local, field.Offset)
+                { Parent = new FieldReference(structField.Field, structField.Local, structField.Offset) { Parent = structField.Parent } };
+        IOperand final = new Immediate(at.K);
+        if (at.Index != null)
+        {
+            IOperand i32 = at.Index;
+            if (at.Index.Type!.FullName != "System.Int32")
+            {
+                var narrow = temp("structArrayIndex", system.SystemInt32Type);
+                into.Add(new Instruction(next(), OpCode.NumericConvert, narrow, system.SystemInt32Type, at.Index.Type, at.Index));
+                i32 = narrow;
+            }
+            if (at.K != 0)
+            {
+                var plus = temp("structArrayIndex", system.SystemInt32Type);
+                into.Add(new Instruction(next(), OpCode.Add, plus, i32, new Immediate(at.K)));
+                i32 = plus;
+            }
+            final = i32;
+        }
+        var elementRef = temp("structArrayElement", new ByRefTypeAnalysisContext(at.Element));
+        into.Add(new Instruction(next(), OpCode.Move, elementRef, new AddressOf(new ArrayAccess(at.Array!, final))));
+        return field => new FieldReference(field, elementRef, field.Offset);
+    }
+
+    private static void Replace(ISILControlFlowGraph graph, Block block, Instruction old, List<Instruction> replacement)
+    {
+        var at = block.Instructions.IndexOf(old);
+        block.Instructions.RemoveAt(at);
+        block.Instructions.InsertRange(at, replacement);
+        foreach (var branch in graph.Instructions)
+        for (var s = 0; s < branch.Operands.Count; s++)
+            if (ReferenceEquals(branch.Operands[s], old)) branch.SetOperand(s, replacement[0]);
+    }
+
+    private static bool MentionsLocal(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base is { } b && MentionsLocal(b, local) || m.Index is { } x && MentionsLocal(x, local),
+        FieldReference f => ReferenceEquals(f.Local, local) || f.Parent != null && MentionsLocal(f.Parent, local),
+        AddressOf a => MentionsLocal(a.Target, local),
+        ArrayAccess a => ReferenceEquals(a.Array, local) || MentionsLocal(a.Index, local),
+        ArrayLength a => ReferenceEquals(a.Array, local),
+        _ => false,
+    };
 }
