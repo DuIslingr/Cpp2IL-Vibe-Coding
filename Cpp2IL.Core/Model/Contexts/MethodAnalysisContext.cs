@@ -1105,6 +1105,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         PreConstructionCopyForwarding.Run(this); _prof?.Mark();
         // (gap-battleui r4) FP-register locals typed Int32 that only ever hold Singles
         FloatRegisterIntegerRetype.Run(this); _prof?.Mark();
+        // (gap-g1) untyped locals that only carry a struct between struct locals / to a by-value argument: that struct, and the
+        // by-value arguments they now type passed as values
+        if (StructCopyChainTyping.Run(this) > 0) NativeIndirectValueArgumentRecovery.Run(this);
+        _prof?.Mark();
         LocalVariables.RemoveUnused(this); _prof?.Mark();
         // (gap-classmeta r7) once more after every late typing pass: a 64-bit constant never lands in a 32-bit local
         IntegerGroupTypeRecovery.WidenWideConstants(this); _prof?.Mark();
