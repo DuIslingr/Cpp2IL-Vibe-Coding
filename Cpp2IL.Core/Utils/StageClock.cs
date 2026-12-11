@@ -8,8 +8,9 @@ namespace Cpp2IL.Core.Utils;
 
 /// <summary>
 /// (BDSP 2026-12-02) Wall time against process CPU time per generation stage, so the parallel stages' real use of the cores
-/// shows (CPU/wall), with the lock contentions, GC pause time and peak resident memory of each. No System.Diagnostics.Process
-/// (trimmed out of the published tool, and not for the in-player generator): Environment.CpuUsage and /proc/self/status.
+/// shows (CPU/wall), with the lock contentions, GC pause time and peak resident memory of each. Environment.CpuUsage and /proc/self/status;
+/// on Windows the peak comes from Process.PeakWorkingSet64 (the published tool may trim System.Diagnostics.Process: then the
+/// current working set).
 /// </summary>
 public static class StageClock
 {
@@ -36,7 +37,8 @@ public static class StageClock
         return Environment.WorkingSet / 1048576;
     }
 
-    /// <summary>Peak resident set (VmHWM) in MB where /proc exists, else the current working set.</summary>
+    /// <summary>Peak resident set in MB: VmHWM where /proc exists, else (Windows) the process's peak working set, else the
+    /// current working set.</summary>
     public static long PeakResidentMb()
     {
         try
@@ -46,7 +48,17 @@ public static class StageClock
                     return long.Parse(line.Substring(6).Trim().Split(' ')[0]) / 1024;
         }
         catch (Exception) { }
+        try { return PeakWorkingSetMb(); }
+        catch (Exception) { }               // (a trimmed tool without System.Diagnostics.Process)
         return Environment.WorkingSet / 1048576;
+    }
+
+    // separate, so a missing System.Diagnostics.Process fails here and not in PeakResidentMb's compilation
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static long PeakWorkingSetMb()
+    {
+        using var p = Process.GetCurrentProcess();
+        return p.PeakWorkingSet64 / 1048576;
     }
 
     // CPP2IL_STAGE_LIVE: allocation per named step inside a stage (Count), printed and cleared with the next mark
