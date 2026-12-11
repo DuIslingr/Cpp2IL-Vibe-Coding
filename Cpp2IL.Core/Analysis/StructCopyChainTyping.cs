@@ -12,12 +12,15 @@ namespace Cpp2IL.Core.Analysis;
 // (FieldEncount.FieldEncount_Check's water path: the 40-byte ENC_FLD_SPA argument copy assembled whole, carried through the
 // register of its first 8-byte piece and the outgoing argument slot, neither typed because no 8-byte read is the whole struct).
 // Left untyped they are object locals holding a struct - invalid IL, the whole method fails to JIT. They take T: the copies
-// through them are already whole-struct copies in the IL.
+// through them are already whole-struct copies in the IL. Only in the by-value retry (the call is in ByValueCallHints): that
+// analysis assembles the argument from every native store into its slot, while in the first one a store straight into the slot
+// may already be gone as a dead frame store (SealPreviewViewSystem's LoadTrainerModel lambda: `stur w0, [x29, #-0x58]` is the
+// colorID of the TrainerSimpleParam copied at -0x68) - typing the carriers there would pass the copy without it.
 public static class StructCopyChainTyping
 {
     public static int Run(MethodAnalysisContext method)
     {
-        if (method.ControlFlowGraph is not { } graph) return 0;
+        if (method.ControlFlowGraph is not { } graph || method.ByValueCallHints is not { Count: > 0 }) return 0;
         var instructions = graph.Instructions.ToList();
         var definitions = instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
             .ToDictionary(g => g.Key, g => g.ToList());
@@ -31,6 +34,7 @@ public static class StructCopyChainTyping
             var group = new HashSet<LocalVariable> { start };
             var pending = new Stack<LocalVariable>(); pending.Push(start);
             var ok = true;
+            var hinted = false;
             TypeAnalysisContext? carried = null;
             bool Carry(TypeAnalysisContext type)
             {
@@ -67,6 +71,7 @@ public static class StructCopyChainTyping
                             var first = use.OpCode == OpCode.Call ? (callee.IsStatic ? 2 : 3) : (callee.IsStatic ? 1 : 2);
                             var ordinal = slot - first;
                             if (ordinal < 0 || ordinal >= callee.Parameters.Count || !Carry(callee.Parameters[ordinal].ParameterType)) ok = false;
+                            hinted |= use.NativeAddress != 0 && method.ByValueCallHints?.ContainsKey(use.NativeAddress) == true;
                             continue;
                         }
                         ok = false;
@@ -78,6 +83,7 @@ public static class StructCopyChainTyping
             if (!ok || carried == null || group.Count > 16) continue;
             // at least one value must come from a typed struct local (not only from the argument's type)
             if (!group.Any(l => (definitions.GetValueOrDefault(l) ?? []).Any(d => d.Operands[1] is LocalVariable { Type: not null }))) continue;
+            if (!hinted) continue;
             foreach (var member in group) member.Type = carried;
             count += group.Count;
         }
