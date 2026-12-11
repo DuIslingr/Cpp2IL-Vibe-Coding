@@ -367,7 +367,9 @@ public static class StructArrayFieldRecovery
         {
             if (load is not { OpCode: OpCode.Move, Operands: [var destination, var source] } || load.NativeReadSize is not (2 or 4 or 8 or 16)) continue;
             var width = load.NativeReadSize;
-            if (source is not (MemoryOperand or FieldReference) || Locate(method, source, width) is not { } from) continue;
+            // (a piece READ already named as the whole struct field - BUIWazaList.Initialize's colors[0] = _ppColorNormal - is left to
+            // the whole-copy passes after this one, which rebuild it as one struct copy)
+            if (source is not MemoryOperand || Locate(method, source, width) is not { } from) continue;
             if (PieceFields(from.Element, from.Inner, width) is not { } inside) continue;
             // copied memory to memory in one instruction (the piece's temporary coalesced away)
             if (destination is MemoryOperand or FieldReference)

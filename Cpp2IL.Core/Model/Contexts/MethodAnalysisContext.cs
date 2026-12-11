@@ -1090,13 +1090,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WholeCopyRedundantPieces.Run(this); _prof?.Mark();
         // (gap-memory r21) padding bytes of a struct copied piecewise (read and stored raw, no field there): no copy at all
         // (gap-verify r5) [obj + k] through an address register whose object was typed only after SSA: obj's field
-        if (LateFieldAddressFold.Run(this) > 0)
-        {
-            LocalVariables.ResolveTypesAndFields(this);
-            // (gap-g1) references those folds named only now (Viewer.Start: this._arenaInfo, then its ArenaData)
-            LateLoadedReferenceRoots.Run(this);
-        }
-        _prof?.Mark();
+        if (LateFieldAddressFold.Run(this) > 0) LocalVariables.ResolveTypesAndFields(this); _prof?.Mark();
         // (gap-verify r10) a struct read whole through the address of its offset-0 leaf: that struct's value
         Cpp2IL.Core.Analysis.WholePrefixByRefRead.Run(this); _prof?.Mark();
         // (gap-verify r10) arrays typed only by the late passes above: their Length / element accesses as everywhere else
