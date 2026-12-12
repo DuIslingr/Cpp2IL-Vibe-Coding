@@ -203,7 +203,24 @@ public abstract class BaseKeyFunctionAddresses
             Overridden.Add(name);
             Logger.InfoNewline($"Key function override: {name} = 0x{address:X}", "KFA");
         }
+        // (sp-gaps 2026-12-12) the helpers only a key file can name (no search finds them): one the file leaves out turns its passes
+        // off without any other sign. Shining Pearl's file, derived from Diamond's before these five were added, lacked them all:
+        // every P/Invoke wrapper that marshals a string, array or delegate stayed "Method not found" (nn.hid.Npad.SetSupportedIdType,
+        // 95 AkSoundEngine methods, MessageStudio, PlayReport), `new T[a, b]` and Type.GetType's assembly hint too. Say so.
+        foreach (var (name, passes) in FileOnlyKeyFunctions)
+            if ((ulong)GetType().GetField(name)!.GetValue(this)! == 0)
+                Logger.WarnNewline($"Key function file {path} does not name {name}: {passes} stay unresolved", "KFA");
     }
+
+    // (sp-gaps) the key functions only CPP2IL_KEY_FUNCTIONS names, and what is left unresolved without each
+    private static readonly (string Name, string Passes)[] FileOnlyKeyFunctions =
+    [
+        (nameof(il2cpp_codegen_marshal_string), "P/Invoke wrappers that marshal strings, arrays or delegates (PInvokeStringMarshalRecovery)"),
+        (nameof(il2cpp_codegen_marshal_free), "P/Invoke wrappers that marshal strings, arrays or delegates (PInvokeStringMarshalRecovery)"),
+        (nameof(il2cpp_codegen_marshal_delegate), "P/Invoke wrappers with a delegate argument"),
+        (nameof(il2cpp_codegen_type_append_assembly_name), "Type.GetType calls with IL2CPP's assembly-name hint"),
+        (nameof(il2cpp_codegen_md_array_new), "multi-dimensional array allocations (MultiDimensionalArrayRecovery)"),
+    ];
 
     protected void TryGetInitMetadataFromException()
     {
