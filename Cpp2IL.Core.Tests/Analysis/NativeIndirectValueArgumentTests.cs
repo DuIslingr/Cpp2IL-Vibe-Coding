@@ -54,10 +54,24 @@ public class NativeIndirectValueArgumentTests
         Assert.That(NativeIndirectValueArgumentRecovery.Rewrite(f.Caller, f.Call, true), Is.Zero);
     }
 
+    // (cfa6947) an all-floating struct of more than four leaves (Matrix4x4: 16 floats) is no HFA: AAPCS64 passes it, > 16 bytes, by
+    // reference like any other large aggregate - the rewrite applies ("all-floating" left the refusals below)
+    [Test]
+    public void AllFloatingStructBeyondFourLeavesIsPassedIndirectly()
+    {
+        var f = Fixture();
+        var matrix = _app.Assemblies.SelectMany(a => a.Types).Single(t => t.FullName == "UnityEngine.Matrix4x4");
+        f.Value.Type = f.Target.Parameters[0].ParameterType = matrix;
+        Assert.That(NativeIndirectValueArgumentRecovery.IsIndirectAggregate(matrix), Is.True);
+        Assert.That(NativeIndirectValueArgumentRecovery.Rewrite(f.Caller, f.Call, true), Is.EqualTo(1));
+        Assert.That(f.Call.Operands[^1], Is.SameAs(f.Value));
+        Assert.That(f.Value.Type, Is.SameAs(matrix));
+    }
+
     [TestCase("unreviewed")] [TestCase("unknown-storage")] [TestCase("wrong-storage-type")]
     [TestCase("foreign-local")] [TestCase("this-storage")] [TestCase("method-info")]
     [TestCase("return-buffer")] [TestCase("byref-parameter")] [TestCase("scalar-parameter")]
-    [TestCase("small-struct")] [TestCase("floating-hfa")] [TestCase("all-floating")]
+    [TestCase("small-struct")] [TestCase("floating-hfa")]
     [TestCase("unknown-callee")] [TestCase("missing-argument")] [TestCase("non-call")]
     [TestCase("duplicate-call")] [TestCase("foreign-call")] [TestCase("non-local-address")]
     public void NoUntypedRetaggingOrPointerGuessing(string shape)
@@ -78,7 +92,6 @@ public class NativeIndirectValueArgumentTests
             case "scalar-parameter": f.Value.Type = f.Target.Parameters[0].ParameterType = _app.SystemTypes.SystemInt32Type; break;
             case "small-struct": f.Value.Type = f.Target.Parameters[0].ParameterType = _app.Assemblies.SelectMany(a => a.Types).Single(t => t.FullName == "System.Guid"); break;
             case "floating-hfa": f.Value.Type = f.Target.Parameters[0].ParameterType = _app.Assemblies.SelectMany(a => a.Types).Single(t => t.FullName == "UnityEngine.Quaternion"); break;
-            case "all-floating": f.Value.Type = f.Target.Parameters[0].ParameterType = _app.Assemblies.SelectMany(a => a.Types).Single(t => t.FullName == "UnityEngine.Matrix4x4"); break;
             case "unknown-callee": f.Call.SetOperand(0, new Immediate(123)); break;
             case "missing-argument": f.Call.SetOperands(f.Target); break;
             case "non-call": f.Call.OpCode = OpCode.Move; break;

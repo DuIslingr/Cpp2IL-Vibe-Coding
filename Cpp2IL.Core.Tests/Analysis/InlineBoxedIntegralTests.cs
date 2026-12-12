@@ -28,7 +28,7 @@ public class InlineBoxedIntegralTests
     [TestCase("already-unboxed",false)]
     public void IntegralLeavesRequireExactNativePeerLayoutAndWholeIr(string shape,bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var owner=app.SystemTypes.SystemInt32Type;
         Assert.That(owner.Fields.Any(f=>!f.IsStatic && f.Offset==0 && f.FieldType.FullName=="System.Int32"),Is.True);
         var method=new InjectedMethodAnalysisContext(owner,"Leaf",

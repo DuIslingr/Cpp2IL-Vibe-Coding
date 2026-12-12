@@ -16,7 +16,7 @@ public class EarlySharedReturnMetadataTests
     [Test]
     public void MetadataUsageWithZeroPointerStillRequiresItsExactRegisteredNativeVariant()
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var target=app.ConcreteGenericMethodsByRef.Values.First(m=>!m.IsStatic&&m.Parameters.Count==0
             &&m.UnderlyingPointer!=0&&m.DeclaringType?.IsValueType==false&&!m.ReturnType.HasAnyGenericParameters()
             &&new Arm64CallingConventionResolver().ReturnsViaHiddenBuffer(m));

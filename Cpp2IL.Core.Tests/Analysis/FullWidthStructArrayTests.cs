@@ -71,6 +71,16 @@ public class FullWidthStructArrayTests
         var(method,access,_,field)=Create(store,dynamicIndex,whole,size);
         Assert.That(ArrayRecovery.RecoverStructComponents(method),Is.True);
         if(whole)Assert.That(access.Operands[store?0:1],Is.TypeOf<ArrayAccess>());
+        else if(!store)
+        {
+            // (7e0a107 PackedLanes) a load of a single-scalar-field wrapper element is the whole element first and then its field
+            // (tmp = arr[i]; v = lane conversions of tmp.f): the access reads the rebuilt value, not the element's memory
+            var code=method.ControlFlowGraph!.Instructions.ToList();
+            var element=code.Single(i=>i is {OpCode:OpCode.Move,Operands:[LocalVariable,ArrayAccess]});
+            Assert.That(code.Count(i=>i is {OpCode:OpCode.Move,Operands:[LocalVariable,FieldReference lane]}
+                && ReferenceEquals(lane.Field,field) && ReferenceEquals(lane.Local,element.Destination)),Is.EqualTo(1));
+            Assert.That(access.Operands[1],Is.TypeOf<LocalVariable>());
+        }
         else
         {
             var actual=(FieldReference)access.Operands[store?0:1];Assert.That(actual.Field,Is.SameAs(field));
@@ -80,7 +90,21 @@ public class FullWidthStructArrayTests
         Assert.That(ArrayRecovery.RecoverStructComponents(method),Is.False);
     }
 
-    [TestCase("partial")] [TestCase("cross-element")] [TestCase("header")]
+    // (de32d6f, gap-typetail-b r7) a store narrower than the element's one integral leaf is a read-modify-write of that leaf
+    // (TypeTailRecovery.NarrowFieldStore); a narrower read of it stays a diagnostic
+    [Test]
+    public void PartialLeafStoreIsAReadModifyWriteOfThatLeaf()
+    {
+        var(load,loadAccess,_,_)=Create(false,true,false,4,"partial");
+        Assert.That(ArrayRecovery.RecoverStructComponents(load),Is.False,"load");
+        Assert.That(loadAccess.Operands[1],Is.TypeOf<MemoryOperand>());
+        var(store,_,_,_)=Create(true,true,false,4,"partial");
+        Assert.That(ArrayRecovery.RecoverStructComponents(store),Is.True,"store");
+        Assert.That(store.ControlFlowGraph!.Instructions.Any(i=>i.Operands.Any(o=>o is MemoryOperand)),Is.False,"store");
+    }
+
+    // ("partial" left this list with de32d6f: its store is a read-modify-write of the leaf - PartialLeafStoreIsAReadModifyWriteOfThatLeaf)
+    [TestCase("cross-element")] [TestCase("header")]
     [TestCase("wrong-stride")] [TestCase("unknown-value")] [TestCase("wrong-value")]
     [TestCase("unbound-array")] [TestCase("unbound-index")] [TestCase("array-reassigned")]
     [TestCase("index-reassigned")] [TestCase("overlap")]
@@ -118,9 +142,9 @@ public class FullWidthStructArrayTests
             MethodSignature.CreateStatic(store?module.CorLibTypeFactory.Void:valueType,parameters.ToArray()));owner.Methods.Add(method);
         method.CilMethodBody=new CilMethodBody{InitializeLocals=true};
         var locals=new Dictionary<LocalVariable,CilLocalVariable>();
-        if(!whole)
+        if(!whole && store)
         {
-            var address=((FieldReference)access.Operands[store?0:1]).Local;
+            var address=((FieldReference)access.Operands[0]).Local;
             var slot=new CilLocalVariable(new ByReferenceTypeSignature(wrapperDef.ToTypeSignature()));
             locals.Add(address,slot);method.CilMethodBody.LocalVariables.Add(slot);
         }
@@ -130,6 +154,17 @@ public class FullWidthStructArrayTests
             method.CilMethodBody.LocalVariables.Add(slot);
         }
         DeadCodeEliminator.Run(context);
+        if(!whole && !store)
+            // (7e0a107 PackedLanes) the element temporary and the lane temporaries of tmp = arr[i]; v = tmp.f get CIL locals too
+            foreach(var local in context.ControlFlowGraph!.Instructions.SelectMany(i=>i.Operands).OfType<LocalVariable>().Distinct())
+            {
+                if(locals.ContainsKey(local) || context.ParameterLocals.Contains(local))continue;
+                TypeSignature type=ReferenceEquals(local.Type,wrapper)?wrapperDef.ToTypeSignature():local.Type?.FullName switch{
+                    "System.Int32"=>module.CorLibTypeFactory.Int32,"System.UInt32"=>module.CorLibTypeFactory.UInt32,
+                    "System.Int64"=>module.CorLibTypeFactory.Int64,"System.UInt64"=>module.CorLibTypeFactory.UInt64,
+                    var other=>throw new InvalidOperationException("unexpected temporary type "+other)};
+                var slot=new CilLocalVariable(type);locals.Add(local,slot);method.CilMethodBody.LocalVariables.Add(slot);
+            }
         var emit=typeof(IlGenerator).GetMethod("GenerateInstructions",BindingFlags.NonPublic|BindingFlags.Static)!;
         foreach(var instruction in context.ControlFlowGraph!.Instructions.Where(i=>i.OpCode!=OpCode.Nop))
             emit.Invoke(null,[instruction,context,method,locals,method]);

@@ -14,7 +14,7 @@ public class Arm64HfaRecoveryTests
     [Test]
     public void IncomingProjectionIsOutsideNativeLoopBackedges()
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var vector=app.Assemblies.SelectMany(a=>a.Types).Single(t=>t.FullName=="UnityEngine.Vector3");
         var method=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"Loop",app.SystemTypes.SystemVoidType,
             MethodAttributes.Public|MethodAttributes.Static,[vector]);
@@ -60,19 +60,19 @@ public class Arm64HfaRecoveryTests
 
     [TestCase(false)]
     [TestCase(true)]
-    public void CallerPacksArgumentsAndProjectsEveryReturnLane(bool ambiguous)
+    public void CallerPacksArgumentsAndProjectsEveryReturnLane(bool folded)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var vector=app.Assemblies.SelectMany(a=>a.Types).Single(t=>t.FullName=="UnityEngine.Vector3");
         var owner=new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly,"Test","HfaCalls",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
         var target=owner.InjectMethodContext("Subtract",vector,MethodAttributes.Public|MethodAttributes.Static,[vector,vector]);
-        const ulong address=0xDEADBEEF;app.MethodsByAddress[address]=ambiguous?[target,target]:[target];
+        const ulong address=0xDEADBEEF;app.MethodsByAddress[address]=folded?[target,target]:[target];
         var caller=owner.InjectMethodContext("Caller",app.SystemTypes.SystemVoidType,MethodAttributes.Public|MethodAttributes.Static);
         var call=new Instruction(0,OpCode.Call,new Immediate((long)address),new Register(null,"V0"));
         call.AddOperands(new Arm64CallingConventionResolver().ResolveForManaged(target));
         caller.ControlFlowGraph=new([call,new(1,OpCode.Return)]);
-        Assert.That(Arm64HfaRecovery.Run(caller),Is.EqualTo(!ambiguous));
-        if(ambiguous) return;
+        // (0aa0295) several methods at one address are code-folded bodies with one ABI: the call takes their RepresentativeCallee
+        Assert.That(Arm64HfaRecovery.Run(caller),Is.True);
         var instructions=caller.ControlFlowGraph.Instructions;
         Assert.That(caller.ControlFlowGraph.Blocks.Where(b=>b.BlockType is BlockType.Call or BlockType.TailCall).All(b=>b.Instructions.Last().IsCall),Is.True);
         Assert.That(instructions.Count(i=>i is {OpCode:OpCode.Move,Operands:[_,DefaultStructValue]}),Is.EqualTo(2));
@@ -84,7 +84,7 @@ public class Arm64HfaRecoveryTests
     [Test]
     public void CalleeProjectsIncomingVectorAndPacksReturn()
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var vector=app.Assemblies.SelectMany(a=>a.Types).Single(t=>t.FullName=="UnityEngine.Vector3");
         var owner=new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly,"Test","HfaCalls",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
         var method=owner.InjectMethodContext("Identity",vector,MethodAttributes.Public|MethodAttributes.Static,[vector]);

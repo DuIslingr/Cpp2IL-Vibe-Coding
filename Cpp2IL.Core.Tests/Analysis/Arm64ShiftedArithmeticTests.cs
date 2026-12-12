@@ -18,7 +18,7 @@ public class Arm64ShiftedArithmeticTests
         var method=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"Counter",app.SystemTypes.SystemVoidType,MethodAttributes.Public|MethodAttributes.Static,[]);
         var native=Disassembler.Disassemble(new byte[]{0xb5,0x06,0x00,high},0x1b0dfbc,new(true,true,false)).Single();
         var emitted=new List<Instruction>();var addresses=new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!.SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(new NewArmV8InstructionSet(),new object[]{native,emitted,addresses,method});
         Assert.That(emitted.Single(i=>i.OpCode==OpCode.Add).NativeArithmeticSize,Is.EqualTo(width));
     }
@@ -36,8 +36,7 @@ public class Arm64ShiftedArithmeticTests
         var native = Disassembler.Disassemble(new byte[]{0x08,0x11,0x09,high}, 0x1bfb524, new(true,true,false)).Single();
         var emitted = new List<Instruction>();
         var addresses = new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), new object[]{native, emitted, addresses, method});
         var shift = emitted.Single(i=>i.OpCode==OpCode.ShiftLeft);
@@ -53,8 +52,10 @@ public class Arm64ShiftedArithmeticTests
         else
         {
             Assert.That(((Register)shift.Operands[1]).Name, Is.EqualTo("X9"));
-            Assert.That(emitted[1].OpCode, Is.EqualTo(opcode));
-            Assert.That(emitted[1].Operands[2], Is.EqualTo(shift.Destination));
+            // (7e0a107) a SUBS that overwrites its own source (subs x8, x8, ...) computes its flags first: the arithmetic is the
+            // instruction writing X8, wherever the flag compares sit
+            var arithmetic = emitted.Single(i => i.OpCode == opcode && i.Destination is Register { Name: "X8" });
+            Assert.That(arithmetic.Operands[2], Is.EqualTo(shift.Destination));
         }
         Assert.That(addresses.All(a=>a==0x1bfb524), Is.True);
         Assert.That(emitted.Count > 2, Is.EqualTo(flags));

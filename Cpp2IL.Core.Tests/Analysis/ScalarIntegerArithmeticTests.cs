@@ -66,9 +66,9 @@ public class ScalarIntegerArithmeticTests
         Assert.That(result.Type,Is.SameAs(type));
     }
 
+    // ("bool" left this list with 7e0a107: a Boolean operand is the 0/1 int32 it is on the stack - BooleanOperandIsAnInt32 below)
     [TestCase("reference")]
     [TestCase("unknown")]
-    [TestCase("bool")]
     [TestCase("mixed-width")]
     [TestCase("wide-immediate")]
     public void MixedPointerUnknownAndUnprovenWidthsAreNotGuessed(string shape)
@@ -89,5 +89,21 @@ public class ScalarIntegerArithmeticTests
         method.Locals=[left,right,result];method.ParameterLocals=[];method.AnalysisWarnings=[];
         LocalVariables.ResolveTypesAndFields(method);
         Assert.That(result.Type,Is.Null);
+    }
+
+    // (7e0a107) `number + flag` of an int32 and a bool is an int32: IntegerResultType maps Boolean to its stack type (inlined
+    // `(flag ? 1 : 0) + (flag2 ? 1 : 0)` sums were left untyped, object locals)
+    [Test]
+    public void BooleanOperandIsAnInt32()
+    {
+        var app=TestGameLoader.LoadSimple2019Game();
+        var left=new LocalVariable("number",new Register(null,"X0"),app.SystemTypes.SystemInt32Type);
+        var right=new LocalVariable("other",new Register(null,"X2"),app.SystemTypes.SystemBooleanType);
+        var result=new LocalVariable("result",new Register(null,"X1"));
+        var method=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"Compute",app.SystemTypes.SystemVoidType,MethodAttributes.Public|MethodAttributes.Static,[]);
+        method.ControlFlowGraph=new([new(0,OpCode.Add,result,left,right),new(1,OpCode.Return)]);
+        method.Locals=[left,right,result];method.ParameterLocals=[];method.AnalysisWarnings=[];
+        LocalVariables.ResolveTypesAndFields(method);
+        Assert.That(result.Type,Is.SameAs(app.SystemTypes.SystemInt32Type));
     }
 }

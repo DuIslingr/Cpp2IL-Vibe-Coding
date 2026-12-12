@@ -58,8 +58,7 @@ public class Arm64RightShiftedArithmeticTests
         var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Arithmetic",
             app.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, []);
         var actual = new List<Instruction>(); var addresses = new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string, ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), [native, actual, addresses, method]);
         Assert.That(actual.Take(3).Select(i => i.OpCode), Is.EqualTo(contract.Value.Operations.Select(i => i.OpCode)));

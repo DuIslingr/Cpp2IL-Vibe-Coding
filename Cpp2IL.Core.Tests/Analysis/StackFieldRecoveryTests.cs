@@ -31,7 +31,9 @@ public class StackFieldRecoveryTests
     }
 
     [Test]
-    public void PointerCopyMustBePropagatedBeforeStackWriterCanBeRecognized()
+    // (c6b8745, gap-memory r10 recheck) the address reaches the writer through register copies and phis: the writer is
+    // recognised in SSA before copy propagation (it was "must be propagated first")
+    public void PointerCopyIsFollowedToTheStackWriter()
     {
         var f=Fixture();
         var writer=f.Caller.ControlFlowGraph!.Instructions.Find(i=>i.IsCall)!;
@@ -39,12 +41,11 @@ public class StackFieldRecoveryTests
         writer.SetOperand(1,pointer);
         f.Caller.ControlFlowGraph=new([
             new(0,OpCode.Move,pointer,new AddressOf(f.Storage)),writer,f.Read,new(3,OpCode.Return,f.Read.Destination!)]);
-        Assert.That(StackFieldRecovery.Run(f.Caller),Is.False);
-        SsaSimplifier.Run(f.Caller);
-        Assert.That(writer.Operands[1],Is.TypeOf<AddressOf>());
         Assert.That(StackFieldRecovery.Run(f.Caller),Is.True);
-        var returned=f.Caller.ControlFlowGraph!.Instructions.Find(i=>i.OpCode==OpCode.Return)!;
-        Assert.That(((FieldReference)returned.Operands[0]).Field,Is.SameAs(f.Field));
+        Assert.That(writer.Operands[1],Is.SameAs(pointer));
+        // (no copy propagation ran: the read itself is the field, the return still names its result)
+        Assert.That(((FieldReference)f.Read.Operands[1]).Field,Is.SameAs(f.Field));
+        Assert.That(((FieldReference)f.Read.Operands[1]).Local,Is.SameAs(f.Storage));
     }
 
     [Test]
@@ -58,7 +59,6 @@ public class StackFieldRecoveryTests
         Assert.That(StackFieldRecovery.Run(f.Caller),Is.False);
     }
 
-    [TestCase(true,false,false,false)]
     [TestCase(false,true,false,false)]
     [TestCase(false,false,true,false)]
     [TestCase(false,false,false,true)]
@@ -69,15 +69,29 @@ public class StackFieldRecoveryTests
         Assert.That(f.Read.Operands[1],Is.TypeOf<LocalVariable>());
     }
 
+    // (7e0a107) a slot defined before the writer (the zeroing of the whole struct before a by-address call) is still the
+    // writer's field when every path back from the read reaches the writer first ("assigned" left the refusals above)
     [Test]
-    public void SameAddressWithTwoStorageIdentitiesIsAmbiguous()
+    public void DefinitionKilledByTheWriterOnEveryPathStillBindsTheField()
+    {
+        var f=Fixture(assigned:true);
+        Assert.That(StackFieldRecovery.Run(f.Caller),Is.True);
+        Assert.That(((FieldReference)f.Read.Operands[1]).Field,Is.SameAs(f.Field));
+    }
+
+    // (41f7925, gap-typetail r8) two occupants of one frame slot: the later writer overwrote the earlier one on every path to the
+    // read, so the read is the later occupant's field (it was "ambiguous")
+    [Test]
+    public void LaterOccupantOfTheSameAddressOwnsTheRead()
     {
         var f=Fixture();var graph=f.Caller.ControlFlowGraph!;
         var original=graph.Instructions.Find(i=>i.IsCall)!;
         var block=graph.Blocks.Find(b=>b.Instructions.Contains(original))!;
         var other=new LocalVariable("other",new Register(null,"stack_-80",2),f.Storage.Type);
         block.Instructions.Add(new(4,OpCode.CallVoid,original.Operands[0],new AddressOf(other)));
-        Assert.That(StackFieldRecovery.Run(f.Caller),Is.False);
+        Assert.That(block.Instructions.Contains(f.Read),Is.False,"the call ends its block: the second writer precedes the read");
+        Assert.That(StackFieldRecovery.Run(f.Caller),Is.True);
+        Assert.That(((FieldReference)f.Read.Operands[1]).Local,Is.SameAs(other));
     }
 
     [Test]

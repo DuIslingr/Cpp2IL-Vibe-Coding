@@ -26,8 +26,7 @@ public class Arm64FloatImmediateTests
         Assert.That(native.Mnemonic, Is.EqualTo(Arm64Mnemonic.FMOV));
         Assert.That(native.Op1Kind, Is.EqualTo(Arm64OperandKind.FloatingPointImmediate));
         var emitted = new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string, ulong>());
+        Arm64LifterTestState.Reset();
         // This fixture bypasses method conversion, which normally initializes the per-thread alloca address set.
         typeof(NewArmV8InstructionSet).GetField("allocaSpSet", BindingFlags.NonPublic | BindingFlags.Static)!
             .SetValue(null, new HashSet<ulong>());

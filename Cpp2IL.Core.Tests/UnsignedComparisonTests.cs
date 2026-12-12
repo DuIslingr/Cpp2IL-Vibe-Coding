@@ -87,7 +87,7 @@ public class UnsignedComparisonTests
         // cmp w8,9 from the proven signup switch; high F1 is cmp x8,9.
         var native=Disassembler.Disassemble(new byte[]{0x1f,0x25,0x00,high},0x182fb60,new(true,true,false)).Single();
         var emitted=new List<Instruction>();var addresses=new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!.SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(new NewArmV8InstructionSet(),new object[]{native,emitted,addresses,caller});
         Assert.That(emitted.Single(i=>i.OpCode==OpCode.CheckLess && i.Operands[0] is Register{Name:"C"}).UnsignedComparison,Is.True);
         Assert.That(emitted.Single(i=>i.OpCode==OpCode.CheckLess && i.Operands[0] is Register{Name:"N"}).UnsignedComparison,Is.False);

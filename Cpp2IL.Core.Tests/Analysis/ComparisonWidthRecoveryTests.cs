@@ -73,8 +73,7 @@ public class ComparisonWidthRecoveryTests
         var native=Disassembler.Disassemble(BitConverter.GetBytes(word),0x1000,new(true,true,false)).Single();
         Assert.That(native.Mnemonic.ToString(),Is.AnyOf("CMP","SUBS"));
         var instructions=new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!
-            .SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),new object[]{native,instructions,new List<ulong>(),caller});
         var comparisons=instructions.Where(i=>i.OpCode is OpCode.CheckLess or OpCode.CheckEqual).ToArray();

@@ -31,7 +31,7 @@ public class VirtualDelegateRecoveryTests
     [TestCase("duplicate-pointer", false)]
     [TestCase("duplicate-class", false)]
     [TestCase("rewritten-this", false)]
-    [TestCase("not-this", false)]
+    [TestCase("not-this", true)] // 346bee7: any never-written parameter receiver holds one value for the whole method
     [TestCase("not-incoming", false)]
     [TestCase("wrong-receiver", false)]
     [TestCase("wrong-class-type", false)]

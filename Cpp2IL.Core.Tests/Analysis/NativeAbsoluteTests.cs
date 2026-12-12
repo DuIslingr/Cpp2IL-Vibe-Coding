@@ -58,8 +58,7 @@ public class NativeAbsoluteTests
         Assert.That(instruction.Mnemonic,Is.EqualTo(Arm64Mnemonic.FABS));
         Assert.That(NewArmV8InstructionSet.ScalarFloatingPointWidth(instruction,OpCode.Absolute),Is.EqualTo(width));
         var emitted=new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!
-            .SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),[instruction,emitted,new List<ulong>(),context]);
         var absolute=emitted.Single(i=>i.OpCode==OpCode.Absolute);

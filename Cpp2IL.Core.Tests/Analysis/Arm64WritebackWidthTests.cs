@@ -25,14 +25,18 @@ public class Arm64WritebackWidthTests
         Assert.That(native.MemOffset, Is.EqualTo(16));
         Assert.That(native.MemIndexMode.ToString(), Is.EqualTo(pre ? "PreIndex" : "PostIndex"));
         var instructions = new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string, ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), new object[] { native, instructions, new List<ulong>(), caller });
         var update = instructions.Single(i => i.OpCode == OpCode.Add);
         var access = instructions.Single(i => i.OpCode == OpCode.Move);
         Assert.That(update.NativeArithmeticSize, Is.EqualTo(8));
         Assert.That(read ? access.NativeReadSize : access.NativeWriteSize, Is.EqualTo(4));
-        Assert.That(instructions.IndexOf(update) < instructions.IndexOf(access), Is.EqualTo(pre));
+        // (7e0a107) a pre-indexed access through an ordinary base is lifted as the access at [base + offset] FIRST, then the base
+        // update (same address, same final base; the access keeps its field-shaped operand): the update follows the access in both
+        // modes, and only the pre-indexed access carries the offset
+        Assert.That(instructions.IndexOf(update) > instructions.IndexOf(access), Is.True);
+        var memory = (MemoryOperand)access.Operands[read ? 1 : 0];
+        Assert.That(memory.Addend, Is.EqualTo(pre ? 16 : 0));
     }
 }

@@ -88,7 +88,7 @@ public class MethodInfoWordValueTests
     [TestCase("UIntPtr",true)]
     public void ProvenWordArgumentsAndReturnsKeepExactMetadataTypeAndAliasedValue(string storage,bool tail)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var owner=app.SystemTypes.SystemObjectType;var assembly=owner.DeclaringAssembly;
         var primitive=assembly.GetTypeByFullName("System."+storage)!;
         var type=storage is "IntPtr"or"UIntPtr"?primitive:

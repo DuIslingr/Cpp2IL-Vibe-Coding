@@ -17,7 +17,7 @@ public class HiddenStructReturnRecoveryTests
     public void RealMetadataReturnSizeAllowsOnlyUnanimousAliasAbi(bool shared)
     {
         var app=TestGameLoader.LoadSimple2019Game();
-        app.InstructionSet=new NewArmV8InstructionSet();
+        TestGameLoader.UseArm64Lifter(app);
         var type=app.Assemblies.SelectMany(a=>a.Types)
             .First(t=>t.IsValueType && TypeSizes.UnboxedSize(t,8)>16);
         var owner=new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly,"Test","BufferCalls",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
@@ -36,7 +36,7 @@ public class HiddenStructReturnRecoveryTests
     [Test]
     public void AliasDisagreementBetweenObjectAndLargeStructKeepsUnknownResult()
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var type=app.Assemblies.SelectMany(a=>a.Types).First(t=>t.IsValueType && TypeSizes.UnboxedSize(t,8)>16);
         var owner=new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly,"Test","ConflictingBufferCalls",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
         var large=owner.InjectMethodContext("Large",type,MethodAttributes.Public|MethodAttributes.Static);

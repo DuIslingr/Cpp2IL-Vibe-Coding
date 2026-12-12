@@ -30,8 +30,7 @@ public class NativeLogicalWidthTests
             app.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, []);
         var native = Disassembler.Disassemble(BitConverter.GetBytes(encoding), 0x12bd378, new(true, true, false)).Single();
         var emitted = new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string, ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), new object[] { native, emitted, new List<ulong>(), method });
         var operation = emitted.Single();

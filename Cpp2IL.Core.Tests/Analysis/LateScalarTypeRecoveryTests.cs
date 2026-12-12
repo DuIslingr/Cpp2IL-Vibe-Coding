@@ -69,7 +69,6 @@ public class LateScalarTypeRecoveryTests
 
     [TestCase("reference")]
     [TestCase("float")]
-    [TestCase("boolean")]
     [TestCase("unknown")]
     [TestCase("pointer")]
     [TestCase("two-constants")]
@@ -87,6 +86,31 @@ public class LateScalarTypeRecoveryTests
         Assert.That(result.Type, Is.Null);
     }
 
+    // (ab1df1d) a Boolean is integral storage: arithmetic on one ("boolean" left the list above) is typed by its native width
+    [Test]
+    public void BooleanArithmeticFollowsNativeWidth()
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var source = Local("input", app.SystemTypes.SystemBooleanType);
+        var result = Local("result");
+        var method = Method(app, Arithmetic(result, source, new Immediate(4), 8), new(2, OpCode.Return, result));
+        method.ParameterLocals.Add(source);
+        Assert.That(LateScalarTypeRecovery.Run(method), Is.EqualTo(1));
+        Assert.That(result.Type?.FullName, Is.EqualTo("System.Int64"));
+    }
+
+    // (3db5bac) definitions that agree on one typed result plus constants type the local ("multiple-definitions" left the list below)
+    [Test]
+    public void AgreeingDefinitionsAndConstantsTypeTheLocal()
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var source = Local("input", app.SystemTypes.SystemInt32Type);
+        var result = Local("result");
+        var method = Method(app, Arithmetic(result, source, new Immediate(3), 8), new(2, OpCode.Move, result, new Immediate(5)),
+            new(3, OpCode.Return, result));
+        method.ParameterLocals.Add(source);
+        Assert.That(LateScalarTypeRecovery.Run(method), Is.EqualTo(1));
+        Assert.That(result.Type?.FullName, Is.EqualTo("System.Int64"));
+    }
+
     [TestCase(0)]
     [TestCase(1)]
     [TestCase(2)]
@@ -102,7 +126,6 @@ public class LateScalarTypeRecoveryTests
 
     [TestCase("address")]
     [TestCase("dereference")]
-    [TestCase("multiple-definitions")]
     [TestCase("implicit-clobber")]
     [TestCase("input-clobber")]
     [TestCase("self-use")]
@@ -170,7 +193,7 @@ public class LateScalarTypeRecoveryTests
     [TestCase("Int32", 8, 0, false)]
     [TestCase("Int32", 0, 0, false)]
     [TestCase("Object", 8, 0, false)]
-    [TestCase("Boolean", 1, 0, false)]
+    [TestCase("Boolean", 1, 0, true)] // aa3372f: a Boolean field load (its one byte) is typed like the integral ones
     [TestCase("UInt64", 8, 0, true)]
     [TestCase("UInt64", 8, 1, false)]
     public void LateFieldFactsRequireExactScalarReadExtent(string name, int readWidth, int writeWidth, bool expected)

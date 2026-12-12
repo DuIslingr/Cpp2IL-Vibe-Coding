@@ -173,8 +173,7 @@ public class Arm64FrameAliasRecoveryTests
         // add x29/w29,sp/wsp,#0x70; the W variant truncates a pointer.
         var native = Disassembler.Disassemble(new byte[]{0xfd,0xc3,0x01,high}, 0x1000, new(true,true,false)).Single();
         var emitted = new List<Instruction>(); var addresses = new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), new object[]{native, emitted, addresses, method});
         Assert.That(emitted.Single().NativeRegisterCopySize, Is.EqualTo(expected));
@@ -183,7 +182,7 @@ public class Arm64FrameAliasRecoveryTests
     [Test]
     public void RealStackAnalyzerRetainsInstructionLookupAfterOperandMutation()
     {
-        var app = TestGameLoader.LoadSimple2019Game(); app.InstructionSet = new NewArmV8InstructionSet();
+        var app = TestGameLoader.LoadSimple2019Game(); TestGameLoader.UseArm64Lifter(app);
         var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "FrameLookup",
             app.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, []);
         var read = Read(2);

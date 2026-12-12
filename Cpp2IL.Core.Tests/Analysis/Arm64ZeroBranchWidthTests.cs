@@ -21,8 +21,7 @@ public class Arm64ZeroBranchWidthTests
             MethodAttributes.Public|MethodAttributes.Static,[]);
         var instruction=Disassembler.Disassemble(BitConverter.GetBytes(word),0x1000,new(true,true,false)).Single();
         var lifted=new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!
-            .SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),[instruction,lifted,new List<ulong>(),context]);
         Assert.That(lifted.Single(i=>i.OpCode==OpCode.CheckEqual).NativeComparisonSize,Is.EqualTo(width));

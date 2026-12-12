@@ -29,8 +29,7 @@ public class Arm64IndirectArgumentSnapshotTests
             MethodAttributes.Public|MethodAttributes.Static,[]);
         var native=Disassembler.Disassemble(BitConverter.GetBytes(word),0x1000,new(true,true,false)).Single();
         var instructions=new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!
-            .SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),new object[]{native,instructions,new List<ulong>(),method});
         var call=instructions.Single();
@@ -106,7 +105,7 @@ public class Arm64IndirectArgumentSnapshotTests
 
     private static void CheckRecovery(bool marked,bool tail,string shape,bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var owner=app.SystemTypes.SystemObjectType;
         var type=shape=="float-return"?app.SystemTypes.SystemSingleType:app.SystemTypes.SystemStringType;
         var target=new InjectedMethodAnalysisContext(owner,"Target",type,MethodAttributes.Public,[]);

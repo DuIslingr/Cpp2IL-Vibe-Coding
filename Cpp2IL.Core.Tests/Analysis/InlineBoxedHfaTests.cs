@@ -46,7 +46,7 @@ public class InlineBoxedHfaTests
     [TestCase("static",false)]
     public void RequiresCompleteNativeCounterpartAndEveryCanonicalReceiverAccess(string shape,bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var type=app.Assemblies.SelectMany(a=>a.Types).Single(t=>t.FullName=="UnityEngine.Vector3");
         var method=new InjectedMethodAnalysisContext(type,"Test",shape=="load"?app.SystemTypes.SystemSingleType:app.SystemTypes.SystemVoidType,
             MethodAttributes.Public|(shape=="static"?MethodAttributes.Static:0),[]);

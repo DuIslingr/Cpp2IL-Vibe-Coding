@@ -65,7 +65,7 @@ public class GenericVirtualContextTests
     [TestCase("long",true)]
     public void VirtualSlotKeepsTheMetadataReceiversConcreteTypeArguments(string kind,bool setter)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var types=app.SystemTypes;
         var list=app.Assemblies.SelectMany(a=>a.Types).Single(t=>t.FullName=="System.Collections.Generic.List`1");
         var declared=list.Methods.Single(m=>m.Name==(setter?"set_Item":"get_Item"));

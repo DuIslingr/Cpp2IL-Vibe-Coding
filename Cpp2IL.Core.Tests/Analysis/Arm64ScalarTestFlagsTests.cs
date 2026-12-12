@@ -164,7 +164,7 @@ public class Arm64ScalarTestFlagsTests
         var method=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"Flags",app.SystemTypes.SystemVoidType,
             MethodAttributes.Public|MethodAttributes.Static,[]);
         var actual=new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!.SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),[native,actual,new List<ulong>(),method]);
         var expected=Arm64ScalarTestFlags.Lower(native,app.SystemTypes)!;
