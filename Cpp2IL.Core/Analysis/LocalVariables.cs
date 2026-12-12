@@ -756,7 +756,8 @@ public static class LocalVariables
         return SetTypeIfUnknown(destination, floatType);
     }
 
-    // An integer operand makes the result an integer. Excludes bool operands so flag logic stays boolean.
+    // An integer operand makes the result an integer. A bool operand counts as the 0/1 int32 it is on the stack (IntegerResultType,
+    // 7e0a107). Bitwise flag logic over bools and 0/1 constants is PropagateBooleanResult's.
     private static bool PropagateScalarIntegerArithmetic(Instruction instruction,MethodAnalysisContext method)
     {
         if(instruction.Operands is not [LocalVariable {Type:null} destination,var left,var right]) return false;
