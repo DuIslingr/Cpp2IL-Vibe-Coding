@@ -239,15 +239,15 @@ public static class InlineClassCastRecovery
             if (!cfg.Blocks.Contains(depth)) continue;
             defs ??= cfg.Blocks.SelectMany(b => b.Instructions).Where(i => i.Destination is LocalVariable)
                 .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
-            var match = TryMatch(depth, defs);
+            var match = TryMatch(depth, defs, RuntimeMetadataLayout.HierarchyDepthOf(method));
             if (trace && match != null) Console.WriteLine($"CAST_MATCH {depth.ID} null={HasNullBypass(match, defs)} successPreds={match.Success.Predecessors.Count}");
             if (match?.Object is not LocalVariable source
                 || !(defs.ContainsKey(source) || method.ParameterLocals.Contains(source)
                     && source.Type is {IsValueType:false}
                     && source.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext)
                     && method.AppContext.InstructionSet is Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet
-                    && InlineClassTestRecovery.PureKernel(match))
-                || !(HasNullBypass(match, defs) || InlineClassTestRecovery.PureKernel(match)
+                    && InlineClassTestRecovery.PureKernel(match, RuntimeMetadataLayout.HierarchyDepthOf(method)))
+                || !(HasNullBypass(match, defs) || InlineClassTestRecovery.PureKernel(match, RuntimeMetadataLayout.HierarchyDepthOf(method))
                     && (HasDominatingNonNullCast(method, match, defs)
                         || DominatingReferenceGuardProof.NonNullAt(method,source,match.Depth)))
                 || match.Success.Instructions.Any(i => i.OpCode == OpCode.Phi)) continue;
@@ -357,7 +357,7 @@ public static class InlineClassCastRecovery
 
     [System.ThreadStatic] internal static int MissLine;
     [System.ThreadStatic] internal static string? MissDetail;
-    public static Match? TryMatch(Block depth, IReadOnlyDictionary<LocalVariable, Instruction> defs)
+    public static Match? TryMatch(Block depth, IReadOnlyDictionary<LocalVariable, Instruction> defs, long hierarchyDepth)
     {
         IOperand Resolve(IOperand value)
         {
@@ -406,7 +406,7 @@ public static class InlineClassCastRecovery
             :depth.Successors.Single(b=>!ReferenceEquals(b,depthTarget));
         if (Resolve(first) is not MemoryOperand { Addend: var firstDepth, Index: null, Scale: 0, Base: { } sourceClass }
             || Resolve(second) is not MemoryOperand { Addend: var secondDepth, Index: null, Scale: 0, Base: { } targetClass }
-            || firstDepth != RuntimeMetadataLayout.HierarchyDepth || secondDepth != RuntimeMetadataLayout.HierarchyDepth) { MissLine = 373; return null; }
+            || firstDepth != hierarchyDepth || secondDepth != hierarchyDepth) { MissLine = 373; return null; }
         var target=Class(targetClass) ?? Class(Resolve(targetClass));
         if (target==null || target.IsValueType || target.IsInterface || Class(sourceClass)==null) { MissLine = 375; return null; }
         if (Resolve(sourceClass) is not MemoryOperand { Addend: 0, Index: null, Scale: 0, Base: { } sourceObject }) { MissLine = 376; return null; }
@@ -443,7 +443,7 @@ public static class InlineClassCastRecovery
         if (!defs.TryGetValue(index,out var shift)
             || shift is not { OpCode: OpCode.ShiftLeft, Operands: [_, var targetDepth, Immediate { Value: 3 }] }
             || Resolve(Widened(targetDepth)) is not MemoryOperand { Addend: var shiftedDepth, Index: null, Scale: 0, Base: { } shiftedClass }
-            || shiftedDepth != RuntimeMetadataLayout.HierarchyDepth
+            || shiftedDepth != hierarchyDepth
             || !ReferenceEquals(Class(shiftedClass) ?? Class(Resolve(shiftedClass)),target)) { MissLine = 403; return null; }
         // Never classify a lookup with calls/stores/custom effects as an inline type test.
         if (ancestor.Instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.NumericConvert

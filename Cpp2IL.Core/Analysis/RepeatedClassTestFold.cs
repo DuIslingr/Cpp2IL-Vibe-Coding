@@ -27,16 +27,16 @@ public static class RepeatedClassTestFold
             foreach (var depth in cfg.Blocks.ToArray())
             {
                 if (depth.Successors.Count != 2 || depth.Instructions.LastOrDefault()?.OpCode != OpCode.ConditionalJump) continue;
-                if (InlineClassCastRecovery.TryMatch(depth, defs) is not { Object: LocalVariable source } first) continue;
+                if (InlineClassCastRecovery.TryMatch(depth, defs, RuntimeMetadataLayout.HierarchyDepthOf(method)) is not { Object: LocalVariable source } first) continue;
                 var second = first.Success;
                 if (second.Predecessors is not [var only] || !ReferenceEquals(only, first.Ancestor) || second == cfg.ExitBlock
                     || second.Successors.Count != 2 || second.Instructions.LastOrDefault()?.OpCode != OpCode.ConditionalJump) continue;
-                if (InlineClassCastRecovery.TryMatch(second, defs) is not { Object: LocalVariable again } repeat
+                if (InlineClassCastRecovery.TryMatch(second, defs, RuntimeMetadataLayout.HierarchyDepthOf(method)) is not { Object: LocalVariable again } repeat
                     || !ReferenceEquals(again, source) || !ReferenceEquals(repeat.Depth, second)
                     || repeat.Target.FullName != first.Target.FullName
                     || repeat.Ancestor.Predecessors is not [var from] || !ReferenceEquals(from, second)) continue;
                 var kernel = second.Instructions.Concat(repeat.Ancestor.Instructions).ToArray();
-                if (kernel.Any(i => ReferenceEquals(i.Destination, source)) || !InlineClassTestRecovery.PureKernelOf(kernel, shared: true)) continue;
+                if (kernel.Any(i => ReferenceEquals(i.Destination, source)) || !InlineClassTestRecovery.PureKernelOf(kernel, RuntimeMetadataLayout.HierarchyDepthOf(method), shared: true)) continue;
                 var defined = kernel.Select(i => i.Destination).OfType<LocalVariable>().ToHashSet();
                 if (cfg.Blocks.Where(b => !ReferenceEquals(b, second) && !ReferenceEquals(b, repeat.Ancestor)).SelectMany(b => b.Instructions)
                     .Any(i => i.Operands.Where((o, n) => !(n == 0 && ReferenceEquals(o, i.Destination))).Any(o => defined.Any(l => Mentions(o, l))))) continue;

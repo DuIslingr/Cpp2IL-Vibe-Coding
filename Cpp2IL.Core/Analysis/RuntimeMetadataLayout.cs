@@ -11,8 +11,12 @@ public readonly record struct RuntimeMetadataLayout(
     public static RuntimeMetadataLayout For(MethodAnalysisContext method)
         => For(method.AppContext.UnityVersion, method.AppContext.Binary.PointerSizeBytes);
 
-    // Il2CppClass::typeHierarchyDepth (a byte) per verified profile; typeHierarchy stays at 0xC8 in both
-    public static long HierarchyDepth { get; set; } = 0x120;
+    // Il2CppClass::typeHierarchyDepth (a byte) per verified profile; typeHierarchy stays at 0xC8 in both.
+    // (fixpass bug 4) derived from the app, as BaseKeyFunctionAddresses.Find used to set it on a process-wide static (0x128 for Unity
+    // 2019, else 0x120): the static kept the last app's value for the next run and was 0x120 until some app ran Find
+    public static long HierarchyDepthOf(ApplicationAnalysisContext app) => app.UnityVersion.Major == 2019 ? 0x128 : 0x120;
+
+    public static long HierarchyDepthOf(MethodAnalysisContext method) => HierarchyDepthOf(method.AppContext);
 
     // the native runtime layouts the version-gated passes were verified against: Unity 2018.4 (the fork's own target) and
     // (BDSP fork) Unity 2019.4 - Pokemon Brilliant Diamond 1.3.0, 2019.4.27f1, checked against its main.elf

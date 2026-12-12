@@ -24,7 +24,7 @@ public static class SharedDepthTestMerge
         if (method.AppContext.InstructionSet is not InstructionSets.NewArmV8InstructionSet
             || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.Binary.PointerSizeBytes != 8 || method.ControlFlowGraph is not { } cfg) return 0;
-        var depthAddend = RuntimeMetadataLayout.HierarchyDepth;
+        var depthAddend = RuntimeMetadataLayout.HierarchyDepthOf(method);
         if (!cfg.Instructions.Any(i => i is { OpCode: OpCode.Move, NativeReadSize: 1, Operands: [_, MemoryOperand { Addend: var a }] } && a == depthAddend)) return 0;
         var count = 0;
         foreach (var ancestor in cfg.Blocks.ToArray())

@@ -101,7 +101,7 @@ public static class SelectClassTestRecovery
     private static int Hierarchy(MethodAnalysisContext method, ISILControlFlowGraph cfg)
     {
         if (!cfg.Instructions.Any(i => i is { OpCode: OpCode.Move, NativeReadSize: 1, Operands: [_, MemoryOperand { Addend: var a }] }
-                && a == RuntimeMetadataLayout.HierarchyDepth)) return 0;
+                && a == RuntimeMetadataLayout.HierarchyDepthOf(method))) return 0;
         var changes = 0;
         foreach (var depth in cfg.Blocks.ToArray())
         {
@@ -363,7 +363,7 @@ public static class SelectClassTestRecovery
         // tentatively: the depth failure to the null arm, then the ordinary kernel must match with that arm as its failure
         Retarget(depth, fail, nullArm);
         var defs = Defs(cfg);
-        var match = InlineClassCastRecovery.TryMatch(depth, defs);
+        var match = InlineClassCastRecovery.TryMatch(depth, defs, RuntimeMetadataLayout.HierarchyDepthOf(method));
         var ok = match != null && ReferenceEquals(match.Failure, nullArm) && ReferenceEquals(match.Ancestor, ancestor)
                  && ReferenceEquals(match.Success, valueArm)
                  && ReferenceEquals(Resolve(val.value, defs), Resolve(match.Object, defs))
