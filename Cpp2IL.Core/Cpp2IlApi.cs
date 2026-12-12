@@ -129,7 +129,21 @@ public static class Cpp2IlApi
 
     public static void ResetInternalState()
     {
+        // (gen-mem 2026-12-12) the readers' per-thread views root the binary and the metadata from the pool threads
+        if (CurrentAppContext?.LibCpp2IlContext is { } lib)
+        {
+            lib.Binary?.ReleaseViews();
+            lib.Metadata?.ReleaseViews();
+        }
         CurrentAppContext = null;
+        // (gen-mem 2026-12-12) the static state one run leaves behind: per-binary tables keyed by address or read from the
+        // profile, which the next run (possibly another game) must not see and the host must not keep. Caches keyed by the
+        // analysis objects are ConditionalWeakTables and go with the model.
+        Analysis.DeadArgumentDefaulting.ResetRunState();
+        Analysis.NativeImportRecovery.ResetRunState();
+        Analysis.NativeStructCopyRecovery.ResetRunState();
+        Utils.WasmUtils.ResetRunState();
+        StableNameDotNet.StableNameGenerator.RenamedTypes.Clear();
     }
 
     private static bool IsLibInitialized()

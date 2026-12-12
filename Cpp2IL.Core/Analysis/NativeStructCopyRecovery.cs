@@ -529,9 +529,11 @@ public static class NativeStructCopyRecovery
     }
 
     private static HashSet<ulong>? _copies;
+    // (gen-mem) read from the profile's imports: read again for the next run (which may be another game)
+    internal static void ResetRunState() => _copies = null;
     internal static HashSet<ulong> CopyAddresses()
     {
-        if (_copies != null) return _copies;
+        if (_copies is { } copies) return copies;
         var set = new HashSet<ulong>();
         try
         {

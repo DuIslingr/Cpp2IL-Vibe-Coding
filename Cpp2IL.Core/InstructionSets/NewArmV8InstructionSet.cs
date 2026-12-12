@@ -225,7 +225,8 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
     private static Immediate Imm(ulong value) => new(unchecked((long)value));
 
     // (BDSP fork) System.Math methods the rounding lifts call, per application
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ApplicationAnalysisContext, string), MethodAnalysisContext?> MathMethods = new();
+    // (gen-mem) per application, weakly: a strong static keyed by the context kept the whole model alive after a run
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<string, MethodAnalysisContext?>> MathMethods = new();
 
     private static string NormalizeRegister(Arm64Register reg) => reg switch
     {
@@ -1179,9 +1180,9 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         MethodAnalysisContext? MathMethod(string name)
         {
             var types = context.AppContext.SystemTypes;
-            return MathMethods.GetOrAdd((context.AppContext, name), key =>
+            return MathMethods.GetValue(context.AppContext, _ => new()).GetOrAdd(name, key =>
                 types.SystemDoubleType.DeclaringAssembly.GetTypeByFullName("System.Math")?.Methods.FirstOrDefault(m =>
-                    m.IsStatic && m.Name == key.Item2 && m.Parameters.Count == 1
+                    m.IsStatic && m.Name == key && m.Parameters.Count == 1
                     && ReferenceEquals(m.Parameters[0].ParameterType, types.SystemDoubleType)
                     && ReferenceEquals(m.ReturnType, types.SystemDoubleType)));
         }
@@ -1190,7 +1191,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         MethodAnalysisContext? MathBinary(string name, TypeAnalysisContext type)
         {
             var types = context.AppContext.SystemTypes;
-            return MathMethods.GetOrAdd((context.AppContext, name + "/2/" + type.FullName), _ =>
+            return MathMethods.GetValue(context.AppContext, _ => new()).GetOrAdd(name + "/2/" + type.FullName, _ =>
                 types.SystemDoubleType.DeclaringAssembly.GetTypeByFullName("System.Math")?.Methods.FirstOrDefault(m =>
                     m.IsStatic && m.Name == name && m.Parameters.Count == 2
                     && ReferenceEquals(m.Parameters[0].ParameterType, type) && ReferenceEquals(m.Parameters[1].ParameterType, type)

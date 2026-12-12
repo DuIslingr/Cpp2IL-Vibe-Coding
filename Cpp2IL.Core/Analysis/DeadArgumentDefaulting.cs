@@ -307,6 +307,8 @@ public static class DeadArgumentDefaulting
     // (gap-boot r2) the case targets of a recognised jump table whose BR is at `branch`, recognised the way the lifter does on the
     // whole function from `entry` to the next method's start (cached per function); null when its tables are not a closed set
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, IReadOnlyList<InstructionSets.Arm64JumpTableRecovery.Table>> FunctionTables = new();
+    // (gen-mem) keyed by the address in one binary: emptied when a run ends (the next run may be another game)
+    internal static void ResetRunState() => FunctionTables.Clear();
     private static ulong[]? JumpTableTargets(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, ulong entry, ulong branch)
     {
         var tables = FunctionTables.GetOrAdd(entry, _ =>
@@ -333,7 +335,8 @@ public static class DeadArgumentDefaulting
     // on entry to EVERY implementation of the slot in the classes deriving from the declaring one (BattleViewBase.CMD_TokWin_*
     // are empty virtuals that never read the position; BattleViewSystem's overrides do - BTL_CLIENT.scProc_ACTOP_SwapTokusei
     // passed 0 for pos1 / pos2)
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(MethodAnalysisContext, string), bool> EveryImplementation = new();
+    // (gen-mem) per method, weakly: a strong static keyed by the context kept the whole model alive after a run
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MethodAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<string, bool>> EveryImplementation = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, Dictionary<TypeAnalysisContext, List<TypeAnalysisContext>>> Derived = new();
 
     internal static bool DeadInEveryImplementation(LibCpp2IL.NintendoSwitch.NsoFile nso, ApplicationAnalysisContext app, MethodAnalysisContext target, string registerName)
@@ -344,7 +347,7 @@ public static class DeadArgumentDefaulting
             || target.DeclaringType is not { } declaring || (declaring.Attributes & System.Reflection.TypeAttributes.Sealed) != 0
             || target.Definition is not { } definition)
             return DeadOnEntry(nso, app, target.UnderlyingPointer, registerName);
-        return EveryImplementation.GetOrAdd((target, registerName), _ =>
+        return EveryImplementation.GetValue(target, _ => new()).GetOrAdd(registerName, _ =>
         {
             if (!DeadOnEntry(nso, app, target.UnderlyingPointer, registerName)) return false;
             var open = (declaring as GenericInstanceTypeAnalysisContext)?.GenericType ?? declaring;

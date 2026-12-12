@@ -91,6 +91,7 @@ public static class InProcessGeneration
             finally
             {
                 try { Cpp2IlApi.ResetInternalState(); } catch (Exception) { }
+                Cpp2IlApi.RuntimeOptions = null;   // (gen-mem) it names the output format, which held the generated modules
                 GeneratorProfile.KeyFunctionsPath = GeneratorProfile.NativeImportsPath = GeneratorProfile.EhHelpers = null;
                 GeneratorProfile.Workers = GeneratorProfile.MethodMemoryBudgetMb = null;
                 Logger.InfoLog -= info; Logger.WarningLog -= warn; Logger.ErrorLog -= error;

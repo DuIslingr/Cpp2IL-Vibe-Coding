@@ -533,12 +533,35 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
         view = null!;
         if (!_hasFinishedInitialRead || EnableReadableSizeInformation || _memoryStream == null || !ViewsUsable()
             || !_memoryStream.TryGetBuffer(out var buffer) || buffer.Offset != 0 || buffer.Count != _memoryStream.Length) return false;
-        _views ??= new System.Threading.ThreadLocal<ViewReader>();
-        var current = _views.Value;
-        if (current == null || !ReferenceEquals(current.Buffer, buffer.Array) || current.Length != buffer.Count)
-            _views.Value = current = new ViewReader(this, buffer);
+        var views = System.Threading.Volatile.Read(ref _views);
+        if (views == null)
+        {
+            var created = new System.Threading.ThreadLocal<ViewReader>();
+            views = System.Threading.Interlocked.CompareExchange(ref _views, created, null) ?? created;
+            if (!ReferenceEquals(views, created)) created.Dispose();
+        }
+        ViewReader? current;
+        try
+        {
+            current = views.Value;
+            if (current == null || !ReferenceEquals(current.Buffer, buffer.Array) || current.Length != buffer.Count)
+                views.Value = current = new ViewReader(this, buffer);
+        }
+        catch (ObjectDisposedException) { return false; }   // (gen-mem) ReleaseViews ran meanwhile: read under the lock instead
         view = current;
         return true;
+    }
+
+    // (gen-mem 2026-12-12) a thread's view sits in that thread's thread-local slot and points back to this reader and its whole
+    // buffer: undisposed, every pool thread that read through a view kept the reader (the decompressed NSO, the metadata and the
+    // LibCpp2IlContext behind them) alive after the run. Disposing the ThreadLocal empties the slot on every thread; a later read
+    // makes a new one.
+    public void ReleaseViews() => System.Threading.Interlocked.Exchange(ref _views, null)?.Dispose();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) ReleaseViews();
+        base.Dispose(disposing);
     }
 
     internal void ReadableCreatedThroughView(ReadableClass instance) => OnReadableCreated(instance);

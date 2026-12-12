@@ -1032,8 +1032,16 @@ public static class InterfaceDispatchRecovery
     private static void TryExciseLookup(ISILControlFlowGraph cfg, Match match, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock,
         System.Action<string>? trace=null)
     {
-        var merge = match.Merge;
+        // (gen-mem) the trace lives in a thread static for the region walk only: a pool thread outlives the run
         DbgRegion = trace;
+        try { ExciseLookup(cfg, match, definitions, homeBlock, trace); }
+        finally { DbgRegion = null; }
+    }
+
+    private static void ExciseLookup(ISILControlFlowGraph cfg, Match match, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock,
+        System.Action<string>? trace)
+    {
+        var merge = match.Merge;
 
         if (!homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
         { trace?.Invoke("slow-block"); return; }

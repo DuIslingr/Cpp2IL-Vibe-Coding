@@ -35,6 +35,9 @@ public sealed class AnalysisProfiler
     private readonly System.Collections.Generic.List<(string line, long ticks)> _marks = new();
 
     [ThreadStatic] private static AnalysisProfiler? _current;
+    // (gen-mem) a method whose analysis throws never reaches Finish: its profiler (and the method it names) would stay on the
+    // thread. The method stage calls this after every method, where no profiler is open.
+    internal static void ResetThread() => _current = null;
     private AnalysisProfiler? _outer;
 
     private AnalysisProfiler(MethodAnalysisContext method)

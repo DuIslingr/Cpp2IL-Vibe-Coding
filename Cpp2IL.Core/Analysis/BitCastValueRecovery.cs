@@ -15,7 +15,8 @@ namespace Cpp2IL.Core.Analysis;
 // Runs in SSA form after the constant fold, before typing.
 public static class BitCastValueRecovery
 {
-    private static readonly ConcurrentDictionary<(ApplicationAnalysisContext, string, string), MethodAnalysisContext?> Methods = new();
+    // (gen-mem) per application, weakly: a strong static keyed by the context kept the whole model alive after a run
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<(string, string), MethodAnalysisContext?>> Methods = new();
 
     public static int Run(MethodAnalysisContext method)
     {
@@ -349,11 +350,12 @@ public static class BitCastValueRecovery
     // (a cached null made every later pair-float field rebuild throw "Int32BitsToSingle missing")
     private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, string name, string firstParameter)
     {
-        if (Methods.TryGetValue((app, name, firstParameter), out var cached) && cached != null) return cached;
+        var methods = Methods.GetValue(app, _ => new());
+        if (methods.TryGetValue((name, firstParameter), out var cached) && cached != null) return cached;
         var type = app.Assemblies.Select(a => a.GetTypeByFullName("System.BitConverter")).FirstOrDefault(t => t != null);
         var found = type?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name && m.Parameters.Count >= 1
             && m.Parameters[0].ParameterType.FullName == firstParameter);
-        if (found != null) Methods[(app, name, firstParameter)] = found;
+        if (found != null) methods[(name, firstParameter)] = found;
         return found;
     }
 }

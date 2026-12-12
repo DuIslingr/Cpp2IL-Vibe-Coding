@@ -130,6 +130,7 @@ public static class DeadCodeEliminator
                     else if (live.Add((Instruction)definitions)) pending.Enqueue((Instruction)definitions);
                 }
         }
+        used.Clear();   // (gen-mem) the thread's buffer must not keep this method's locals (and through their types the model) alive
         foreach (var instruction in instructions)
             if (IsCyclePure(instruction) && !live.Contains(instruction))
             {
@@ -160,6 +161,7 @@ public static class DeadCodeEliminator
                 foreach (var used in buffer)
                     counts[used] = counts.TryGetValue(used, out var c) ? c + 1 : 1;
             }
+        buffer.Clear();   // (gen-mem) see above
 
         return counts;
     }
@@ -223,6 +225,11 @@ public static class DeadCodeEliminator
 
     [System.ThreadStatic] private static List<LocalVariable>? _usedBuffer;
     private static List<LocalVariable> UsedBuffer => _usedBuffer ??= new List<LocalVariable>(8);
+    // (gen-mem) the buffer is emptied after each use; one that grew for a huge method is not kept on the thread
+    internal static void ResetThread()
+    {
+        if (_usedBuffer is { Capacity: > 1024 }) _usedBuffer = null;
+    }
 
     /// <summary>UsedLocals(instruction), in the same order, into a list (no iterator per instruction).</summary>
     private static void CollectUsedLocals(Instruction instruction, List<LocalVariable> into)

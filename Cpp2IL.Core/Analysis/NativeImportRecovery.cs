@@ -20,7 +20,14 @@ public static class NativeImportRecovery
 {
     private static Dictionary<ulong, string>? _imports;
     private static readonly object Gate = new();
-    private static readonly ConcurrentDictionary<(ApplicationAnalysisContext, string), MethodAnalysisContext?> Methods = new();
+    // (gen-mem) per application, weakly: a strong static keyed by the context kept the whole model alive after a run
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<string, MethodAnalysisContext?>> Methods = new();
+
+    // (gen-mem) the table is the profile's (one game binary): read again for the next run, which may be another game
+    internal static void ResetRunState()
+    {
+        lock (Gate) _imports = null;
+    }
 
     private static readonly Dictionary<string, (string Type, string Name, int Arity, bool Single)> Map = new()
     {
@@ -38,18 +45,20 @@ public static class NativeImportRecovery
     };
 
     public static string? ImportAt(ulong address)
-    {
-        if (_imports == null)
-            lock (Gate)
-                _imports ??= Load();
-        return _imports.TryGetValue(address, out var name) ? name : null;
-    }
+        => Imports().TryGetValue(address, out var name) ? name : null;
 
     // the PLT stubs of these imported functions
     public static IEnumerable<ulong> AddressesNamed(params string[] names)
+        => Imports().Where(p => names.Contains(p.Value)).Select(p => p.Key);
+
+    // (gen-mem) one read of the field: ResetRunState may empty it between a check and a use
+    private static Dictionary<ulong, string> Imports()
     {
-        ImportAt(0);
-        return _imports!.Where(p => names.Contains(p.Value)).Select(p => p.Key);
+        var imports = _imports;
+        if (imports == null)
+            lock (Gate)
+                imports = _imports ??= Load();
+        return imports;
     }
 
     private static Dictionary<ulong, string> Load()
@@ -87,7 +96,7 @@ public static class NativeImportRecovery
     private static MethodAnalysisContext? Resolve(ApplicationAnalysisContext app, string name)
     {
         var m = Map[name];
-        return Methods.GetOrAdd((app, name), _ =>
+        return Methods.GetValue(app, _ => new()).GetOrAdd(name, _ =>
         {
             var want = app.SystemTypes.SystemDoubleType;   // float imports: Math.X over the widened value, as Mathf.X itself does
             var type = app.Assemblies.Select(x => x.GetTypeByFullName(m.Type)).FirstOrDefault(t => t != null);

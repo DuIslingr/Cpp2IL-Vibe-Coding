@@ -14,6 +14,8 @@ namespace Cpp2IL.Core.Utils;
 public static class WasmUtils
 {
     internal static readonly Dictionary<int, List<Il2CppMethodDefinition>> MethodDefinitionIndices = new();
+    // (gen-mem) the metadata's methods, per binary: emptied when a run ends
+    internal static void ResetRunState() { lock (MethodDefinitionIndices) MethodDefinitionIndices.Clear(); }
     private static Regex DynCallRemappingRegex = new(@"Module\[\s*[""'](dynCall_[^""']+)[""']\s*\]\s*=\s*Module\[\s*[""']asm[""']\s*\]\[\s*[""']([^""']+)[""']\s*\]\s*\)\.apply", RegexOptions.Compiled);
 
     public static string BuildSignature(MethodAnalysisContext definition)

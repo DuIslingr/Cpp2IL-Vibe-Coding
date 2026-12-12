@@ -77,6 +77,30 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 
     public sealed override void DoOutput(ApplicationAnalysisContext context, string outputRoot)
     {
+        try { WriteOutput(context, outputRoot); }
+        finally { ReleaseRunState(); }
+    }
+
+    // (gen-mem 2026-12-12) per-method thread statics the passes set and clear themselves, cleared once more after every method of
+    // the method stage: an exception can skip a pass's own reset, and a pool thread outlives the run (with these, the model)
+    private static void ResetThreadState()
+    {
+        Analysis.AnalysisProfiler.ResetThread();
+        Analysis.DeadCodeEliminator.ResetThread();
+        Utils.ClosedGenericArgumentSize.Current = null;
+    }
+
+    // (gen-mem 2026-12-12) the format is a registry singleton: the corlib stub (its RuntimeContext reaches every generated
+    // assembly) and the per-module stub locks kept the whole output, and through it the model, alive after the run
+    private void ReleaseRunState()
+    {
+        MostRecentCorLib = null;
+        _stubLocks.Clear();
+        _bigFailures = null;
+    }
+
+    private void WriteOutput(ApplicationAnalysisContext context, string outputRoot)
+    {
         var ret = BuildAssemblies(context);
 
         var start = DateTime.Now;
@@ -291,19 +315,23 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 
         void FillMeasured((TypeAnalysisContext Type, MethodAnalysisContext Method) pair, bool runAlone)
         {
-            if (!runAlone && !Analysis.MethodBudget.Reporting)
+            try
             {
-                FillOne(pair);
-                return;
+                if (!runAlone && !Analysis.MethodBudget.Reporting)
+                {
+                    FillOne(pair);
+                    return;
+                }
+                var allocated = GC.GetAllocatedBytesForCurrentThread();
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                long peak = 0;
+                if (runAlone) peak = Analysis.MethodBudget.RunAlone(() => FillOne(pair));
+                else FillOne(pair);
+                if (Analysis.MethodBudget.Reporting)
+                    Analysis.MethodBudget.Record(pair.Method, GC.GetAllocatedBytesForCurrentThread() - allocated, timer.Elapsed.TotalMilliseconds, peak,
+                        runAlone ? Analysis.MethodBudget.LastPeakLive : 0);
             }
-            var allocated = GC.GetAllocatedBytesForCurrentThread();
-            var timer = System.Diagnostics.Stopwatch.StartNew();
-            long peak = 0;
-            if (runAlone) peak = Analysis.MethodBudget.RunAlone(() => FillOne(pair));
-            else FillOne(pair);
-            if (Analysis.MethodBudget.Reporting)
-                Analysis.MethodBudget.Record(pair.Method, GC.GetAllocatedBytesForCurrentThread() - allocated, timer.Elapsed.TotalMilliseconds, peak,
-                    runAlone ? Analysis.MethodBudget.LastPeakLive : 0);
+            finally { ResetThreadState(); }
         }
 
         // big methods on big-stack threads; an exception there is rethrown here (FillOne already turns analysis failures into

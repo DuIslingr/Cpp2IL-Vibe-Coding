@@ -68,7 +68,9 @@ public static class ArrayElementAddressValueRecovery
             changed++;
             if (receiverOnly) result.Type = new ByRefTypeAnalysisContext(wanted);
         }
-        changed += RunSelected(method, graph);
+        // (gen-mem) RunSelected leaves its definitions in a thread static: let them go with the method (a pool thread outlives the run)
+        try { changed += RunSelected(method, graph); }
+        finally { _definitions = null; }
         changed += RunMerged(method, graph);
         if (changed > 0) DeadCodeEliminator.Run(method);
         return changed + idioms;

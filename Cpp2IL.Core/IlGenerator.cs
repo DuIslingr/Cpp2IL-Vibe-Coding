@@ -75,7 +75,7 @@ public static class IlGenerator
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         try { GenerateIlCore(context, definition); }
-        finally { _homes = null; _deferredConstructors = null; _caughtValues = null; _typeLocals = null; }   // never keep a (possibly huge) graph alive past its method
+        finally { _homes = null; _deferredConstructors = null; _caughtValues = null; _typeLocals = null; _signExtendSite = null; }   // never keep a (possibly huge) graph alive past its method (gen-mem: nor the method itself - a pool thread outlives the run)
     }
 
     // (BDSP fixpass-C 2026-12-02) locals that may hold an exception caught by a native-EH handler (TryRegionLayout's catch

@@ -567,14 +567,16 @@ public static class InlinedCallLift
         }
     }
 
-    static readonly Dictionary<MethodDefinition, bool[]> DeadArgs = new(ReferenceEqualityComparer.Instance);
+    // (gen-mem) weak on the generated method: a strong static kept every generated module (and through it the model) alive
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MethodDefinition, bool[]> DeadArgs = new();
+    static readonly object DeadArgsGate = new();
 
     // argument k (this = 0 for an instance method) of a non-virtual callee whose generated body never loads, stores or takes the address
     // of that parameter
     static bool IsDeadArgument(object? operand, int k)
     {
         if (operand is not MethodDefinition m || m.IsVirtual && !m.IsFinal || m.CilMethodBody is not { } cil || cil.Instructions.Count == 0) return false;
-        lock (DeadArgs)
+        lock (DeadArgsGate)
         {
             if (!DeadArgs.TryGetValue(m, out var dead))
             {
@@ -587,7 +589,7 @@ public static class InlinedCallLift
                         try { used.Add(i.GetParameter(m.Parameters)); } catch { ok = false; }
                 var stub = cil.Instructions.Any(i => i.Operand is string str && (str.StartsWith("Cpp2IL recovery failure") || str.Contains("Method body not") || str.Contains("Cpp2IL")));
                 for (var n = 0; ok && !stub && n < ps.Count; n++) dead[n] = !used.Contains(ps[n]) && !(n == 0 && !m.IsStatic);
-                DeadArgs[m] = dead;
+                DeadArgs.AddOrUpdate(m, dead);
             }
             return k < dead.Length && dead[k];
         }

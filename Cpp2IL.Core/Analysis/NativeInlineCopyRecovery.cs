@@ -17,14 +17,19 @@ namespace Cpp2IL.Core.Analysis;
 // call targets in the same order outside the init call. M must be the only method at its address. Same code, same ABI.
 public static class NativeInlineCopyRecovery
 {
-    private static readonly ConcurrentDictionary<(ApplicationAnalysisContext, ulong), MethodAnalysisContext?> Cache = new();
-    private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ulong[]> Starts = new();
-    // per method start: its instruction count and a hash of its callee sequence (built once, on the first query)
-    private static readonly ConcurrentDictionary<ApplicationAnalysisContext, Lazy<List<(ulong Start, int Count, int Calls)>>> Index = new();
+    // (gen-mem) everything per application, weakly: strong statics keyed by the context kept the whole model alive after a run
+    private sealed class State
+    {
+        public readonly ConcurrentDictionary<ulong, MethodAnalysisContext?> Cache = new();
+        public ulong[]? Starts;
+        // per method start: its instruction count and a hash of its callee sequence (built once, on the first query)
+        public Lazy<List<(ulong Start, int Count, int Calls)>>? Index;
+    }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, State> States = new();
     private static readonly Regex Numbers = new(@"0x[0-9A-Fa-f]+|#-?\d+|\b\d+\b", RegexOptions.Compiled);
 
     public static MethodAnalysisContext? For(ApplicationAnalysisContext app, ulong target)
-        => Cache.GetOrAdd((app, target), key => Find(key.Item1, key.Item2));
+        => States.GetValue(app, _ => new()).Cache.GetOrAdd(target, key => Find(app, key));
 
     private static MethodAnalysisContext? Find(ApplicationAnalysisContext app, ulong target)
     {
@@ -33,7 +38,8 @@ public static class NativeInlineCopyRecovery
             if (app.Binary.PointerSizeBytes != 8 || app.MethodsByAddress.ContainsKey(target)) return null;
             var keys = app.GetOrCreateKeyFunctionAddresses();
             if (keys.IsKeyFunctionAddress(target)) return null;
-            var starts = Starts.GetOrAdd(app, a => a.MethodsByAddress.Keys.Where(k => k != 0).OrderBy(k => k).ToArray());
+            var state = States.GetValue(app, _ => new());
+            var starts = System.Threading.LazyInitializer.EnsureInitialized(ref state.Starts, () => app.MethodsByAddress.Keys.Where(k => k != 0).OrderBy(k => k).ToArray());
             var copy = Body(app, target, starts);
             if (copy == null || copy.Count < 24) return null;
             var initMethod = keys.il2cpp_codegen_initialize_method;
@@ -43,7 +49,8 @@ public static class NativeInlineCopyRecovery
             if (Environment.GetEnvironmentVariable("CPP2IL_INLINE_COPY_DEBUG") == "1")
                 Console.Error.WriteLine($"INLINE_COPY {target:X}: {length} instructions, {copyCalls.Count} calls");
             var callsHash = Hash(copyCalls);
-            var index = Index.GetOrAdd(app, a => new Lazy<List<(ulong, int, int)>>(() =>
+            var a = app;
+            var index = System.Threading.LazyInitializer.EnsureInitialized(ref state.Index, () => new Lazy<List<(ulong, int, int)>>(() =>
             {
                 var list = new List<(ulong, int, int)>();
                 foreach (var start in starts)

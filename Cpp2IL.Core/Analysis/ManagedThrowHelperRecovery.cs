@@ -20,13 +20,14 @@ namespace Cpp2IL.Core.Analysis;
 // to another such method. Anything else (a return path, two exception classes, other calls after the raise) stays a call.
 public static class ManagedThrowHelperRecovery
 {
-    private static readonly ConcurrentDictionary<MethodAnalysisContext, TypeAnalysisContext?> Cache = new();
+    // (gen-mem) weak on the method: a strong static keyed by contexts kept the whole model alive after a run
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MethodAnalysisContext, System.Runtime.CompilerServices.StrongBox<TypeAnalysisContext?>> Cache = new();
 
     public static TypeAnalysisContext? ThrownBy(MethodAnalysisContext callee)
     {
         if (callee.AppContext.InstructionSet is not NewArmV8InstructionSet || callee.UnderlyingPointer == 0
             || callee.DeclaringType is not { } owner || !Unbindable(callee, owner)) return null;
-        return Cache.GetOrAdd(callee, c => Resolve(c, 0));
+        return Cache.GetValue(callee, c => new(Resolve(c, 0))).Value;
     }
 
     // a core-library member user code cannot reference (CoreCLR's public surface has no IL2CPP mscorlib internals)
@@ -58,7 +59,7 @@ public static class ManagedThrowHelperRecovery
         // a pure forwarder: one call to another managed method of the same library
         if (calls.Count == 1 && app.MethodsByAddress.TryGetValue(calls[0], out var targets) && targets is [{ } forwarded]
             && ReferenceEquals(forwarded.DeclaringType?.DeclaringAssembly, method.DeclaringType?.DeclaringAssembly))
-            return Cache.GetOrAdd(forwarded, f => Resolve(f, depth + 1));
+            return Cache.GetValue(forwarded, f => new(Resolve(f, depth + 1))).Value;
         var keys = app.GetOrCreateKeyFunctionAddresses();
         var allocators = new HashSet<ulong> { keys.il2cpp_codegen_object_new, keys.il2cpp_vm_object_new, keys.il2cpp_object_new };
         allocators.Remove(0);

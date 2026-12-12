@@ -13,13 +13,14 @@ namespace Cpp2IL.Core.Analysis;
 // Removes inlined incremental-GC write barriers.
 public static class WriteBarrierRecovery
 {
-    private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ulong> FlagAddressCache = new();
+    // (gen-mem) per application, weakly: a strong static keyed by the context kept the whole model alive after a run
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Runtime.CompilerServices.StrongBox<ulong>> FlagAddressCache = new();
 
     private record Candidate(Block Guard, Block Entry, Block Merge, HashSet<Block> Region);
 
     public static void Run(MethodAnalysisContext method)
     {
-        var flagAddress = FlagAddressCache.GetOrAdd(method.AppContext, FindBarrierFlagAddress);
+        var flagAddress = FlagAddressCache.GetValue(method.AppContext, app => new(FindBarrierFlagAddress(app))).Value;
         if (flagAddress == 0)
             return;
 
