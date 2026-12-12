@@ -122,20 +122,62 @@ public static class LateScalarTypeRecovery
     // (gap-verify r3) an untyped local every definition of which is a plain register copy of a local of one and the same type
     // (an out-of-SSA copy of a struct value: CheckSpecialChainAttakDefine's `saved = wazaParam; ...; wazaParam = saved` around a
     // GetWazaParam / SetWazaParam pair was an object local) has that type. No native width (a narrower read is a piece).
-    private static int UniformCopyWebs(Instruction[] instructions)
+    // (fixpass bug 2) a copy of an integral / Boolean / enum local keeps Run's own register-copy width rule: the native copy is the
+    // whole value (NativeRegisterCopySize == its unboxed size) or a copy the analysis inserted (Index -1, no native width). A lifted
+    // `mov w1, w0` of an Int64 local (copy size 0) narrows and an X copy of an Int32 widens - neither is the source's type. Struct,
+    // reference and floating-point copies are unchanged.
+    private static readonly bool TraceUniformCopy = System.Environment.GetEnvironmentVariable("CPP2IL_TRACE_UNIFORM_COPY") == "1";
+
+    private static bool CopyKeepsWidth(Instruction copy, TypeAnalysisContext source, int pointerSize) =>
+        !Copyable(source) || copy.NativeRegisterCopySize == TypeSizes.UnboxedSize(source, pointerSize)
+        || copy.Index == -1 && copy.NativeRegisterCopySize == 0;
+
+    private static int UniformCopyWebs(MethodAnalysisContext method, Instruction[] instructions)
     {
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         var sources = new Dictionary<LocalVariable, TypeAnalysisContext?>();
         var rejected = new HashSet<LocalVariable>();
+        // the copies only the width rule refuses (the trace's hit list: locals the rule before fixpass bug 2 typed)
+        var widthOnly = TraceUniformCopy ? new Dictionary<LocalVariable, List<Instruction>>() : null;
+        // (trace only) bit casts the rule leaves to the web: fmov w, s / fmov s, w of a non-integral source
+        var bitCasts = TraceUniformCopy ? new List<(LocalVariable Local, Instruction Copy)>() : null;
         foreach (var instruction in instructions)
         {
             if (instruction.Destination is not LocalVariable { Type: null } written || rejected.Contains(written)) continue;
             if (instruction is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [_, LocalVariable { Type: { } copied }] }
                 && copied is not (GenericParameterTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
                 && (!sources.TryGetValue(written, out var seen) || seen != null && (ReferenceEquals(seen, copied) || seen.FullName == copied.FullName)))
+            {
+                if (!CopyKeepsWidth(instruction, copied, pointerSize))
+                {
+                    if (widthOnly == null) { rejected.Add(written); continue; }
+                    (widthOnly.TryGetValue(written, out var refused) ? refused : widthOnly[written] = []).Add(instruction);
+                }
+                else if (instruction.NativeBitCast != 0) bitCasts?.Add((written, instruction));
                 sources[written] = copied;
+            }
             else
                 rejected.Add(written);
         }
+        if (widthOnly != null)
+            foreach (var (local, refused) in widthOnly)
+            {
+                if (!rejected.Contains(local) && sources[local] is { } type)
+                    foreach (var copy in refused)
+                    {
+                        var size = TypeSizes.UnboxedSize(type, pointerSize);
+                        var kind = copy.NativeBitCast != 0 ? "bitcast" : copy.NativeRegisterCopySize == 8 && size < 8 ? "widen"
+                            : size == 8 ? "narrow" : copy.NativeRegisterCopySize == 0 ? "wcopy" : "other";
+                        System.Console.Error.WriteLine($"uniformcopy\t{kind}\t{method.DeclaringType?.FullName}::{method.Name}\t0x{method.Definition?.MethodPointer ?? 0:X}"
+                            + $"\t{local.Name}\t{type.FullName}\tcopy={copy.NativeRegisterCopySize}\tindex={copy.Index}\t{copy}");
+                    }
+                rejected.Add(local);
+            }
+        if (bitCasts != null)
+            foreach (var (local, copy) in bitCasts)
+                if (!rejected.Contains(local) && sources[local] is { } type)
+                    System.Console.Error.WriteLine($"uniformcopy\tbitcast-kept\t{method.DeclaringType?.FullName}::{method.Name}\t0x{method.Definition?.MethodPointer ?? 0:X}"
+                        + $"\t{local.Name}\t{type.FullName}\tcopy={copy.NativeRegisterCopySize}\tindex={copy.Index}\t{copy}");
         var count = 0;
         foreach (var (local, type) in sources)
             if (!rejected.Contains(local) && type != null) { local.Type = type; count++; }
@@ -188,7 +230,7 @@ public static class LateScalarTypeRecovery
     {
         if (method.ControlFlowGraph is not {} graph) return 0;
         var instructions = graph.Instructions.ToArray();
-        var constantWebs = ConstantCompareWebs(method, instructions) + UniformCopyWebs(instructions) + BoxedAddressWebs(instructions);
+        var constantWebs = ConstantCompareWebs(method, instructions) + UniformCopyWebs(method, instructions) + BoxedAddressWebs(instructions);
         // (BDSP fork) a box's result is an object reference: an untyped one compared against 0 (the inlined covariant array
         // store's `if (boxed != null)` check) loaded the 0 as an int (compares O with I4)
         var boxed = 0;
