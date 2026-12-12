@@ -806,7 +806,10 @@ public static class ArrayRecovery
             var needed = new HashSet<LocalVariable>();
             foreach (var o in new[] { memory.Base, memory.Index })
                 if (o is LocalVariable l) needed.Add(l); else if (o != null) return null;
-            var proven = new HashSet<LocalVariable>(needed.Where(l => !definitions.ContainsKey(l) && !method.ParameterLocals.Contains(l)));
+            // (fixpass bug 1) a counter with several definitions (SingleDefinitions keeps it as null) is what the r5 rule proves; a
+            // local defined nowhere (not in the map) and not a parameter is bound to nothing - the address stays a diagnostic
+            bool MultiDefinition(LocalVariable l) => definitions.TryGetValue(l, out var d) && d == null && !method.ParameterLocals.Contains(l);
+            var proven = new HashSet<LocalVariable>(needed.Where(MultiDefinition));
             var written = new HashSet<LocalVariable>();
             var at = home.Instructions.IndexOf(use);
             if (at < 0) return null;
@@ -841,12 +844,14 @@ public static class ArrayRecovery
                     if (o is not LocalVariable l) continue;
                     if (written.Contains(l)) return null;
                     // (r17) a multi-definition counter read here and not written between here and the access: proven too
-                    if ((!definitions.TryGetValue(l, out var ld) || ld == null) && !method.ParameterLocals.Contains(l)) proven.Add(l);
+                    if (MultiDefinition(l)) proven.Add(l);
                     needed.Add(l);
                 }
             }
+            // (fixpass bug 1) every chain local still needed has a proof: a single dominating definition or a never-written parameter
+            // (FullWidthAddressStable), or several definitions (proven above); one defined nowhere has none
             foreach (var l in needed)
-                if (definitions.ContainsKey(l) && !proven.Contains(l) && !FullWidthAddressStable(l, use)) return null;
+                if (!proven.Contains(l) && !FullWidthAddressStable(l, use)) return null;
             return proven;
         }
         bool TermsStable(Dictionary<LocalVariable, long> terms, MemoryOperand memory, Instruction use, Func<LocalVariable, bool> lane)
