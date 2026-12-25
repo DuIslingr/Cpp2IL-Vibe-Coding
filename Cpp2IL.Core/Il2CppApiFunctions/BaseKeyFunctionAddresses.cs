@@ -101,8 +101,7 @@ public abstract class BaseKeyFunctionAddresses
 
     public virtual void Find(ApplicationAnalysisContext applicationAnalysisContext)
     {
-        // (BDSP fork) the type-test passes read Il2CppClass::typeHierarchyDepth from the verified profile's layout
-        Analysis.RuntimeMetadataLayout.HierarchyDepth = applicationAnalysisContext.UnityVersion.Major == 2019 ? 0x128 : 0x120;
+        // (BDSP fork) the type-test passes read Il2CppClass::typeHierarchyDepth from RuntimeMetadataLayout.HierarchyDepthOf(app)
         _appContext = applicationAnalysisContext;
         Init(applicationAnalysisContext);
 

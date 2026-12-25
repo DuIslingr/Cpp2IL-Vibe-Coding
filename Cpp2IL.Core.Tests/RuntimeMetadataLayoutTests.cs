@@ -25,9 +25,18 @@ public class RuntimeMetadataLayoutTests
         Assert.That(Legacy, Is.EqualTo(new RuntimeMetadataLayout(0x126, 0x128, 0x18, 0x30, 0xC0, 0xB8)));
     }
 
+    // (7e0a107) Unity 2019.4 ARM64 is a verified profile of its own (BDSP's main.elf): vtable +0x130, MethodInfo klass +0x18
+    [Test]
+    public void Unity2019Arm64_UsesVerifiedBdspOffsets()
+    {
+        var layout = RuntimeMetadataLayout.For(new UnityVersion(2019, 4, 1, UnityVersionType.Final, 1), 8);
+        Assert.That(layout, Is.EqualTo(new RuntimeMetadataLayout(0x12E, 0x130, 0x18, 0x30, 0xC0, 0xB8)));
+        Assert.That(layout.IsVerified64, Is.True);
+    }
+
     [TestCase(2018, 4, 4)]
     [TestCase(2018, 3, 8)]
-    [TestCase(2019, 4, 8)]
+    [TestCase(2019, 4, 4)]
     [TestCase(2022, 3, 8)]
     public void OtherProfiles_PreserveUpstreamAssumptions(int major, int minor, int pointerSize)
     {
@@ -60,8 +69,12 @@ public class RuntimeMetadataLayoutTests
         var load = new Instruction(0, OpCode.Move, result, new MemoryOperand(source, addend: offset));
         var changed = RgctxResolver.Run(Context([load, new(1, OpCode.Return)], source, result), Legacy);
         Assert.That(changed, Is.EqualTo(resolves));
+        // (7e0a107) the local is the Il2CppClass<T> handle, the operand the plain T (as a metadata usage gives a class)
         if (resolves)
-            Assert.That(((RuntimeClassTypeAnalysisContext)load.Operands[1]).RepresentedType, Is.SameAs(method.DeclaringType));
+        {
+            Assert.That(load.Operands[1], Is.SameAs(method.DeclaringType));
+            Assert.That(((RuntimeClassTypeAnalysisContext)result.Type!).RepresentedType, Is.SameAs(method.DeclaringType));
+        }
         else
             Assert.That(load.Operands[1], Is.TypeOf<MemoryOperand>());
     }

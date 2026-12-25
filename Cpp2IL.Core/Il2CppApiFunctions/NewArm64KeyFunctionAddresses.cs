@@ -134,7 +134,9 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
         if (body.Any(i => i.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.BLR
             or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ))
             return 0;
-        return body.LastOrDefault(i => i.Mnemonic == Arm64Mnemonic.BL).BranchTarget;
+        // (fixpass bug 3) a body without a BL is no match: LastOrDefault returns a default instruction, whose BranchTarget throws
+        var calls = body.Where(i => i.Mnemonic == Arm64Mnemonic.BL).ToList();
+        return calls.Count == 0 ? 0 : calls[^1].BranchTarget;
     }
 
     protected override ulong FindFunctionThisIsAThunkOf(ulong thunkPtr, bool prioritiseCall = false)

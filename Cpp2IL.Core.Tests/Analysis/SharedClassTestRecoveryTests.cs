@@ -32,6 +32,8 @@ public class SharedClassTestRecoveryTests
     public void SharedSnapshotsRequireEveryIncomingDefinitionAndPreserveBusinessEffects(string shape, int expected)
     {
         var app = TestGameLoader.LoadSimple2019Game(); var types = app.SystemTypes;
+        // Il2CppClass::typeHierarchyDepth of the fixture's profile (Unity 2019: 0x128), as the passes read it
+        var depthAt = RuntimeMetadataLayout.HierarchyDepthOf(app);
         LocalVariable Local(string name, TypeAnalysisContext? type = null) => new(name, new(null, name), type);
         var obj = Local("obj", types.SystemObjectType); var other = Local("other", types.SystemObjectType);
         if (shape == "value-source") obj.Type = types.SystemInt64Type;
@@ -63,8 +65,8 @@ public class SharedClassTestRecoveryTests
         depthA.Instructions = [
             new(2, OpCode.Move, klass, new MemoryOperand(obj)) { NativeReadSize = shape == "wrong-class-width" ? 4 : 8 },
             new(3, OpCode.Move, targetA, types.SystemStringType),
-            new(4, OpCode.Move, sd, new MemoryOperand(klass, addend: 0x120)) { NativeReadSize = 1 },
-            new(5, OpCode.Move, da, new MemoryOperand(targetA, addend: 0x120)) { NativeReadSize = shape == "wrong-depth-width" ? 4 : 1 },
+            new(4, OpCode.Move, sd, new MemoryOperand(klass, addend: depthAt)) { NativeReadSize = 1 },
+            new(5, OpCode.Move, da, new MemoryOperand(targetA, addend: depthAt)) { NativeReadSize = shape == "wrong-depth-width" ? 4 : 1 },
             new(6, OpCode.CheckLess, shallowA, sd, da),
             new(-1, OpCode.Move, cachedClass, klass),
             new(7, OpCode.ConditionalJump, depthB, shallowA)];
@@ -78,9 +80,9 @@ public class SharedClassTestRecoveryTests
         var businessMessage = new Instruction(14, OpCode.Call, new StringLiteral("observable-message"), messageFlag, obj);
         message.Instructions = [businessMessage, new(15, OpCode.ConditionalJump, success, messageFlag)];
         reload.Instructions = [new(16, OpCode.Move, cachedClass, new MemoryOperand(obj)) { NativeReadSize = 8 },
-            new(17, OpCode.Move, sd, new MemoryOperand(cachedClass, addend: 0x120)) { NativeReadSize = 1 }];
+            new(17, OpCode.Move, sd, new MemoryOperand(cachedClass, addend: depthAt)) { NativeReadSize = 1 }];
         depthB.Instructions = [new(18, OpCode.Move, targetB, types.SystemObjectType),
-            new(19, OpCode.Move, db, new MemoryOperand(targetB, addend: 0x120)) { NativeReadSize = 1 },
+            new(19, OpCode.Move, db, new MemoryOperand(targetB, addend: depthAt)) { NativeReadSize = 1 },
             new(20, OpCode.CheckLess, shallowB, sd, db), new(21, OpCode.ConditionalJump, failure, shallowB)];
         ancestorB.Instructions = [new(22, OpCode.Move, tableB, new MemoryOperand(cachedClass, addend: 0xC8)) { NativeReadSize = 8 },
             new(23, OpCode.ShiftLeft, shiftB, db, new Immediate(3)), new(24, OpCode.Add, addressB, tableB, shiftB),
@@ -115,7 +117,7 @@ public class SharedClassTestRecoveryTests
         if (shape == "extra-dead-object-read")
             ancestorA.Instructions.Insert(0, new(40, OpCode.Move, Local("deadClass", classType), new MemoryOperand(other)) { NativeReadSize = 8 });
         if (shape == "extra-dead-depth-read")
-            ancestorA.Instructions.Insert(0, new(40, OpCode.Move, Local("deadDepth"), new MemoryOperand(targetA, addend: 0x120)) { NativeReadSize = 1 });
+            ancestorA.Instructions.Insert(0, new(40, OpCode.Move, Local("deadDepth"), new MemoryOperand(targetA, addend: depthAt)) { NativeReadSize = 1 });
         var method = new InjectedMethodAnalysisContext(types.SystemObjectType, "Caller", types.SystemBooleanType,
             MethodAttributes.Public | MethodAttributes.Static, []) { ControlFlowGraph = graph, ParameterLocals = [obj, other] };
         var original = graph.Instructions.ToArray(); var callCount = original.Count(i => i.IsCall);

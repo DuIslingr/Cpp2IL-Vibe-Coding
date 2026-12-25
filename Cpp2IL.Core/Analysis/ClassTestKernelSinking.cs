@@ -100,7 +100,7 @@ public static class ClassTestKernelSinking
 
         // a read of the class's hierarchy depth or of a hierarchy slot (the kernel this pass makes room for)
         bool IsDepthRead(Instruction i) => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Index: null } m
-            && m.Addend == RuntimeMetadataLayout.HierarchyDepth && m.Base is LocalVariable { Type: RuntimeClassTypeAnalysisContext };
+            && m.Addend == RuntimeMetadataLayout.HierarchyDepthOf(method) && m.Base is LocalVariable { Type: RuntimeClassTypeAnalysisContext };
         bool IsSlotRead(Instruction i) => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Index: null, Addend: -8 };
         bool IsHierarchyTableRead(Instruction i) => i.OpCode == OpCode.Move && i.Operands.Count == 2 && i.Operands[1] is MemoryOperand { Index: null, Addend: 0xC8, Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext } };
     }

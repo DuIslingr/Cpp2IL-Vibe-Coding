@@ -29,7 +29,7 @@ public class InterfaceVTableChainTests
         };
         var top=outerOffset ? new Instruction(4,OpCode.Add,result,sum,new Immediate(offset)) : new Instruction(4,OpCode.Add,result,klass,sum);
         var match=typeof(InterfaceDispatchRecovery).GetMethod("MatchVTableEntryChain",BindingFlags.NonPublic|BindingFlags.Static)!
-            .Invoke(null,new object[]{defs,top,slot,296L});
+            .Invoke(null,new object?[]{defs,top,slot,296L,null}); // klassProof (fa03252): the default, no extra proof
         Assert.That(match,expected ? Is.SameAs(klass) : Is.Null);
     }
 }

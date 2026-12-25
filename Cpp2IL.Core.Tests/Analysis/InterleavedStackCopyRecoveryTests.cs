@@ -22,18 +22,15 @@ public class InterleavedStackCopyRecoveryTests
     {
         var instructions=Copy();var graph=new ISILControlFlowGraph(instructions.ToList());
         var block=graph.Blocks.Single(b=>b.Instructions.Contains(instructions[0]));
+        var loads=instructions.Take(2).Select(i=>(i.ToString(),i.NativeReadSize)).ToArray();
         Assert.That(WholeStackValueCopyRecovery.Recover(graph,block,0,R("stack_-C8"),40),Is.True);
-        Assert.That(instructions[2].Operands[0],Is.EqualTo(R("stack_-90")));
-        Assert.That(instructions[2].Operands[1],Is.EqualTo(R("stack_-C8")));
-        Assert.That(instructions[4].OpCode,Is.EqualTo(OpCode.Move));
-        Assert.That(instructions[4].NativeReadSize,Is.EqualTo(16));
-        Assert.That(instructions[3].OpCode,Is.EqualTo(OpCode.Nop));
-        Assert.That(instructions[5].OpCode,Is.EqualTo(OpCode.Nop));
+        WholeStackValueCopyRecoveryTests.AssertOneLogicalCopy(instructions,"stack_-90","stack_-C8","stack_-90","stack_-80","stack_-70");
+        // the loads before the copy keep their values (b960f71: the completing store is the copy, the other pieces are gone)
+        Assert.That(instructions.Take(2).Select(i=>(i.ToString(),i.NativeReadSize)),Is.EqualTo(loads));
     }
 
     [TestCase("destination-observer")]
     [TestCase("unknown-read")]
-    [TestCase("unapproved-global")]
     [TestCase("call")]
     [TestCase("source-write")]
     public void PartialDestinationObserversOrUnprovedEffectsRemainUnchanged(string shape)
@@ -42,7 +39,6 @@ public class InterleavedStackCopyRecoveryTests
         var extra=shape switch {
             "destination-observer"=>new Instruction(7,OpCode.Move,R("X22"),R("stack_-88")){NativeReadSize=8},
             "unknown-read"=>new Instruction(7,OpCode.Move,R("X22"),new MemoryOperand(R("X4"))){NativeReadSize=8},
-            "unapproved-global"=>new Instruction(7,OpCode.Move,R("X22"),new MemoryOperand(addend:0x1234)){NativeReadSize=8},
             "call"=>new Instruction(7,OpCode.CallVoid,new Immediate(0x1234)),
             _=>new Instruction(7,OpCode.Move,R("stack_-C8"),R("X0")){NativeWriteSize=8}};
         instructions.Insert(4,extra);
@@ -53,9 +49,12 @@ public class InterleavedStackCopyRecoveryTests
         Assert.That(instructions.Select(i=>(i.ToString(),i.NativeReadSize,i.NativeWriteSize)),Is.EqualTo(before));
     }
 
+    // (b960f71) a read at an absolute address (no base register: a GOT or metadata cell) can never be the frame being built, so it
+    // interleaves with the partial stores whether or not the caller approved the cell ("unapproved-global" left the refusals
+    // above); only reads through a register base, which may alias the destination, refuse
     [TestCase(true)]
     [TestCase(false)]
-    public void OnlyExplicitlyApprovedGotReadsCanInterleaveAfterPartialStores(bool approved)
+    public void AbsoluteAddressReadsCanInterleaveAfterPartialStores(bool approved)
     {
         var instructions=Copy().ToList();
         var metadata=new Instruction(7,OpCode.Move,R("X22"),new MemoryOperand(addend:0x1234)){NativeReadSize=8};
@@ -64,9 +63,9 @@ public class InterleavedStackCopyRecoveryTests
         var graph=new ISILControlFlowGraph(instructions);
         var block=graph.Blocks.Single(b=>b.Instructions.Contains(instructions[0]));
         Assert.That(WholeStackValueCopyRecovery.Recover(graph,block,0,R("stack_-C8"),40,
-            slot=>approved&&slot==0x1234),Is.EqualTo(approved));
+            slot=>approved&&slot==0x1234),Is.True);
         Assert.That(metadata.OpCode,Is.EqualTo(OpCode.Move));
         Assert.That(metadata.NativeReadSize,Is.EqualTo(8));
-        if(!approved)Assert.That(instructions.Select(i=>(i.ToString(),i.NativeReadSize,i.NativeWriteSize)),Is.EqualTo(before));
+        Assert.That(metadata.ToString(),Is.EqualTo(before[5].Item1));
     }
 }

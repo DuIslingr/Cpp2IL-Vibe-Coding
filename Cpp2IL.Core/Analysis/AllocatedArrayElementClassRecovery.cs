@@ -31,8 +31,12 @@ public static class AllocatedArrayElementClassRecovery
                 && app.GetOrCreateKeyFunctionAddresses().il2cpp_vm_object_is_inst is var isInst and not 0 ? isInst : null;
 
     internal static bool TryRewrite(MethodAnalysisContext method,Instruction call)
+        => Helper(method.AppContext) is {} helper && TryRewrite(method,call,helper);
+
+    // the rewrite for a given is_inst helper (tests: the per-binary gate above needs the BDSP image or the author's)
+    internal static bool TryRewrite(MethodAnalysisContext method,Instruction call,ulong helper)
     {
-        if(method.ControlFlowGraph is not {} graph || Helper(method.AppContext) is not {} helper
+        if(method.ControlFlowGraph is not {} graph
             || call.NativeDirectCallTarget!=helper || call is not {OpCode:OpCode.Call,
             Operands:[StringLiteral {Value:"il2cpp_vm_object_is_inst"},LocalVariable result,var value,LocalVariable handle,..]}
             || result.Type is {IsValueType:true} or ByRefTypeAnalysisContext || !ReferenceValue(value))return false;

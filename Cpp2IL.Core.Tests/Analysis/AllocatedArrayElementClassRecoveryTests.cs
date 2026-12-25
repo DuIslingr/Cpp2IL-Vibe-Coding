@@ -83,13 +83,23 @@ public class AllocatedArrayElementClassRecoveryTests
             Assert.That(AllocatedArrayElementClassRecovery.Run(method),Is.Zero,"unreviewed test image must not enter production rewriting");
             Assert.That(call.OpCode,Is.EqualTo(OpCode.Call));
         }
-        Assert.That(AllocatedArrayElementClassRecovery.TryRewrite(method,call),Is.EqualTo(expected));
+        // (7e0a107) the is_inst helper is per binary (Helper: the author's image or BDSP's key functions); the test image is neither,
+        // so the rewrite is checked for the author's helper address given explicitly
+        Assert.That(AllocatedArrayElementClassRecovery.TryRewrite(method,call),Is.False,"no helper on the test image");
+        Assert.That(AllocatedArrayElementClassRecovery.TryRewrite(method,call,0xABB8FCUL),Is.EqualTo(expected));
         Assert.That(graph.Instructions,Is.EqualTo(original));
         Assert.That(guard.Successors,Is.EquivalentTo(new[]{store,failure}));
         Assert.That(guard.Instructions.Contains(comparison)&&guard.Instructions.Contains(branch),Is.True);
         Assert.That(store.Instructions.Contains(write)&&failure.Instructions.Contains(throwInstruction),Is.True);
         Assert.That(throwInstruction.Operands[0],Is.EqualTo(thrown));
-        if(expected)
+        if(expected && shape=="literal")
+        {
+            // (7e0a107) a string literal always is a string (or object): the test is the literal itself
+            Assert.That(call.OpCode,Is.EqualTo(OpCode.Move));
+            Assert.That(call.Operands.ToArray(),Is.EqualTo(new IOperand[]{result,input}));
+            Assert.That(comparison.Operands[1],Is.SameAs(result));
+        }
+        else if(expected)
         {
             Assert.That(call.OpCode,Is.EqualTo(OpCode.IsInst));
             Assert.That(call.Operands.ToArray(),Is.EqualTo(new IOperand[]{result,element,input}));

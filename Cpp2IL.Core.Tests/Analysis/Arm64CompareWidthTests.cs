@@ -24,8 +24,7 @@ public class Arm64CompareWidthTests
         var types=TestGameLoader.LoadSimple2019Game().SystemTypes;
         var method=new InjectedMethodAnalysisContext(types.SystemObjectType,"Test",types.SystemVoidType,MethodAttributes.Static,[]);
         var instructions=new List<Instruction>();var addresses=new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!
-            .SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),[native,instructions,addresses,method]);
         var flagDifference=instructions.Single(i=>i.OpCode==OpCode.Subtract

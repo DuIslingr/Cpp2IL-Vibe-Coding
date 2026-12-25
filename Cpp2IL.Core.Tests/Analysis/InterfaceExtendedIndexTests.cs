@@ -60,7 +60,7 @@ public class InterfaceExtendedIndexTests
             [entry] = new(7, OpCode.Add, entry, inner, new Immediate(296))
         };
         var result = typeof(InterfaceDispatchRecovery).GetMethod("MatchVTableEntryChain", BindingFlags.NonPublic | BindingFlags.Static)!
-            .Invoke(null, [defs, defs[entry], 16, 296L]);
+            .Invoke(null, [defs, defs[entry], 16, 296L, null]); // klassProof (fa03252): the default, no extra proof
         if (match) Assert.That(result, Is.SameAs(klass));
         else Assert.That(result, Is.Null);
     }

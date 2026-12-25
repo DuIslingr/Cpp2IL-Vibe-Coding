@@ -60,7 +60,7 @@ public class NativeNumericConversionTests
         var method=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"Conversion",app.SystemTypes.SystemVoidType,MethodAttributes.Public|MethodAttributes.Static,[]);
         var native=Disassembler.Disassemble(BitConverter.GetBytes(encoding),0x1000,new(true,true,false)).Single();
         var emitted=new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!.SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),new object[]{native,emitted,new List<ulong>(),method});
         Assert.That(emitted.Single().OpCode,Is.EqualTo(OpCode.NumericConvert));

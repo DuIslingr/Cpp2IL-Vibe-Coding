@@ -20,7 +20,7 @@ public class VirtualTailArrayIdentityTests
     public void EncodingTailRequiresExactElementMetadataAndArrayShape(string shape, bool expected)
     {
         var app = TestGameLoader.LoadSimple2019Game();
-        app.InstructionSet = new NewArmV8InstructionSet();
+        TestGameLoader.UseArm64Lifter(app);
         var owner = app.Assemblies.SelectMany(a => a.Types).Single(t => t.FullName == "System.Text.Encoding");
         var target = owner.Methods.Single(m => m.Name == "GetBytes" && m.Parameters.Count == 1
             && m.Parameters[0].ParameterType == app.SystemTypes.SystemStringType

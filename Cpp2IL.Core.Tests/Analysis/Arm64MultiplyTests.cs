@@ -67,8 +67,7 @@ public class Arm64MultiplyTests
         var method=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"AffineMultiply",
             app.SystemTypes.SystemVoidType,MethodAttributes.Public|MethodAttributes.Static,[]);
         var actual=new List<Instruction>();var addresses=new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets",BindingFlags.NonPublic|BindingFlags.Static)!
-            .SetValue(null,new Dictionary<string,ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement",BindingFlags.NonPublic|BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(),[native,actual,addresses,method]);
         Assert.That(actual.Count,Is.EqualTo(2));

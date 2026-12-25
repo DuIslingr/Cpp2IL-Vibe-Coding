@@ -22,7 +22,7 @@ public class Arm64IntegerReturnCopyTests
     [TestCase("intervening-effect",false)]
     public void FullMetadataTypedPairCopiesNeverUseStaleCallerRegisters(string shape,bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var guid=app.Assemblies.SelectMany(a=>a.Types).Single(t=>t.FullName=="System.Guid");
         var owner=app.SystemTypes.SystemObjectType;
         var target=new InjectedMethodAnalysisContext(owner,"Make",guid,MethodAttributes.Public|MethodAttributes.Static,[]);

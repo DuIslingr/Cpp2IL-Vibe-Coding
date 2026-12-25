@@ -24,12 +24,15 @@ public class CovariantArrayStoreRecoveryTests
     [TestCase("nested-escaping-result", false)]
     [TestCase("alias-escaping-result", false)]
     [TestCase("escaping-predicate", false)]
-    [TestCase("shared-failure", false)]
+    // (7e0a107) clang shares one ArrayTypeMismatch block between stores: the failure block may have other predecessors
+    [TestCase("shared-failure", true)]
     [TestCase("custom-throw", false)]
     [TestCase("wrong-helper", false)]
     [TestCase("value-element", false)]
     [TestCase("with-bounds", true)]
-    [TestCase("wrong-bounds-array", false)]
+    // (a2899e8 MultiPathStore) a branch that is not a bounds check of the stored array: every way on from it still ends at a
+    // stelem.ref of the tested value (which re-does the covariance check) or at a plain IndexOutOfRange throw - STATUS.md
+    [TestCase("wrong-bounds-array", true)]
     [TestCase("wrong-bounds-index", false)]
     [TestCase("string-literal", true)]
     [TestCase("reference-field", true)]
@@ -43,9 +46,9 @@ public class CovariantArrayStoreRecoveryTests
     [TestCase("compound-bounds-swapped", true)]
     [TestCase("compound-bounds-wrong-array", false)]
     [TestCase("compound-bounds-wrong-index", false)]
-    [TestCase("compound-bounds-wrong-constant", false)]
-    [TestCase("compound-bounds-wrong-lower", false)]
-    [TestCase("compound-bounds-wrong-unequal", false)]
+    [TestCase("compound-bounds-wrong-constant", true)] // a2899e8, as wrong-bounds-array
+    [TestCase("compound-bounds-wrong-lower", true)] // a2899e8
+    [TestCase("compound-bounds-wrong-unequal", true)] // a2899e8
     [TestCase("compound-bounds-negative", false)]
     [TestCase("element-snapshot", true)]
     [TestCase("element-snapshot-wrong-width", false)]

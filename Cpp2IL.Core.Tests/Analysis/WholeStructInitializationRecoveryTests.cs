@@ -80,7 +80,7 @@ public class WholeStructInitializationRecoveryTests
     [TestCase("raw_float_before_ref",true)]
     public void ExactMetadataReferenceParametersEstablishStructStorage(string shape,bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var type=app.Assemblies.SelectMany(a=>a.Types).First(t=>t.IsValueType && TypeSizes.UnboxedSize(t,8)>16 && TypeSizes.UnboxedSize(t,8)<=128);
         var owner=new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly,"Test","RefCalls",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
         var parameter=shape=="value"?type:new ByRefTypeAnalysisContext(shape=="objectref"?app.SystemTypes.SystemObjectType:type);

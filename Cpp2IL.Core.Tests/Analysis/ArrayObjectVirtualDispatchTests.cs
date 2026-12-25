@@ -18,7 +18,7 @@ public class ArrayObjectVirtualDispatchTests
     [TestCase("wrong-layout", false)]
     public void ArrayToStringUsesOnlyMetadataConfirmedObjectSlot(string shape, bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var owner=app.SystemTypes.SystemObjectType;
         var target=owner.Methods.Single(m=>m.Name=="ToString" && m.Parameters.Count==0);
         TypeAnalysisContext array=shape=="pointer"?new PointerTypeAnalysisContext(owner):new SzArrayTypeAnalysisContext(owner);

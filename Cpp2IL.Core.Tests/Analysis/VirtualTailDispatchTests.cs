@@ -20,7 +20,7 @@ public class VirtualTailDispatchTests
     [TestCase(false,false,false,1,false)]
     public void ExactVirtualTailDispatchDefinesFreshResultAndExplicitReturn(bool voidTarget,bool voidCaller,bool mismatch,int delta,bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game();TestGameLoader.UseArm64Lifter(app);
         var owner=app.SystemTypes.SystemObjectType;
         var target=owner.Methods.First(m=>m.Definition is {slot:<ushort.MaxValue} && m.IsVoid==voidTarget && m.Parameters.Count==0);
         var resultType=voidCaller?app.SystemTypes.SystemVoidType:mismatch?app.SystemTypes.SystemStringType:voidTarget?app.SystemTypes.SystemInt32Type:target.ReturnType;

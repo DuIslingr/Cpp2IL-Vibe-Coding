@@ -34,13 +34,22 @@ public class WholeStackValueCopyRecoveryTests
     {
         var instructions = Copy(); var graph = new ISILControlFlowGraph(instructions);
         var block = graph.Blocks.Single(b => b.Instructions.Contains(instructions[0]));
+        var unrelated = instructions[3].ToString();
         Assert.That(WholeStackValueCopyRecovery.Recover(graph, block, 0, R("stack_-C8"), 40), Is.True);
-        Assert.That(instructions[4].Operands[0], Is.EqualTo(R("stack_-90")));
-        Assert.That(instructions[4].Operands[1], Is.EqualTo(R("stack_-C8")));
-        Assert.That(instructions[4].NativeWriteSize, Is.Zero);
-        Assert.That(instructions.Take(3).All(i => i.OpCode == OpCode.Move), Is.True);
-        Assert.That(instructions.Skip(5).Take(2).All(i => i.OpCode == OpCode.Nop), Is.True);
-        Assert.That(instructions[3].OpCode, Is.EqualTo(OpCode.Move));
+        AssertOneLogicalCopy(instructions, "stack_-90", "stack_-C8", "stack_-90", "stack_-80", "stack_-70");
+        Assert.That(instructions[3].ToString(), Is.EqualTo(unrelated));
+    }
+
+    // (b960f71) the byte-level copy model: the store completing the destination becomes the one logical copy dst = src (no native
+    // width), every other piece store is gone and nothing else writes a destination slot
+    internal static void AssertOneLogicalCopy(IList<Instruction> instructions, string destination, string source, params string[] slots)
+    {
+        var copy = instructions.Single(i => i is { OpCode: OpCode.Move, Operands: [Register to, Register from] }
+            && to.Name == destination && from.Name == source);
+        Assert.That(copy.NativeWriteSize, Is.Zero);
+        Assert.That(copy.NativeReadSize, Is.Zero);
+        Assert.That(instructions.Where(i => !ReferenceEquals(i, copy) && i.OpCode != OpCode.Nop)
+            .Any(i => i.Destination is Register written && slots.Contains(written.Name)), Is.False);
     }
 
     [TestCase("missing")]

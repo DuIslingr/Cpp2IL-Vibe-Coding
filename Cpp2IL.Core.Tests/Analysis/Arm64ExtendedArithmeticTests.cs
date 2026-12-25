@@ -28,8 +28,7 @@ public class Arm64ExtendedArithmeticTests
         var native = Disassembler.Disassemble(BitConverter.GetBytes(signed ? 0x8b29d108u : 0x8b295108u),
             0x17b5040, new(true, true, false)).Single();
         var lifted = new List<Instruction>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string, ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), [native, lifted, new List<ulong>(), context]);
         var basis = new LocalVariable("basis", new Register(null, "basis"), t.SystemUInt64Type);
@@ -95,8 +94,7 @@ public class Arm64ExtendedArithmeticTests
         var method = new InjectedMethodAnalysisContext(t.SystemObjectType, "Extended", t.SystemVoidType,
             MethodAttributes.Public | MethodAttributes.Static, []);
         var emitted = new List<Instruction>(); var addresses = new List<ulong>();
-        typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.NonPublic | BindingFlags.Static)!
-            .SetValue(null, new Dictionary<string, ulong>());
+        Arm64LifterTestState.Reset();
         typeof(NewArmV8InstructionSet).GetMethod("ConvertInstructionStatement", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(new NewArmV8InstructionSet(), [native, emitted, addresses, method]);
         if(high==0xab)
@@ -124,8 +122,11 @@ public class Arm64ExtendedArithmeticTests
         Assert.That(emitted[1].OpCode, Is.EqualTo(OpCode.NumericConvert));
         Assert.That(((TypeAnalysisContext)emitted[1].Operands[1]).FullName, Is.EqualTo(signed ? "System.Int64" : "System.UInt64"));
         Assert.That(emitted[1].Operands[3], Is.EqualTo(emitted[0].Destination));
-        var arithmetic = emitted[shift == 0 ? 2 : 3];
-        Assert.That(arithmetic.OpCode, Is.EqualTo(high is 0xcb or 0xeb ? OpCode.Subtract : OpCode.Add));
+        // (7e0a107) a SUBS that overwrites its own source (subs x8, x8, w9, sxtw) computes its flags before the subtraction: the
+        // arithmetic is the instruction writing X8, after the extension (and shift)
+        var arithmetic = emitted.Single(i => i.OpCode == (high is 0xcb or 0xeb ? OpCode.Subtract : OpCode.Add)
+            && i.Destination is Register { Name: "X8" });
+        Assert.That(emitted.IndexOf(arithmetic), Is.GreaterThan(shift == 0 ? 1 : 2));
         Assert.That(arithmetic.NativeArithmeticSize, Is.EqualTo(8));
         if (shift != 0)
         {

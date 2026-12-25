@@ -77,7 +77,8 @@ public class BooleanAndNullRecoveryTests
         var result = new LocalVariable("result", new Register(null, "result"));
         var context = Context([new(0, op, result, flag, Imm(2)), new(1, OpCode.Return)], flag, result);
         LocalVariables.ResolveTypesAndFields(context);
-        Assert.That(result.Type, Is.Null);
+        // (7e0a107) a bool in arithmetic is the 0/1 int32 it is on the stack: `flag & 2` is an int32, never a bool
+        Assert.That(result.Type, Is.SameAs(Cpp2IlApi.CurrentAppContext!.SystemTypes.SystemInt32Type));
     }
 
     [Test]

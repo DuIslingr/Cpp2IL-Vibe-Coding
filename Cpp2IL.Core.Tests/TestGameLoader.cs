@@ -1,4 +1,6 @@
+using System.Reflection;
 using AssetRipper.Primitives;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Tests;
@@ -22,6 +24,19 @@ public static class TestGameLoader
         return Cpp2IlApi.CurrentAppContext!;
     }
     
+    /// <summary>
+    /// Lifts the (x86-64) test game's synthetic ARM64 fixtures with the ARM64 instruction set. Its key-function table is an empty
+    /// ARM64 one: the ARM64 finder never runs over x86 code (it used to throw in FindIsInstAnchorCall; it must not invent helper
+    /// addresses from x86 bytes either), so every key function reads as not found (0).
+    /// </summary>
+    public static ApplicationAnalysisContext UseArm64Lifter(ApplicationAnalysisContext app)
+    {
+        app.InstructionSet = new NewArmV8InstructionSet();
+        typeof(ApplicationAnalysisContext).GetField("_keyFunctionAddresses", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(app, app.InstructionSet.CreateKeyFunctionAddressesInstance());
+        return app;
+    }
+
     public static ApplicationAnalysisContext LoadSimple2022Game()
     {
         EnsureInit();

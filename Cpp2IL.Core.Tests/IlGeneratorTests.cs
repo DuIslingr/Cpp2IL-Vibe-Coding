@@ -104,10 +104,16 @@ public class IlGeneratorTests
         Assert.That(instructions.Any(i => i.OpCode == CilOpCodes.Ret), Is.False);
         Assert.That(instructions.Any(i => i.OpCode == CilOpCodes.Ldstr && i.Operand is string text
             && text.Contains("Indirect jump:")), Is.True);
-        Assert.That(instructions.Single(i => i.OpCode == CilOpCodes.Newobj).Operand,
-            Is.InstanceOf<IMethodDescriptor>());
-        Assert.That(((IMethodDescriptor)instructions.Single(i => i.OpCode == CilOpCodes.Newobj).Operand!).DeclaringType!.FullName,
-            Is.EqualTo("System.NotSupportedException"));
+        // (a03dd73, 9c1eb29) a body with a decompiler issue starts with its notes and `newobj NotSupportedException; throw`; the
+        // partial IL (here the indirect jump's own NotSupportedException throw) stays after it, unreachable
+        var allocations = instructions.Where(i => i.OpCode == CilOpCodes.Newobj).ToList();
+        Assert.That(allocations, Is.Not.Empty);
+        Assert.That(allocations.Select(i => ((IMethodDescriptor)i.Operand!).DeclaringType!.FullName),
+            Is.All.EqualTo("System.NotSupportedException"));
+        var firstThrow = instructions.ToList().FindIndex(i => i.OpCode == CilOpCodes.Throw);
+        Assert.That(instructions[firstThrow - 1].OpCode, Is.EqualTo(CilOpCodes.Newobj));
+        Assert.That(instructions.Take(firstThrow).Any(i => i.OpCode == CilOpCodes.Ldstr && i.Operand is string text
+            && text.Contains("Indirect jump:")), Is.True);
     }
 
     [Test]
@@ -127,8 +133,23 @@ public class IlGeneratorTests
         module.TopLevelTypes.Add(type); owner.PutExtraData("AsmResolverType", type);
         var method = new MethodDefinition("Allocate", MethodAttributes.Public | MethodAttributes.Static,
             MethodSignature.CreateStatic(module.CorLibTypeFactory.Void)); type.Methods.Add(method);
-        Assert.Throws<DecompilerException>(() => IlGenerator.GenerateIl(caller, method));
-        Assert.That(method.CilMethodBody!.Instructions.Any(i => i.OpCode == CilOpCodes.Newobj), Is.False);
+        // the base constructor's own definition (the test image's Object::.ctor carries none): the generator now calls it
+        var corlib = new ModuleDefinition("mscorlib.dll");
+        var objectDef = new TypeDefinition("System", "Object", TypeAttributes.Public); corlib.TopLevelTypes.Add(objectDef);
+        var objectCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RuntimeSpecialName,
+            MethodSignature.CreateInstance(corlib.CorLibTypeFactory.Void)); objectDef.Methods.Add(objectCtor);
+        baseConstructor.PutExtraData("AsmResolverMethod", objectCtor);
+        // (7e0a107) a base constructor called on the fresh allocation is the allocated class's own constructor INLINED (its body,
+        // then only the base call): a zeroed GetUninitializedObject(typeof(T)) and a plain `call Base::.ctor` - never a newobj of
+        // the base class in place of the derived allocation
+        IlGenerator.GenerateIl(caller, method);
+        var instructions = method.CilMethodBody!.Instructions;
+        Assert.That(instructions.Any(i => i.OpCode == CilOpCodes.Newobj), Is.False);
+        Assert.That(instructions.Any(i => i.OpCode == CilOpCodes.Call && i.Operand is IMethodDescriptor uninitialized
+            && uninitialized.Name?.ToString() == "GetUninitializedObject"), Is.True);
+        Assert.That(instructions.Any(i => i.OpCode == CilOpCodes.Castclass), Is.True);
+        Assert.That(instructions.Any(i => i.OpCode == CilOpCodes.Call && i.Operand is IMethodDescriptor ctor
+            && ctor.Name?.ToString() == ".ctor" && ctor.DeclaringType!.FullName == "System.Object"), Is.True);
     }
 
     [Test]

@@ -39,7 +39,7 @@ public class LateFieldVirtualCallProofTests
     [TestCase("root-address-escape", false)]
     public void LateDispatchRequiresUniqueDominatingOriginalMetadataLoads(string shape, bool expected)
     {
-        var app = TestGameLoader.LoadSimple2019Game(); app.InstructionSet = new NewArmV8InstructionSet();
+        var app = TestGameLoader.LoadSimple2019Game(); TestGameLoader.UseArm64Lifter(app);
         var objectType = app.SystemTypes.SystemObjectType;
         var field = app.Assemblies.SelectMany(a => a.Types).Where(t => !t.IsValueType)
             .SelectMany(t => t.Fields).First(f => !f.IsStatic && f.Offset >= 16

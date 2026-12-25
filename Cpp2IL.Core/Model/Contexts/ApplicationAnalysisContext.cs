@@ -92,6 +92,7 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
     /// Key Function Addresses for the binary file. Populated on-demand
     /// </summary>
     private BaseKeyFunctionAddresses? _keyFunctionAddresses;
+    private BaseKeyFunctionAddresses? _keyFunctionAddressesInFind;
 
     private readonly ulong[] _allKnownFunctionStarts;
 
@@ -403,7 +404,15 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
         try
         {
             if (_keyFunctionAddresses == null)
-                (_keyFunctionAddresses = InstructionSet.CreateKeyFunctionAddressesInstance()).Find(this);
+            {
+                // (fixpass bug 3) cached only once Find completed: a Find that throws leaves no half-filled instance for later callers.
+                // A lookup from inside Find (same thread: the monitor is re-entrant) still gets the instance being filled, as before.
+                if (_keyFunctionAddressesInFind != null) return _keyFunctionAddressesInFind;
+                var found = _keyFunctionAddressesInFind = InstructionSet.CreateKeyFunctionAddressesInstance();
+                try { found.Find(this); }
+                finally { _keyFunctionAddressesInFind = null; }
+                _keyFunctionAddresses = found;
+            }
 
             return _keyFunctionAddresses;
         }

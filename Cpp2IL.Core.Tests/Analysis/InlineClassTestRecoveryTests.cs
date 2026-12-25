@@ -21,11 +21,11 @@ public class InlineClassTestRecoveryTests
     [TestCase("source-unanchored",false)]
     [TestCase("source-in-guard",true)]
     [TestCase("source-two-definitions",false)]
-    [TestCase("source-in-removed-kernel",false)]
+    [TestCase("source-in-removed-kernel",true)] // 918a164/208e365: scheduled extras stay in place
     [TestCase("width",false)]
     [TestCase("zero-width",false)]
-    [TestCase("extra-read",false)]
-    [TestCase("callback",false)]
+    [TestCase("extra-read",true)] // 918a164/208e365: scheduled extras stay in place
+    [TestCase("callback",true)] // 918a164/208e365: scheduled extras stay in place
     [TestCase("ancestor-callback",false)]
     [TestCase("escaping-kernel-local",false)]
     [TestCase("wrong-null-object",false)]
@@ -35,11 +35,13 @@ public class InlineClassTestRecoveryTests
     [TestCase("value-object-type",false)]
     [TestCase("byref-object-type",false)]
     [TestCase("redefined-class",false)]
-    [TestCase("managed-read",false)]
-    [TestCase("array-length-read",false)]
+    [TestCase("managed-read",true)] // 918a164/208e365: scheduled extras stay in place
+    [TestCase("array-length-read",true)] // 918a164/208e365: scheduled extras stay in place
     public void OnlyCompleteClassTestKernelIsReplacedAndBothApplicationOutcomesSurvive(string shape,bool expected)
     {
         var app=TestGameLoader.LoadSimple2019Game();var t=app.SystemTypes;
+        // Il2CppClass::typeHierarchyDepth of the fixture's profile (Unity 2019: 0x128), as the passes read it
+        var depthAt=RuntimeMetadataLayout.HierarchyDepthOf(app);
         LocalVariable Local(string name,TypeAnalysisContext? type=null)=>new(name,new(null,name),type);
         var obj=Local("obj",t.SystemObjectType);var other=Local("other",t.SystemObjectType);
         if(shape=="unknown-object-type")obj.Type=null;
@@ -67,11 +69,11 @@ public class InlineClassTestRecoveryTests
         Edge(fail,cfg.ExitBlock);Edge(success,cfg.ExitBlock);Edge(nullExit,cfg.ExitBlock);
         guard.Instructions=[new(0,OpCode.CheckEqual,nullFlag,shape=="wrong-null-object"?other:obj,new Immediate(0)),
             new(1,OpCode.ConditionalJump,nullExit,nullFlag)];
-        var sourceDepth=new Instruction(4,OpCode.Move,sd,new MemoryOperand(klass,addend:0x120))
+        var sourceDepth=new Instruction(4,OpCode.Move,sd,new MemoryOperand(klass,addend:depthAt))
             {NativeReadSize=shape=="width"?8:shape=="zero-width"?0:1};
         depth.Instructions=[new(2,OpCode.Move,klass,new MemoryOperand(obj)){NativeReadSize=8},
             new(3,OpCode.Move,target,t.SystemStringType),sourceDepth,
-            new(5,OpCode.Move,td,new MemoryOperand(target,addend:0x120)){NativeReadSize=1},
+            new(5,OpCode.Move,td,new MemoryOperand(target,addend:depthAt)){NativeReadSize=1},
             new(6,OpCode.CheckLess,shallow,sd,td),new(7,OpCode.ConditionalJump,fail,shallow)];
         ancestor.Instructions=[new(8,OpCode.Move,table,new MemoryOperand(klass,addend:0xC8)){NativeReadSize=8},
             new(9,OpCode.ShiftLeft,shift,td,new Immediate(3)),new(10,OpCode.Add,address,table,shift),
@@ -150,6 +152,10 @@ public class InlineClassTestRecoveryTests
             Assert.That(cfg.Blocks.Contains(failureB),Is.False);
         }
         var original=cfg.Instructions.ToArray();
+        // (918a164) the kernel is the backward slice of the two jumps: what clang scheduled into the depth block beside it (a read, a
+        // call) stays in place, in order, before the isinst; (208e365) so does the source's own definition there
+        var scheduled=shape is "source-in-removed-kernel" or "extra-read" or "callback" or "managed-read" or "array-length-read"
+            ? depth.Instructions.Where(i=>i.Index==19).ToArray() : [];
         Assert.That(InlineClassTestRecovery.Recover(method),Is.EqualTo(expected?1:0));
         Assert.That(cfg.Instructions.Contains(fallback),Is.True);
         Assert.That(cfg.Instructions.Contains(application),Is.True);
@@ -160,7 +166,13 @@ public class InlineClassTestRecoveryTests
         {
             Assert.That(cfg.Blocks.Contains(ancestor),Is.False);
             Assert.That(application.Operands[1],Is.Not.SameAs(obj));
-            Assert.That(fallback.Operands[1],Is.SameAs(obj));
+            if(shape!="source-in-removed-kernel")Assert.That(fallback.Operands[1],Is.SameAs(obj));
+            if(scheduled.Length>0)
+            {
+                var isinst=cfg.Instructions.Single(i=>i.OpCode==OpCode.IsInst);
+                Assert.That(depth.Instructions.Contains(isinst),Is.True);
+                Assert.That(depth.Instructions.Take(depth.Instructions.IndexOf(isinst)),Is.EqualTo(scheduled));
+            }
             if(shape=="nullable-success-join")
                 Assert.That(guard.Instructions.Any(i=>i.OpCode==OpCode.IsInst),Is.True,
                     "null-bypass success must not read an uninitialized check result");

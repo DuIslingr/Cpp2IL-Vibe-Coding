@@ -295,7 +295,7 @@ public static class SharedClassTestRecovery
             Expr Record(Expr value) { AutomaticLoads.Add(use); return value; }
             if (memory.Addend == 0 && use.NativeReadSize == 8 && root is { Kind: "reference", Object: { } obj })
                 return Record(new("object-class", Object: obj));
-            if (memory.Addend == RuntimeMetadataLayout.HierarchyDepth && use.NativeReadSize == 1 && root is { Kind: "object-class" or "type" })
+            if (memory.Addend == RuntimeMetadataLayout.HierarchyDepthOf(method) && use.NativeReadSize == 1 && root is { Kind: "object-class" or "type" })
                 return Record(new("depth", A: root));
             if (memory.Addend == 0xC8 && use.NativeReadSize == 8 && root is { Kind: "object-class" })
                 return Record(new("table", A: root));

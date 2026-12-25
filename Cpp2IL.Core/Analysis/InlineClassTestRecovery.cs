@@ -122,7 +122,7 @@ public static class InlineClassTestRecovery
     {
         if(method.ControlFlowGraph is not { } cfg)return 0;
         if(!cfg.Instructions.Any(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,
-            Operands:[_,MemoryOperand {Addend:var depthAddend}]} && depthAddend==RuntimeMetadataLayout.HierarchyDepth))return 0;
+            Operands:[_,MemoryOperand {Addend:var depthAddend}]} && depthAddend==RuntimeMetadataLayout.HierarchyDepthOf(method)))return 0;
         var count=0;
         foreach(var depth in cfg.Blocks.ToArray())
         {
@@ -131,7 +131,7 @@ public static class InlineClassTestRecovery
             var defs=cfg.Instructions.Where(i=>i.Destination is LocalVariable)
                 .GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1)
                 .ToDictionary(g=>g.Key,g=>g.Single());
-            var match=InlineClassCastRecovery.TryMatch(depth,defs);
+            var match=InlineClassCastRecovery.TryMatch(depth,defs,RuntimeMetadataLayout.HierarchyDepthOf(method));
             if(match==null){Trace(method,depth,"no kernel match L"+InlineClassCastRecovery.MissLine+(InlineClassCastRecovery.MissLine==383?" "+InlineClassCastRecovery.MissDetail:""));continue;}
             if(match.Object is not LocalVariable {Type.IsValueType:false} source
                 || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext){Trace(method,depth,"source");continue;}
@@ -153,7 +153,7 @@ public static class InlineClassTestRecovery
             {
                 defs=cfg.Instructions.Where(i=>i.Destination is LocalVariable).GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1)
                     .ToDictionary(g=>g.Key,g=>g.Single());
-                if(InlineClassCastRecovery.TryMatch(depth,defs) is not { } rematched){Trace(method,depth,"rematch");continue;}
+                if(InlineClassCastRecovery.TryMatch(depth,defs,RuntimeMetadataLayout.HierarchyDepthOf(method)) is not { } rematched){Trace(method,depth,"rematch");continue;}
                 match=rematched;
             }
             var insertion=CheckInsertionBlock(method,match,source);
@@ -167,7 +167,7 @@ public static class InlineClassTestRecovery
             if(slice==null){Trace(method,depth,"extras depend on the kernel");continue;}
             if(nullFaultsFirst && extras.Any(i=>!UncheckedDepthClassTestRecovery.Pure(i))){Trace(method,depth,"effects before the null fault");continue;}
             var instructions=slice.Concat(match.Ancestor.Instructions).ToArray();
-            if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernelOf(instructions,shared:true)
+            if(instructions.Any(i=>ReferenceEquals(i.Destination,source)) || !PureKernelOf(instructions,RuntimeMetadataLayout.HierarchyDepthOf(method),shared:true)
                 || match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi)
                 || match.Failure.Instructions.Any(i=>i.OpCode==OpCode.Phi)){Trace(method,depth,"impure kernel or phi: "+string.Join("; ",instructions.Where(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add or OpCode.ShiftLeft or OpCode.CheckLess or OpCode.CheckGreaterOrEqual or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.Not or OpCode.ConditionalJump)).Take(2))+" loads "+string.Join(",",instructions.Where(i=>i.OpCode==OpCode.Move && i.Operands.Count==2 && i.Operands[1] is MemoryOperand).Select(i=>((MemoryOperand)i.Operands[1]).Addend.ToString("X")+"/"+i.NativeReadSize))+" succphi "+match.Success.Instructions.Any(i=>i.OpCode==OpCode.Phi));continue;}
             var defined=instructions.Select(i=>i.Destination).OfType<LocalVariable>().ToArray();
@@ -179,7 +179,7 @@ public static class InlineClassTestRecovery
             // the tests: that depth load stays too (with the class load) when a later test reads it
             var depthLoad=klassLoad==null?null:slice.FirstOrDefault(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,
                 Operands:[LocalVariable,MemoryOperand {Addend:var depthAddend,Index:null,Scale:0,Base:var depthBase}]}
-                && depthAddend==RuntimeMetadataLayout.HierarchyDepth && ReferenceEquals(depthBase,klassLoad.Destination));
+                && depthAddend==RuntimeMetadataLayout.HierarchyDepthOf(method) && ReferenceEquals(depthBase,klassLoad.Destination));
             var keepDepth=depthLoad!=null && cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions)
                 .Any(i=>i.Operands.Any(o=>Contains(o,(LocalVariable)depthLoad.Destination!)));
             if(klassLoad!=null && (keepDepth || cfg.Blocks.Where(b=>!kernel.Contains(b)).SelectMany(b=>b.Instructions)
@@ -271,8 +271,8 @@ public static class InlineClassTestRecovery
             }
             if(compare is not {OpCode:OpCode.CheckLess or OpCode.CheckGreaterOrEqual,Operands:[_,LocalVariable first,LocalVariable second]}
                || !defs.TryGetValue(first,out var firstLoad) || !defs.TryGetValue(second,out var secondLoad)
-               || firstLoad is not {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a1}]} || a1!=RuntimeMetadataLayout.HierarchyDepth
-               || secondLoad is not {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a2}]} || a2!=RuntimeMetadataLayout.HierarchyDepth)continue;
+               || firstLoad is not {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a1}]} || a1!=RuntimeMetadataLayout.HierarchyDepthOf(method)
+               || secondLoad is not {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a2}]} || a2!=RuntimeMetadataLayout.HierarchyDepthOf(method))continue;
             var failure=(compare.OpCode==OpCode.CheckLess)!=inverted?jumpTarget:depth.Successors.Single(b=>!ReferenceEquals(b,jumpTarget));
             var ancestor=depth.Successors.Single(b=>!ReferenceEquals(b,failure));
             if(ancestor.Predecessors.Count!=1 || ancestor.Successors.Count!=2 || ancestor.Successors.Contains(failure)
@@ -377,7 +377,7 @@ public static class InlineClassTestRecovery
             var ancestor=depth.Successors.Single(b=>!ReferenceEquals(b,failure));
             if(Resolve(first) is not MemoryOperand {Addend:var objectDepth,Index:null,Base:LocalVariable klass}
                || Resolve(second) is not MemoryOperand {Addend:var targetDepth,Index:null,Base:{ } targetClass}
-               || objectDepth!=RuntimeMetadataLayout.HierarchyDepth || targetDepth!=RuntimeMetadataLayout.HierarchyDepth
+               || objectDepth!=RuntimeMetadataLayout.HierarchyDepthOf(method) || targetDepth!=RuntimeMetadataLayout.HierarchyDepthOf(method)
                || Resolve(klass) is not MemoryOperand {Addend:0,Index:null,Base:LocalVariable source}
                || source.Type is not {IsValueType:false} || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext)continue;
             var target=ClassOf(targetClass) ?? ClassOf(Resolve(targetClass));
@@ -396,7 +396,7 @@ public static class InlineClassTestRecovery
                 bool IsHierarchy(LocalVariable l)=>defs.TryGetValue(l,out var h) && h is {OpCode:OpCode.Move,NativeReadSize:8,Operands:[_,MemoryOperand {Addend:0xC8,Index:null,Base:LocalVariable hb}]}
                     && ReferenceEquals(hb,klass);
                 bool IsScaledDepth(LocalVariable l)=>defs.TryGetValue(l,out var sh) && sh is {OpCode:OpCode.ShiftLeft,Operands:[_,LocalVariable shifted,Immediate {Value:3}]}
-                    && (ReferenceEquals(shifted,depthLocal) || Resolve(shifted) is MemoryOperand {Addend:var a,Base:{ } b} && a==RuntimeMetadataLayout.HierarchyDepth
+                    && (ReferenceEquals(shifted,depthLocal) || Resolve(shifted) is MemoryOperand {Addend:var a,Base:{ } b} && a==RuntimeMetadataLayout.HierarchyDepthOf(method)
                         && ReferenceEquals(ClassOf(b) ?? ClassOf(Resolve(b)),target));
                 if(!(IsHierarchy(addA) && IsScaledDepth(addB) || IsHierarchy(addB) && IsScaledDepth(addA)))continue;
                 equality=i;break;
@@ -554,7 +554,7 @@ public static class InlineClassTestRecovery
         foreach(var depth in cfg.Blocks.ToArray())
         {
             if(depth.Successors.Count!=2 || depth.Instructions.LastOrDefault()?.OpCode!=OpCode.ConditionalJump
-               || !depth.Instructions.Any(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a}]} && a==RuntimeMetadataLayout.HierarchyDepth))continue;
+               || !depth.Instructions.Any(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,Operands:[_,MemoryOperand {Addend:var a}]} && a==RuntimeMetadataLayout.HierarchyDepthOf(method)))continue;
             foreach(var guard in depth.Successors.ToArray())
             {
                 var fail=depth.Successors.First(b=>!ReferenceEquals(b,guard));
@@ -725,7 +725,7 @@ public static class InlineClassTestRecovery
                 || i is {OpCode:OpCode.Move,Operands:[LocalVariable copy,LocalVariable from]} && ReferenceEquals(from,source) && !ReferenceEquals(copy,source))))
             bypass=guard;
         if(!match.Success.Predecessors.Contains(bypass) || !match.Success.Predecessors.Contains(match.Ancestor)
-            || !guard.Successors.Contains(ReferenceEquals(bypass,guard)?match.Success:bypass) || !PureKernel(match)
+            || !guard.Successors.Contains(ReferenceEquals(bypass,guard)?match.Success:bypass) || !PureKernel(match,RuntimeMetadataLayout.HierarchyDepthOf(method))
             || !StableSource(method,source,guard))return null;
         return guard;
     }
@@ -844,10 +844,10 @@ public static class InlineClassTestRecovery
         return slice;
     }
 
-    internal static bool PureKernel(InlineClassCastRecovery.Match match)
-        => PureKernelOf(match.Depth.Instructions.Concat(match.Ancestor.Instructions).ToArray());
+    internal static bool PureKernel(InlineClassCastRecovery.Match match,long hierarchyDepth)
+        => PureKernelOf(match.Depth.Instructions.Concat(match.Ancestor.Instructions).ToArray(),hierarchyDepth);
 
-    internal static bool PureKernelOf(Instruction[] instructions,bool shared=false)
+    internal static bool PureKernelOf(Instruction[] instructions,long hierarchyDepth,bool shared=false)
     {
         if(instructions.Any(i=>i.OpCode is not (OpCode.Nop or OpCode.Move or OpCode.Add
                 or OpCode.ShiftLeft or OpCode.CheckLess or OpCode.CheckGreaterOrEqual or OpCode.NumericConvert
@@ -861,7 +861,7 @@ public static class InlineClassTestRecovery
         var loads=instructions.Where(i=>i.OpCode==OpCode.Move && i.Operands.Count==2 && i.Operands[1] is MemoryOperand).ToArray();
         // shared (a type switch): the object's class and depth may come from the first test's block (TryMatch resolved them)
         var klassLoads=loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==0 && i.NativeReadSize==8);
-        var depthLoads=loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==RuntimeMetadataLayout.HierarchyDepth && i.NativeReadSize==1);
+        var depthLoads=loads.Count(i=>((MemoryOperand)i.Operands[1]).Addend==hierarchyDepth && i.NativeReadSize==1);
         return loads.All(i=>i.Operands[1] is MemoryOperand {Index:null,Scale:0})
             && (shared ? klassLoads<=1 && depthLoads<=2 && depthLoads>=klassLoads && loads.Length==klassLoads+depthLoads+2
                 : loads.Length==5 && klassLoads==1 && depthLoads==2)

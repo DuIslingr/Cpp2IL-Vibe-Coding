@@ -73,8 +73,9 @@ public class ConstrainedReferenceFieldTests
         var field = ConstrainedReferenceFieldLayout.Find(receiver, 24, 8);
         Assert.That(field?.Name, Is.EqualTo(reference ? "Next" : null));
         if (field != null) Assert.That(field.DeclaringType, Is.SameAs(constraint));
-        Assert.That(GenericInstanceFieldLayout.FindInheritedFieldAtOffset(constraint, 24, 8), Is.Null,
-            "legacy lookup remains conservative for open parameters");
+        // (f1818eb) the inherited-field lookup proves an open layout too when every open-typed field is pointer storage in every
+        // instantiation (a class-constrained parameter); an unconstrained parameter's field still leaves the layout unproven
+        Assert.That(GenericInstanceFieldLayout.FindInheritedFieldAtOffset(constraint, 24, 8)?.Name, Is.EqualTo(reference ? "Next" : null));
     }
 
     [TestCase("none")]

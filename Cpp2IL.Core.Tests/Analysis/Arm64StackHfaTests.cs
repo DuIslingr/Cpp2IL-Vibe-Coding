@@ -21,7 +21,7 @@ public class Arm64StackHfaTests
     [TestCase("pointer",false)]
     public void IncomingOverflowHfasRequireExactScalarReadEvidence(string shape,bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game(); app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game(); TestGameLoader.UseArm64Lifter(app);
         var vector=app.Assemblies.SelectMany(a=>a.Types).Single(t=>t.FullName=="UnityEngine.Vector3");
         var owner=new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly,"Test","StackHfa",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
         var method=owner.InjectMethodContext("Intersect",app.SystemTypes.SystemVoidType,MethodAttributes.Public,[vector,vector,vector,vector]);

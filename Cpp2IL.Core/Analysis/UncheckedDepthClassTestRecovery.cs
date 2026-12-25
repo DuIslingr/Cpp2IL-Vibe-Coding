@@ -28,7 +28,7 @@ public static class UncheckedDepthClassTestRecovery
             || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.Binary.PointerSizeBytes != 8 || method.ControlFlowGraph is not { } cfg) return 0;
         if (!cfg.Instructions.Any(i => i is { OpCode: OpCode.Move, NativeReadSize: 1, Operands: [_, MemoryOperand { Addend: var a }] }
-                && a == RuntimeMetadataLayout.HierarchyDepth)) return 0;
+                && a == RuntimeMetadataLayout.HierarchyDepthOf(method))) return 0;
         var changes = 0;
         foreach (var block in cfg.Blocks.ToArray())
             if (cfg.Blocks.Contains(block) && Recover(method, cfg, block)) changes++;
@@ -97,7 +97,7 @@ public static class UncheckedDepthClassTestRecovery
         if (shiftDef is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable depthLocal, Immediate { Value: 3 }] } shift
             || Own(depthLocal) is not { OpCode: OpCode.Move, NativeReadSize: 1,
                 Operands: [_, MemoryOperand { Base: { } targetClass, Index: null, Scale: 0, Addend: var depthAddend }] } depth
-            || depthAddend != RuntimeMetadataLayout.HierarchyDepth || !ReferenceEquals(Class(targetClass, defs), targetType)
+            || depthAddend != RuntimeMetadataLayout.HierarchyDepthOf(method) || !ReferenceEquals(Class(targetClass, defs), targetType)
             || Own(tableLocal) is not { OpCode: OpCode.Move, NativeReadSize: 8,
                 Operands: [_, MemoryOperand { Base: LocalVariable klass, Index: null, Scale: 0, Addend: 0xC8 }] } table
             || Own(klass) is not { OpCode: OpCode.Move, NativeReadSize: 8,

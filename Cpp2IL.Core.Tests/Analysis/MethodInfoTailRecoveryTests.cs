@@ -18,7 +18,7 @@ public class MethodInfoTailRecoveryTests
     [TestCase("wrong-hidden-method", false)]
     public void TailReturnWrappersRequireExactMetadataAndHiddenMethod(string shape, bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game(); app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game(); TestGameLoader.UseArm64Lifter(app);
         var owner=app.SystemTypes.SystemObjectType;
         var element=app.SystemTypes.SystemStringType;
         TypeAnalysisContext targetReturn=new SzArrayTypeAnalysisContext(element);
@@ -72,7 +72,7 @@ public class MethodInfoTailRecoveryTests
     [TestCase("generic-conflicting-flags", false)]
     public void OrdinaryDispatchPreservesExistingSsaResultAndContinuation(string shape, bool expected)
     {
-        var app=TestGameLoader.LoadSimple2019Game(); app.InstructionSet=new NewArmV8InstructionSet();
+        var app=TestGameLoader.LoadSimple2019Game(); TestGameLoader.UseArm64Lifter(app);
         var owner=app.SystemTypes.SystemObjectType;
         var resultType=shape.StartsWith("void")?app.SystemTypes.SystemVoidType:shape=="float"?app.SystemTypes.SystemSingleType:
             shape=="integer"?app.SystemTypes.SystemInt32Type:app.SystemTypes.SystemStringType;
@@ -119,7 +119,7 @@ public class MethodInfoTailRecoveryTests
     [TestCase("duplicate", false)]
     public void ExactMethodPointerAndHiddenArgumentAreBothRequired(string shape, bool expected)
     {
-        var app = TestGameLoader.LoadSimple2019Game(); app.InstructionSet = new NewArmV8InstructionSet();
+        var app = TestGameLoader.LoadSimple2019Game(); TestGameLoader.UseArm64Lifter(app);
         var owner = app.SystemTypes.SystemObjectType;
         var target = owner.Methods.Single(m => m.Name == "ToString" && m.Parameters.Count == 0);
         var method = new InjectedMethodAnalysisContext(owner, "Tail",
