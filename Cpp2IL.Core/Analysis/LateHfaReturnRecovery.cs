@@ -85,6 +85,15 @@ public static class LateHfaReturnRecovery
                     // every read the call can reach must be in the call-free region and dominated by the call
                     if (after.Length == 0 || after.Any(u => beyond.Contains(u) || !homes.TryGetValue(u, out var useBlock)
                         || !(ReferenceEquals(useBlock, callBlock) || dominance.Dominates(callBlock, useBlock)))) continue;
+                    // (genfix) ... nor may the value have been put back into the lane register since the call: `str s1, [sp, #4];
+                    // bl get_lossyScale; ..; ldr s1, [sp, #4]; fadd s0, s1, s5` - copy propagation renames the reloaded value to
+                    // the V1 value of before the call, and the native read is of s1, but of the reload (PoketchWindow.IsInRange
+                    // added lossyScale.y instead of position.y). Such a read keeps its value; a register written on some paths
+                    // only, or not provably either, proves nothing.
+                    var flow = after.ToDictionary(u => u, u => NativeRegisterFlow.Since(a => NativeWord(method.AppContext, a),
+                        call.NativeAddress, u.NativeAddress, bank == "V", bank == "V" ? lane : 1));
+                    after = after.Where(u => flow[u] != NativeRegisterFlow.State.Rewritten).ToArray();
+                    if (after.Length == 0 || after.Any(u => flow[u] != NativeRegisterFlow.State.Intact)) continue;
                     // SSA copy propagation renames a callee-saved copy (fmov s8, s0 before the call) back to the V0 value:
                     // the register name is not proof. The native instruction of every such read must read the lane register.
                     var slotsByUse = after.ToDictionary(u => u, u => LaneSlots(method.AppContext, u, stale, bank == "V" ? lane : 1, bank == "V", homes.GetValueOrDefault(u)));
@@ -327,6 +336,13 @@ public static class LateHfaReturnRecovery
         return size is >= 9 and <= 16 ? size : 0;
     }
 
+    private static byte[]? NativeWord(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is LibCpp2IL.NintendoSwitch.NsoFile nso) return nso.ReadOnlyMappedData(address, 4);
+        return app.Binary.TryMapVirtualAddressToRaw(address, out var raw) && raw >= 0 && raw <= app.Binary.RawLength - 4
+            ? app.Binary.GetRawBinaryContent().Slice((int)raw, 4).ToArray() : null;
+    }
+
     // The ISIL operand slots of `use` holding `stale` that the native instruction reads from the lane register
     // (S/D/V<number>, or W/X<number>). FADD/FSUB/FMUL/FDIV map slot j to native operand j; any other instruction must
     // read exactly one register of the bank (so a saved copy s8 renamed back to the V0 value cannot be mistaken). null = unprovable.
@@ -334,12 +350,7 @@ public static class LateHfaReturnRecovery
     {
         var address = use.NativeAddress;
         if (address == 0 || address % 4 != 0) return null;
-        byte[]? word;
-        if (app.Binary is LibCpp2IL.NintendoSwitch.NsoFile nso) word = nso.ReadOnlyMappedData(address, 4);
-        else if (app.Binary.TryMapVirtualAddressToRaw(address, out var raw) && raw >= 0 && raw <= app.Binary.RawLength - 4)
-            word = app.Binary.GetRawBinaryContent().Slice((int)raw, 4).ToArray();
-        else word = null;
-        if (word == null) return null;
+        if (NativeWord(app, address) is not { } word) return null;
         Disarm.Arm64Instruction native;
         try { native = Disarm.Disassembler.Disassemble(word, address, new Disarm.Disassembler.Options(true, true, false)).ToList().Single(); }
         catch (Exception) { return null; }
@@ -368,10 +379,6 @@ public static class LateHfaReturnRecovery
             if (pair.Count != 2 || position < 0) return null;
             return Number(position == 0 ? native.Op0Reg : native.Op1Reg) == number ? slots : null;
         }
-        var sources = mnemonic.StartsWith("ST")
-            ? (mnemonic.StartsWith("STP") ? new[] { native.Op0Reg, native.Op1Reg } : new[] { native.Op0Reg })
-            : new[] { native.Op1Reg, native.Op2Reg, native.Op3Reg };
-        var bankSources = sources.Select(Number).Where(n => n != null).Distinct().ToList();
-        return bankSources.Count == 1 && bankSources[0] == number && slots.Count == 1 ? slots : null;
+        return NativeRegisterFlow.SingleSource(native, simd) == number && slots.Count == 1 ? slots : null;
     }
 }
